@@ -47,6 +47,7 @@ VALID_PLATFORMS = frozenset({"DOUYIN", "XIAOHONGSHU"})
 VALID_ACCOUNT_STATUSES = frozenset({
     "HUMAN_VERIFIED",
     "CANDIDATE_UNVERIFIED",
+    "CANDIDATE_PENDING_HUMAN_CHECK",
     "IMPERSONATOR",
     "WITHDRAWN",
     "NONE",
@@ -269,6 +270,7 @@ def apply_social_workbench_csv(
     csv_path: Path | str,
     *,
     output_path: Optional[Path | str] = None,
+    reject_synthetic_stubs: bool = False,
 ) -> Dict[str, Any]:
     """Apply human-curated workbench CSV into sanitized `social_profiles.json`."""
     p = Path(csv_path)
@@ -315,6 +317,11 @@ def apply_social_workbench_csv(
                     "account_handle_or_id": bound["account_handle_or_id"],
                 })
             profiles.append(bound)
+
+    if reject_synthetic_stubs:
+        from .stub_hygiene import assert_no_synthetic_stubs
+
+        assert_no_synthetic_stubs(profiles, label="social_profiles")
 
     payload = {
         "schema": SOCIAL_PROFILES_SCHEMA,
@@ -478,3 +485,317 @@ def extract_early_social_demand_signals(
                 "post_id": raw.get("post_id"),
             })
     return signals
+
+
+_HUMAN_LOCKED_STATUSES = frozenset({"HUMAN_VERIFIED", "IMPERSONATOR", "WITHDRAWN"})
+
+
+def _load_person_registry_arg(person_registry: Path | str | Mapping[str, Any]) -> Mapping[str, Any]:
+    if isinstance(person_registry, Mapping):
+        return person_registry
+    return json.loads(Path(person_registry).read_text(encoding="utf-8"))
+
+
+def _load_candidates_arg(candidates: Path | str | Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    if not isinstance(candidates, (str, Path)):
+        return [dict(c) for c in candidates if isinstance(c, Mapping)]
+    p = Path(candidates)
+    if not p.is_file():
+        raise SocialWorkbenchError(f"CANDIDATES_FILE_NOT_FOUND:{p.name}")
+    if p.suffix.lower() == ".csv":
+        with p.open("r", encoding="utf-8-sig", newline="") as fh:
+            return [dict(r) for r in csv.DictReader(fh)]
+    raw = p.read_text(encoding="utf-8").strip()
+    if not raw:
+        return []
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("candidates"), list):
+                return [dict(c) for c in parsed["candidates"] if isinstance(c, Mapping)]
+            if isinstance(parsed, list):
+                return [dict(c) for c in parsed if isinstance(c, Mapping)]
+            if isinstance(parsed, dict):
+                return [parsed]
+        except ValueError:
+            pass
+    out: List[Dict[str, Any]] = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        obj = json.loads(s)
+        if isinstance(obj, Mapping):
+            out.append(dict(obj))
+    return out
+
+
+def merge_social_candidates_into_workbench(
+    workbench_path: Path | str,
+    candidates: Path | str | Sequence[Mapping[str, Any]],
+    person_registry: Path | str | Mapping[str, Any],
+    *,
+    output_path: Optional[Path | str] = None,
+    reference_year: int = 2026,
+) -> Dict[str, Any]:
+    """Idempotently merge batch social account candidates without overwriting human decisions."""
+    wb_file = Path(workbench_path)
+    reg = _load_person_registry_arg(person_registry)
+    if not wb_file.is_file():
+        export_social_workbench_csv(reg, wb_file, reference_year=reference_year)
+
+    eligible_by_uid: Dict[str, Dict[str, Any]] = {}
+    uid_by_name: Dict[str, List[str]] = {}
+    skipped_ineligible = 0
+    for p in reg.get("persons") or ():
+        if not isinstance(p, Mapping):
+            continue
+        uid = str(p.get("person_uid") or "").strip()
+        if not uid:
+            continue
+        if classify_person_category(p) == "CHRONICLER":
+            skipped_ineligible += 1
+            continue
+        birth_year = p.get("birth_year")
+        if isinstance(birth_year, int) and not isinstance(birth_year, bool):
+            if (reference_year - birth_year) < 18:
+                skipped_ineligible += 1
+                continue
+        eligible_by_uid[uid] = dict(p)
+        for nm in (p.get("canonical_name"), *(p.get("aliases") or ())):
+            key = str(nm or "").strip().casefold()
+            if key:
+                uid_by_name.setdefault(key, []).append(uid)
+
+    rows: List[Dict[str, str]] = []
+    with wb_file.open("r", encoding="utf-8-sig", newline="") as fh:
+        for row in csv.DictReader(fh):
+            rows.append({col: str(row.get(col) or "") for col in WORKBENCH_CSV_COLUMNS})
+
+    row_index_by_uid_plat: Dict[tuple[str, str], int] = {}
+    locked_uids: set[str] = set()
+    preserved_human_decisions = 0
+    for idx, r in enumerate(rows):
+        uid = r.get("person_uid", "").strip()
+        plat = r.get("platform", "").strip().upper()
+        st = r.get("account_status", "").strip().upper()
+        if uid:
+            row_index_by_uid_plat[(uid, plat)] = idx
+        if st in _HUMAN_LOCKED_STATUSES and uid:
+            locked_uids.add(uid)
+            preserved_human_decisions += 1
+
+    cand_list = _load_candidates_arg(candidates)
+    merged_count = 0
+    fan_warnings = 0
+
+    for cand in cand_list:
+        uid = str(cand.get("person_uid") or "").strip()
+        if not uid:
+            cname = str(cand.get("canonical_name") or cand.get("name") or "").strip().casefold()
+            matches = uid_by_name.get(cname, [])
+            if len(matches) == 1:
+                uid = matches[0]
+            elif len(matches) > 1:
+                c_club = str(cand.get("club") or "").strip().casefold()
+                filtered = [
+                    m for m in matches
+                    if c_club and c_club in str(eligible_by_uid[m].get("current_club") or "").casefold()
+                ]
+                if len(filtered) == 1:
+                    uid = filtered[0]
+        if not uid or uid not in eligible_by_uid:
+            continue
+        if uid in locked_uids:
+            continue
+
+        plat = str(cand.get("platform") or "").strip().upper()
+        if plat not in VALID_PLATFORMS:
+            continue
+        raw_in = str(cand.get("raw_input_or_share_text") or cand.get("clean_profile_url") or "").strip()
+        clean_url = clean_social_url_and_share_text(raw_in)
+        handle = str(cand.get("account_handle_or_id") or cand.get("handle") or "").strip()
+        focus = str(cand.get("content_focus_summary") or "").strip()
+        op_type = str(cand.get("operator_type") or "ATHLETE_SELF").strip().upper()
+        status = "CANDIDATE_PENDING_HUMAN_CHECK"
+        if detect_fan_repost_warning(handle, focus):
+            op_type = "FAN_REPOST_WARNING"
+            status = "CANDIDATE_UNVERIFIED"
+            fan_warnings += 1
+
+        person = eligible_by_uid[uid]
+        new_row = {
+            "person_uid": uid,
+            "canonical_name": str(person.get("canonical_name") or "").strip(),
+            "club": str(person.get("current_club") or person.get("primary_club") or "").strip(),
+            "entity_role": str(person.get("primary_role") or "PLAYER").strip(),
+            "platform": plat,
+            "account_handle_or_id": handle,
+            "clean_profile_url": clean_url,
+            "raw_input_or_share_text": raw_in,
+            "verification_badge": str(cand.get("verification_badge") or "").strip(),
+            "account_status": status,
+            "operator_type": op_type,
+            "content_focus_summary": focus,
+            "notes": str(cand.get("notes") or "").strip(),
+        }
+
+        if (uid, plat) in row_index_by_uid_plat:
+            idx = row_index_by_uid_plat[(uid, plat)]
+            if rows[idx].get("account_status", "").strip().upper() not in _HUMAN_LOCKED_STATUSES:
+                rows[idx] = new_row
+                merged_count += 1
+        elif (uid, "") in row_index_by_uid_plat:
+            idx = row_index_by_uid_plat.pop((uid, ""))
+            if rows[idx].get("account_status", "").strip().upper() not in _HUMAN_LOCKED_STATUSES:
+                rows[idx] = new_row
+                row_index_by_uid_plat[(uid, plat)] = idx
+                merged_count += 1
+        else:
+            row_index_by_uid_plat[(uid, plat)] = len(rows)
+            rows.append(new_row)
+            merged_count += 1
+
+    import io
+
+    dest = Path(output_path) if output_path is not None else wb_file
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(WORKBENCH_CSV_COLUMNS), lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic(dest, buf.getvalue().encode("utf-8"))
+    return {
+        "schema": WORKBENCH_SCHEMA,
+        "output_path": str(dest),
+        "merged_count": merged_count,
+        "preserved_human_decisions": preserved_human_decisions,
+        "skipped_ineligible": skipped_ineligible,
+        "fan_warnings": fan_warnings,
+        "row_count": len(rows),
+    }
+
+
+def generate_content_focus_summary(posts: Sequence[Mapping[str, Any]]) -> str:
+    """Generate an objective, non-promotional content focus summary from 5 career topic counts."""
+    counts: Dict[str, int] = {}
+    for p in posts or ():
+        if not isinstance(p, Mapping):
+            continue
+        if str(p.get("status") or "ACTIVE").strip().upper() == "WITHDRAWN":
+            continue
+        cat = str(p.get("topic_category") or "").strip().upper()
+        if cat in TOPIC_CATEGORY_LABELS_ZH:
+            counts[cat] = counts.get(cat, 0) + 1
+    if not counts:
+        return ""
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    parts = [f"{TOPIC_CATEGORY_LABELS_ZH[cat]}（{cnt}篇）" for cat, cnt in ordered]
+    return "近期已收录动态主要涵盖：" + "、".join(parts)
+
+
+def _load_feed_records(feeds_input: Path | str | Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    if not isinstance(feeds_input, (str, Path)):
+        return [dict(x) for x in feeds_input if isinstance(x, Mapping)]
+    p = Path(feeds_input)
+    files: List[Path]
+    if p.is_dir():
+        files = sorted(
+            f for f in p.rglob("*")
+            if f.is_file() and not f.is_symlink() and f.suffix.lower() in (".json", ".jsonl")
+        )
+    elif p.is_file():
+        files = [p]
+    else:
+        raise SocialWorkbenchError(f"SOCIAL_FEEDS_INPUT_NOT_FOUND:{p.name}")
+
+    records: List[Dict[str, Any]] = []
+    for f in files:
+        raw = f.read_text(encoding="utf-8").strip()
+        if not raw:
+            continue
+        if f.suffix.lower() == ".json":
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("posts"), list):
+                records.extend(dict(x) for x in parsed["posts"] if isinstance(x, Mapping))
+            elif isinstance(parsed, list):
+                records.extend(dict(x) for x in parsed if isinstance(x, Mapping))
+            elif isinstance(parsed, dict):
+                records.append(parsed)
+        else:
+            for line in raw.splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                obj = json.loads(s)
+                if isinstance(obj, Mapping):
+                    records.append(dict(obj))
+    return records
+
+
+def ingest_social_feed_batch(
+    feeds_input: Path | str | Sequence[Mapping[str, Any]],
+    *,
+    output_posts_path: Optional[Path | str] = None,
+    profiles_path: Optional[Path | str] = None,
+    reject_synthetic_stubs: bool = False,
+) -> Dict[str, Any]:
+    """Batch-validate & sanitize social posts, and auto-fill empty content_focus_summary."""
+    raw_records = _load_feed_records(feeds_input)
+    by_post_id: Dict[str, Dict[str, Any]] = {}
+    quarantined_transcripts = 0
+
+    for rec in raw_records:
+        validated = validate_social_post(rec)
+        if rec.get("transcript_engine"):
+            validated["transcript_engine"] = str(rec["transcript_engine"]).strip()
+        if (
+            validated["epistemic_source_kind"] == "DERIVED_TRANSCRIPT"
+            and not validated["transcript_human_confirmed"]
+        ):
+            quarantined_transcripts += 1
+        by_post_id[validated["post_id"]] = validated
+
+    posts = [by_post_id[k] for k in sorted(by_post_id.keys())]
+    if reject_synthetic_stubs:
+        from .stub_hygiene import assert_no_synthetic_stubs
+
+        assert_no_synthetic_stubs(posts, label="social_posts")
+
+    if output_posts_path is not None:
+        out_p = Path(output_posts_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        body = "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in posts)
+        atomic(out_p, body.encode("utf-8"))
+
+    summaries_generated = 0
+    if profiles_path is not None and Path(profiles_path).is_file():
+        prof_file = Path(profiles_path)
+        prof_doc = json.loads(prof_file.read_text(encoding="utf-8"))
+        profiles_list = prof_doc.get("profiles") if isinstance(prof_doc, dict) else prof_doc
+        if isinstance(profiles_list, list):
+            posts_by_uid: Dict[str, List[Dict[str, Any]]] = {}
+            for post in posts:
+                uid = str(post.get("person_uid") or "").strip()
+                if uid:
+                    posts_by_uid.setdefault(uid, []).append(post)
+            for prof in profiles_list:
+                if not isinstance(prof, dict):
+                    continue
+                if str(prof.get("account_status") or "").strip().upper() != "HUMAN_VERIFIED":
+                    continue
+                if str(prof.get("content_focus_summary") or "").strip():
+                    continue
+                uid = str(prof.get("person_uid") or "").strip()
+                auto_sum = generate_content_focus_summary(posts_by_uid.get(uid, ()))
+                if auto_sum:
+                    prof["content_focus_summary"] = auto_sum
+                    summaries_generated += 1
+            atomic(prof_file, (json.dumps(prof_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+    return {
+        "schema": SOCIAL_POST_SCHEMA,
+        "ingested_count": len(posts),
+        "quarantined_transcripts": quarantined_transcripts,
+        "summaries_generated": summaries_generated,
+    }

@@ -15,8 +15,11 @@ import hashlib
 import io
 import json
 import tarfile
+import tempfile
+import threading
+import time
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .common import atomic
 
@@ -125,12 +128,22 @@ def _row_belongs_to_org(row: Mapping[str, Any], org_id: str, tokens: Set[str]) -
     return False
 
 
-def build_sharded_bundle(source_dir: Path | str, output_dir: Path | str) -> Dict[str, Any]:
+def build_sharded_bundle(
+    source_dir: Path | str,
+    output_dir: Path | str,
+    *,
+    reject_synthetic_stubs: bool = False,
+) -> Dict[str, Any]:
     """Build `shard_manifest.json` + `shared_core.tar.gz` + `shards/<org_id>.tar.gz`."""
     src = Path(source_dir)
     out = Path(output_dir)
     if not src.is_dir():
         raise ValueError(f"SOURCE_DIR_NOT_FOUND:{src}")
+
+    if reject_synthetic_stubs:
+        from .stub_hygiene import assert_no_synthetic_stubs
+
+        assert_no_synthetic_stubs(src, label="sharded_source")
 
     org_aliases = _build_org_alias_map(src)
     shared_members: List[Tuple[str, bytes]] = []
@@ -203,3 +216,217 @@ def load_sharded_file_map(
         shard_files = _read_tar_gz_verified(root / s_meta["path"], expected_sha256=s_meta.get("sha256"))
         files.update(shard_files)
     return files
+
+
+class ShardedHotReloadManager:
+    """Sleep-friendly stateless sharded hot-reload manager (Lazy TTL + atomic swap)."""
+
+    def __init__(
+        self,
+        *,
+        shard_dir: Optional[Path | str] = None,
+        r2_store: Optional[Any] = None,
+        r2_shard_prefix: str = "cloud_shards/",
+        cache_dir: Optional[Path | str] = None,
+        clubs: Optional[Sequence[str]] = None,
+        demand_ledger_path: Optional[Path | str] = None,
+        reload_ttl_seconds: float = 120.0,
+        reject_synthetic_stubs: bool = True,
+        background_poll: bool = False,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if shard_dir is None and r2_store is None:
+            raise ValueError("SHARD_DIR_OR_R2_STORE_REQUIRED")
+        self.shard_dir = Path(shard_dir) if shard_dir is not None else None
+        self.r2_store = r2_store
+        self.r2_shard_prefix = r2_shard_prefix.strip("/") + "/" if r2_shard_prefix else ""
+        self._temp_cache: Optional[tempfile.TemporaryDirectory[str]] = None
+        if cache_dir is not None:
+            self.cache_dir = Path(cache_dir)
+        elif self.shard_dir is not None:
+            self.cache_dir = self.shard_dir
+        else:
+            self._temp_cache = tempfile.TemporaryDirectory(prefix="cba_kb_shard_cache_")
+            self.cache_dir = Path(self._temp_cache.name)
+        self.clubs = list(clubs) if clubs else None
+        self.demand_ledger_path = demand_ledger_path
+        self.reload_ttl_seconds = max(0.0, float(reload_ttl_seconds))
+        self.reject_synthetic_stubs = bool(reject_synthetic_stubs)
+        self.background_poll = bool(background_poll)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self.current_manifest_sha256: Optional[str] = None
+        self.club_count: int = 0
+        self.last_check_ts: Optional[float] = None
+        self.last_error: Optional[str] = None
+        self._stop_event = threading.Event()
+        self._poll_thread: Optional[threading.Thread] = None
+
+    def _read_remote_or_local_manifest_bytes(self) -> bytes:
+        if self.r2_store is not None:
+            raw = self.r2_store.get_bytes(f"{self.r2_shard_prefix}shard_manifest.json")
+            if raw is None:
+                raise FileNotFoundError("R2_SHARD_MANIFEST_NOT_FOUND")
+            return raw
+        assert self.shard_dir is not None
+        mpath = self.shard_dir / "shard_manifest.json"
+        if not mpath.is_file():
+            raise FileNotFoundError(f"SHARD_MANIFEST_NOT_FOUND:{self.shard_dir}")
+        return mpath.read_bytes()
+
+    def _load_dataset_from_source(self) -> Tuple[Any, str, int]:
+        from .mcp_tools import KnowledgeDataset
+
+        manifest_bytes = self._read_remote_or_local_manifest_bytes()
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        if not isinstance(manifest, dict) or manifest.get("schema") != SHARD_MANIFEST_SCHEMA:
+            raise ValueError("INVALID_SHARD_MANIFEST_SCHEMA")
+
+        if self.r2_store is not None:
+            staging = self.cache_dir / f"stage_{manifest_sha[:12]}"
+            staging.mkdir(parents=True, exist_ok=True)
+            # Reuse cached tarballs if already present with matching SHA-256
+            if self.cache_dir.is_dir():
+                for existing in self.cache_dir.glob("*.tar.gz"):
+                    dest = staging / existing.name
+                    if not dest.exists():
+                        dest.write_bytes(existing.read_bytes())
+                existing_shards = self.cache_dir / "shards"
+                if existing_shards.is_dir():
+                    (staging / "shards").mkdir(parents=True, exist_ok=True)
+                    for existing in existing_shards.glob("*.tar.gz"):
+                        dest = staging / "shards" / existing.name
+                        if not dest.exists():
+                            dest.write_bytes(existing.read_bytes())
+            self.r2_store.pull_sharded_bundle(
+                staging,
+                prefix=self.r2_shard_prefix,
+                clubs=self.clubs,
+                incremental=True,
+            )
+            files = load_sharded_file_map(staging, clubs=self.clubs)
+            # Update primary cache files on success
+            for f in staging.rglob("*.tar.gz"):
+                rel = f.relative_to(staging)
+                dest = self.cache_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                atomic(dest, f.read_bytes())
+            atomic(self.cache_dir / "shard_manifest.json", manifest_bytes)
+        else:
+            assert self.shard_dir is not None
+            files = load_sharded_file_map(self.shard_dir, clubs=self.clubs)
+
+        if self.reject_synthetic_stubs:
+            from .stub_hygiene import assert_no_synthetic_stubs
+
+            for rel_path, content in files.items():
+                low = rel_path.lower()
+                if low.endswith((".json", ".jsonl", ".csv", ".md", ".html", ".txt")):
+                    assert_no_synthetic_stubs(content, label=rel_path)
+
+        dataset = KnowledgeDataset._from_file_map(files, demand_ledger_path=self.demand_ledger_path)
+        club_count = len(manifest.get("shards") or {})
+        return dataset, manifest_sha, club_count
+
+    def initial_load(self) -> Any:
+        with self._lock:
+            ds, manifest_sha, club_count = self._load_dataset_from_source()
+            self.current_manifest_sha256 = manifest_sha
+            self.club_count = club_count
+            self.last_check_ts = self._clock()
+            self.last_error = None
+            return ds
+
+    def maybe_reload(self, server: Any, *, force: bool = False) -> Dict[str, Any]:
+        """Check manifest (respecting TTL unless force=True) and atomically swap server.dataset."""
+        now = self._clock()
+        if (
+            not force
+            and self.last_check_ts is not None
+            and (now - self.last_check_ts) < self.reload_ttl_seconds
+        ):
+            return {
+                "checked": False,
+                "reloaded": False,
+                "previous_manifest_sha256": self.current_manifest_sha256,
+                "current_manifest_sha256": self.current_manifest_sha256,
+                "release_id": getattr(getattr(server, "dataset", None), "release_id", None),
+                "club_count": self.club_count,
+            }
+
+        with self._lock:
+            now = self._clock()
+            if (
+                not force
+                and self.last_check_ts is not None
+                and (now - self.last_check_ts) < self.reload_ttl_seconds
+            ):
+                return {
+                    "checked": False,
+                    "reloaded": False,
+                    "previous_manifest_sha256": self.current_manifest_sha256,
+                    "current_manifest_sha256": self.current_manifest_sha256,
+                    "release_id": getattr(getattr(server, "dataset", None), "release_id", None),
+                    "club_count": self.club_count,
+                }
+            self.last_check_ts = now
+            prev_sha = self.current_manifest_sha256
+            try:
+                manifest_bytes = self._read_remote_or_local_manifest_bytes()
+                new_sha = hashlib.sha256(manifest_bytes).hexdigest()
+                if prev_sha is not None and new_sha == prev_sha:
+                    self.last_error = None
+                    return {
+                        "checked": True,
+                        "reloaded": False,
+                        "previous_manifest_sha256": prev_sha,
+                        "current_manifest_sha256": prev_sha,
+                        "release_id": getattr(getattr(server, "dataset", None), "release_id", None),
+                        "club_count": self.club_count,
+                    }
+                new_ds, loaded_sha, club_count = self._load_dataset_from_source()
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                return {
+                    "checked": True,
+                    "reloaded": False,
+                    "previous_manifest_sha256": prev_sha,
+                    "current_manifest_sha256": prev_sha,
+                    "release_id": getattr(getattr(server, "dataset", None), "release_id", None),
+                    "club_count": self.club_count,
+                    "preserved_previous": True,
+                    "error": self.last_error,
+                }
+
+            # Atomic reference swap
+            server.dataset = new_ds
+            self.current_manifest_sha256 = loaded_sha
+            self.club_count = club_count
+            self.last_error = None
+            return {
+                "checked": True,
+                "reloaded": True,
+                "previous_manifest_sha256": prev_sha,
+                "current_manifest_sha256": loaded_sha,
+                "release_id": getattr(new_ds, "release_id", None),
+                "club_count": club_count,
+            }
+
+    def start_background_poll(self, server: Any) -> None:
+        if not self.background_poll or self._poll_thread is not None:
+            return
+        interval = max(1.0, self.reload_ttl_seconds)
+
+        def _loop() -> None:
+            while not self._stop_event.wait(interval):
+                self.maybe_reload(server, force=True)
+
+        self._poll_thread = threading.Thread(target=_loop, daemon=True, name="cba-kb-shard-poll")
+        self._poll_thread.start()
+
+    def stop_background_poll(self) -> None:
+        self._stop_event.set()
+        if self._poll_thread is not None:
+            self._poll_thread.join(timeout=2.0)
+            self._poll_thread = None

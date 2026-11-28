@@ -229,12 +229,17 @@ def sign_aws_sigv4_headers(
 
 @dataclass(frozen=True)
 class R2Config:
-    endpoint_url: str
-    bucket: str
-    access_key_id: str
-    secret_access_key: str
+    endpoint_url: str = ""
+    bucket: str = ""
+    access_key_id: str = ""
+    secret_access_key: str = ""
     region: str = "auto"
     prefix: str = ""
+    account_id: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.endpoint_url and self.account_id:
+            object.__setattr__(self, "endpoint_url", f"https://{self.account_id}.r2.cloudflarestorage.com")
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "R2Config":
@@ -1358,28 +1363,92 @@ class R2CloudStateStore:
         source_dir: Union[str, Path],
         *,
         prefix: str = "cloud_instance/sharded/",
+        reject_synthetic_stubs: bool = True,
+        incremental: bool = True,
     ) -> Dict[str, Any]:
-        """Build deterministic shard_manifest + shared_core + per-club shards and upload."""
+        """Build/upload deterministic shard_manifest + shared_core + per-club shards (shards first, manifest last)."""
         from .club_sharding import build_sharded_bundle
 
+        src = Path(source_dir)
         norm_prefix = _normalize_prefix(prefix)
+
+        remote_hashes: Dict[str, str] = {}
+        if incremental:
+            try:
+                remote_manifest_bytes = self.get_bytes(f"{norm_prefix}shard_manifest.json")
+                if remote_manifest_bytes:
+                    remote_manifest = json.loads(remote_manifest_bytes.decode("utf-8"))
+                    if isinstance(remote_manifest, dict):
+                        sc = remote_manifest.get("shared_core")
+                        if isinstance(sc, dict) and sc.get("path") and sc.get("sha256"):
+                            remote_hashes[str(sc["path"])] = str(sc["sha256"]).lower()
+                        for s_meta in (remote_manifest.get("shards") or {}).values():
+                            if isinstance(s_meta, dict) and s_meta.get("path") and s_meta.get("sha256"):
+                                remote_hashes[str(s_meta["path"])] = str(s_meta["sha256"]).lower()
+            except Exception:
+                remote_hashes = {}
+
+        def _upload_from_dir(bundle_dir: Path, manifest: Dict[str, Any]) -> Dict[str, Any]:
+            uploaded: List[str] = []
+            skipped: List[str] = []
+
+            # 1) Upload shared_core and per-club shard tarballs FIRST
+            tar_rels: List[str] = [str(manifest["shared_core"]["path"])]
+            for cid in sorted((manifest.get("shards") or {}).keys()):
+                tar_rels.append(str(manifest["shards"][cid]["path"]))
+
+            for rel in tar_rels:
+                fpath = bundle_dir / rel
+                raw = fpath.read_bytes()
+                sha = hashlib.sha256(raw).hexdigest()
+                key = f"{norm_prefix}{rel}"
+                if incremental and remote_hashes.get(rel) == sha:
+                    skipped.append(key)
+                    continue
+                self.put_bytes(
+                    key,
+                    raw,
+                    content_type="application/gzip",
+                    metadata={"cba-kb-sha256": sha},
+                )
+                uploaded.append(key)
+
+            # 2) Upload shard_manifest.json LAST atomically
+            manifest_path = bundle_dir / "shard_manifest.json"
+            manifest_bytes = manifest_path.read_bytes()
+            manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+            manifest_key = f"{norm_prefix}shard_manifest.json"
+            self.put_bytes(
+                manifest_key,
+                manifest_bytes,
+                content_type="application/json; charset=utf-8",
+                metadata={"cba-kb-sha256": manifest_sha},
+            )
+            uploaded.append(manifest_key)
+            return {
+                "prefix": norm_prefix,
+                "manifest": manifest,
+                "manifest_sha256": manifest_sha,
+                "uploaded_keys": uploaded,
+                "skipped_keys": skipped,
+            }
+
+        if (src / "shard_manifest.json").is_file():
+            manifest = json.loads((src / "shard_manifest.json").read_text(encoding="utf-8"))
+            if reject_synthetic_stubs:
+                from .stub_hygiene import assert_no_synthetic_stubs
+
+                assert_no_synthetic_stubs(src, label="sharded_bundle")
+            return _upload_from_dir(src, manifest)
+
         with tempfile.TemporaryDirectory() as tmp_d:
             tmp_root = Path(tmp_d)
-            manifest = build_sharded_bundle(source_dir, tmp_root)
-            uploaded: List[str] = []
-            for path in sorted(tmp_root.rglob("*")):
-                if not path.is_file():
-                    continue
-                rel = path.relative_to(tmp_root).as_posix()
-                key = f"{norm_prefix}{rel}"
-                ctype = "application/json; charset=utf-8" if rel.endswith(".json") else "application/gzip"
-                self.put_bytes(key, path.read_bytes(), content_type=ctype)
-                uploaded.append(key)
-        return {
-            "prefix": norm_prefix,
-            "manifest": manifest,
-            "uploaded_keys": uploaded,
-        }
+            manifest = build_sharded_bundle(
+                src,
+                tmp_root,
+                reject_synthetic_stubs=reject_synthetic_stubs,
+            )
+            return _upload_from_dir(tmp_root, manifest)
 
     def pull_sharded_bundle(
         self,
@@ -1387,28 +1456,41 @@ class R2CloudStateStore:
         *,
         prefix: str = "cloud_instance/sharded/",
         clubs: Optional[Sequence[str]] = None,
+        incremental: bool = True,
     ) -> Dict[str, Any]:
-        """Pull shard_manifest, shared_core, and selected club shards with SHA-256 check."""
+        """Pull shard_manifest, shared_core, and selected club shards with incremental SHA-256 check."""
         norm_prefix = _normalize_prefix(prefix)
-        manifest = self.get_json(f"{norm_prefix}shard_manifest.json")
+        manifest_bytes = self.get_bytes(f"{norm_prefix}shard_manifest.json")
+        if manifest_bytes is None:
+            raise CloudStateIntegrityError("R2_SHARD_MANIFEST_INVALID")
+        try:
+            manifest = json.loads(manifest_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise CloudStateIntegrityError("R2_SHARD_MANIFEST_INVALID") from exc
         if not isinstance(manifest, dict) or manifest.get("schema") != "cba-kb.shard-manifest.v1":
             raise CloudStateIntegrityError("R2_SHARD_MANIFEST_INVALID")
 
         out_root = Path(local_dir)
         out_root.mkdir(parents=True, exist_ok=True)
-        atomic(
-            out_root / "shard_manifest.json",
-            (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-        )
+        downloaded: List[str] = []
+        skipped: List[str] = []
+
+        def _ensure_tarball(rel_path: str, expected_sha: Optional[str], not_found_code: str) -> None:
+            dest = out_root / rel_path
+            if incremental and expected_sha and dest.is_file():
+                local_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
+                if local_sha == expected_sha.strip().lower():
+                    skipped.append(f"{norm_prefix}{rel_path}")
+                    return
+            raw = self.get_bytes(f"{norm_prefix}{rel_path}", expected_sha256=expected_sha)
+            if raw is None:
+                raise FileNotFoundError(not_found_code)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            atomic(dest, raw)
+            downloaded.append(f"{norm_prefix}{rel_path}")
 
         core_meta = manifest["shared_core"]
-        core_bytes = self.get_bytes(
-            f"{norm_prefix}{core_meta['path']}",
-            expected_sha256=core_meta.get("sha256"),
-        )
-        if core_bytes is None:
-            raise FileNotFoundError("R2_SHARD_CORE_NOT_FOUND")
-        atomic(out_root / core_meta["path"], core_bytes)
+        _ensure_tarball(core_meta["path"], core_meta.get("sha256"), "R2_SHARD_CORE_NOT_FOUND")
 
         shards_meta = manifest.get("shards") or {}
         target_clubs = list(clubs) if clubs else sorted(shards_meta.keys())
@@ -1417,17 +1499,19 @@ class R2CloudStateStore:
             if cid not in shards_meta:
                 raise FileNotFoundError(f"R2_CLUB_SHARD_NOT_FOUND:{cid}")
             s_meta = shards_meta[cid]
-            s_bytes = self.get_bytes(
-                f"{norm_prefix}{s_meta['path']}",
-                expected_sha256=s_meta.get("sha256"),
-            )
-            if s_bytes is None:
-                raise FileNotFoundError(f"R2_CLUB_SHARD_NOT_FOUND:{cid}")
-            atomic(out_root / s_meta["path"], s_bytes)
+            _ensure_tarball(s_meta["path"], s_meta.get("sha256"), f"R2_CLUB_SHARD_NOT_FOUND:{cid}")
             pulled_clubs.append(cid)
+
+        atomic(
+            out_root / "shard_manifest.json",
+            manifest_bytes,
+        )
 
         return {
             "local_dir": str(out_root),
             "clubs": pulled_clubs,
             "prefix": norm_prefix,
+            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "downloaded_keys": downloaded,
+            "skipped_keys": skipped,
         }
