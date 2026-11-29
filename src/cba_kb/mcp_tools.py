@@ -416,6 +416,157 @@ def _extract_https_urls(obj: Any) -> List[str]:
     return urls
 
 
+def _normalize_and_bridge_stats_records(
+    season_stats: Sequence[Mapping[str, Any]],
+    game_logs: Sequence[Mapping[str, Any]],
+    persons: Sequence[Mapping[str, Any]],
+    organizations: Sequence[Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Deterministically bridge collector-native nested stats/game_logs to top-level PERS-* & flat metrics."""
+    org_name_by_token: Dict[str, str] = {}
+    for o in organizations or ():
+        if not isinstance(o, Mapping):
+            continue
+        display = str(o.get("short_name") or o.get("canonical_name") or o.get("organization_id") or "").strip()
+        ext = o.get("external_ids") if isinstance(o.get("external_ids"), Mapping) else {}
+        for tok in (
+            o.get("organization_id"),
+            o.get("team_id"),
+            ext.get("cba_team_id"),
+            ext.get("team_id"),
+            o.get("canonical_name"),
+            o.get("short_name"),
+            *(o.get("aliases") or ()),
+        ):
+            s = str(tok or "").strip().casefold()
+            if s and display:
+                org_name_by_token[s] = display
+
+    by_cba_id: Dict[str, str] = {}
+    by_player_uid: Dict[str, str] = {}
+    by_club_name: Dict[Tuple[str, str], List[str]] = {}
+    by_name: Dict[str, List[str]] = {}
+
+    for p in persons or ():
+        if not isinstance(p, Mapping):
+            continue
+        uid = str(p.get("person_uid") or "").strip()
+        if not uid:
+            continue
+        ext = p.get("external_ids") if isinstance(p.get("external_ids"), Mapping) else {}
+        for cid_val in (
+            p.get("cba_player_id"),
+            ext.get("cba_player_id"),
+            ext.get("provider_player_id"),
+            p.get("provider_player_id"),
+        ):
+            k = str(cid_val or "").strip()
+            if k:
+                by_cba_id[k] = uid
+        for puid_val in (p.get("player_uid"), ext.get("player_uid")):
+            k = str(puid_val or "").strip()
+            if k:
+                by_player_uid[k] = uid
+
+        p_names = [p.get("canonical_name"), *(p.get("aliases") or ())]
+        p_clubs = [p.get("current_club"), p.get("primary_club")]
+        for t in p.get("role_tenures") or ():
+            if isinstance(t, Mapping):
+                p_clubs.append(t.get("organization_name"))
+                p_clubs.append(t.get("organization_id"))
+        for nm in p_names:
+            n_norm = _normalize_text(nm)
+            if not n_norm:
+                continue
+            by_name.setdefault(n_norm, [])
+            if uid not in by_name[n_norm]:
+                by_name[n_norm].append(uid)
+            for cl in p_clubs:
+                c_norm = _normalize_text(cl)
+                if c_norm:
+                    by_club_name.setdefault((c_norm, n_norm), [])
+                    if uid not in by_club_name[(c_norm, n_norm)]:
+                        by_club_name[(c_norm, n_norm)].append(uid)
+
+    def _resolve_uid(row: Mapping[str, Any]) -> str:
+        cur = str(row.get("person_uid") or "").strip()
+        if cur.startswith("PERS-"):
+            return cur
+        for key in ("player_uid",):
+            val = str(row.get(key) or "").strip()
+            if val in by_player_uid:
+                return by_player_uid[val]
+        for key in ("cba_player_id", "provider_player_id"):
+            val = str(row.get(key) or "").strip()
+            if val in by_cba_id:
+                return by_cba_id[val]
+        pname = _normalize_text(row.get("player_name") or row.get("canonical_name"))
+        if pname:
+            for c_key in (row.get("club"), row.get("team_name"), row.get("team_id")):
+                c_norm = _normalize_text(c_key)
+                if c_norm and (c_norm, pname) in by_club_name and len(by_club_name[(c_norm, pname)]) == 1:
+                    return by_club_name[(c_norm, pname)][0]
+                mapped = org_name_by_token.get(str(c_key or "").strip().casefold())
+                if mapped:
+                    m_norm = _normalize_text(mapped)
+                    if (m_norm, pname) in by_club_name and len(by_club_name[(m_norm, pname)]) == 1:
+                        return by_club_name[(m_norm, pname)][0]
+            if pname in by_name and len(by_name[pname]) == 1:
+                return by_name[pname][0]
+        return cur
+
+    def _resolve_club_display(row: Mapping[str, Any], name_key: str, id_key: str) -> str:
+        explicit = str(row.get(name_key) or "").strip()
+        if explicit:
+            return explicit
+        tid = str(row.get(id_key) or "").strip().casefold()
+        if tid and tid in org_name_by_token:
+            return org_name_by_token[tid]
+        return str(row.get(id_key) or "").strip()
+
+    norm_season: List[Dict[str, Any]] = []
+    for raw in season_stats or ():
+        if not isinstance(raw, Mapping):
+            continue
+        item = copy.deepcopy(dict(raw))
+        uid = _resolve_uid(item)
+        if uid:
+            item["person_uid"] = uid
+        if not str(item.get("club") or "").strip():
+            club_disp = _resolve_club_display(item, "team_name", "team_id")
+            if club_disp:
+                item["club"] = club_disp
+        metrics = item.get("metrics") if isinstance(item.get("metrics"), Mapping) else {}
+        for fld in ("games_played", "points_per_game", "rebounds_per_game", "assists_per_game"):
+            if item.get(fld) is None and fld in metrics:
+                item[fld] = metrics[fld]
+        norm_season.append(item)
+
+    norm_games: List[Dict[str, Any]] = []
+    for raw in game_logs or ():
+        if not isinstance(raw, Mapping):
+            continue
+        item = copy.deepcopy(dict(raw))
+        uid = _resolve_uid(item)
+        if uid:
+            item["person_uid"] = uid
+        if not str(item.get("club") or "").strip():
+            club_disp = _resolve_club_display(item, "team_name", "team_id")
+            if club_disp:
+                item["club"] = club_disp
+        if not str(item.get("opponent") or "").strip():
+            opp_disp = _resolve_club_display(item, "opponent_team_name", "opponent_team_id")
+            if opp_disp:
+                item["opponent"] = opp_disp
+        metrics = item.get("metrics") if isinstance(item.get("metrics"), Mapping) else {}
+        for fld in ("points", "rebounds", "assists"):
+            if item.get(fld) is None and fld in metrics:
+                item[fld] = metrics[fld]
+        norm_games.append(item)
+
+    return norm_season, norm_games
+
+
 class KnowledgeDataset:
     """In-memory read-only CBA-KB snapshot backing the 6 atomic MCP tools."""
 
@@ -471,8 +622,11 @@ class KnowledgeDataset:
         self.bio_profiles = bio_profiles
         self.organizations = organizations
         self.master_rows = master_rows
-        self.season_stats = season_stats
-        self.game_logs = game_logs
+        norm_season, norm_games = _normalize_and_bridge_stats_records(
+            season_stats, game_logs, dedup_persons, organizations
+        )
+        self.season_stats = norm_season
+        self.game_logs = norm_games
         self.stories = stories
         self.roster_ledger = roster_ledger
         self.registration_time_slices = registration_time_slices

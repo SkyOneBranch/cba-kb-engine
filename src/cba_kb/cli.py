@@ -534,6 +534,10 @@ def main():
     q.add_argument('--data-dir',type=Path,default=None)
     q.add_argument('--bundle-tarball',type=Path,default=None)
     q.add_argument('--shard-dir',type=Path,default=None)
+    q.add_argument('--r2-shard-prefix',default=None)
+    q.add_argument('--reload-ttl-seconds',type=float,default=120.0)
+    q.add_argument('--background-poll',action='store_true',default=False)
+    q.add_argument('--admin-credential-env',default='CBA_KB_MCP_ADMIN_CREDENTIAL')
     q.add_argument('--clubs',default='')
     q.add_argument('--demand-ledger',type=Path,default=None)
     q.add_argument('--host',default='127.0.0.1')
@@ -542,9 +546,14 @@ def main():
     q.add_argument('--acl',type=Path,default=None)
     q.add_argument('--audit-log',type=Path,default=None)
     q=sub.add_parser('social-workbench')
-    q.add_argument('action',choices=('export','apply'))
+    q.add_argument('action',choices=('export','apply','merge-candidates','ingest-feeds'))
     q.add_argument('--person-registry',type=Path,default=None)
     q.add_argument('--csv',type=Path,default=None)
+    q.add_argument('--workbench',type=Path,default=None)
+    q.add_argument('--candidates',type=Path,default=None)
+    q.add_argument('--feeds-dir',type=Path,default=None)
+    q.add_argument('--profiles',type=Path,default=None)
+    q.add_argument('--strict-production',action='store_true',default=False)
     q.add_argument('--output',type=Path,required=True)
     q.add_argument('--reference-year',type=int,default=2026)
     q=sub.add_parser('social-bind')
@@ -561,7 +570,25 @@ def main():
     q.add_argument('--questions',type=Path,required=True)
     q.add_argument('--responses',type=Path,required=True)
     q.add_argument('--mode',choices=('split','shared'),default='split')
+    q.add_argument('--strict-production',action='store_true',default=False)
+    q.add_argument('--min-questions',type=int,default=None)
     q.add_argument('--output',type=Path,default=None)
+    q=sub.add_parser('cloud-shards-push')
+    q.add_argument('--source-dir',type=Path,required=True)
+    q.add_argument('--prefix',default='cloud_shards/')
+    q.add_argument('--no-incremental',action='store_true',default=False)
+    q.add_argument('--allow-synthetic-stubs',action='store_true',default=False)
+    q=sub.add_parser('cloud-shards-pull')
+    q.add_argument('--local-dir',type=Path,required=True)
+    q.add_argument('--prefix',default='cloud_shards/')
+    q.add_argument('--clubs',default='')
+    q.add_argument('--no-incremental',action='store_true',default=False)
+    q=sub.add_parser('refresh-instance-shards')
+    q.add_argument('--instance-dir',type=Path,required=True)
+    q.add_argument('--output-dir',type=Path,required=True)
+    q.add_argument('--allow-synthetic-stubs',action='store_true',default=False)
+    q.add_argument('--no-single-bundle',action='store_true',default=False)
+    q.add_argument('--reference-year',type=int,default=2026)
     q=sub.add_parser('plan'); q.add_argument('--entries',type=Path,required=True); q.add_argument('--release-id',required=True)
     q.add_argument('--status-id',required=True); q.add_argument('--archive-id',required=True)
     q.add_argument('--dependencies',type=Path);q.add_argument('--environment',choices=['sandbox','production'],default='sandbox')
@@ -2451,16 +2478,46 @@ def main():
                 candidate_records=candidate_records,
             )
         elif a.command == 'social-workbench':
-            from .social_workbench import apply_social_workbench_csv, export_social_workbench_csv
+            from .social_workbench import (
+                apply_social_workbench_csv,
+                export_social_workbench_csv,
+                ingest_social_feed_batch,
+                merge_social_candidates_into_workbench,
+            )
             if a.action == 'export':
                 if a.person_registry is None:
                     raise ValueError('--person-registry is required for export')
                 reg = json.loads(a.person_registry.read_text(encoding='utf-8'))
                 result = export_social_workbench_csv(reg, a.output, reference_year=a.reference_year)
+            elif a.action == 'merge-candidates':
+                wb = a.workbench or a.csv
+                if wb is None or a.candidates is None or a.person_registry is None:
+                    raise ValueError('--workbench, --candidates, and --person-registry are required for merge-candidates')
+                result = merge_social_candidates_into_workbench(
+                    wb,
+                    a.candidates,
+                    a.person_registry,
+                    output_path=a.output,
+                    reference_year=a.reference_year,
+                )
+            elif a.action == 'ingest-feeds':
+                if a.feeds_dir is None:
+                    raise ValueError('--feeds-dir is required for ingest-feeds')
+                result = ingest_social_feed_batch(
+                    a.feeds_dir,
+                    output_posts_path=a.output,
+                    profiles_path=a.profiles,
+                    reject_synthetic_stubs=bool(a.strict_production),
+                )
             else:
-                if a.csv is None:
+                wb = a.csv or a.workbench
+                if wb is None:
                     raise ValueError('--csv is required for apply')
-                result = apply_social_workbench_csv(a.csv, output_path=a.output)
+                result = apply_social_workbench_csv(
+                    wb,
+                    output_path=a.output,
+                    reject_synthetic_stubs=bool(a.strict_production),
+                )
         elif a.command == 'social-bind':
             from .social_workbench import bind_social_account
             result = bind_social_account(
@@ -2476,12 +2533,47 @@ def main():
             )
         elif a.command == 'b5-eval':
             from .b5_blind_eval import run_b5_eval_from_files
-            result = run_b5_eval_from_files(a.questions, a.responses, mode=a.mode)
+            min_q = a.min_questions if a.min_questions is not None else (50 if a.strict_production else 1)
+            result = run_b5_eval_from_files(
+                a.questions,
+                a.responses,
+                mode=a.mode,
+                strict_production=bool(a.strict_production),
+                min_questions=min_q,
+            )
             if a.output is not None:
                 a.output.parent.mkdir(parents=True, exist_ok=True)
                 a.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        elif a.command == 'cloud-shards-push':
+            from .cloud_state import R2CloudStateStore, R2Config
+            store = R2CloudStateStore(R2Config.from_env())
+            result = store.push_sharded_bundle(
+                a.source_dir,
+                prefix=a.prefix,
+                reject_synthetic_stubs=not bool(a.allow_synthetic_stubs),
+                incremental=not bool(a.no_incremental),
+            )
+        elif a.command == 'cloud-shards-pull':
+            from .cloud_state import R2CloudStateStore, R2Config
+            store = R2CloudStateStore(R2Config.from_env())
+            clubs_list = [c.strip() for c in str(a.clubs or '').split(',') if c.strip()] or None
+            result = store.pull_sharded_bundle(
+                a.local_dir,
+                prefix=a.prefix,
+                clubs=clubs_list,
+                incremental=not bool(a.no_incremental),
+            )
+        elif a.command == 'refresh-instance-shards':
+            from .instance_refresh import refresh_instance_shards
+            result = refresh_instance_shards(
+                a.instance_dir,
+                a.output_dir,
+                reject_synthetic_stubs=not bool(a.allow_synthetic_stubs),
+                build_single_bundle=not bool(a.no_single_bundle),
+                reference_year=a.reference_year,
+            )
         elif a.command == 'mcp-serve':
-            if a.legacy_snowball or (a.data_dir is None and a.bundle_tarball is None and a.shard_dir is None):
+            if a.legacy_snowball or (a.data_dir is None and a.bundle_tarball is None and a.shard_dir is None and a.r2_shard_prefix is None):
                 from .cloud_state import R2CloudStateStore, R2Config
                 from .mcp_server import SnowballMCPServer
                 from .snowball_orchestrator import SnowballOrchestrator
@@ -2490,15 +2582,35 @@ def main():
                 SnowballMCPServer(orch).serve_stdio()
                 stage(a.command, 'done')
                 return
+            from .club_sharding import ShardedHotReloadManager
             from .mcp_auth import MCPAuditLogger, load_mcp_acl
             from .mcp_http import serve_streamable_http
             from .mcp_server import TieredKnowledgeMCPServer
             from .mcp_tools import KnowledgeDataset
-            if a.shard_dir is not None:
+            reload_mgr = None
+            if a.r2_shard_prefix is not None:
+                from .cloud_state import R2CloudStateStore, R2Config
                 clubs_list = [c.strip() for c in str(a.clubs or '').split(',') if c.strip()] or None
-                dataset = KnowledgeDataset.from_sharded_dir(
-                    a.shard_dir, clubs=clubs_list, demand_ledger_path=a.demand_ledger
+                store = R2CloudStateStore(R2Config.from_env())
+                reload_mgr = ShardedHotReloadManager(
+                    r2_store=store,
+                    r2_shard_prefix=a.r2_shard_prefix,
+                    clubs=clubs_list,
+                    demand_ledger_path=a.demand_ledger,
+                    reload_ttl_seconds=a.reload_ttl_seconds,
+                    background_poll=bool(a.background_poll),
                 )
+                dataset = reload_mgr.initial_load()
+            elif a.shard_dir is not None:
+                clubs_list = [c.strip() for c in str(a.clubs or '').split(',') if c.strip()] or None
+                reload_mgr = ShardedHotReloadManager(
+                    shard_dir=a.shard_dir,
+                    clubs=clubs_list,
+                    demand_ledger_path=a.demand_ledger,
+                    reload_ttl_seconds=a.reload_ttl_seconds,
+                    background_poll=bool(a.background_poll),
+                )
+                dataset = reload_mgr.initial_load()
             elif a.bundle_tarball is not None:
                 dataset = KnowledgeDataset.from_bundle_tarball(
                     a.bundle_tarball, demand_ledger_path=a.demand_ledger
@@ -2509,9 +2621,24 @@ def main():
                 )
             acl = load_mcp_acl(acl_path=a.acl)
             audit_logger = MCPAuditLogger(audit_log_path=a.audit_log) if a.audit_log is not None else None
-            server = TieredKnowledgeMCPServer(dataset, acl=acl, audit_logger=audit_logger)
+            server = TieredKnowledgeMCPServer(dataset, acl=acl, audit_logger=audit_logger, reload_manager=reload_mgr)
+            admin_cred = os.environ.get(a.admin_credential_env, '') if a.admin_credential_env else ''
+            if reload_mgr is not None and a.background_poll:
+                reload_mgr.start_background_poll(server)
             if a.transport == 'streamable-http':
-                serve_streamable_http(server, acl, host=a.host, port=a.port, path=a.path)
+                try:
+                    serve_streamable_http(
+                        server,
+                        acl,
+                        host=a.host,
+                        port=a.port,
+                        path=a.path,
+                        reload_manager=reload_mgr,
+                        admin_credential=admin_cred or None,
+                    )
+                finally:
+                    if reload_mgr is not None:
+                        reload_mgr.stop_background_poll()
             else:
                 server.serve_stdio()
             stage(a.command, 'done')

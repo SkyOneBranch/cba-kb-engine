@@ -266,6 +266,7 @@ class TieredKnowledgeMCPServer:
         *,
         acl: Optional[Any] = None,
         audit_logger: Optional[Any] = None,
+        reload_manager: Optional[Any] = None,
         server_name: str = "cba-kb-tiered-mcp",
         server_version: str = "2.5.0",
     ) -> None:
@@ -274,6 +275,7 @@ class TieredKnowledgeMCPServer:
         self.dataset = dataset
         self.acl = acl
         self.audit_logger = audit_logger
+        self.reload_manager = reload_manager
         self.server_name = server_name
         self.server_version = server_version
         self.tools = [copy.deepcopy(t) for t in TIERED_TOOL_DEFINITIONS]
@@ -290,6 +292,8 @@ class TieredKnowledgeMCPServer:
         auth_context: Optional[Any] = None,
     ) -> Optional[Dict[str, Any]]:
         """Process a single JSON-RPC 2.0 message and return a response dict (or None for notifications)."""
+        if self.reload_manager is not None:
+            self.reload_manager.maybe_reload(self, force=False)
         if not isinstance(message, Mapping):
             return _jsonrpc_error(None, -32600, "Invalid Request")
 

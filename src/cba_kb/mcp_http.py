@@ -14,9 +14,11 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Mapping, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from .mcp_auth import MCPACLConfig, MCPAuthError, authenticate_http_headers
 from .mcp_server import (
@@ -52,6 +54,15 @@ def _normalize_path(path: str) -> str:
     return clean
 
 
+def _extract_bearer(headers: Mapping[str, str]) -> str:
+    for k, v in (headers or {}).items():
+        if str(k).lower() == "authorization":
+            val = str(v or "").strip()
+            if val.lower().startswith("bearer "):
+                return val[7:].strip()
+    return ""
+
+
 def handle_mcp_http_request(
     method: str,
     path: str,
@@ -61,11 +72,14 @@ def handle_mcp_http_request(
     server: TieredKnowledgeMCPServer,
     acl: MCPACLConfig,
     mcp_path: str = "/mcp",
+    reload_manager: Optional[Any] = None,
+    admin_credential: Optional[str] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
     """Stateless Streamable HTTP request handler for MCP JSON-RPC 2.0."""
     verb = (method or "GET").strip().upper()
     clean_path = _normalize_path(path)
     norm_mcp_path = _normalize_path(mcp_path)
+    mgr = reload_manager if reload_manager is not None else getattr(server, "reload_manager", None)
 
     # Readiness probe (redacted, zero secrets)
     if clean_path == "/healthz":
@@ -75,16 +89,77 @@ def handle_mcp_http_request(
                 {"Allow": "GET", "Content-Type": "application/json; charset=utf-8"},
                 json.dumps({"error": "METHOD_NOT_ALLOWED"}).encode("utf-8"),
             )
+        manifest_sha = getattr(mgr, "current_manifest_sha256", None) if mgr is not None else None
+        club_count = getattr(mgr, "club_count", None) if mgr is not None else None
+        if club_count is None:
+            club_count = len(getattr(server.dataset, "club_contexts", {}) or {})
         health_payload = {
             "status": "ok",
             "release_id": server.dataset.release_id,
             "observed_until": server.dataset.observed_until,
             "entity_count": server.dataset.entity_count,
+            "manifest_sha256_prefix": manifest_sha[:12] if isinstance(manifest_sha, str) and manifest_sha else None,
+            "club_count": club_count,
         }
         return (
             200,
             {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"},
             json.dumps(health_payload, ensure_ascii=False).encode("utf-8"),
+        )
+
+    if clean_path == "/internal/reload-shards":
+        if verb != "POST":
+            return (
+                405,
+                {"Allow": "POST", "Content-Type": "application/json; charset=utf-8"},
+                json.dumps({"error": "METHOD_NOT_ALLOWED"}).encode("utf-8"),
+            )
+        expected_admin = admin_credential if admin_credential is not None else os.environ.get("CBA_KB_MCP_ADMIN_CREDENTIAL", "")
+        cred = _extract_bearer(headers or {})
+        authorized = False
+        if expected_admin and cred and hmac.compare_digest(cred, expected_admin):
+            authorized = True
+        else:
+            if not cred:
+                return (
+                    401,
+                    {"Content-Type": "application/json; charset=utf-8", "WWW-Authenticate": "Bearer"},
+                    json.dumps({"error": "AUTHENTICATION_REQUIRED"}).encode("utf-8"),
+                )
+            try:
+                auth_ctx = authenticate_http_headers(headers or {}, acl)
+            except MCPAuthError as exc:
+                return (
+                    exc.status_code,
+                    {"Content-Type": "application/json; charset=utf-8", "WWW-Authenticate": "Bearer"},
+                    json.dumps({"error": exc.code, "message": exc.message}, ensure_ascii=False).encode("utf-8"),
+                )
+            if auth_ctx.effective_tier != "owner":
+                return (
+                    403,
+                    {"Content-Type": "application/json; charset=utf-8"},
+                    json.dumps({"error": "ADMIN_OR_OWNER_REQUIRED"}).encode("utf-8"),
+                )
+            authorized = True
+
+        if not authorized:
+            return (
+                401,
+                {"Content-Type": "application/json; charset=utf-8", "WWW-Authenticate": "Bearer"},
+                json.dumps({"error": "AUTHENTICATION_REQUIRED"}).encode("utf-8"),
+            )
+        if mgr is None:
+            return (
+                400,
+                {"Content-Type": "application/json; charset=utf-8"},
+                json.dumps({"error": "HOT_RELOAD_NOT_CONFIGURED"}).encode("utf-8"),
+            )
+        receipt = mgr.maybe_reload(server, force=True)
+        status_code = 422 if receipt.get("error") else 200
+        return (
+            status_code,
+            {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"},
+            json.dumps(receipt, ensure_ascii=False).encode("utf-8"),
         )
 
     if clean_path != norm_mcp_path:
@@ -198,6 +273,9 @@ def make_aliyun_fc3_handler(
     server: TieredKnowledgeMCPServer,
     acl: MCPACLConfig,
     mcp_path: str = "/mcp",
+    *,
+    reload_manager: Optional[Any] = None,
+    admin_credential: Optional[str] = None,
 ) -> Callable[..., Any]:
     """Create a zero-framework Aliyun Function Compute 3.0 HTTP handler (event dict or WSGI)."""
 
@@ -222,7 +300,8 @@ def make_aliyun_fc3_handler(
             wsgi_input = environ.get("wsgi.input")
             body = wsgi_input.read(content_length) if wsgi_input is not None and content_length > 0 else b""
             status, resp_headers, resp_body = handle_mcp_http_request(
-                method, path, headers, body, server=server, acl=acl, mcp_path=mcp_path
+                method, path, headers, body, server=server, acl=acl, mcp_path=mcp_path,
+                reload_manager=reload_manager, admin_credential=admin_credential,
             )
             reason = {200: "OK", 202: "Accepted", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 405: "Method Not Allowed"}.get(status, "OK")
             start_response(f"{status} {reason}", list(resp_headers.items()))
@@ -248,7 +327,8 @@ def make_aliyun_fc3_handler(
             }
 
         status, resp_headers, resp_body = handle_mcp_http_request(
-            method, path, headers, body, server=server, acl=acl, mcp_path=mcp_path
+            method, path, headers, body, server=server, acl=acl, mcp_path=mcp_path,
+            reload_manager=reload_manager, admin_credential=admin_credential,
         )
         return {
             "statusCode": status,
@@ -264,6 +344,9 @@ def make_tencent_scf_handler(
     server: TieredKnowledgeMCPServer,
     acl: MCPACLConfig,
     mcp_path: str = "/mcp",
+    *,
+    reload_manager: Optional[Any] = None,
+    admin_credential: Optional[str] = None,
 ) -> Callable[[Mapping[str, Any], Any], Dict[str, Any]]:
     """Create a zero-framework Tencent Cloud SCF HTTP/API Gateway handler."""
 
@@ -287,7 +370,8 @@ def make_tencent_scf_handler(
             }
 
         status, resp_headers, resp_body = handle_mcp_http_request(
-            method, path, headers, body, server=server, acl=acl, mcp_path=mcp_path
+            method, path, headers, body, server=server, acl=acl, mcp_path=mcp_path,
+            reload_manager=reload_manager, admin_credential=admin_credential,
         )
         return {
             "statusCode": status,
@@ -306,6 +390,8 @@ def serve_streamable_http(
     host: str = "127.0.0.1",
     port: int = 8765,
     path: str = "/mcp",
+    reload_manager: Optional[Any] = None,
+    admin_credential: Optional[str] = None,
 ) -> None:
     """Run stdlib ``ThreadingHTTPServer`` serving stateless Streamable HTTP MCP."""
 
@@ -326,6 +412,8 @@ def serve_streamable_http(
                 server=server,
                 acl=acl,
                 mcp_path=path,
+                reload_manager=reload_manager,
+                admin_credential=admin_credential,
             )
             self.send_response(status)
             for k, v in resp_headers.items():
