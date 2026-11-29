@@ -614,7 +614,12 @@ def build_club_panorama_card(
                 plat = str(acc.get("platform") or "").strip()
                 handle = str(acc.get("account_handle_or_id") or "").strip()
                 url = str(acc.get("clean_profile_url") or "").strip()
-                badge = str(acc.get("verification_badge") or "官方蓝V认证").strip()
+                raw_badge = str(acc.get("verification_badge") or "").strip()
+                badge = raw_badge or (
+                    "官方蓝V认证"
+                    if str(acc.get("operator_type") or "").strip().upper() == "CLUB_OFFICIAL_BLUE_V"
+                    else ""
+                )
                 label = f"{plat} `{handle}`" if handle else plat
                 if badge:
                     label += f"（{badge}）"

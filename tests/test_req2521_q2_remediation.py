@@ -240,7 +240,8 @@ def test_minor1_bare_redacted_placeholder_fails_closed(tmp_path: Path) -> None:
 
 
 def test_minor2_athlete_self_with_org_id_excluded_from_club_social() -> None:
-    """ATHLETE_SELF account with organization_id=ORG-CBA-* must NOT be projected onto club official social."""
+    """ATHLETE_SELF and FAN_REPOST_WARNING with organization_id=ORG-CBA-* are excluded and never gain fabricated blue-V badge."""
+    from cba_kb.club_card_builder import build_club_panorama_card
     from cba_kb.social_workbench import project_social_for_organization
 
     profiles = [
@@ -253,10 +254,31 @@ def test_minor2_athlete_self_with_org_id_excluded_from_club_social() -> None:
             "clean_profile_url": "https://www.douyin.com/user/MS4wLjABAAAA_TestSecUid998877665544332211",
             "account_status": "HUMAN_VERIFIED",
             "operator_type": "ATHLETE_SELF",
-        }
+        },
+        {
+            "person_uid": "PERS-FAN-01",
+            "organization_id": _ORG_A,
+            "canonical_name": "俱乐部A粉丝号",
+            "platform": "DOUYIN",
+            "account_handle_or_id": "cluba_fan_88",
+            "clean_profile_url": "https://www.douyin.com/user/MS4wLjABAAAA_FanSecUid998877665544332211",
+            "account_status": "HUMAN_VERIFIED",
+            "operator_type": "FAN_REPOST_WARNING",
+            "verification_badge": "",
+        },
     ]
     proj = project_social_for_organization(_ORG_A, profiles=profiles, visibility="public_safe")
     assert proj["accounts"] == []
+
+    card = build_club_panorama_card(
+        "俱乐部A",
+        organization_profile={"organization_id": _ORG_A, "canonical_name": "俱乐部A", "short_name": "俱乐部A"},
+        social_profiles={"profiles": profiles},
+        visibility="public_safe",
+        card_style="wiki_v241",
+    )
+    assert "官方蓝V认证" not in card["markdown"]
+    assert "cluba_fan_88" not in card["markdown"]
 
 
 def test_minor3_duplicate_org_slug_raises(tmp_path: Path) -> None:

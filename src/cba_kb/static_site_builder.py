@@ -1517,7 +1517,9 @@ def build_public_site(
         _verify_public_text_strict(person_html, label=f"persons/{person['slug']}.html")
         _assert_no_redacted_links(person_html, label=f"persons/{person['slug']}.html")
     _verify_public_text_strict(sitemap_xml, label="sitemap.xml")
+    _assert_no_redacted_links(sitemap_xml, label="sitemap.xml")
     _verify_public_text_strict(llms_txt, label="llms.txt")
+    _assert_no_redacted_links(llms_txt, label="llms.txt")
 
     valid_rel_paths = {"index.html", *(f"persons/{p['slug']}.html" for p in validated_persons)}
     broken_links_count = _count_broken_internal_links(
@@ -1984,7 +1986,9 @@ def build_multi_club_public_site(
         base_url=clean_base_url,
     )
     _verify_public_text_strict(sitemap_xml, label="sitemap.xml")
+    _assert_no_redacted_links(sitemap_xml, label="sitemap.xml")
     _verify_public_text_strict(llms_txt, label="llms.txt")
+    _assert_no_redacted_links(llms_txt, label="llms.txt")
 
     valid_rel_paths = {
         "index.html",
