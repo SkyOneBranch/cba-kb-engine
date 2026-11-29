@@ -68,12 +68,14 @@ def _promote_and_cluster_stories(staging: Path) -> int:
     promoted: List[Dict[str, Any]] = []
     for s in raw_stories:
         item = dict(s)
-        status = str(item.get("verification_status") or item.get("status") or "").strip().upper()
+        status = str(item.get("review_status") or item.get("verification_status") or item.get("status") or "").strip().upper()
         if status == "SOURCED_CANDIDATE":
-            has_anchor = bool(item.get("quote_anchor") or item.get("canonical_source"))
+            has_anchor = bool(item.get("quote_anchors") or item.get("quote_anchor") or item.get("canonical_source"))
             hollow = any(is_hollow_story_template(item.get(k)) for k in ("title", "summary", "organization_summary"))
             if has_anchor and not hollow:
-                item["verification_status"] = "VERIFIED"
+                item["review_status"] = "VERIFIED"
+                if "verification_status" in item:
+                    item["verification_status"] = "VERIFIED"
         promoted.append(item)
 
     clustered = cluster_and_merge_stories(promoted)
@@ -190,8 +192,9 @@ def _run_deterministic_audits(
                 raise ValueError(f"AUDIT_FORBIDDEN_SECRET_FILE:{p.name}")
             if low.endswith((".html", ".md", ".json", ".jsonl")):
                 text = p.read_text(encoding="utf-8", errors="replace")
+                text_low = text.lower()
                 for tp in _TRACKING_PATTERNS:
-                    if tp in text:
+                    if tp in text_low:
                         raise ValueError(f"AUDIT_TRACKING_PARAM_LEAK:{tp}@{p.name}")
                 if low.endswith((".html", ".md")) and _BARE_PLAYER_RE.search(text):
                     raise ValueError(f"AUDIT_BARE_ENGLISH_PLAYER:{p.name}")

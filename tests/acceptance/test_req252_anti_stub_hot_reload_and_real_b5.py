@@ -447,7 +447,7 @@ def test_p0_e2_r2_sharded_incremental_push_pull_and_hot_reload(tmp_path: Path) -
             self.put_order: List[str] = []
             self.get_calls: List[str] = []
 
-        def put_bytes(self, key: str, data: bytes, *, content_type: str = "application/octet-stream", metadata: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+        def put_bytes(self, key: str, data: bytes, *, content_type: str = "application/octet-stream") -> Dict[str, Any]:
             full = self._full_key(key)
             self.objects[full] = bytes(data)
             self.put_order.append(key)
@@ -586,6 +586,66 @@ def test_p0_e2_r2_sharded_incremental_push_pull_and_hot_reload(tmp_path: Path) -
     hz = json.loads(hz_body)
     assert hz["club_count"] == 2
     assert isinstance(hz["manifest_sha256_prefix"], str) and len(hz["manifest_sha256_prefix"]) == 12
+
+
+def test_p0_e2_r2_push_sharded_bundle_real_put_bytes_transport_stub(tmp_path: Path) -> None:
+    """Real R2CloudStateStore.put_bytes & get_bytes (only _request stubbed) succeed on push_sharded_bundle."""
+    from urllib.parse import urlsplit
+    from cba_kb.cloud_state import R2CloudStateStore, R2Config
+
+    inst = tmp_path / "inst_real_r2"
+    _write_clean_instance(inst)
+
+    cfg = R2Config(
+        endpoint_url="https://acct-test.r2.cloudflarestorage.com",
+        bucket="cba-kb-test",
+        access_key_id="ak-test",
+        secret_access_key="sk-test",
+        prefix="prod/",
+    )
+    store = R2CloudStateStore(cfg)
+    objects: Dict[str, tuple[bytes, Dict[str, str]]] = {}
+    put_paths: List[str] = []
+
+    def _fake_request(
+        method: str,
+        url: str,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        data: bytes = b"",
+    ) -> tuple[int, Dict[str, str], bytes]:
+        path = urlsplit(url).path.lstrip("/")
+        if path.startswith(f"{cfg.bucket}/"):
+            obj_key = path[len(cfg.bucket) + 1:]
+        else:
+            obj_key = path
+        if method == "PUT":
+            hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+            objects[obj_key] = (bytes(data), hdrs)
+            put_paths.append(obj_key)
+            return 200, {"etag": '"etag-test"'}, b""
+        if method == "GET":
+            if obj_key not in objects:
+                return 404, {}, b""
+            payload, hdrs = objects[obj_key]
+            resp_hdrs = {}
+            if "x-amz-meta-sha256" in hdrs:
+                resp_hdrs["x-amz-meta-sha256"] = hdrs["x-amz-meta-sha256"]
+            return 200, resp_hdrs, payload
+        return 405, {}, b""
+
+    store._request = _fake_request  # type: ignore[method-assign]
+
+    res1 = store.push_sharded_bundle(inst, prefix="cloud_shards/", reject_synthetic_stubs=True)
+    assert res1["uploaded_keys"]
+    assert put_paths[-1].endswith("cloud_shards/shard_manifest.json")
+    for obj_key, (_, hdrs) in objects.items():
+        assert "x-amz-meta-sha256" in hdrs, f"Missing x-amz-meta-sha256 on {obj_key}"
+
+    put_paths.clear()
+    res2 = store.push_sharded_bundle(inst, prefix="cloud_shards/", reject_synthetic_stubs=True)
+    assert len(res2["skipped_keys"]) >= 3
+    assert put_paths == ["prod/cloud_shards/shard_manifest.json"]
 
 
 def test_p0_e3_mcp_tools_nested_stats_flattening_and_refresh_instance_shards(tmp_path: Path) -> None:

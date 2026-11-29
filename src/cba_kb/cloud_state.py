@@ -1409,7 +1409,6 @@ class R2CloudStateStore:
                     key,
                     raw,
                     content_type="application/gzip",
-                    metadata={"cba-kb-sha256": sha},
                 )
                 uploaded.append(key)
 
@@ -1422,7 +1421,6 @@ class R2CloudStateStore:
                 manifest_key,
                 manifest_bytes,
                 content_type="application/json; charset=utf-8",
-                metadata={"cba-kb-sha256": manifest_sha},
             )
             uploaded.append(manifest_key)
             return {

@@ -557,6 +557,8 @@ def merge_social_candidates_into_workbench(
             skipped_ineligible += 1
             continue
         birth_year = p.get("birth_year")
+        if isinstance(birth_year, str) and birth_year.strip().isdigit():
+            birth_year = int(birth_year.strip())
         if isinstance(birth_year, int) and not isinstance(birth_year, bool):
             if (reference_year - birth_year) < 18:
                 skipped_ineligible += 1

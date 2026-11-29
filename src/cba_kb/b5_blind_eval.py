@@ -40,6 +40,10 @@ _DEV_ENUM_PATTERNS = (
     re.compile(r"\bmcp_acl\b"),
     re.compile(r"\berror_code\b"),
     re.compile(r"\btool_name\b"),
+    re.compile(r"\bperson_uid\b"),
+    re.compile(r"\bseason_stats\b"),
+    re.compile(r"\bgame_logs\b"),
+    re.compile(r"\borganization_id\b"),
 )
 
 
