@@ -1809,8 +1809,6 @@ def build_multi_club_public_site(
                 if any(m["person_uid"] == person["person_uid"] for m in c_info["nav_members"]):
                     cur_club_info = c_info
                     break
-        if cur_club_info is None:
-            cur_club_info = validated_clubs[0]
 
         co_entity_links: List[Tuple[str, str]] = []
         for c_info in validated_clubs:
@@ -1871,7 +1869,7 @@ def build_multi_club_public_site(
         )
 
         is_chron = _is_chronicler_person(person)
-        nav_members = cur_club_info["nav_members"]
+        nav_members = cur_club_info["nav_members"] if cur_club_info is not None else []
         navbox_items = "\n".join(
             f'      <li><a href="{html.escape(other["slug"], quote=True)}.html">'
             f'{html.escape(other["person_name"])}</a></li>'
@@ -1888,28 +1886,37 @@ def build_multi_club_public_site(
             "    </ul>\n"
             "  </details>\n"
             "</nav>"
-        ) if (not is_chron and nav_members) else ""
+        ) if (not is_chron and cur_club_info is not None and nav_members) else ""
 
-        breadcrumb_html = (
-            '<nav class="breadcrumb">'
-            '<a href="../index.html">总览</a> / '
-            f'<a href="../clubs/{html.escape(cur_club_info["org_slug"], quote=True)}/index.html">{html.escape(cur_club_info["club_name"])}</a>'
-            "</nav>"
-        )
-        meta_desc = person["lead_plain_text"] or f"{person['person_name']} — {cur_club_info['club_name']}"
+        if cur_club_info is not None:
+            breadcrumb_html = (
+                '<nav class="breadcrumb">'
+                '<a href="../index.html">总览</a> / '
+                f'<a href="../clubs/{html.escape(cur_club_info["org_slug"], quote=True)}/index.html">{html.escape(cur_club_info["club_name"])}</a>'
+                "</nav>"
+            )
+            meta_desc = person["lead_plain_text"] or f"{person['person_name']} — {cur_club_info['club_name']}"
+        else:
+            breadcrumb_html = '<nav class="breadcrumb"><a href="../index.html">&larr; 返回总览</a></nav>'
+            meta_desc = person["lead_plain_text"] or person["person_name"]
+
         person_json_ld: Dict[str, Any] = {
             "@context": "https://schema.org",
             "@type": "Person",
             "name": person["person_name"],
             "identifier": person["person_uid"],
-            "affiliation": {
-                "@type": "Organization" if is_chron else "SportsTeam",
-                "name": str(bio_map.get("media_outlet") or bio_map.get("organization_name") or "媒体机构")
-                if is_chron
-                else (cur_club_str or cur_club_info["club_name"]),
-            },
             "description": meta_desc,
         }
+        if is_chron:
+            person_json_ld["affiliation"] = {
+                "@type": "Organization",
+                "name": str(bio_map.get("media_outlet") or bio_map.get("organization_name") or "媒体机构"),
+            }
+        elif cur_club_str or cur_club_info is not None:
+            person_json_ld["affiliation"] = {
+                "@type": "SportsTeam",
+                "name": cur_club_str or cur_club_info["club_name"],
+            }
         raw_job_title = str(
             bio_map.get("current_role") or bio_map.get("position") or person.get("entity_role") or ""
         ).strip()

@@ -423,3 +423,117 @@ def test_round2_major_no_unordered_clubs_hist_fallback() -> None:
     assert c2["person"]["current_club"] is None
     assert c1["person"]["current_club"] == c2["person"]["current_club"]
 
+
+def test_round3_major_departed_club_not_resurrected_by_fallback(tmp_path: Path) -> None:
+    """Departed player with stale current_club and no new ACTIVE club must resolve current_club=None (never resurrect old club)."""
+    from cba_kb.person_card_builder import build_person_card
+    from cba_kb.static_site_builder import build_multi_club_public_site
+
+    person_registry = {
+        "schema": "cba-kb.person-registry.v1",
+        "persons": [
+            {
+                "person_uid": _PERS_X,
+                "canonical_name": "赵岩",
+                "current_club": "俱乐部A",  # stale value in registry
+                "primary_role": "PLAYER",
+                "roles": ["PLAYER"],
+                "linked_player_uids": ["pid_zy_1"],
+                "role_tenures": [
+                    {
+                        "role": "PLAYER",
+                        "organization_id": _ORG_A,
+                        "organization_name": "俱乐部A",
+                        "season_start": "2024-2025",
+                        "season_end": "2025-2026",
+                    }
+                ],
+            }
+        ],
+    }
+    master_rows = [
+        {
+            "player": "赵岩",
+            "player_uid": "pid_zy_1",
+            "season": "2025-2026",
+            "club_official": "俱乐部A",
+            "contract_type": "C类",
+        }
+    ]
+    roster_ledger = [
+        {
+            "club": "俱乐部A",
+            "organization_id": _ORG_A,
+            "season": "2026-2027",
+            "person_uid": _PERS_X,
+            "player_name": "赵岩",
+            "movement_category": "DEPARTED_OR_TRANSFERRED",
+            "status": "DEPARTED_OR_TRANSFERRED",
+        }
+    ]
+
+    card = build_person_card(
+        _PERS_X,
+        season="2026-2027",
+        master_rows=master_rows,
+        person_registry=person_registry,
+        roster_ledger=roster_ledger,
+        visibility="public_safe",
+        card_style="wiki_v241",
+    )
+    assert card["status"] == "BUILT"
+    assert card["person"]["current_club"] is None
+    assert card["registration_profile"]["current_club"] is None
+
+    # Note 1: build_multi_club_public_site must NOT default unaffiliated person to validated_clubs[0]
+    club_a = {
+        "schema": "cba-kb.club-card.v1",
+        "visibility": "public_safe",
+        "organization_id": _ORG_A,
+        "club_name": "俱乐部A",
+        "short_name": "俱乐部A",
+        "markdown": "# 俱乐部A\n",
+        "citations": [],
+    }
+    site_dir = tmp_path / "site_unaffiliated"
+    build_multi_club_public_site(
+        club_entries=[{"club_card": club_a, "org_slug": "org-a", "active_person_uids": []}],
+        person_cards=[card],
+        output_dir=site_dir,
+        observed_until="2026-11-29",
+    )
+    p_html = (site_dir / "persons" / f"{_PERS_X.lower()}.html").read_text(encoding="utf-8")
+    assert '<nav class="squad-navbox">' not in p_html
+    assert '"affiliation"' not in p_html
+
+
+def test_round3_note2_sitemap_and_multi_club_redacted_fail_closed(tmp_path: Path) -> None:
+    """sitemap.xml (via base_url) and build_multi_club_public_site independently fail closed on <redacted-*>."""
+    from cba_kb.static_site_builder import build_multi_club_public_site, build_public_site
+
+    base_club = {
+        "schema": "cba-kb.club-card.v1",
+        "visibility": "public_safe",
+        "organization_id": _ORG_A,
+        "club_name": "俱乐部A",
+        "short_name": "俱乐部A",
+        "markdown": "# 俱乐部A\n",
+        "citations": [],
+    }
+    with pytest.raises(ValueError, match="PUBLIC_SITE_REDACTED_DEAD_LINK:sitemap.xml"):
+        build_public_site(
+            club_card=base_club,
+            person_cards=[],
+            output_dir=tmp_path / "bad_sitemap",
+            base_url="https://example.invalid/<redacted-secret>",
+        )
+
+    bad_multi_club = {**base_club, "markdown": "# 俱乐部A\n\n- <redacted-secret>\n"}
+    with pytest.raises(ValueError, match="PUBLIC_SITE_REDACTED_DEAD_LINK"):
+        build_multi_club_public_site(
+            club_entries=[{"club_card": bad_multi_club, "org_slug": "org-a", "active_person_uids": []}],
+            person_cards=[],
+            output_dir=tmp_path / "bad_multi",
+        )
+
+

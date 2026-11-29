@@ -1005,8 +1005,7 @@ def _build_candidate_pool(
             player_name=c.get("player_name"),
             fallback_club=c.get("current_club"),
         )
-        if auth_club:
-            c["current_club"] = auth_club
+        c["current_club"] = auth_club
     return candidates
 
 
@@ -2019,27 +2018,21 @@ def build_person_card(
         person=person,
         player_name=player_name,
     )
-    effective_club = (
-        resolve_authoritative_current_club(
-            target_season=season,
-            domestic_records=person.get("domestic_records") or (),
-            foreign_records=person.get("foreign_records") or (),
-            roster_ledger=roster_ledger or (),
-            role_tenures=person.get("role_tenures") or (),
-            person_uid=person.get("person_uid") or person.get("player_uid"),
-            player_name=player_name,
-            fallback_club=(
-                (domestic_current or {}).get("club_official")
-                or (foreign_registration or {}).get("club")
-                or person.get("current_club")
-            ),
-        )
-        or (domestic_current or {}).get("club_official")
-        or (foreign_registration or {}).get("club")
-        or person.get("current_club")
+    effective_club = resolve_authoritative_current_club(
+        target_season=season,
+        domestic_records=person.get("domestic_records") or (),
+        foreign_records=person.get("foreign_records") or (),
+        roster_ledger=roster_ledger or (),
+        role_tenures=person.get("role_tenures") or (),
+        person_uid=person.get("person_uid") or person.get("player_uid"),
+        player_name=player_name,
+        fallback_club=(
+            (domestic_current or {}).get("club_official")
+            or (foreign_registration or {}).get("club")
+            or person.get("current_club")
+        ),
     )
-    if effective_club:
-        person["current_club"] = effective_club
+    person["current_club"] = effective_club
 
     prior_season_baseline: Optional[Dict[str, Any]] = None
     if matched_season:
