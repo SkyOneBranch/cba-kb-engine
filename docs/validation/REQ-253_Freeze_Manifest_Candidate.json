@@ -1,0 +1,18 @@
+{
+  "requirement_id": "REQ-253",
+  "status": "DRAFT_PRE_FREEZE",
+  "base_sha": "62b1ff3126d0d86c163480696ccda82a82f770ab",
+  "author": "Codex",
+  "freeze_commit_sha": null,
+  "baseline_pytest": {
+    "count": 53,
+    "failed_requirement_assertions": 44,
+    "passed": 9,
+    "collection_errors": 0,
+    "exit_code": 1
+  },
+  "sha256": {
+    "tests/acceptance/test_req253_league_wide_identity_events_known_time_and_portal.py": "187d46e9e28a97a3149b7ab95c64ed4a38f329a533fb04452d2e9eb384b2ebf1",
+    "docs/validation/REQ-253_Specification_Candidate.md": "a11f72b4c129dc0e6ee738846c253397cc85380da5c52920e843d6df40b14293"
+  }
+}
