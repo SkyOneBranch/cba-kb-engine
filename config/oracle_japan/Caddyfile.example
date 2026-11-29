@@ -1,0 +1,30 @@
+# Oracle Japan Always Free Caddyfile template (sanitized — zero real IPs/domains/tokens)
+# Copy to /etc/caddy/Caddyfile on the Oracle Japan host and replace <ORACLE_DOMAIN_OR_NIP_IO>.
+
+<ORACLE_DOMAIN_OR_NIP_IO>:443 {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    }
+
+    handle /healthz {
+        reverse_proxy 127.0.0.1:8787
+    }
+
+    handle /mcp* {
+        reverse_proxy 127.0.0.1:8787
+    }
+
+    handle_path /wiki/* {
+        root * /srv/cba-kb/public_site
+        file_server
+    }
+
+    handle {
+        respond "CBA-KB Oracle Japan Node" 200
+    }
+}

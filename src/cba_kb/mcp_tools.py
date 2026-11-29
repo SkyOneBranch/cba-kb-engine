@@ -416,6 +416,30 @@ def _extract_https_urls(obj: Any) -> List[str]:
     return urls
 
 
+def _is_pre_flattened_season(raw: Mapping[str, Any]) -> bool:
+    uid = raw.get("person_uid")
+    if not isinstance(uid, str) or not uid.startswith("PERS-"):
+        return False
+    if not str(raw.get("club") or "").strip():
+        return False
+    metrics = raw.get("metrics")
+    if isinstance(metrics, Mapping) and any(raw.get(f) is None and f in metrics for f in ("games_played", "points_per_game", "rebounds_per_game", "assists_per_game")):
+        return False
+    return True
+
+
+def _is_pre_flattened_game(raw: Mapping[str, Any]) -> bool:
+    uid = raw.get("person_uid")
+    if not isinstance(uid, str) or not uid.startswith("PERS-"):
+        return False
+    if not str(raw.get("club") or "").strip() or not str(raw.get("opponent") or "").strip():
+        return False
+    metrics = raw.get("metrics")
+    if isinstance(metrics, Mapping) and any(raw.get(f) is None and f in metrics for f in ("points", "rebounds", "assists")):
+        return False
+    return True
+
+
 def _normalize_and_bridge_stats_records(
     season_stats: Sequence[Mapping[str, Any]],
     game_logs: Sequence[Mapping[str, Any]],
@@ -423,6 +447,11 @@ def _normalize_and_bridge_stats_records(
     organizations: Sequence[Mapping[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Deterministically bridge collector-native nested stats/game_logs to top-level PERS-* & flat metrics."""
+    s_list = [r for r in (season_stats or ()) if isinstance(r, Mapping)]
+    g_list = [r for r in (game_logs or ()) if isinstance(r, Mapping)]
+    if all(_is_pre_flattened_season(r) for r in s_list) and all(_is_pre_flattened_game(r) for r in g_list):
+        return [dict(r) for r in s_list], [dict(r) for r in g_list]
+
     org_name_by_token: Dict[str, str] = {}
     for o in organizations or ():
         if not isinstance(o, Mapping):

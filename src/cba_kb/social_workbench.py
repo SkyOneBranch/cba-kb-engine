@@ -132,7 +132,16 @@ def clean_social_url_and_share_text(raw_input: str) -> str:
         if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_PARAM_EXACT
     ]
     clean_query = urlencode(kept_params)
-    return urlunsplit((parsed.scheme.lower(), parsed.netloc, parsed.path, clean_query, ""))
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc
+    path = parsed.path
+    host = (parsed.hostname or "").lower()
+    if host in ("m.douyin.com", "iesdouyin.com", "www.iesdouyin.com"):
+        m_share = re.fullmatch(r"/share/(user|video|note)/([^/]+)/?", path)
+        if m_share:
+            netloc = "www.douyin.com"
+            path = f"/{m_share.group(1)}/{m_share.group(2)}"
+    return urlunsplit((scheme, netloc, path, clean_query, ""))
 
 
 def detect_fan_repost_warning(handle_or_id: str, summary: str = "") -> bool:
@@ -462,6 +471,105 @@ def project_social_for_person(
 
     projected_posts.sort(key=lambda x: (x.get("published_at") or "", x.get("post_id") or ""), reverse=True)
     return {
+        "accounts": accounts,
+        "posts": projected_posts,
+    }
+
+
+def project_social_for_organization(
+    organization_id_or_club: str,
+    *,
+    club_tokens: Sequence[str] = (),
+    profiles: Sequence[Mapping[str, Any]] = (),
+    posts: Sequence[Mapping[str, Any]] = (),
+    visibility: str = "public_safe",
+) -> Dict[str, Any]:
+    """Project verified official blue-V social accounts and posts for a club/organization."""
+    is_public = visibility == "public_safe"
+    org_key = str(organization_id_or_club or "").strip()
+    tokens_norm = {
+        str(t).strip().casefold()
+        for t in (org_key, *(club_tokens or ()))
+        if t and str(t).strip()
+    }
+
+    accounts: List[Dict[str, Any]] = []
+    seen_acc: set[tuple[str, str]] = set()
+    for raw_acc in profiles or ():
+        if not isinstance(raw_acc, Mapping):
+            continue
+        op_type = str(raw_acc.get("operator_type") or "").strip().upper()
+        ent_role = str(raw_acc.get("entity_role") or "").strip().upper()
+        acc_org = str(raw_acc.get("organization_id") or "").strip()
+        acc_uid = str(raw_acc.get("person_uid") or "").strip()
+        acc_club = str(raw_acc.get("club") or "").strip()
+        acc_cname = str(raw_acc.get("canonical_name") or "").strip()
+        is_club_entry = (
+            op_type == "CLUB_OFFICIAL_BLUE_V"
+            or ent_role == "CLUB"
+            or acc_org.startswith("ORG-CBA-")
+            or acc_uid.startswith("ORG-CBA-")
+        )
+        if not is_club_entry:
+            continue
+        candidate_tokens = {
+            t.casefold()
+            for t in (acc_org, acc_uid, acc_club, acc_cname)
+            if t
+        }
+        if not (tokens_norm & candidate_tokens):
+            continue
+        status = str(raw_acc.get("account_status") or "").strip().upper()
+        if status in ("WITHDRAWN", "IMPERSONATOR", "NONE"):
+            continue
+        if is_public and status != "HUMAN_VERIFIED":
+            continue
+        plat = str(raw_acc.get("platform") or "").upper()
+        clean_url = clean_social_url_and_share_text(str(raw_acc.get("clean_profile_url") or ""))
+        dedup_key = (plat, clean_url or str(raw_acc.get("account_handle_or_id") or "").strip())
+        if dedup_key in seen_acc:
+            continue
+        seen_acc.add(dedup_key)
+        accounts.append({
+            "platform": plat,
+            "account_handle_or_id": str(raw_acc.get("account_handle_or_id") or "").strip(),
+            "clean_profile_url": clean_url,
+            "verification_badge": str(raw_acc.get("verification_badge") or "").strip(),
+            "account_status": status,
+            "operator_type": op_type or "CLUB_OFFICIAL_BLUE_V",
+            "content_focus_summary": str(raw_acc.get("content_focus_summary") or "").strip(),
+        })
+
+    projected_posts: List[Dict[str, Any]] = []
+    for raw_post in posts or ():
+        if not isinstance(raw_post, Mapping):
+            continue
+        try:
+            validated = validate_social_post(raw_post)
+        except SocialWorkbenchError:
+            continue
+        p_org = str(validated.get("organization_id") or "").strip()
+        p_uid = str(validated.get("person_uid") or "").strip()
+        if not ({t.casefold() for t in (p_org, p_uid) if t} & tokens_norm):
+            continue
+        if validated["status"] == "WITHDRAWN":
+            continue
+        if (
+            is_public
+            and validated["epistemic_source_kind"] == "DERIVED_TRANSCRIPT"
+            and not validated["transcript_human_confirmed"]
+        ):
+            continue
+        is_club_official = validated["epistemic_source_kind"] == "CLUB_OFFICIAL_ANNOUNCEMENT"
+        projected_posts.append({
+            **validated,
+            "epistemic_tag": "[俱乐部官方蓝V · CLUB_OFFICIAL]" if is_club_official else "[本人社媒动态 · SELF_STATEMENT]",
+            "is_self_statement": not is_club_official,
+        })
+
+    projected_posts.sort(key=lambda x: (x.get("published_at") or "", x.get("post_id") or ""), reverse=True)
+    return {
+        "organization_id": org_key,
         "accounts": accounts,
         "posts": projected_posts,
     }

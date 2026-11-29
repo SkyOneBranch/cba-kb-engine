@@ -10,6 +10,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence
+from urllib.parse import urlsplit
 import yaml
 
 from .kc_consume import ConsumeSession, _content_digest
@@ -29,6 +30,14 @@ _SHORT_SOURCE_ID_RE = re.compile(r"^src:[0-9a-f]{12}$")
 
 _DRIVE_HOST = "drive" + ".google." + "com"
 _DOCS_HOST = "docs" + ".google." + "com"
+_PUBLIC_SOCIAL_WHITELIST_HOSTS = (
+    "douyin.com",
+    "iesdouyin.com",
+    "xiaohongshu.com",
+    "xhslink.com",
+    "weibo.com",
+)
+_HTTP_URL_CANDIDATE_RE = re.compile(r"https?://[^\s)\]<>\"']+")
 _DRIVE_URL_RE = re.compile(
     r"https?://(?:" + re.escape(_DRIVE_HOST) + r"|" + re.escape(_DOCS_HOST) + r")/[^\s)\]<>\"']+"
 )
@@ -818,7 +827,7 @@ def _is_raw_drive_token(token: str) -> bool:
         return True
     if (
         len(token) >= 25
-        and token.count("_") <= 2
+        and token.count("_") <= 4
         and any(c.isupper() for c in token)
         and any(c.islower() for c in token)
         and any(c.isdigit() for c in token)
@@ -862,6 +871,16 @@ def _compile_provenance_pattern(
     )
 
 
+def _is_whitelisted_social_host(hostname: Optional[str]) -> bool:
+    """Return True only when hostname exactly matches or is a subdomain of a whitelisted public social domain."""
+    if not hostname:
+        return False
+    host = hostname.strip().rstrip(".").lower()
+    if not host:
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in _PUBLIC_SOCIAL_WHITELIST_HOSTS)
+
+
 def _scrub_with_pattern(
     text: str, prov_re: Optional[re.Pattern[str]]
 ) -> str:
@@ -873,13 +892,39 @@ def _scrub_with_pattern(
     if prov_re is not None:
         scrubbed = prov_re.sub("<redacted-drive-id>", scrubbed)
 
+    # Protect scheme://netloc/path of whitelisted public social URLs from _DRIVE_TOKEN_RE
+    # false positives (e.g. 55-char Douyin sec_uid), while still scrubbing query/fragment
+    # and any non-whitelisted URLs or bare tokens.
+    protected: list[str] = []
+
+    def _protect_social_url(match: re.Match[str]) -> str:
+        raw_url = match.group(0)
+        try:
+            parsed = urlsplit(raw_url)
+        except ValueError:
+            return raw_url
+        if not _is_whitelisted_social_host(parsed.hostname):
+            return raw_url
+        cut_indices = [idx for idx in (raw_url.find("?"), raw_url.find("#")) if idx != -1]
+        split_at = min(cut_indices) if cut_indices else len(raw_url)
+        prefix = raw_url[:split_at]
+        suffix = raw_url[split_at:]
+        token = f"\x00SOCURL{len(protected)}\x00"
+        protected.append(prefix)
+        return token + suffix
+
+    scrubbed = _HTTP_URL_CANDIDATE_RE.sub(_protect_social_url, scrubbed)
+
     def _replace_tok(match: re.Match[str]) -> str:
         tok = match.group(0)
         if _is_raw_drive_token(tok):
             return "<redacted-drive-id>"
         return tok
 
-    return _DRIVE_TOKEN_RE.sub(_replace_tok, scrubbed)
+    scrubbed = _DRIVE_TOKEN_RE.sub(_replace_tok, scrubbed)
+    for idx, orig in enumerate(protected):
+        scrubbed = scrubbed.replace(f"\x00SOCURL{idx}\x00", orig)
+    return scrubbed
 
 
 def scrub_raw_drive_ids_for_consumer(
