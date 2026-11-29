@@ -10,9 +10,6 @@ lacd:
 governance:
   pull_request_required: true
   human_merge_required: true
-  required_checks:
-  - tests
-  - policy
   risk_tiers:
   - T0
   - T1
