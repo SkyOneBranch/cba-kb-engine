@@ -10,6 +10,7 @@ media/tracking audits, and emits a redacted `refresh_receipt.json`.
 """
 from __future__ import annotations
 
+import csv
 import gzip
 import hashlib
 import io
@@ -24,8 +25,9 @@ from .club_card_builder import build_club_panorama_card
 from .club_sharding import build_sharded_bundle
 from .common import atomic
 from .mcp_tools import _normalize_and_bridge_stats_records, _parse_json_or_jsonl_bytes
+from .person_card_builder import build_person_card
 from .social_workbench import apply_social_workbench_csv, ingest_social_feed_batch
-from .static_site_builder import build_public_site
+from .static_site_builder import _assert_no_redacted_links, build_multi_club_public_site
 from .story_record import cluster_and_merge_stories, is_hollow_story_template
 from .stub_hygiene import assert_no_synthetic_stubs
 
@@ -125,24 +127,19 @@ def _discover_configured_clubs(staging: Path, organizations: Sequence[Mapping[st
     return discovered
 
 
-def _build_minimal_person_card(person: Mapping[str, Any]) -> Dict[str, Any]:
-    uid = str(person.get("person_uid") or "").strip()
-    cname = str(person.get("canonical_name") or uid).strip()
-    club = str(person.get("current_club") or person.get("primary_club") or "").strip()
-    role = str(person.get("primary_role") or "PLAYER").strip()
-    role_zh = {"PLAYER": "球员", "HEAD_COACH": "主教练", "COACH": "教练"}.get(role, "成员")
-    md = f"# {cname}\n\n- 身份：{role_zh}\n- 所属俱乐部：{club or '未知'}\n"
-    return {
-        "schema": "cba-kb.person-card.v1",
-        "visibility": "public_safe",
-        "person_uid": uid,
-        "canonical_name": cname,
-        "club": club,
-        "card_style": "wiki_v241",
-        "person_profile": dict(person),
-        "markdown": md,
-        "citations": [],
-    }
+def _load_table_rows(staging: Path, json_names: Sequence[str], csv_globs: Sequence[str]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for name in json_names:
+        p = staging / name
+        if p.is_file():
+            rows.extend(_parse_json_or_jsonl_bytes(p.read_bytes()))
+    if not rows:
+        for pat in csv_globs:
+            for cp in sorted(staging.glob(pat)):
+                if cp.is_file():
+                    with cp.open("r", encoding="utf-8-sig", newline="") as fh:
+                        rows.extend(dict(r) for r in csv.DictReader(fh))
+    return rows
 
 
 def _write_single_bundle_tarball(staging: Path, dest_tar: Path) -> str:
@@ -198,6 +195,15 @@ def _run_deterministic_audits(
                         raise ValueError(f"AUDIT_TRACKING_PARAM_LEAK:{tp}@{p.name}")
                 if low.endswith((".html", ".md")) and _BARE_PLAYER_RE.search(text):
                     raise ValueError(f"AUDIT_BARE_ENGLISH_PLAYER:{p.name}")
+                if p.is_relative_to(public_site_dir) or p.is_relative_to(staging):
+                    _assert_no_redacted_links(text, label=p.name)
+                if (
+                    p.is_relative_to(public_site_dir / "persons")
+                    and low.endswith(".html")
+                    and 'class="infobox"' not in text
+                    and "<h2" not in text_low
+                ):
+                    raise ValueError(f"AUDIT_MINIMAL_PERSON_STUB:{p.name}")
 
     if broken_links_total > 0:
         raise ValueError(f"AUDIT_BROKEN_INTERNAL_LINKS:{broken_links_total}")
@@ -294,19 +300,117 @@ def refresh_instance_shards(
             "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in norm_games).encode("utf-8"),
         )
 
-    # 5. Rebuild club panorama cards + person cards + PUBLIC_SAFE static site
+    # 5. Rebuild club panorama cards + full person cards + shared PUBLIC_SAFE static site
     clubs = _discover_configured_clubs(staging, organizations)
     checkpoint = _read_json_if_exists(staging / "operational_checkpoint.json", {})
     observed_until = str(checkpoint.get("observed_until") or "2026-11-28")
+    target_season = str(checkpoint.get("target_season") or "2026-2027")
     stories = _parse_json_or_jsonl_bytes((staging / "story_records.jsonl").read_bytes()) if (staging / "story_records.jsonl").is_file() else []
     roster_ledger = _parse_json_or_jsonl_bytes((staging / "club_season_roster_ledger.jsonl").read_bytes()) if (staging / "club_season_roster_ledger.jsonl").is_file() else []
+    master_rows = _load_table_rows(staging, ("master_rows.json", "master_rows.jsonl"), ("*注册权威总表*.csv", "master_rows.csv"))
+    foreign_rows = _load_table_rows(staging, ("foreign_rows.json", "foreign_rows.jsonl"), ("*外籍球员注册*.csv", "foreign_rows.csv"))
+    identity_registry = _read_json_if_exists(staging / "identity_registry.json", None)
+    bio_profiles = _read_json_if_exists(staging / "person_bio_profiles.json", None) or _read_json_if_exists(staging / "bio_profiles.json", None)
+    overseas_tenures = _load_table_rows(staging, ("overseas_tenures.json", "overseas_tenures.jsonl"), ())
+    youth_tenures = _load_table_rows(staging, ("youth_national_tenures.json", "youth_national_tenures.jsonl"), ())
+    staff_snapshots = _load_table_rows(staging, ("staff_snapshots.json", "staff_snapshots.jsonl"), ())
+    social_profiles_doc = _read_json_if_exists(staging / "social_profiles.json", {})
+    social_posts = _load_table_rows(staging, ("social_posts.jsonl", "social_posts.json"), ())
 
     cards_dir = out / "cards"
     public_site_root = out / "public_site"
     broken_links_total = 0
     club_ids: List[str] = []
 
-    for idx, org in enumerate(clubs):
+    all_org_tokens: set[str] = set()
+    club_tokens_by_oid: Dict[str, set[str]] = {}
+    for org in clubs:
+        oid = str(org.get("organization_id") or "").strip()
+        if not oid:
+            continue
+        toks = {
+            str(x).strip().casefold()
+            for x in (oid, org.get("canonical_name"), org.get("short_name"), *(org.get("aliases") or ()))
+            if x and str(x).strip()
+        }
+        club_tokens_by_oid[oid] = toks
+        all_org_tokens.update(toks)
+
+    # Collect union of all person queries across person_registry, master_rows, foreign_rows, roster_ledger, staff_snapshots
+    person_queries: List[str] = []
+    seen_queries: set[str] = set()
+
+    def _add_query(q: Any) -> None:
+        sq = str(q or "").strip()
+        if sq and sq.casefold() not in seen_queries:
+            seen_queries.add(sq.casefold())
+            person_queries.append(sq)
+
+    for p in persons:
+        if isinstance(p, Mapping):
+            _add_query(p.get("person_uid") or p.get("canonical_name"))
+    for row in master_rows:
+        if isinstance(row, Mapping):
+            _add_query(row.get("player_uid") or row.get("player") or row.get("player_name"))
+    for row in foreign_rows:
+        if isinstance(row, Mapping):
+            _add_query(row.get("player_uid") or row.get("player_zh") or row.get("player_en"))
+    for row in roster_ledger:
+        if isinstance(row, Mapping):
+            _add_query(row.get("person_uid") or row.get("player_name") or row.get("canonical_name"))
+    for row in staff_snapshots:
+        if isinstance(row, Mapping):
+            _add_query(row.get("person_uid") or row.get("person_name") or row.get("canonical_name"))
+
+    all_person_cards: List[Dict[str, Any]] = []
+    seen_built_keys: set[str] = set()
+    unresolved_person_queries: List[Dict[str, str]] = []
+    registry_query_set = {
+        str(p.get("person_uid") or p.get("canonical_name") or "").strip().casefold()
+        for p in persons
+        if isinstance(p, Mapping) and (p.get("person_uid") or p.get("canonical_name"))
+    }
+    person_registry_arg = (
+        dict(reg_doc)
+        if isinstance(reg_doc, Mapping) and reg_doc.get("schema")
+        else {"schema": "cba-kb.person-registry.v1", "persons": persons}
+    )
+    for q in person_queries:
+        pcard = build_person_card(
+            q,
+            season=target_season,
+            master_rows=master_rows,
+            foreign_rows=foreign_rows,
+            identity_registry=identity_registry,
+            season_stats_records=norm_season,
+            game_stats_records=norm_games,
+            person_registry=person_registry_arg,
+            story_records=stories,
+            person_bio_profiles=bio_profiles if isinstance(bio_profiles, Mapping) else None,
+            overseas_tenures=overseas_tenures or None,
+            youth_national_tenures=youth_tenures or None,
+            social_profiles=social_profiles_doc if social_profiles_doc else None,
+            social_posts=social_posts or None,
+            roster_ledger=roster_ledger or None,
+            visibility="public_safe",
+            card_style="wiki_v241",
+            output_dir=cards_dir / "persons",
+        )
+        if pcard.get("status") != "BUILT":
+            status_val = str(pcard.get("status") or "UNKNOWN")
+            if q.casefold() in registry_query_set:
+                raise ValueError(f"REFRESH_PERSON_CARD_BUILD_FAILED:{q}:{status_val}")
+            unresolved_person_queries.append({"query": q, "status": status_val})
+            continue
+        dedup_key = str(pcard.get("person_uid") or pcard.get("person_name") or "").strip().casefold()
+        if dedup_key and dedup_key in seen_built_keys:
+            continue
+        if dedup_key:
+            seen_built_keys.add(dedup_key)
+        all_person_cards.append(pcard)
+
+    club_entries: List[Dict[str, Any]] = []
+    for org in clubs:
         oid = str(org.get("organization_id") or "").strip()
         cname = str(org.get("short_name") or org.get("canonical_name") or oid).strip()
         if not oid:
@@ -315,34 +419,71 @@ def refresh_instance_shards(
         club_card = build_club_panorama_card(
             cname,
             organization_profile=org,
+            master_rows=master_rows,
+            foreign_rows=foreign_rows,
+            staff_snapshots=staff_snapshots,
             story_records=stories,
             roster_ledger=roster_ledger,
             visibility="public_safe",
             card_style="wiki_v241",
-            person_registry={"persons": persons},
+            person_registry=person_registry_arg,
+            social_profiles=social_profiles_doc if social_profiles_doc else None,
+            social_posts=social_posts or None,
             output_dir=cards_dir / oid,
             observed_until=observed_until,
         )
-        org_tokens = {
-            str(x).strip().casefold()
-            for x in (oid, org.get("canonical_name"), org.get("short_name"), *(org.get("aliases") or ()))
-            if x and str(x).strip()
-        }
-        p_cards = [
-            _build_minimal_person_card(p)
-            for p in persons
-            if isinstance(p, Mapping)
-            and (
-                str(p.get("current_club") or "").strip().casefold() in org_tokens
-                or str(p.get("primary_club") or "").strip().casefold() in org_tokens
-            )
-        ]
-        site_dir = public_site_root if idx == 0 else (public_site_root / "clubs" / oid)
-        site_receipt = build_public_site(
-            club_card=club_card,
-            person_cards=p_cards,
-            output_dir=site_dir,
-            site_title=f"{cname} · CBA-KB",
+        org_tokens = club_tokens_by_oid[oid]
+        departed_uids: set[str] = set()
+        active_uids: set[str] = set()
+        for row in roster_ledger:
+            if not isinstance(row, Mapping):
+                continue
+            if str(row.get("season") or "").strip() != target_season:
+                continue
+            r_club_tokens = {
+                str(row.get(k) or "").strip().casefold()
+                for k in ("organization_id", "club", "organization_name")
+                if row.get(k)
+            }
+            if not (r_club_tokens & org_tokens):
+                continue
+            r_uid = str(row.get("person_uid") or "").strip()
+            if not r_uid:
+                continue
+            r_status = str(row.get("status") or "").strip().upper()
+            r_mov = str(row.get("movement_category") or "").strip().upper()
+            if r_status in {"DEPARTED_OR_TRANSFERRED", "DEPARTED", "WAIVED", "TRANSFERRED"} or r_mov in {
+                "DEPARTED_OR_TRANSFERRED",
+                "DEPARTED",
+                "WAIVED",
+                "TRANSFERRED",
+            }:
+                departed_uids.add(r_uid)
+            elif r_status in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED"}:
+                active_uids.add(r_uid)
+
+        for pcard in all_person_cards:
+            puid = str(pcard.get("person_uid") or "").strip()
+            if not puid or puid in departed_uids:
+                continue
+            reg_p = pcard.get("registration_profile") if isinstance(pcard.get("registration_profile"), Mapping) else {}
+            p_sub = pcard.get("person") if isinstance(pcard.get("person"), Mapping) else {}
+            cur_club = str(reg_p.get("current_club") or p_sub.get("current_club") or "").strip().casefold()
+            if cur_club in org_tokens:
+                active_uids.add(puid)
+
+        club_entries.append({
+            "club_card": club_card,
+            "org_slug": oid.lower(),
+            "active_person_uids": sorted(active_uids),
+        })
+
+    if club_entries:
+        site_receipt = build_multi_club_public_site(
+            club_entries=club_entries,
+            person_cards=all_person_cards,
+            output_dir=public_site_root,
+            site_title="CBA-KB 公开百科门户",
             observed_until=observed_until,
             story_records=stories,
         )
@@ -378,6 +519,7 @@ def refresh_instance_shards(
         "single_bundle_sha256": single_sha,
         "audit_passed": True,
         "audits": audit_summary,
+        "unresolved_person_queries": unresolved_person_queries,
         "reference_year": reference_year,
     }
     atomic(

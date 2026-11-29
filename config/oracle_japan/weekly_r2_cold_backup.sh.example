@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Weekly single-archive R2 cold backup template for Oracle Japan host (sanitized)
+# Configure environment variables in /etc/cba-kb/backup.env before running via systemd timer or cron.
+set -euo pipefail
+
+: "${CBA_KB_INSTANCE_ROOT:?CBA_KB_INSTANCE_ROOT must be set}"
+: "${R2_BUCKET_URI:?R2_BUCKET_URI must be set (e.g. s3://your-backup-bucket/cold)}"
+: "${R2_ENDPOINT_URL:?R2_ENDPOINT_URL must be set}"
+
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+ARCHIVE_DIR="/var/backups/cba-kb"
+ARCHIVE_PATH="${ARCHIVE_DIR}/cba-kb-instance-${STAMP}.tar.zst"
+
+mkdir -p "${ARCHIVE_DIR}"
+
+tar --zstd -cf "${ARCHIVE_PATH}" \
+    --exclude="*/.credentials*" \
+    --exclude="*/mcp_acl*" \
+    -C "$(dirname "${CBA_KB_INSTANCE_ROOT}")" \
+    "$(basename "${CBA_KB_INSTANCE_ROOT}")"
+
+aws s3 cp "${ARCHIVE_PATH}" "${R2_BUCKET_URI}/cba-kb-instance-${STAMP}.tar.zst" \
+    --endpoint-url "${R2_ENDPOINT_URL}"
+
+find "${ARCHIVE_DIR}" -name "cba-kb-instance-*.tar.zst" -mtime +28 -delete

@@ -1,0 +1,27 @@
+# Oracle Japan systemd unit template for cba-kb-engine MCP server (sanitized)
+# Copy to /etc/systemd/system/cba-kb-mcp.service and configure /etc/cba-kb/mcp.env.
+
+[Unit]
+Description=CBA-KB MCP Server (Oracle Japan Always Free)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cba-kb
+Group=cba-kb
+WorkingDirectory=/opt/cba-kb-engine
+EnvironmentFile=/etc/cba-kb/mcp.env
+ExecStart=/opt/cba-kb-engine/.venv/bin/python -m cba_kb.cli mcp-serve \
+    --instance-dir ${CBA_KB_INSTANCE_ROOT} \
+    --host 127.0.0.1 \
+    --port 8787
+Restart=always
+RestartSec=3
+MemoryHigh=256M
+MemoryMax=512M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -169,10 +169,67 @@ def _safe_json_ld(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2).replace("</", "<\\/")
 
 
+_REDACTED_LINK_RE = re.compile(
+    r"(?:<redacted-[a-z0-9_-]*>?|&lt;redacted-[a-z0-9_-]*(?:&gt;)?)",
+    re.IGNORECASE,
+)
+
+
+def _assert_no_redacted_links(text: str, *, label: str) -> None:
+    """Fail closed if any redacted placeholder appears in exported site text."""
+    if not isinstance(text, str) or not text:
+        return
+    if _REDACTED_LINK_RE.search(text):
+        raise ValueError(f"PUBLIC_SITE_REDACTED_DEAD_LINK:{label}")
+
+
+def _build_person_entity_links(
+    validated_persons: Sequence[Mapping[str, Any]],
+    *,
+    href_prefix: str = "persons/",
+    exclude_slug: Optional[str] = None,
+) -> List[Tuple[str, str]]:
+    """Collect unambiguous name/alias variants per person, longest first."""
+    variant_to_slugs: Dict[str, set[str]] = {}
+    variant_pairs: List[Tuple[str, str]] = []
+    for p in validated_persons:
+        slug = str(p.get("slug") or "").strip()
+        if not slug:
+            continue
+        p_sub = p.get("person") if isinstance(p.get("person"), Mapping) else {}
+        bio = p.get("bio_profile") if isinstance(p.get("bio_profile"), Mapping) else {}
+        candidates: List[str] = []
+        for raw_v in (
+            p.get("person_name"),
+            p_sub.get("player_name"),
+            bio.get("canonical_name"),
+            bio.get("full_name_zh"),
+            *(p_sub.get("aliases") or ()),
+        ):
+            sv = str(raw_v or "").strip()
+            if sv and len(sv) >= 2 and sv not in candidates:
+                candidates.append(sv)
+        for v in candidates:
+            variant_to_slugs.setdefault(v, set()).add(slug)
+            if exclude_slug is None or slug != exclude_slug:
+                variant_pairs.append((v, f"{href_prefix}{slug}.html"))
+
+    deduped: List[Tuple[str, str]] = []
+    seen: set[Tuple[str, str]] = set()
+    for v, href in variant_pairs:
+        if len(variant_to_slugs.get(v, ())) != 1:
+            continue
+        pair = (v, href)
+        if pair not in seen:
+            seen.add(pair)
+            deduped.append(pair)
+    return deduped
+
+
 def _apply_entity_links(
     escaped_html: str, entity_links: Sequence[Tuple[str, str]]
 ) -> str:
-    """Link plain-text entity names in escaped HTML without touching existing tags."""
+    """Link plain-text entity names in escaped HTML without touching existing tags or splitting · compound names."""
     if not entity_links:
         return escaped_html
     # Sort longer names first to avoid partial shadowing.
@@ -195,12 +252,29 @@ def _apply_entity_links(
         for name, href in ordered:
             esc_name = html.escape(name)
             esc_href = html.escape(href, quote=True)
+            has_dot = ("·" in esc_name) or ("•" in esc_name)
+            pat = (
+                None
+                if has_dot
+                else re.compile(
+                    r"(?<![\u4e00-\u9fff][·•])(?<![·•])"
+                    + re.escape(esc_name)
+                    + r"(?![·•][\u4e00-\u9fff])(?![·•])"
+                )
+            )
             # Replace only outside tags we may have just inserted by splitting again.
             sub_parts = re.split(r"(<a\b[^>]*>.*?</a>)", linked)
             rebuilt: List[str] = []
             for sub in sub_parts:
                 if sub.startswith("<a"):
                     rebuilt.append(sub)
+                elif pat is not None:
+                    rebuilt.append(
+                        pat.sub(
+                            f'<a class="entity-link" href="{esc_href}">{esc_name}</a>',
+                            sub,
+                        )
+                    )
                 else:
                     rebuilt.append(
                         sub.replace(
@@ -1071,6 +1145,7 @@ def build_public_site(
     observed_until: Optional[str] = None,
     base_url: Optional[str] = None,
     story_records: Optional[Sequence[Mapping[str, Any]]] = None,
+    active_person_uids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Build a PUBLIC_SAFE static HTML preview site with fail-closed validation.
 
@@ -1093,12 +1168,14 @@ def build_public_site(
 
     # 1. Fail-closed validation of ALL inputs before touching the filesystem.
     club_md, club_citations = _validate_card_payload(club_card, label="club_card")
+    _assert_no_redacted_links(club_md, label="club_card")
     club_is_wiki_v241 = str(club_card.get("card_style") or "").strip() == "wiki_v241"
 
     validated_persons: List[Dict[str, Any]] = []
     used_slugs: set[str] = set()
     for idx, pcard in enumerate(person_cards):
         p_md, p_citations = _validate_card_payload(pcard, label=f"person_cards[{idx}]")
+        _assert_no_redacted_links(p_md, label=f"person_cards[{idx}]")
         slug = _derive_slug(pcard, index=idx, used=used_slugs)
         person_sub = pcard.get("person") if isinstance(pcard.get("person"), Mapping) else {}
         bio_raw = pcard.get("bio_profile")
@@ -1181,9 +1258,7 @@ def build_public_site(
     ).strip()
 
     # 2. Render all HTML, CSS, sitemap.xml, and llms.txt in memory before any disk I/O.
-    club_entity_links: List[Tuple[str, str]] = [
-        (p["person_name"], f"persons/{p['slug']}.html") for p in validated_persons
-    ]
+    club_entity_links = _build_person_entity_links(validated_persons, href_prefix="persons/")
     club_seen_fnrefs: set[int] = set()
     club_body_html = _markdown_to_html(
         club_md,
@@ -1205,6 +1280,16 @@ def build_public_site(
     )
 
     roster_persons = [p for p in validated_persons if not _is_chronicler_person(p)]
+    active_uid_set = (
+        {str(u).strip() for u in active_person_uids if str(u).strip()}
+        if active_person_uids is not None
+        else None
+    )
+    navbox_persons = (
+        [p for p in roster_persons if p.get("person_uid") in active_uid_set]
+        if active_uid_set is not None
+        else roster_persons
+    )
     person_directory_items = "\n".join(
         f'    <li><a href="persons/{html.escape(p["slug"], quote=True)}.html">'
         f'{html.escape(p["person_name"])}</a></li>'
@@ -1258,9 +1343,11 @@ def build_public_site(
         p_is_wiki_v241 = person["card_style"] == "wiki_v241"
         co_entity_links: List[Tuple[str, str]] = [(club_name, "../index.html")]
         co_entity_links.extend(
-            (other["person_name"], f"{other['slug']}.html")
-            for other in validated_persons
-            if other["slug"] != person["slug"]
+            _build_person_entity_links(
+                validated_persons,
+                href_prefix="",
+                exclude_slug=person["slug"],
+            )
         )
         p_seen_fnrefs: set[int] = set()
         p_body_html = _markdown_to_html(
@@ -1311,20 +1398,20 @@ def build_public_site(
         navbox_items = "\n".join(
             f'      <li><a href="{html.escape(other["slug"], quote=True)}.html">'
             f'{html.escape(other["person_name"])}</a></li>'
-            for other in roster_persons
+            for other in navbox_persons
             if other["slug"] != person["slug"]
         )
         navbox_html = (
             '<nav class="squad-navbox">\n'
             "  <details>\n"
-            f"    <summary>{html.escape(navbox_club_name)} 完整阵容导航（{len(roster_persons)}人）</summary>\n"
+            f"    <summary>{html.escape(navbox_club_name)} 完整阵容导航（{len(navbox_persons)}人）</summary>\n"
             '    <ul class="entity-list">\n'
             f'      <li><a href="../index.html">{html.escape(club_name)}</a></li>\n'
             f"{navbox_items}\n"
             "    </ul>\n"
             "  </details>\n"
             "</nav>"
-        ) if (not is_chron and roster_persons) else ""
+        ) if (not is_chron and navbox_persons) else ""
 
         breadcrumb_html = (
             '<nav class="breadcrumb">'
@@ -1425,10 +1512,14 @@ def build_public_site(
         base_url=clean_base_url,
     )
     _verify_public_text_strict(index_html, label="index.html")
+    _assert_no_redacted_links(index_html, label="index.html")
     for person, person_html in rendered_persons:
         _verify_public_text_strict(person_html, label=f"persons/{person['slug']}.html")
+        _assert_no_redacted_links(person_html, label=f"persons/{person['slug']}.html")
     _verify_public_text_strict(sitemap_xml, label="sitemap.xml")
+    _assert_no_redacted_links(sitemap_xml, label="sitemap.xml")
     _verify_public_text_strict(llms_txt, label="llms.txt")
+    _assert_no_redacted_links(llms_txt, label="llms.txt")
 
     valid_rel_paths = {"index.html", *(f"persons/{p['slug']}.html" for p in validated_persons)}
     broken_links_count = _count_broken_internal_links(
@@ -1436,6 +1527,8 @@ def build_public_site(
         rendered_persons=rendered_persons,
         valid_rel_paths=valid_rel_paths,
     )
+    if broken_links_count > 0:
+        raise ValueError(f"PUBLIC_SITE_BROKEN_INTERNAL_LINKS:{broken_links_count}")
 
     # 3. Write files only after all validation & rendering succeeded.
     out_root = Path(output_dir)
@@ -1478,6 +1571,508 @@ def build_public_site(
         "sitemap_path": str(sitemap_path),
         "llms_txt_path": str(llms_txt_path),
         "broken_links_count": broken_links_count,
+        "broken_internal_links": broken_links_count,
         "person_pages": person_pages,
         "page_count": 1 + len(person_pages),
+    }
+
+
+def build_multi_club_public_site(
+    *,
+    club_entries: Sequence[Mapping[str, Any]],
+    person_cards: Sequence[Mapping[str, Any]],
+    output_dir: str | Path,
+    site_title: Optional[str] = None,
+    observed_until: Optional[str] = None,
+    base_url: Optional[str] = None,
+    story_records: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Build a multi-club PUBLIC_SAFE static site with a shared lifetime `persons/pers-*.html` pool."""
+    if not isinstance(club_entries, Sequence) or isinstance(club_entries, (str, bytes)) or not club_entries:
+        _fail_visibility("club_entries:must_be_non_empty_sequence")
+    if not isinstance(person_cards, Sequence) or isinstance(person_cards, (str, bytes)):
+        _fail_visibility("person_cards:must_be_sequence")
+
+    if site_title is not None:
+        _verify_public_text_strict(str(site_title), label="site_title")
+    if observed_until is not None:
+        _verify_public_text_strict(str(observed_until), label="observed_until")
+    clean_base_url: Optional[str] = None
+    if base_url is not None and str(base_url).strip():
+        clean_base_url = str(base_url).strip()
+        _verify_public_text_strict(clean_base_url, label="base_url")
+
+    resolved_site_title = (site_title or "CBA-KB | PUBLIC_SAFE").strip()
+    resolved_observed_until = str(observed_until or "").strip()
+
+    # 1. Validate & deduplicate all person cards globally (shared lifetime person pool)
+    validated_persons: List[Dict[str, Any]] = []
+    seen_person_uids: set[str] = set()
+    used_slugs: set[str] = set()
+    for idx, pcard in enumerate(person_cards):
+        p_md, p_citations = _validate_card_payload(pcard, label=f"person_cards[{idx}]")
+        _assert_no_redacted_links(p_md, label=f"person_cards[{idx}]")
+        person_sub = pcard.get("person") if isinstance(pcard.get("person"), Mapping) else {}
+        bio_raw = pcard.get("bio_profile")
+        if hasattr(bio_raw, "to_dict") and callable(bio_raw.to_dict):
+            bio_map = dict(bio_raw.to_dict())
+        elif isinstance(bio_raw, Mapping):
+            bio_map = dict(bio_raw)
+        else:
+            bio_map = None
+        person_uid = str(
+            pcard.get("person_uid")
+            or (bio_map.get("person_uid") if bio_map else None)
+            or person_sub.get("person_uid")
+            or person_sub.get("player_uid")
+            or ""
+        ).strip()
+        if person_uid and person_uid in seen_person_uids:
+            continue
+        if person_uid:
+            seen_person_uids.add(person_uid)
+        slug = _derive_slug(pcard, index=idx, used=used_slugs)
+        person_name = str(
+            pcard.get("person_name")
+            or pcard.get("canonical_name")
+            or (bio_map.get("canonical_name") if bio_map else None)
+            or person_sub.get("player_name")
+            or person_uid
+            or slug
+        ).strip()
+        if not person_uid:
+            person_uid = slug
+        reg_raw = pcard.get("registration_profile")
+        reg_map = dict(reg_raw) if isinstance(reg_raw, Mapping) else None
+        lead_plain = str(pcard.get("lead_plain_text") or "").strip()
+        if not lead_plain and isinstance(pcard.get("lead_paragraph"), Mapping):
+            lead_plain = str(pcard["lead_paragraph"].get("lead_plain_text") or "").strip()
+        if lead_plain:
+            _verify_public_text_strict(lead_plain, label=f"person_cards[{idx}].lead_plain_text")
+        if bio_map is not None:
+            _verify_mapping_values_public_safe(bio_map, label=f"person_cards[{idx}].bio_profile")
+        if reg_map is not None:
+            _verify_mapping_values_public_safe(reg_map, label=f"person_cards[{idx}].registration_profile")
+        overseas_raw = pcard.get("overseas_tenures")
+        if isinstance(overseas_raw, Sequence) and not isinstance(overseas_raw, (str, bytes)):
+            _verify_mapping_values_public_safe(overseas_raw, label=f"person_cards[{idx}].overseas_tenures")
+        youth_raw = pcard.get("youth_national_tenures")
+        if isinstance(youth_raw, Sequence) and not isinstance(youth_raw, (str, bytes)):
+            _verify_mapping_values_public_safe(youth_raw, label=f"person_cards[{idx}].youth_national_tenures")
+
+        validated_persons.append(
+            {
+                "person_uid": person_uid,
+                "person_name": person_name,
+                "slug": slug,
+                "markdown": p_md,
+                "citations": p_citations,
+                "observed_until": str(pcard.get("observed_until") or "").strip(),
+                "card_style": str(pcard.get("card_style") or "").strip(),
+                "bio_profile": bio_map,
+                "registration_profile": reg_map,
+                "entity_role": str(pcard.get("entity_role") or "").strip(),
+                "lead_plain_text": lead_plain,
+                "projected_stories": list(pcard.get("projected_stories") or ()),
+                "person": dict(person_sub) if person_sub else {},
+            }
+        )
+
+    # 2. Validate club entries & map club tokens -> org_slug / active navbox roster
+    validated_clubs: List[Dict[str, Any]] = []
+    used_org_slugs: set[str] = set()
+    club_lookup_by_token: Dict[str, Dict[str, Any]] = {}
+    roster_persons = [p for p in validated_persons if not _is_chronicler_person(p)]
+
+    for idx, entry in enumerate(club_entries):
+        club_card = entry.get("club_card")
+        if not isinstance(club_card, Mapping):
+            _fail_visibility(f"club_entries[{idx}]:missing_club_card")
+        club_md, club_citations = _validate_card_payload(club_card, label=f"club_entries[{idx}]")
+        _assert_no_redacted_links(club_md, label=f"club_entries[{idx}]")
+        org_id = str(club_card.get("organization_id") or "").strip()
+        club_name = str(
+            club_card.get("club_name") or club_card.get("canonical_name") or org_id or f"Club {idx + 1}"
+        ).strip()
+        short_name = str(club_card.get("short_name") or club_name).strip()
+        raw_slug = str(entry.get("org_slug") or org_id or short_name or f"club-{idx + 1}").strip().lower()
+        org_slug = _SLUG_SAFE_RE.sub("-", raw_slug).strip("-_") or f"club-{idx + 1}"
+        if org_slug in used_org_slugs:
+            raise ValueError(f"PUBLIC_SITE_DUPLICATE_ORG_SLUG:{org_slug}")
+        used_org_slugs.add(org_slug)
+        active_uids = entry.get("active_person_uids")
+        if active_uids is not None:
+            active_set = {str(u).strip() for u in active_uids if str(u).strip()}
+            nav_members = [p for p in roster_persons if p["person_uid"] in active_set]
+        else:
+            nav_members = list(roster_persons)
+
+        c_info = {
+            "organization_id": org_id,
+            "club_name": club_name,
+            "short_name": short_name,
+            "org_slug": org_slug,
+            "club_md": club_md,
+            "club_citations": club_citations,
+            "club_is_wiki_v241": str(club_card.get("card_style") or "").strip() == "wiki_v241",
+            "observed_until": str(resolved_observed_until or club_card.get("observed_until") or "").strip(),
+            "nav_members": nav_members,
+        }
+        validated_clubs.append(c_info)
+        for tok in (org_id, club_name, short_name, org_slug):
+            if tok:
+                club_lookup_by_token[tok.casefold()] = c_info
+
+    # 3. Render club pages at clubs/<org_slug>/index.html
+    club_entity_links = _build_person_entity_links(validated_persons, href_prefix="../../persons/")
+    rendered_clubs: List[Tuple[Dict[str, Any], str]] = []
+    for c_info in validated_clubs:
+        c_seen_fnrefs: set[int] = set()
+        c_body_html = _markdown_to_html(
+            c_info["club_md"],
+            entity_links=club_entity_links,
+            max_citation_index=len(c_info["club_citations"]),
+            seen_fnrefs=c_seen_fnrefs,
+            strip_references_section=bool(c_info["club_citations"] and c_info["club_is_wiki_v241"]),
+        )
+        c_ref_bar, c_footnotes_html = _render_footnotes_section(
+            c_info["club_citations"],
+            has_inline_refs=bool(c_seen_fnrefs),
+            is_wiki_v241=c_info["club_is_wiki_v241"],
+        )
+        c_article_html = (
+            '<article class="card-body">\n'
+            f"{c_body_html}\n"
+            f"{c_ref_bar}\n"
+            "</article>"
+        )
+        dir_members = c_info["nav_members"]
+        dir_items = "\n".join(
+            f'    <li><a href="../../persons/{html.escape(p["slug"], quote=True)}.html">'
+            f'{html.escape(p["person_name"])}</a></li>'
+            for p in dir_members
+        )
+        dir_html = (
+            '<section class="entity-index">\n'
+            "  <h2>当季在册成员索引</h2>\n"
+            '  <ul class="entity-list">\n'
+            f"{dir_items}\n"
+            "  </ul>\n"
+            "</section>"
+            if dir_items
+            else ""
+        )
+        c_json_ld: Dict[str, Any] = {
+            "@context": "https://schema.org",
+            "@type": "SportsTeam",
+            "name": c_info["club_name"],
+        }
+        if c_info["organization_id"]:
+            c_json_ld["identifier"] = c_info["organization_id"]
+        if c_info["observed_until"]:
+            c_json_ld["dateModified"] = c_info["observed_until"]
+        breadcrumb_html = '<nav class="breadcrumb"><a href="../../index.html">&larr; 返回总览</a></nav>'
+        club_html = _render_html_document(
+            title=f"{c_info['club_name']} - {resolved_site_title}",
+            site_title=resolved_site_title,
+            css_href="../../assets/style.css",
+            home_href="../../index.html",
+            json_ld=c_json_ld,
+            body_html="\n".join(part for part in (c_article_html, dir_html, c_footnotes_html) if part),
+            observed_until=c_info["observed_until"],
+            breadcrumb_html=breadcrumb_html,
+            meta_description=f"{c_info['club_name']} 公开百科与跨赛季阵容档案",
+        )
+        _verify_public_text_strict(club_html, label=f"clubs/{c_info['org_slug']}/index.html")
+        _assert_no_redacted_links(club_html, label=f"clubs/{c_info['org_slug']}/index.html")
+        rendered_clubs.append((c_info, club_html))
+
+    # 4. Render shared lifetime person pages at persons/<slug>.html
+    rendered_persons: List[Tuple[Dict[str, Any], str]] = []
+    stories_for_rel = list(story_records or ())
+    for person in validated_persons:
+        p_obs = resolved_observed_until or person["observed_until"]
+        p_is_wiki_v241 = person["card_style"] == "wiki_v241"
+        p_sub = person.get("person") or {}
+        reg_map = person.get("registration_profile") or {}
+        bio_map = person.get("bio_profile") or {}
+        cur_club_str = str(
+            reg_map.get("current_club")
+            or p_sub.get("current_club")
+            or bio_map.get("current_club")
+            or ""
+        ).strip()
+        cur_club_info = club_lookup_by_token.get(cur_club_str.casefold()) if cur_club_str else None
+        if cur_club_info is None:
+            # Check if person is in any club's nav_members
+            for c_info in validated_clubs:
+                if any(m["person_uid"] == person["person_uid"] for m in c_info["nav_members"]):
+                    cur_club_info = c_info
+                    break
+
+        co_entity_links: List[Tuple[str, str]] = []
+        for c_info in validated_clubs:
+            co_entity_links.append((c_info["club_name"], f"../clubs/{c_info['org_slug']}/index.html"))
+            if c_info["short_name"] != c_info["club_name"]:
+                co_entity_links.append((c_info["short_name"], f"../clubs/{c_info['org_slug']}/index.html"))
+        co_entity_links.extend(
+            _build_person_entity_links(
+                validated_persons,
+                href_prefix="",
+                exclude_slug=person["slug"],
+            )
+        )
+
+        p_seen_fnrefs: set[int] = set()
+        p_body_html = _markdown_to_html(
+            person["markdown"],
+            entity_links=co_entity_links,
+            max_citation_index=len(person["citations"]),
+            seen_fnrefs=p_seen_fnrefs,
+            strip_references_section=bool(person["citations"] and p_is_wiki_v241),
+        )
+        p_ref_bar, p_footnotes_html = _render_footnotes_section(
+            person["citations"],
+            has_inline_refs=bool(p_seen_fnrefs),
+            is_wiki_v241=p_is_wiki_v241,
+        )
+        infobox_html = _render_wiki_infobox(person)
+        p_article_html = (
+            '<article class="card-body">\n'
+            f"{infobox_html}\n"
+            f"{p_body_html}\n"
+            f"{p_ref_bar}\n"
+            "</article>"
+        )
+
+        related_list = compute_related_persons(
+            person,
+            validated_persons,
+            story_records=stories_for_rel,
+            max_related=8,
+        )
+        related_items = "\n".join(
+            f'    <li><a href="{html.escape(rel["slug"], quote=True)}.html">'
+            f'{html.escape(rel["person_name"])}</a>'
+            f'<span class="relation-badge">{html.escape(rel["relation_label"])}</span></li>'
+            for rel in related_list
+        )
+        related_html = (
+            '<section class="related-persons">\n'
+            "  <h2>关联人物</h2>\n"
+            '  <ul class="entity-list">\n'
+            f"{related_items}\n"
+            "  </ul>\n"
+            "</section>"
+            if related_list
+            else ""
+        )
+
+        is_chron = _is_chronicler_person(person)
+        nav_members = cur_club_info["nav_members"] if cur_club_info is not None else []
+        navbox_items = "\n".join(
+            f'      <li><a href="{html.escape(other["slug"], quote=True)}.html">'
+            f'{html.escape(other["person_name"])}</a></li>'
+            for other in nav_members
+            if other["slug"] != person["slug"]
+        )
+        navbox_html = (
+            '<nav class="squad-navbox">\n'
+            "  <details>\n"
+            f"    <summary>{html.escape(cur_club_info['short_name'])} 当季在册阵容导航（{len(nav_members)}人）</summary>\n"
+            '    <ul class="entity-list">\n'
+            f'      <li><a href="../clubs/{html.escape(cur_club_info["org_slug"], quote=True)}/index.html">{html.escape(cur_club_info["club_name"])}</a></li>\n'
+            f"{navbox_items}\n"
+            "    </ul>\n"
+            "  </details>\n"
+            "</nav>"
+        ) if (not is_chron and cur_club_info is not None and nav_members) else ""
+
+        if cur_club_info is not None:
+            breadcrumb_html = (
+                '<nav class="breadcrumb">'
+                '<a href="../index.html">总览</a> / '
+                f'<a href="../clubs/{html.escape(cur_club_info["org_slug"], quote=True)}/index.html">{html.escape(cur_club_info["club_name"])}</a>'
+                "</nav>"
+            )
+            meta_desc = person["lead_plain_text"] or f"{person['person_name']} — {cur_club_info['club_name']}"
+        else:
+            breadcrumb_html = '<nav class="breadcrumb"><a href="../index.html">&larr; 返回总览</a></nav>'
+            meta_desc = person["lead_plain_text"] or person["person_name"]
+
+        person_json_ld: Dict[str, Any] = {
+            "@context": "https://schema.org",
+            "@type": "Person",
+            "name": person["person_name"],
+            "identifier": person["person_uid"],
+            "description": meta_desc,
+        }
+        if is_chron:
+            person_json_ld["affiliation"] = {
+                "@type": "Organization",
+                "name": str(bio_map.get("media_outlet") or bio_map.get("organization_name") or "媒体机构"),
+            }
+        elif cur_club_str or cur_club_info is not None:
+            person_json_ld["affiliation"] = {
+                "@type": "SportsTeam",
+                "name": cur_club_str or cur_club_info["club_name"],
+            }
+        raw_job_title = str(
+            bio_map.get("current_role") or bio_map.get("position") or person.get("entity_role") or ""
+        ).strip()
+        job_title = format_role_zh(raw_job_title) if raw_job_title else ""
+        if _is_displayable_infobox_value(job_title):
+            person_json_ld["jobTitle"] = job_title
+        if p_obs:
+            person_json_ld["dateModified"] = p_obs
+        person_html = _render_html_document(
+            title=f"{person['person_name']} - {resolved_site_title}",
+            site_title=resolved_site_title,
+            css_href="../assets/style.css",
+            home_href="../index.html",
+            json_ld=person_json_ld,
+            body_html="\n".join(part for part in (p_article_html, related_html, navbox_html, p_footnotes_html) if part),
+            observed_until=p_obs,
+            breadcrumb_html=breadcrumb_html,
+            meta_description=meta_desc,
+        )
+        _verify_public_text_strict(person_html, label=f"persons/{person['slug']}.html")
+        _assert_no_redacted_links(person_html, label=f"persons/{person['slug']}.html")
+        rendered_persons.append((person, person_html))
+
+    # 5. Render unified portal root index.html
+    club_cards_list_html = "\n".join(
+        f'    <li><a href="clubs/{html.escape(c["org_slug"], quote=True)}/index.html">{html.escape(c["club_name"])}</a>'
+        f'（当季在册 {len(c["nav_members"])} 人）</li>'
+        for c in validated_clubs
+    )
+    person_pool_items = "\n".join(
+        f'    <li><a href="persons/{html.escape(p["slug"], quote=True)}.html">{html.escape(p["person_name"])}</a></li>'
+        for p in validated_persons
+    )
+    portal_body = (
+        '<article class="card-body">\n'
+        f"  <h1>{html.escape(resolved_site_title)}</h1>\n"
+        f"  <p>公开百科门户 · 覆盖 {len(validated_clubs)} 支俱乐部 · 共享人物档案 {len(validated_persons)} 人</p>\n"
+        "  <h2>俱乐部全景馆</h2>\n"
+        f'  <ul class="entity-list">\n{club_cards_list_html}\n  </ul>\n'
+        "  <h2>共享人物档案池</h2>\n"
+        f'  <ul class="entity-list">\n{person_pool_items}\n  </ul>\n'
+        "</article>"
+    )
+    portal_json_ld = {
+        "@context": "https://schema.org",
+        "@type": "CollectionPage",
+        "name": resolved_site_title,
+        "dateModified": resolved_observed_until or None,
+    }
+    index_html = _render_html_document(
+        title=resolved_site_title,
+        site_title=resolved_site_title,
+        css_href="assets/style.css",
+        home_href="index.html",
+        json_ld=portal_json_ld,
+        body_html=portal_body,
+        observed_until=resolved_observed_until,
+        meta_description=f"{resolved_site_title} — 多俱乐部共享人物池公开百科门户",
+    )
+    _verify_public_text_strict(index_html, label="index.html")
+    _assert_no_redacted_links(index_html, label="index.html")
+
+    css_text = _render_style_css()
+    sitemap_xml = _build_sitemap_xml(
+        base_url=clean_base_url,
+        person_slugs=[p["slug"] for p in validated_persons],
+        observed_until=resolved_observed_until,
+    )
+    llms_txt = _build_llms_txt(
+        site_title=resolved_site_title,
+        club_name=" / ".join(c["club_name"] for c in validated_clubs),
+        observed_until=resolved_observed_until,
+        validated_persons=validated_persons,
+        base_url=clean_base_url,
+    )
+    _verify_public_text_strict(sitemap_xml, label="sitemap.xml")
+    _assert_no_redacted_links(sitemap_xml, label="sitemap.xml")
+    _verify_public_text_strict(llms_txt, label="llms.txt")
+    _assert_no_redacted_links(llms_txt, label="llms.txt")
+
+    valid_rel_paths = {
+        "index.html",
+        *(f"clubs/{c['org_slug']}/index.html" for c in validated_clubs),
+        *(f"persons/{p['slug']}.html" for p in validated_persons),
+    }
+    broken_links_count = 0
+    for href in re.findall(r'href="([^"#]+)"', index_html):
+        if href.startswith(("http://", "https://", "mailto:", "assets/")):
+            continue
+        if href not in valid_rel_paths:
+            broken_links_count += 1
+    for c_info, c_html in rendered_clubs:
+        for href in re.findall(r'href="([^"#]+)"', c_html):
+            if href.startswith(("http://", "https://", "mailto:", "../../assets/")):
+                continue
+            resolved = href[6:] if href.startswith("../../") else f"clubs/{c_info['org_slug']}/{href}"
+            if resolved not in valid_rel_paths:
+                broken_links_count += 1
+    for _person, p_html in rendered_persons:
+        for href in re.findall(r'href="([^"#]+)"', p_html):
+            if href.startswith(("http://", "https://", "mailto:", "../assets/")):
+                continue
+            resolved = href[3:] if href.startswith("../") else f"persons/{href}"
+            if resolved not in valid_rel_paths:
+                broken_links_count += 1
+    if broken_links_count > 0:
+        raise ValueError(f"PUBLIC_SITE_BROKEN_INTERNAL_LINKS:{broken_links_count}")
+
+    # 6. Write files to disk
+    out_root = Path(output_dir)
+    assets_dir = out_root / "assets"
+    persons_dir = out_root / "persons"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    persons_dir.mkdir(parents=True, exist_ok=True)
+
+    index_path = out_root / "index.html"
+    css_path = assets_dir / "style.css"
+    sitemap_path = out_root / "sitemap.xml"
+    llms_txt_path = out_root / "llms.txt"
+    index_path.write_text(index_html, encoding="utf-8")
+    css_path.write_text(css_text, encoding="utf-8")
+    sitemap_path.write_text(sitemap_xml, encoding="utf-8")
+    llms_txt_path.write_text(llms_txt, encoding="utf-8")
+
+    for c_info, c_html in rendered_clubs:
+        c_dir = out_root / "clubs" / c_info["org_slug"]
+        c_dir.mkdir(parents=True, exist_ok=True)
+        (c_dir / "index.html").write_text(c_html, encoding="utf-8")
+
+    person_pages: List[Dict[str, str]] = []
+    for person, person_html in rendered_persons:
+        p_path = persons_dir / f"{person['slug']}.html"
+        p_path.write_text(person_html, encoding="utf-8")
+        person_pages.append(
+            {
+                "person_uid": person["person_uid"],
+                "person_name": person["person_name"],
+                "slug": person["slug"],
+                "path": str(p_path),
+                "relative_url": f"persons/{person['slug']}.html",
+            }
+        )
+
+    return {
+        "status": "BUILT",
+        "visibility": "public_safe",
+        "output_dir": str(out_root),
+        "site_title": resolved_site_title,
+        "observed_until": resolved_observed_until,
+        "index_path": str(index_path),
+        "css_path": str(css_path),
+        "sitemap_path": str(sitemap_path),
+        "llms_txt_path": str(llms_txt_path),
+        "broken_links_count": broken_links_count,
+        "broken_internal_links": broken_links_count,
+        "person_pages": person_pages,
+        "club_pages": [f"clubs/{c['org_slug']}/index.html" for c in validated_clubs],
+        "page_count": 1 + len(rendered_clubs) + len(person_pages),
     }

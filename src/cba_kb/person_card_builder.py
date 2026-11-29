@@ -112,8 +112,8 @@ def _build_domestic_registration_blocks(
             "club_official": str(rec.get("club_official") or rec.get("club") or "").strip(),
             "registration_stage": str(rec.get("registration_stage") or "").strip(),
             "registration_method": str(rec.get("registration_method") or "").strip(),
-            "contract_category": str(rec.get("contract_category") or "").strip(),
-            "contract_term_official": str(rec.get("contract_term_official") or "").strip(),
+            "contract_category": str(rec.get("contract_category") or rec.get("contract_type") or "").strip(),
+            "contract_term_official": str(rec.get("contract_term_official") or rec.get("contract_term") or "").strip(),
             "former_club": str(rec.get("former_club") or "").strip(),
             "registration_status": str(rec.get("registration_status") or "").strip(),
             "remarks": str(rec.get("remarks") or "").strip(),
@@ -394,11 +394,148 @@ def _find_active_negative_receipt(
     return best[1] if best is not None else None
 
 
+def _season_sort_key(season: Any) -> tuple[int, int]:
+    """Parse season strings like '2026-2027' or '2026' into (end_year, start_year) for descending sort."""
+    s = str(season or "").strip()
+    if not s:
+        return (0, 0)
+    m = re.match(r"^(\d{4})\s*[-/]\s*(\d{4})$", s)
+    if m:
+        return (int(m.group(2)), int(m.group(1)))
+    m2 = re.search(r"(\d{4})", s)
+    if m2:
+        yr = int(m2.group(1))
+        return (yr, yr)
+    return (0, 0)
+
+
+def resolve_authoritative_current_club(
+    *,
+    target_season: str = "2026-2027",
+    domestic_records: Sequence[Mapping[str, Any]] = (),
+    foreign_records: Sequence[Mapping[str, Any]] = (),
+    roster_ledger: Sequence[Mapping[str, Any]] = (),
+    role_tenures: Sequence[Mapping[str, Any]] = (),
+    person_uid: Optional[str] = None,
+    player_name: Optional[str] = None,
+    fallback_club: Optional[str] = None,
+) -> Optional[str]:
+    """Deterministically resolve authoritative current_club.
+
+    Priority:
+    1. Official domestic/foreign registration rows in `target_season`.
+    2. `roster_ledger` ACTIVE/RETAINED/JOINED entries in `target_season`
+       (excluding DEPARTED_OR_TRANSFERRED).
+    3. `role_tenures` sorted descending by `(season_end, season_start)`.
+    """
+    t_season = str(target_season or "2026-2027").strip()
+    p_uid_norm = _norm_key(person_uid)
+    p_name_norm = _norm_key(player_name)
+
+    departed_clubs: set[str] = set()
+    active_ledger_entries: List[tuple[str, str]] = []
+    for row in roster_ledger or ():
+        if not isinstance(row, Mapping):
+            continue
+        r_season = str(row.get("season") or "").strip()
+        if r_season != t_season:
+            continue
+        r_uid = _norm_key(row.get("person_uid"))
+        r_name = _norm_key(row.get("player_name") or row.get("canonical_name"))
+        if p_uid_norm and r_uid:
+            if r_uid != p_uid_norm:
+                continue
+        elif p_name_norm and r_name:
+            if r_name != p_name_norm:
+                continue
+        elif p_uid_norm or p_name_norm:
+            continue
+
+        club_val = str(row.get("club") or row.get("organization_name") or row.get("organization_id") or "").strip()
+        if not club_val:
+            continue
+        status = str(row.get("status") or "").strip().upper()
+        movement = str(row.get("movement_category") or "").strip().upper()
+        if status in {"DEPARTED_OR_TRANSFERRED", "DEPARTED", "WAIVED", "TRANSFERRED"} or movement in {
+            "DEPARTED_OR_TRANSFERRED",
+            "DEPARTED",
+            "WAIVED",
+            "TRANSFERRED",
+        }:
+            departed_clubs.add(_norm_key(club_val))
+        elif status in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED"} or (
+            not status and movement in {"RETAINED", "JOINED", "SIGNED"}
+        ):
+            ts = str(row.get("updated_at") or row.get("published_at") or "").strip()
+            active_ledger_entries.append((ts, club_val))
+
+    # Priority 1: target_season official registration records (permutation-invariant:
+    # domestic before foreign, newer published_at wins, tie breaks lexicographically by club)
+    reg_target_entries: List[tuple[int, str, str]] = []
+    reg_all_sorted: List[tuple[tuple[int, int], int, str]] = []
+    for kind_rank, records in ((0, domestic_records or ()), (1, foreign_records or ())):
+        for rec in records:
+            if not isinstance(rec, Mapping):
+                continue
+            r_season = str(rec.get("season") or "").strip()
+            c_val = str(rec.get("club_official") or rec.get("club") or rec.get("club_id") or "").strip()
+            if not c_val:
+                continue
+            pub_ts = str(rec.get("published_at") or rec.get("updated_at") or "").strip()
+            if r_season == t_season:
+                reg_target_entries.append((kind_rank, pub_ts, c_val))
+            reg_all_sorted.append((_season_sort_key(r_season), kind_rank, c_val))
+    if reg_target_entries:
+        reg_target_entries.sort(key=lambda item: item[2])
+        reg_target_entries.sort(key=lambda item: item[1], reverse=True)
+        reg_target_entries.sort(key=lambda item: item[0])
+        return reg_target_entries[0][2]
+
+    # Priority 2: target_season active roster_ledger (permutation-invariant)
+    if active_ledger_entries:
+        active_ledger_entries.sort(key=lambda item: item[1])
+        active_ledger_entries.sort(key=lambda item: item[0], reverse=True)
+        return active_ledger_entries[0][1]
+
+    # Priority 3: role_tenures sorted descending by (season_end, season_start), tie-break by org_name
+    valid_tenures = [t for t in (role_tenures or ()) if isinstance(t, Mapping)]
+    valid_tenures.sort(
+        key=lambda t: str(t.get("organization_name") or t.get("club") or t.get("organization_id") or "").strip()
+    )
+    valid_tenures.sort(
+        key=lambda t: (
+            _season_sort_key(t.get("season_end") or t.get("season")),
+            _season_sort_key(t.get("season_start") or t.get("season")),
+        ),
+        reverse=True,
+    )
+    for t in valid_tenures:
+        org_n = str(t.get("organization_name") or t.get("club") or t.get("organization_id") or "").strip()
+        if org_n and _norm_key(org_n) not in departed_clubs:
+            return org_n
+
+    # Fallback: latest registration record (if not departed) or fallback_club
+    if reg_all_sorted:
+        reg_all_sorted.sort(key=lambda item: item[2])
+        reg_all_sorted.sort(key=lambda item: item[1])
+        reg_all_sorted.sort(key=lambda item: item[0], reverse=True)
+        for _sk, _kr, c_val in reg_all_sorted:
+            if _norm_key(c_val) not in departed_clubs:
+                return c_val
+
+    if fallback_club and _norm_key(fallback_club) not in departed_clubs:
+        return str(fallback_club).strip() or None
+    return None
+
+
 def _build_candidate_pool(
     *,
     master_rows: Sequence[Dict[str, Any]],
     foreign_rows: Sequence[Dict[str, Any]],
     identity_registry: Optional[Dict[str, Any]],
+    person_registry: Optional[Mapping[str, Any]] = None,
+    season: str = "2026-2027",
+    roster_ledger: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Build unified person candidate skeletons without merging distinct identities."""
     candidates: List[Dict[str, Any]] = []
@@ -469,6 +606,124 @@ def _build_candidate_pool(
             by_uid[uid] = entry
         if pid:
             by_pid.setdefault(pid, entry)
+
+    # 1b. Seed or enrich from person_registry (PERS-* <-> linked_player_uids / provider_player_ids)
+    if isinstance(person_registry, Mapping):
+        for pr in person_registry.get("persons") or ():
+            if not isinstance(pr, Mapping):
+                continue
+            pers_uid = str(pr.get("person_uid") or "").strip()
+            cname = str(pr.get("canonical_name") or "").strip()
+            if not pers_uid and not cname:
+                continue
+            ext = pr.get("external_ids") if isinstance(pr.get("external_ids"), Mapping) else {}
+            linked_uids: List[str] = []
+            for raw_u in (*(pr.get("linked_player_uids") or ()), pr.get("player_uid"), ext.get("player_uid")):
+                su = str(raw_u or "").strip()
+                if su and su not in linked_uids:
+                    linked_uids.append(su)
+            prov_ids: List[str] = []
+            for raw_p in (
+                *(pr.get("provider_player_ids") or ()),
+                pr.get("cba_player_id"),
+                pr.get("provider_player_id"),
+                ext.get("cba_player_id"),
+                ext.get("provider_player_id"),
+            ):
+                sp = str(raw_p or "").strip()
+                if sp and sp not in prov_ids:
+                    prov_ids.append(sp)
+
+            tenures = [dict(t) for t in (pr.get("role_tenures") or ()) if isinstance(t, Mapping)]
+            pr_clubs_hist: List[str] = []
+            for t in tenures:
+                org_n = str(t.get("organization_name") or t.get("organization_id") or "").strip()
+                if org_n and org_n not in pr_clubs_hist:
+                    pr_clubs_hist.append(org_n)
+            for raw_c in (pr.get("current_club"), pr.get("primary_club")):
+                sc = str(raw_c or "").strip()
+                if sc and sc not in pr_clubs_hist:
+                    pr_clubs_hist.append(sc)
+            pr_club_tokens = {_norm_key(x) for x in pr_clubs_hist if _norm_key(x)}
+
+            existing_c: Optional[Dict[str, Any]] = None
+            for lu in linked_uids:
+                if lu in by_uid:
+                    existing_c = by_uid[lu]
+                    break
+            if existing_c is None:
+                for pp in prov_ids:
+                    if pp in by_pid:
+                        existing_c = by_pid[pp]
+                        break
+
+            sorted_pr_tenures = sorted(
+                tenures,
+                key=lambda t: (
+                    _season_sort_key(t.get("season_end") or t.get("season")),
+                    _season_sort_key(t.get("season_start") or t.get("season")),
+                ),
+                reverse=True,
+            )
+            inferred_pr_role = str(
+                pr.get("primary_role")
+                or (sorted_pr_tenures[0].get("role") if sorted_pr_tenures else "")
+                or "PLAYER"
+            ).strip()
+            if existing_c is not None:
+                if pers_uid and not existing_c.get("person_uid"):
+                    existing_c["person_uid"] = pers_uid
+                if prov_ids:
+                    existing_c.setdefault("provider_player_ids", [])
+                    for pp in prov_ids:
+                        if pp not in existing_c["provider_player_ids"]:
+                            existing_c["provider_player_ids"].append(pp)
+                if tenures and not existing_c.get("role_tenures"):
+                    existing_c["role_tenures"] = tenures
+                if inferred_pr_role and not existing_c.get("entity_role"):
+                    existing_c["entity_role"] = inferred_pr_role
+                existing_c.setdefault("_reg_club_tokens", set()).update(pr_club_tokens)
+                for a in pr.get("aliases") or ():
+                    sa = str(a or "").strip()
+                    if sa and sa not in existing_c["aliases"]:
+                        existing_c["aliases"].append(sa)
+                for lu in linked_uids:
+                    by_uid.setdefault(lu, existing_c)
+                for pp in prov_ids:
+                    by_pid.setdefault(pp, existing_c)
+            else:
+                auth_club = resolve_authoritative_current_club(
+                    target_season=season,
+                    role_tenures=tenures,
+                    roster_ledger=roster_ledger or (),
+                    person_uid=pers_uid,
+                    player_name=cname,
+                    fallback_club=str(pr.get("current_club") or pr.get("primary_club") or "").strip() or None,
+                )
+                new_pr_entry: Dict[str, Any] = {
+                    "person_uid": pers_uid or None,
+                    "player_uid": linked_uids[0] if linked_uids else None,
+                    "player_id": prov_ids[0] if prov_ids else None,
+                    "provider_player_ids": prov_ids,
+                    "player_name": cname or pers_uid,
+                    "player_name_en": str(pr.get("name_en") or "").strip() or None,
+                    "aliases": [str(a).strip() for a in (pr.get("aliases") or ()) if str(a).strip()],
+                    "current_club": auth_club,
+                    "clubs_history": pr_clubs_hist,
+                    "role_tenures": tenures,
+                    "entity_role": inferred_pr_role,
+                    "_reg_club_tokens": pr_club_tokens,
+                    "registration_type": None,
+                    "jersey_number": None,
+                    "position": None,
+                    "domestic_records": [],
+                    "foreign_records": [],
+                }
+                candidates.append(new_pr_entry)
+                for lu in linked_uids:
+                    by_uid.setdefault(lu, new_pr_entry)
+                for pp in prov_ids:
+                    by_pid.setdefault(pp, new_pr_entry)
 
     def _candidate_clubs_norm(c: Dict[str, Any]) -> set[str]:
         clubs = {_norm_key(c.get("current_club"))}
@@ -740,6 +995,17 @@ def _build_candidate_pool(
 
     for c in candidates:
         c.pop("_reg_club_tokens", None)
+        auth_club = resolve_authoritative_current_club(
+            target_season=season,
+            domestic_records=c.get("domestic_records") or (),
+            foreign_records=c.get("foreign_records") or (),
+            roster_ledger=roster_ledger or (),
+            role_tenures=c.get("role_tenures") or (),
+            person_uid=c.get("person_uid") or c.get("player_uid"),
+            player_name=c.get("player_name"),
+            fallback_club=c.get("current_club"),
+        )
+        c["current_club"] = auth_club
     return candidates
 
 
@@ -750,6 +1016,9 @@ def resolve_person_query(
     master_rows: Optional[Sequence[Dict[str, Any]]] = None,
     foreign_rows: Optional[Sequence[Dict[str, Any]]] = None,
     identity_registry: Optional[Dict[str, Any]] = None,
+    person_registry: Optional[Mapping[str, Any]] = None,
+    season: str = "2026-2027",
+    roster_ledger: Optional[Sequence[Mapping[str, Any]]] = None,
     negative_receipts: Optional[Sequence[Dict[str, Any]]] = None,
     data_cutoff: Optional[str] = None,
     now_utc: Optional[datetime] = None,
@@ -780,13 +1049,18 @@ def resolve_person_query(
         master_rows=m_rows,
         foreign_rows=f_rows,
         identity_registry=id_reg,
+        person_registry=person_registry,
+        season=season,
+        roster_ledger=roster_ledger,
     )
 
-    # 1. Exact ID match (player_uid or official player_id) disambiguates immediately
+    # 1. Exact ID match (person_uid, player_uid, official player_id, or provider_player_ids)
     id_matches = [
         c for c in pool
-        if (c.get("player_uid") and _norm_key(c["player_uid"]) == q_norm)
+        if (c.get("person_uid") and _norm_key(c["person_uid"]) == q_norm)
+        or (c.get("player_uid") and _norm_key(c["player_uid"]) == q_norm)
         or (c.get("player_id") and _norm_key(c["player_id"]) == q_norm)
+        or any(_norm_key(pp) == q_norm for pp in (c.get("provider_player_ids") or ()))
     ]
     if len(id_matches) == 1:
         person = id_matches[0]
@@ -1571,6 +1845,7 @@ def build_person_card(
     youth_national_tenures: Optional[Sequence[Mapping[str, Any]]] = None,
     social_profiles: Optional[Mapping[str, Any] | Sequence[Mapping[str, Any]]] = None,
     social_posts: Optional[Sequence[Mapping[str, Any]]] = None,
+    roster_ledger: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Assemble and render an on-demand research card for any player in local KB.
 
@@ -1615,6 +1890,9 @@ def build_person_card(
         master_rows=m_rows,
         foreign_rows=f_rows,
         identity_registry=id_reg,
+        person_registry=person_registry,
+        season=season,
+        roster_ledger=roster_ledger,
         negative_receipts=neg_recs,
         data_cutoff=discovered.get("data_cutoff"),
     )
@@ -1633,10 +1911,26 @@ def build_person_card(
                     org_n = str(t.get("organization_name") or t.get("organization_id") or "").strip()
                     if org_n and org_n not in clubs_hist:
                         clubs_hist.append(org_n)
+            sorted_tenures = sorted(
+                [t for t in tenures if isinstance(t, Mapping)],
+                key=lambda t: (
+                    _season_sort_key(t.get("season_end") or t.get("season")),
+                    _season_sort_key(t.get("season_start") or t.get("season")),
+                ),
+                reverse=True,
+            )
             latest_role = (
-                str(tenures[-1].get("role") or "").strip()
-                if tenures and isinstance(tenures[-1], Mapping)
+                str(sorted_tenures[0].get("role") or "").strip()
+                if sorted_tenures
                 else None
+            )
+            auth_club = resolve_authoritative_current_club(
+                target_season=season,
+                roster_ledger=roster_ledger or (),
+                role_tenures=tenures,
+                person_uid=pr_person.get("person_uid"),
+                player_name=pr_person.get("canonical_name") or query.strip(),
+                fallback_club=pr_person.get("current_club"),
             )
             synth_person: Dict[str, Any] = {
                 "person_uid": pr_person.get("person_uid"),
@@ -1646,8 +1940,9 @@ def build_person_card(
                 "player_name": pr_person.get("canonical_name") or query.strip(),
                 "player_name_en": None,
                 "aliases": list(pr_person.get("aliases") or []),
-                "current_club": clubs_hist[-1] if clubs_hist else None,
+                "current_club": auth_club,
                 "clubs_history": clubs_hist,
+                "role_tenures": tenures,
                 "registration_type": None,
                 "jersey_number": None,
                 "position": None,
@@ -1723,11 +2018,21 @@ def build_person_card(
         person=person,
         player_name=player_name,
     )
-    effective_club = (
-        (domestic_current or {}).get("club_official")
-        or (foreign_registration or {}).get("club")
-        or person.get("current_club")
+    effective_club = resolve_authoritative_current_club(
+        target_season=season,
+        domestic_records=person.get("domestic_records") or (),
+        foreign_records=person.get("foreign_records") or (),
+        roster_ledger=roster_ledger or (),
+        role_tenures=person.get("role_tenures") or (),
+        person_uid=person.get("person_uid") or person.get("player_uid"),
+        player_name=player_name,
+        fallback_club=(
+            (domestic_current or {}).get("club_official")
+            or (foreign_registration or {}).get("club")
+            or person.get("current_club")
+        ),
     )
+    person["current_club"] = effective_club
 
     prior_season_baseline: Optional[Dict[str, Any]] = None
     if matched_season:

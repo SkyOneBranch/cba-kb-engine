@@ -218,6 +218,8 @@ def build_club_panorama_card(
     visibility: str = "internal_full",
     card_style: str = "classic",
     person_registry: Optional[Mapping[str, Any]] = None,
+    social_profiles: Optional[Mapping[str, Any] | Sequence[Mapping[str, Any]]] = None,
+    social_posts: Optional[Sequence[Mapping[str, Any]]] = None,
     output_dir: Optional[str | Path] = None,
     observed_until: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -323,12 +325,33 @@ def build_club_panorama_card(
         )
         normalized_facets.append(facet_obj.to_dict())
 
-    # 3. Organization-projected story timeline
+    # 3. Organization-projected story timeline & official social media
     projected_stories = _project_org_stories(
         story_records or (),
         organization_id=organization_id,
         visibility=vis,
     )
+    raw_sp = (
+        social_profiles.get("profiles")
+        if isinstance(social_profiles, Mapping) and isinstance(social_profiles.get("profiles"), Sequence)
+        else (
+            list(social_profiles)
+            if isinstance(social_profiles, Sequence) and not isinstance(social_profiles, (str, bytes))
+            else []
+        )
+    )
+    raw_posts = list(social_posts) if social_posts is not None else []
+    org_social: Optional[Dict[str, Any]] = None
+    if raw_sp or raw_posts:
+        from .social_workbench import project_social_for_organization
+
+        org_social = project_social_for_organization(
+            organization_id,
+            club_tokens=sorted(club_tokens),
+            profiles=raw_sp or (),
+            posts=raw_posts,
+            visibility=vis,
+        )
 
     # 3b. Offseason roster changes & all_roster_members (REQ-241 P0-2 D-02)
     season_player_sets: Dict[str, set[str]] = {}
@@ -585,6 +608,35 @@ def build_club_panorama_card(
                 if not is_public and st.get("internal_verbatim_or_note"):
                     lines.append(f"  * 内部摘录：{st['internal_verbatim_or_note']}")
 
+        if org_social and (org_social.get("accounts") or org_social.get("posts")):
+            lines.extend(["", "## 官方社交媒体"])
+            for acc in org_social.get("accounts") or ():
+                plat = str(acc.get("platform") or "").strip()
+                handle = str(acc.get("account_handle_or_id") or "").strip()
+                url = str(acc.get("clean_profile_url") or "").strip()
+                raw_badge = str(acc.get("verification_badge") or "").strip()
+                badge = raw_badge or (
+                    "官方蓝V认证"
+                    if str(acc.get("operator_type") or "").strip().upper() == "CLUB_OFFICIAL_BLUE_V"
+                    else ""
+                )
+                label = f"{plat} `{handle}`" if handle else plat
+                if badge:
+                    label += f"（{badge}）"
+                if url:
+                    lines.append(f"- {label}：[{url}]({url})")
+                else:
+                    lines.append(f"- {label}")
+            for post in org_social.get("posts") or ():
+                p_date = str(post.get("published_at") or "-")
+                p_url = str(post.get("clean_post_url") or "").strip()
+                p_sum = str(post.get("summary_or_quote") or "-").strip()
+                if is_public:
+                    p_sum = _sanitize_public_free_text(p_sum, fallback="-")
+                ep_tag = str(post.get("epistemic_tag") or "[俱乐部官方蓝V · CLUB_OFFICIAL]")
+                link_part = f"（[原动态]({p_url})）" if p_url else ""
+                lines.append(f"- [{p_date}] {ep_tag} {p_sum}{link_part}")
+
         ref_md = cit_reg.render_markdown_references(heading="## 参考资料")
         if ref_md:
             lines.extend(["", ref_md])
@@ -759,6 +811,7 @@ def build_club_panorama_card(
         "all_roster_members": all_roster_members,
         "coaching_staff": normalized_facets,
         "projected_stories": projected_stories,
+        "social_section": org_social,
         "citations": cit_reg.entries() if is_wiki_v241 else [],
         "filename": filename,
         "card_path": card_path_str,
