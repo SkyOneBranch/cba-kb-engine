@@ -499,6 +499,8 @@ def project_social_for_organization(
         if not isinstance(raw_acc, Mapping):
             continue
         op_type = str(raw_acc.get("operator_type") or "").strip().upper()
+        if op_type in {"ATHLETE_SELF", "COACH_SELF", "FAN_REPOST_WARNING"}:
+            continue
         ent_role = str(raw_acc.get("entity_role") or "").strip().upper()
         acc_org = str(raw_acc.get("organization_id") or "").strip()
         acc_uid = str(raw_acc.get("person_uid") or "").strip()
@@ -507,7 +509,6 @@ def project_social_for_organization(
         is_club_entry = (
             op_type == "CLUB_OFFICIAL_BLUE_V"
             or ent_role == "CLUB"
-            or acc_org.startswith("ORG-CBA-")
             or acc_uid.startswith("ORG-CBA-")
         )
         if not is_club_entry:

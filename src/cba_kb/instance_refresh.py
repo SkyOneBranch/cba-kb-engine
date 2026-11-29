@@ -364,6 +364,12 @@ def refresh_instance_shards(
 
     all_person_cards: List[Dict[str, Any]] = []
     seen_built_keys: set[str] = set()
+    unresolved_person_queries: List[Dict[str, str]] = []
+    registry_query_set = {
+        str(p.get("person_uid") or p.get("canonical_name") or "").strip().casefold()
+        for p in persons
+        if isinstance(p, Mapping) and (p.get("person_uid") or p.get("canonical_name"))
+    }
     person_registry_arg = (
         dict(reg_doc)
         if isinstance(reg_doc, Mapping) and reg_doc.get("schema")
@@ -385,11 +391,16 @@ def refresh_instance_shards(
             youth_national_tenures=youth_tenures or None,
             social_profiles=social_profiles_doc if social_profiles_doc else None,
             social_posts=social_posts or None,
+            roster_ledger=roster_ledger or None,
             visibility="public_safe",
             card_style="wiki_v241",
             output_dir=cards_dir / "persons",
         )
         if pcard.get("status") != "BUILT":
+            status_val = str(pcard.get("status") or "UNKNOWN")
+            if q.casefold() in registry_query_set:
+                raise ValueError(f"REFRESH_PERSON_CARD_BUILD_FAILED:{q}:{status_val}")
+            unresolved_person_queries.append({"query": q, "status": status_val})
             continue
         dedup_key = str(pcard.get("person_uid") or pcard.get("person_name") or "").strip().casefold()
         if dedup_key and dedup_key in seen_built_keys:
@@ -508,6 +519,7 @@ def refresh_instance_shards(
         "single_bundle_sha256": single_sha,
         "audit_passed": True,
         "audits": audit_summary,
+        "unresolved_person_queries": unresolved_person_queries,
         "reference_year": reference_year,
     }
     atomic(

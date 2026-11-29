@@ -170,14 +170,13 @@ def _safe_json_ld(payload: Mapping[str, Any]) -> str:
 
 
 _REDACTED_LINK_RE = re.compile(
-    r'(?:href=["\'][^"\']*(?:<redacted-(?:drive-id|drive-url|local-path)>|&lt;redacted-(?:drive-id|drive-url|local-path)&gt;)[^"\']*["\']'
-    r'|https?://[^\s)\]<>\"\'&]*(?:<redacted-(?:drive-id|drive-url|local-path)>|&lt;redacted-(?:drive-id|drive-url|local-path)&gt;))',
+    r'(?:<redacted-(?:drive-id|drive-url|local-path)>|&lt;redacted-(?:drive-id|drive-url|local-path)&gt;)',
     re.IGNORECASE,
 )
 
 
 def _assert_no_redacted_links(text: str, *, label: str) -> None:
-    """Fail closed if any href or social URL contains <redacted-*> placeholders."""
+    """Fail closed if any redacted placeholder appears in exported site text."""
     if not isinstance(text, str) or not text:
         return
     if _REDACTED_LINK_RE.search(text):
@@ -1526,6 +1525,8 @@ def build_public_site(
         rendered_persons=rendered_persons,
         valid_rel_paths=valid_rel_paths,
     )
+    if broken_links_count > 0:
+        raise ValueError(f"PUBLIC_SITE_BROKEN_INTERNAL_LINKS:{broken_links_count}")
 
     # 3. Write files only after all validation & rendering succeeded.
     out_root = Path(output_dir)
@@ -1677,6 +1678,7 @@ def build_multi_club_public_site(
 
     # 2. Validate club entries & map club tokens -> org_slug / active navbox roster
     validated_clubs: List[Dict[str, Any]] = []
+    used_org_slugs: set[str] = set()
     club_lookup_by_token: Dict[str, Dict[str, Any]] = {}
     roster_persons = [p for p in validated_persons if not _is_chronicler_person(p)]
 
@@ -1693,6 +1695,9 @@ def build_multi_club_public_site(
         short_name = str(club_card.get("short_name") or club_name).strip()
         raw_slug = str(entry.get("org_slug") or org_id or short_name or f"club-{idx + 1}").strip().lower()
         org_slug = _SLUG_SAFE_RE.sub("-", raw_slug).strip("-_") or f"club-{idx + 1}"
+        if org_slug in used_org_slugs:
+            raise ValueError(f"PUBLIC_SITE_DUPLICATE_ORG_SLUG:{org_slug}")
+        used_org_slugs.add(org_slug)
         active_uids = entry.get("active_person_uids")
         if active_uids is not None:
             active_set = {str(u).strip() for u in active_uids if str(u).strip()}
@@ -1739,7 +1744,7 @@ def build_multi_club_public_site(
             f"{c_ref_bar}\n"
             "</article>"
         )
-        dir_members = c_info["nav_members"] or roster_persons
+        dir_members = c_info["nav_members"]
         dir_items = "\n".join(
             f'    <li><a href="../../persons/{html.escape(p["slug"], quote=True)}.html">'
             f'{html.escape(p["person_name"])}</a></li>'
@@ -2006,6 +2011,8 @@ def build_multi_club_public_site(
             resolved = href[3:] if href.startswith("../") else f"persons/{href}"
             if resolved not in valid_rel_paths:
                 broken_links_count += 1
+    if broken_links_count > 0:
+        raise ValueError(f"PUBLIC_SITE_BROKEN_INTERNAL_LINKS:{broken_links_count}")
 
     # 6. Write files to disk
     out_root = Path(output_dir)
