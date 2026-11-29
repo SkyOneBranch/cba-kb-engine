@@ -499,20 +499,12 @@ def project_social_for_organization(
         if not isinstance(raw_acc, Mapping):
             continue
         op_type = str(raw_acc.get("operator_type") or "").strip().upper()
-        if op_type in {"ATHLETE_SELF", "COACH_SELF", "FAN_REPOST_WARNING"}:
+        if op_type != "CLUB_OFFICIAL_BLUE_V":
             continue
-        ent_role = str(raw_acc.get("entity_role") or "").strip().upper()
         acc_org = str(raw_acc.get("organization_id") or "").strip()
         acc_uid = str(raw_acc.get("person_uid") or "").strip()
         acc_club = str(raw_acc.get("club") or "").strip()
         acc_cname = str(raw_acc.get("canonical_name") or "").strip()
-        is_club_entry = (
-            op_type == "CLUB_OFFICIAL_BLUE_V"
-            or ent_role == "CLUB"
-            or acc_uid.startswith("ORG-CBA-")
-        )
-        if not is_club_entry:
-            continue
         candidate_tokens = {
             t.casefold()
             for t in (acc_org, acc_uid, acc_club, acc_cname)
@@ -537,7 +529,7 @@ def project_social_for_organization(
             "clean_profile_url": clean_url,
             "verification_badge": str(raw_acc.get("verification_badge") or "").strip(),
             "account_status": status,
-            "operator_type": op_type or "CLUB_OFFICIAL_BLUE_V",
+            "operator_type": op_type,
             "content_focus_summary": str(raw_acc.get("content_focus_summary") or "").strip(),
         })
 

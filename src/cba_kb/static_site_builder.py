@@ -170,7 +170,7 @@ def _safe_json_ld(payload: Mapping[str, Any]) -> str:
 
 
 _REDACTED_LINK_RE = re.compile(
-    r'(?:<redacted-(?:drive-id|drive-url|local-path)>|&lt;redacted-(?:drive-id|drive-url|local-path)&gt;)',
+    r"(?:<redacted-[a-z0-9_-]*>?|&lt;redacted-[a-z0-9_-]*(?:&gt;)?)",
     re.IGNORECASE,
 )
 

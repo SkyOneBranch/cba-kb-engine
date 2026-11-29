@@ -310,3 +310,116 @@ def test_minor3_duplicate_org_slug_raises(tmp_path: Path) -> None:
             person_cards=[],
             output_dir=tmp_path / "dup_slug",
         )
+
+
+def test_round2_blocker1_strict_club_official_blue_v_only() -> None:
+    """Only explicit operator_type=CLUB_OFFICIAL_BLUE_V + HUMAN_VERIFIED is projected; CLUB/ORG-CBA-* or missing operator_type is rejected."""
+    from cba_kb.social_workbench import project_social_for_organization
+
+    profiles = [
+        {
+            "person_uid": _ORG_A,
+            "organization_id": _ORG_A,
+            "entity_role": "CLUB",
+            "canonical_name": "俱乐部A",
+            "platform": "DOUYIN",
+            "account_handle_or_id": "missing_op",
+            "clean_profile_url": "https://www.douyin.com/user/MS4wLjABAAAA_MissingOp998877665544332211",
+            "account_status": "HUMAN_VERIFIED",
+        },
+        {
+            "person_uid": _ORG_A,
+            "organization_id": _ORG_A,
+            "entity_role": "CLUB",
+            "canonical_name": "俱乐部A",
+            "platform": "DOUYIN",
+            "account_handle_or_id": "media_outlet",
+            "clean_profile_url": "https://www.douyin.com/user/MS4wLjABAAAA_MediaOutlet8877665544332211",
+            "account_status": "HUMAN_VERIFIED",
+            "operator_type": "MEDIA_OUTLET",
+        },
+        {
+            "person_uid": _ORG_A,
+            "organization_id": _ORG_A,
+            "entity_role": "CLUB",
+            "canonical_name": "俱乐部A",
+            "platform": "DOUYIN",
+            "account_handle_or_id": "official_blue_v",
+            "clean_profile_url": "https://www.douyin.com/user/MS4wLjABAAAA_OfficialBlueV877665544332211",
+            "account_status": "HUMAN_VERIFIED",
+            "operator_type": "CLUB_OFFICIAL_BLUE_V",
+        },
+    ]
+    proj = project_social_for_organization(_ORG_A, profiles=profiles, visibility="public_safe")
+    assert len(proj["accounts"]) == 1
+    assert proj["accounts"][0]["account_handle_or_id"] == "official_blue_v"
+    assert proj["accounts"][0]["operator_type"] == "CLUB_OFFICIAL_BLUE_V"
+
+
+def test_round2_blocker2_generic_redacted_prefix_and_sitemap_llms_fail_closed(tmp_path: Path) -> None:
+    """Any <redacted-*> or &lt;redacted- prefix fails closed across HTML, Markdown, sitemap.xml, and llms.txt."""
+    from cba_kb.static_site_builder import build_public_site
+
+    base_club = {
+        "schema": "cba-kb.club-card.v1",
+        "visibility": "public_safe",
+        "organization_id": _ORG_A,
+        "club_name": "俱乐部A",
+        "markdown": "# 俱乐部A\n",
+        "citations": [],
+    }
+    for bad_tok in ("<redacted-secret>", "<redacted-api-key>", "<redacted-token", "&lt;redacted-custom&gt;"):
+        bad_club = {**base_club, "markdown": f"# 俱乐部A\n\n- {bad_tok}\n"}
+        with pytest.raises(ValueError, match="PUBLIC_SITE_REDACTED_DEAD_LINK"):
+            build_public_site(club_card=bad_club, person_cards=[], output_dir=tmp_path / "bad_md")
+
+    # Also test llms.txt / sitemap.xml failure path (e.g. lead_plain_text injected with &lt;redacted-token)
+    bad_person = {
+        "schema": "cba-kb.person-card.v1",
+        "visibility": "public_safe",
+        "person_uid": _PERS_X,
+        "person_name": "赵岩",
+        "markdown": "# 赵岩\n",
+        "lead_plain_text": "简介 &lt;redacted-secret",
+        "citations": [],
+    }
+    with pytest.raises(ValueError, match="PUBLIC_SITE_REDACTED_DEAD_LINK"):
+        build_public_site(club_card=base_club, person_cards=[bad_person], output_dir=tmp_path / "bad_llms")
+
+
+def test_round2_major_no_unordered_clubs_hist_fallback() -> None:
+    """Without registration, ledger, tenures, or current_club, reversed clubs_history never flips current_club."""
+    from cba_kb.person_card_builder import build_person_card
+
+    reg_ab = {
+        "schema": "cba-kb.person-registry.v1",
+        "persons": [
+            {
+                "person_uid": _PERS_X,
+                "canonical_name": "赵岩",
+                "primary_role": "PLAYER",
+                "roles": ["PLAYER"],
+                "clubs_history": ["俱乐部A", "俱乐部B"],
+                "role_tenures": [],
+            }
+        ],
+    }
+    reg_ba = {
+        "schema": "cba-kb.person-registry.v1",
+        "persons": [
+            {
+                "person_uid": _PERS_X,
+                "canonical_name": "赵岩",
+                "primary_role": "PLAYER",
+                "roles": ["PLAYER"],
+                "clubs_history": ["俱乐部B", "俱乐部A"],
+                "role_tenures": [],
+            }
+        ],
+    }
+    c1 = build_person_card(_PERS_X, person_registry=reg_ab, visibility="public_safe", card_style="wiki_v241")
+    c2 = build_person_card(_PERS_X, person_registry=reg_ba, visibility="public_safe", card_style="wiki_v241")
+    assert c1["person"]["current_club"] is None
+    assert c2["person"]["current_club"] is None
+    assert c1["person"]["current_club"] == c2["person"]["current_club"]
+

@@ -1931,7 +1931,7 @@ def build_person_card(
                 role_tenures=tenures,
                 person_uid=pr_person.get("person_uid"),
                 player_name=pr_person.get("canonical_name") or query.strip(),
-                fallback_club=pr_person.get("current_club") or (clubs_hist[-1] if clubs_hist else None),
+                fallback_club=pr_person.get("current_club"),
             )
             synth_person: Dict[str, Any] = {
                 "person_uid": pr_person.get("person_uid"),
