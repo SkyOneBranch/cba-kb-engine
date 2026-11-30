@@ -23,6 +23,7 @@ public_export_allowed neither grants nor removes target use.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import re
 from typing import Any, Dict, List
 
@@ -263,3 +264,16 @@ def verify_public_safe_card_text(markdown: str) -> None:
 
     if violations:
         raise ValueError("PUBLIC_SAFE_REDACTION_VIOLATION:" + ",".join(violations))
+
+
+def project_bio_without_evidence_digests(value: Any) -> Any:
+    """Copy biography metadata without structured evidence digest fields."""
+    if isinstance(value, Mapping):
+        return {
+            key: project_bio_without_evidence_digests(item)
+            for key, item in value.items()
+            if key.lower() != "sha256" and not key.lower().endswith("_sha256")
+        }
+    if isinstance(value, (list, tuple)):
+        return [project_bio_without_evidence_digests(item) for item in value]
+    return value
