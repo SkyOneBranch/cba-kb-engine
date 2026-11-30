@@ -32,6 +32,7 @@ from .demand_ledger import ingest_demand_receipts, normalize_demand_receipts
 from .file_handoff import legacy_collector_digest, pin_snapshot, read_member, snapshot_paths, validate_originals, verified_snapshot
 from .identity_links import EVIDENCE_RECEIPT, IdentityLinks, evidence_row_fingerprint, jsonl_bytes, jsonl_rows, original_verified
 from .official_events import OfficialEvents
+from .kc_visibility import project_bio_without_evidence_digests
 from .mcp_tools import _normalize_and_bridge_stats_records, _parse_json_or_jsonl_bytes
 from .person_card_builder import _build_candidate_pool, build_person_card
 from .social_workbench import apply_social_workbench_csv, ingest_social_feed_batch
@@ -683,6 +684,15 @@ def _build_refresh_output(
             story_records=stories,
         )
         broken_links_total += int(site_receipt.get("broken_internal_links") or 0)
+
+    # Card construction has already consumed the original biography provenance.
+    for name in ("person_bio_profiles.json", "bio_profiles.json"):
+        path = staging / name
+        if path.is_file():
+            bio = json.loads(path.read_bytes())
+            projected = project_bio_without_evidence_digests(bio)
+            if projected != bio:
+                atomic(path, json.dumps(projected, ensure_ascii=False).encode("utf-8"))
 
     # 6. Build sharded bundle + optional single tarball
     shards_dir = out / "shards"

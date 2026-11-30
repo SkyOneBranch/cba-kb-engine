@@ -29,6 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .demand_ledger import DEMAND_LEDGER_SCHEMA, load_demand_ledger, normalize_demand_receipts, record_supply_stage
+from .kc_visibility import project_bio_without_evidence_digests
 from .identity_links import EVIDENCE_RECEIPT, HEX_DIGEST, IdentityLinks, SYSTEMS, evidence_verified, jsonl_rows
 from .known_time import HistoricalCutoff, known_instant, parse_as_of
 from .official_events import FILTERS, OfficialEvents
@@ -1394,7 +1395,9 @@ class KnowledgeDataset:
             }
 
         if "bio" in sections:
-            result["bio"] = copy.deepcopy(bio)
+            result["bio"] = (
+                copy.deepcopy(bio) if tier_allows_internal(tier) else project_bio_without_evidence_digests(bio)
+            )
 
         if "career_stats" in sections:
             modes = {str(s.get("career_coverage_mode") or "") for s in stats_rows if s.get("career_coverage_mode")}
