@@ -12,8 +12,13 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import hmac
 import io
 import json
+import os
+import re
+import secrets
+import stat
 import tarfile
 import tempfile
 import threading
@@ -21,17 +26,62 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .common import atomic
+from .common import atomic, canonical_json_bytes, publish_directory
+from .identity_links import EVIDENCE_RECEIPT
 
 SHARD_MANIFEST_SCHEMA = "cba-kb.shard-manifest.v1"
 _FORBIDDEN_KEYWORDS = ("mcp_acl", "secret", "token")
 _FORBIDDEN_MEDIA_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".mp3", ".wav", ".m4a", ".aac")
 
 
+def refresh_attestation_key(output: Path | None, *, create: bool = False) -> bytes | None:
+    """Read the operator-owned signing key outside the published artifact."""
+    setting = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
+    if not setting and output is None:
+        return None
+    path = Path(setting) if setting else output.parent / f".{output.name}.shard-attestation-key"
+    if output is not None and (path.resolve() == output.resolve() or output.resolve() in path.resolve().parents):
+        raise ValueError("ATTESTATION_KEY_INSIDE_OUTPUT")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if not create or setting:
+            if setting:
+                raise
+            return None
+        key = secrets.token_bytes(32)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(key)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return key
+    with os.fdopen(fd, "rb") as stream:
+        current = os.fstat(stream.fileno())
+        if not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid() or current.st_mode & 0o077:
+            raise ValueError("UNSAFE_SHARD_ATTESTATION_KEY")
+        key = stream.read(33)
+    if len(key) != 32:
+        raise ValueError("INVALID_SHARD_ATTESTATION_KEY")
+    return key
+
+
+def _attestation(manifest: Mapping, key: bytes) -> str:
+    return hmac.new(key, canonical_json_bytes({
+        field: value for field, value in manifest.items() if field != "engine_attestation"
+    }), hashlib.sha256).hexdigest()
+
+
+def _is_attested(manifest: dict, key: bytes | None) -> bool:
+    signature = manifest.get("engine_attestation")
+    return bool(key and isinstance(signature, str) and re.fullmatch(r"[0-9a-f]{64}", signature)
+                and hmac.compare_digest(signature, _attestation(manifest, key)))
+
+
 def _is_forbidden_shard_member(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/")
     low = norm.lower()
-    if any(low.endswith(ext) for ext in _FORBIDDEN_MEDIA_EXTS):
+    if low.endswith(".shard-attestation-key") or any(low.endswith(ext) for ext in _FORBIDDEN_MEDIA_EXTS):
         return True
     parts = [p.lower() for p in PurePosixPath(norm).parts if p and p != "."]
     if any(kw in part for part in parts for kw in _FORBIDDEN_KEYWORDS):
@@ -61,12 +111,15 @@ def _write_deterministic_tar_gz(dest_path: Path, members: Sequence[Tuple[str, by
 
 
 def _read_tar_gz_verified(tar_path: Path, expected_sha256: Optional[str] = None) -> Dict[str, bytes]:
+    if tar_path.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("SHARD_COMPRESSED_SIZE_LIMIT")
     raw = tar_path.read_bytes()
     actual_sha = hashlib.sha256(raw).hexdigest()
     if expected_sha256 and actual_sha != expected_sha256.strip().lower():
         raise ValueError(f"SHARD_SHA256_MISMATCH:{tar_path.name}")
 
     files: Dict[str, bytes] = {}
+    size = 0
     with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
         with tarfile.open(fileobj=gz, mode="r|") as tf:
             for member in tf:
@@ -85,6 +138,11 @@ def _read_tar_gz_verified(tar_path: Path, expected_sha256: Optional[str] = None)
                 clean_rel = "/".join(p for p in parts if p not in ("", "."))
                 if _is_forbidden_shard_member(clean_rel):
                     raise ValueError(f"FORBIDDEN_SHARD_MEMBER:{clean_rel!r}")
+                size += member.size
+                if not clean_rel or clean_rel in files:
+                    raise ValueError("DUPLICATE_SHARD_MEMBER")
+                if size > 128 * 1024 * 1024 or len(files) >= 20_000:
+                    raise ValueError("SHARD_EXPANDED_SIZE_LIMIT")
                 fobj = tf.extractfile(member)
                 files[clean_rel] = fobj.read() if fobj is not None else b""
     return files
@@ -133,6 +191,7 @@ def build_sharded_bundle(
     output_dir: Path | str,
     *,
     reject_synthetic_stubs: bool = False,
+    attestation_key: bytes | None = None,
 ) -> Dict[str, Any]:
     """Build `shard_manifest.json` + `shared_core.tar.gz` + `shards/<org_id>.tar.gz`."""
     src = Path(source_dir)
@@ -146,14 +205,16 @@ def build_sharded_bundle(
         assert_no_synthetic_stubs(src, label="sharded_source")
 
     org_aliases = _build_org_alias_map(src)
+    configured_key = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
+    key_path = Path(configured_key).resolve() if configured_key else None
     shared_members: List[Tuple[str, bytes]] = []
     shard_members: Dict[str, List[Tuple[str, bytes]]] = {oid: [] for oid in org_aliases}
 
     for path in sorted(src.rglob("*")):
-        if not path.is_file() or path.is_symlink():
+        if not path.is_file() or path.is_symlink() or (key_path is not None and path.resolve() == key_path):
             continue
         rel = path.relative_to(src).as_posix()
-        if _is_forbidden_shard_member(rel):
+        if _is_forbidden_shard_member(rel) or (rel == EVIDENCE_RECEIPT and attestation_key is None):
             continue
         parts = PurePosixPath(rel).parts
         if len(parts) >= 3 and parts[0] == "clubs" and parts[1] in shard_members:
@@ -183,10 +244,44 @@ def build_sharded_bundle(
         },
         "shards": shards_meta,
     }
+    if attestation_key is not None:
+        manifest["engine_attestation"] = _attestation(manifest, attestation_key)
     atomic(
         out / "shard_manifest.json",
         (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"),
     )
+    return manifest
+
+
+def _verified_manifest_member(root: Path, metadata: object) -> dict[str, bytes]:
+    if not isinstance(metadata, dict):
+        raise ValueError("INVALID_SHARD_ENTRY")
+    name, digest = metadata.get("path"), metadata.get("sha256")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.tar\.gz", name):
+        raise ValueError("INVALID_SHARD_PATH")
+    path = root
+    for component in PurePosixPath(name).parts:
+        if component in (".", ".."):
+            raise ValueError("INVALID_SHARD_PATH")
+        path /= component
+        if path.is_symlink():
+            raise ValueError("INVALID_SHARD_PATH")
+    if not isinstance(digest, str) or not re.fullmatch(r"[A-Fa-f0-9]{64}", digest):
+        raise ValueError("INVALID_SHARD_SHA256")
+    return _read_tar_gz_verified(path, digest)
+
+
+def _local_manifest(root: Path) -> bytes:
+    manifest_path = root / "shard_manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError(f"SHARD_MANIFEST_NOT_FOUND:{root}")
+    return manifest_path.read_bytes()
+
+
+def _parse_manifest(blob: bytes) -> dict:
+    manifest = json.loads(blob)
+    if not isinstance(manifest, dict) or manifest.get("schema") != SHARD_MANIFEST_SCHEMA:
+        raise ValueError("INVALID_SHARD_MANIFEST_SCHEMA")
     return manifest
 
 
@@ -195,25 +290,23 @@ def load_sharded_file_map(
     *,
     clubs: Optional[Sequence[str]] = None,
 ) -> Dict[str, bytes]:
-    """Load `shared_core.tar.gz` and selected club shards into an in-memory file map."""
     root = Path(shard_dir)
-    manifest_path = root / "shard_manifest.json"
-    if not manifest_path.is_file():
-        raise ValueError(f"SHARD_MANIFEST_NOT_FOUND:{root}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("schema") != SHARD_MANIFEST_SCHEMA:
-        raise ValueError(f"INVALID_SHARD_MANIFEST_SCHEMA:{manifest.get('schema')}")
+    return _load_manifest_members(root, _parse_manifest(_local_manifest(root)), clubs)
 
-    core_meta = manifest["shared_core"]
-    files = _read_tar_gz_verified(root / core_meta["path"], expected_sha256=core_meta.get("sha256"))
+
+def _load_manifest_members(root: Path, manifest: dict, clubs: Optional[Sequence[str]]) -> dict[str, bytes]:
+    files = _verified_manifest_member(root, manifest.get("shared_core"))
 
     shards_meta = manifest.get("shards") or {}
-    target_clubs = list(clubs) if clubs else sorted(shards_meta.keys())
+    if not isinstance(shards_meta, dict):
+        raise ValueError("INVALID_SHARDS_MAP")
+    target_clubs = list(dict.fromkeys(clubs)) if clubs else sorted(shards_meta)
     for cid in target_clubs:
         if cid not in shards_meta:
             raise ValueError(f"CLUB_SHARD_NOT_FOUND:{cid}")
-        s_meta = shards_meta[cid]
-        shard_files = _read_tar_gz_verified(root / s_meta["path"], expected_sha256=s_meta.get("sha256"))
+        shard_files = _verified_manifest_member(root, shards_meta[cid])
+        if files.keys() & shard_files.keys():
+            raise ValueError("DUPLICATE_MEMBER_ACROSS_SHARDS")
         files.update(shard_files)
     return files
 
@@ -255,6 +348,8 @@ class ShardedHotReloadManager:
         self.background_poll = bool(background_poll)
         self._clock = clock
         self._lock = threading.Lock()
+        self._prepared_candidate = None
+        self._active_dataset = None
         self.current_manifest_sha256: Optional[str] = None
         self.club_count: int = 0
         self.last_check_ts: Optional[float] = None
@@ -269,74 +364,117 @@ class ShardedHotReloadManager:
                 raise FileNotFoundError("R2_SHARD_MANIFEST_NOT_FOUND")
             return raw
         assert self.shard_dir is not None
-        mpath = self.shard_dir / "shard_manifest.json"
-        if not mpath.is_file():
-            raise FileNotFoundError(f"SHARD_MANIFEST_NOT_FOUND:{self.shard_dir}")
-        return mpath.read_bytes()
+        return _local_manifest(self.shard_dir)
 
-    def _load_dataset_from_source(self) -> Tuple[Any, str, int]:
+    def _load_remote_snapshot(self, manifest: dict, manifest_bytes: bytes) -> Any:
+        self.cache_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".shard-candidate-", dir=self.cache_dir.parent) as scratch:
+            staging = Path(scratch)
+            shards = manifest.get("shards")
+            if not isinstance(shards, dict):
+                raise ValueError("INVALID_SHARDS_MAP")
+            wanted = {"shared_core.tar.gz": manifest.get("shared_core")}
+            for club in self.clubs if self.clubs else sorted(shards):
+                if not isinstance(club, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", club) or club not in shards:
+                    raise ValueError("INVALID_SHARD_CLUB")
+                wanted[f"shards/{club}.tar.gz"] = shards[club]
+            for name, entry in wanted.items():
+                if not isinstance(entry, dict) or entry.get("path") != name:
+                    raise ValueError("INVALID_SHARD_ENTRY")
+                digest = entry.get("sha256")
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+                    raise ValueError("INVALID_SHARD_DIGEST")
+                cache_file = self.cache_dir / name
+                data = None
+                if cache_file.is_file() and not cache_file.is_symlink() and not cache_file.parent.is_symlink():
+                    cached = cache_file.read_bytes()
+                    if hashlib.sha256(cached).hexdigest() == digest.lower():
+                        data = cached
+                if data is None:
+                    data = self.r2_store.get_bytes(f"{self.r2_shard_prefix}{name}", expected_sha256=digest)
+                if data is None:
+                    raise FileNotFoundError("R2_SHARD_NOT_FOUND")
+                atomic(staging / name, data)
+            atomic(staging / "shard_manifest.json", manifest_bytes)
+            files = _load_manifest_members(staging, manifest, self.clubs)
+            dataset = self._build_dataset(files, manifest, manifest_bytes, local_output=None)
+            if self._read_remote_or_local_manifest_bytes() != manifest_bytes:
+                raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
+            self._assert_revocations(self._active_dataset, dataset)
+            publish_directory(staging, self.cache_dir)
+            return dataset
+
+    def _build_dataset(self, files: dict, manifest: dict, blob: bytes, *, local_output: Path | None) -> Any:
         from .mcp_tools import KnowledgeDataset
-
-        manifest_bytes = self._read_remote_or_local_manifest_bytes()
-        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
-        if not isinstance(manifest, dict) or manifest.get("schema") != SHARD_MANIFEST_SCHEMA:
-            raise ValueError("INVALID_SHARD_MANIFEST_SCHEMA")
-
-        if self.r2_store is not None:
-            staging = self.cache_dir / f"stage_{manifest_sha[:12]}"
-            staging.mkdir(parents=True, exist_ok=True)
-            # Reuse cached tarballs if already present with matching SHA-256
-            if self.cache_dir.is_dir():
-                for existing in self.cache_dir.glob("*.tar.gz"):
-                    dest = staging / existing.name
-                    if not dest.exists():
-                        dest.write_bytes(existing.read_bytes())
-                existing_shards = self.cache_dir / "shards"
-                if existing_shards.is_dir():
-                    (staging / "shards").mkdir(parents=True, exist_ok=True)
-                    for existing in existing_shards.glob("*.tar.gz"):
-                        dest = staging / "shards" / existing.name
-                        if not dest.exists():
-                            dest.write_bytes(existing.read_bytes())
-            self.r2_store.pull_sharded_bundle(
-                staging,
-                prefix=self.r2_shard_prefix,
-                clubs=self.clubs,
-                incremental=True,
-            )
-            files = load_sharded_file_map(staging, clubs=self.clubs)
-            # Update primary cache files on success
-            for f in staging.rglob("*.tar.gz"):
-                rel = f.relative_to(staging)
-                dest = self.cache_dir / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                atomic(dest, f.read_bytes())
-            atomic(self.cache_dir / "shard_manifest.json", manifest_bytes)
-        else:
-            assert self.shard_dir is not None
-            files = load_sharded_file_map(self.shard_dir, clubs=self.clubs)
 
         if self.reject_synthetic_stubs:
             from .stub_hygiene import assert_no_synthetic_stubs
 
             for rel_path, content in files.items():
-                low = rel_path.lower()
-                if low.endswith((".json", ".jsonl", ".csv", ".md", ".html", ".txt")):
+                if rel_path.lower().endswith((".json", ".jsonl", ".csv", ".md", ".html", ".txt")):
                     assert_no_synthetic_stubs(content, label=rel_path)
+        return KnowledgeDataset._from_shard_snapshot(
+            files, manifest, blob, local_output=local_output,
+            demand_ledger_path=self.demand_ledger_path, clubs=self.clubs,
+        )
 
-        dataset = KnowledgeDataset._from_file_map(files, demand_ledger_path=self.demand_ledger_path)
-        club_count = len(manifest.get("shards") or {})
-        return dataset, manifest_sha, club_count
+    def _load_dataset_from_source(self) -> Tuple[Any, str, int]:
+        manifest_bytes = self._read_remote_or_local_manifest_bytes()
+        manifest = _parse_manifest(manifest_bytes)
+        if self.r2_store is not None:
+            dataset = self._load_remote_snapshot(manifest, manifest_bytes)
+        else:
+            root = self.shard_dir
+            files = _load_manifest_members(root, manifest, self.clubs)
+            dataset = self._build_dataset(files, manifest, manifest_bytes, local_output=root.parent if root.name == "shards" else None)
+            if self._read_remote_or_local_manifest_bytes() != manifest_bytes:
+                raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
+        return dataset, dataset.shard_manifest_sha256, dataset.shard_club_count
 
     def initial_load(self) -> Any:
         with self._lock:
             ds, manifest_sha, club_count = self._load_dataset_from_source()
+            ds.record_loaded_supply()
+            self._active_dataset = ds
             self.current_manifest_sha256 = manifest_sha
             self.club_count = club_count
             self.last_check_ts = self._clock()
             self.last_error = None
             return ds
+
+    @staticmethod
+    def _assert_revocations(previous: Any, candidate: Any) -> None:
+        old = getattr(previous, "identity_links", None)
+        new = getattr(candidate, "identity_links", None)
+        if old is not None:
+            from .identity_links import IdentityLinks
+
+            if not (new or IdentityLinks({})).retains_revocations(old):
+                raise ValueError("IDENTITY_REVOCATIONS_REGRESSED")
+
+    def prepare_candidate(self) -> tuple[Any, str, int, str | None]:
+        """Verify and load a complete candidate without activating it."""
+        with self._lock:
+            self._prepared_candidate = (*self._load_dataset_from_source(), self.current_manifest_sha256)
+            return self._prepared_candidate
+
+    def activate_candidate(self, server: Any, candidate: tuple[Any, str, int, str | None]) -> dict:
+        """Publish a prepared snapshot if its predecessor is still active."""
+        dataset, digest, club_count, predecessor = candidate
+        with self._lock:
+            current = self.current_manifest_sha256
+            if candidate is not self._prepared_candidate or current != predecessor or current == digest:
+                return {"reloaded": False, "current_manifest_sha256": current, "release_id": server.dataset.release_id}
+            self._assert_revocations(server.dataset, dataset)
+            dataset.record_loaded_supply()
+            self._prepared_candidate = None
+            server.dataset = dataset
+            self._active_dataset = dataset
+            self.current_manifest_sha256 = digest
+            self.club_count = club_count
+            self.last_check_ts = self._clock()
+            self.last_error = None
+            return {"reloaded": True, "current_manifest_sha256": digest, "release_id": dataset.release_id}
 
     def maybe_reload(self, server: Any, *, force: bool = False) -> Dict[str, Any]:
         """Check manifest (respecting TTL unless force=True) and atomically swap server.dataset."""
@@ -370,6 +508,14 @@ class ShardedHotReloadManager:
                     "release_id": getattr(getattr(server, "dataset", None), "release_id", None),
                     "club_count": self.club_count,
                 }
+            if self._prepared_candidate is not None and not force:
+                return {
+                    "checked": False, "reloaded": False,
+                    "previous_manifest_sha256": self.current_manifest_sha256,
+                    "current_manifest_sha256": self.current_manifest_sha256,
+                    "release_id": server.dataset.release_id, "club_count": self.club_count,
+                }
+            self._prepared_candidate = None
             self.last_check_ts = now
             prev_sha = self.current_manifest_sha256
             try:
@@ -386,6 +532,8 @@ class ShardedHotReloadManager:
                         "club_count": self.club_count,
                     }
                 new_ds, loaded_sha, club_count = self._load_dataset_from_source()
+                self._assert_revocations(getattr(server, "dataset", None), new_ds)
+                new_ds.record_loaded_supply()
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 return {
@@ -401,6 +549,7 @@ class ShardedHotReloadManager:
 
             # Atomic reference swap
             server.dataset = new_ds
+            self._active_dataset = new_ds
             self.current_manifest_sha256 = loaded_sha
             self.club_count = club_count
             self.last_error = None

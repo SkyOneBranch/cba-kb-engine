@@ -1,0 +1,159 @@
+"""Read-only historical selection and access control for official notices."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+from collections import defaultdict
+from collections.abc import Mapping
+from datetime import date, datetime, timezone
+from urllib.parse import urlsplit
+
+from .identity_links import evidence_verified, jsonl_rows
+from .known_time import HistoricalCutoff, known_instant
+
+DOMAINS = frozenset({
+    "DISCIPLINARY_SUSPENSION", "OFFICIAL_INJURY_REPORT",
+    "MID_SEASON_ROSTER_CHANGE", "TOURNAMENT_ROSTER_RESULT",
+})
+FILTERS = ("person_uid", "organization_id", "event_domain", "season", "date_from", "date_to")
+FIELDS = (
+    "event_id", "revision_id", "event_domain", "season", "occurred_date", "known_time",
+    "title", "summary", "details", "source_url", "raw_sha256", "person_uids", "organization_ids",
+)
+
+
+def _date(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError("INVALID_EVENT_DATE")
+    return date.fromisoformat(value).isoformat()
+
+
+def _visible(row: dict, tier: str) -> bool:
+    visibility = row.get("visibility")
+    if tier in ("club_scout", "owner"):
+        return visibility in ("public_safe", "club_media", "internal_full")
+    rights = row.get("rights")
+    return (
+        visibility in (("public_safe", "club_media") if tier == "club_media" else ("public_safe",))
+        and isinstance(rights, dict) and rights.get("public_export_allowed") is True
+    )
+
+
+def _valid(row: dict, files: Mapping[str, bytes], validated_rows: frozenset[str]) -> bool:
+    if row.get("schema") != "cba-kb.official-event.v1":
+        return False
+    if any(not isinstance(row.get(k), str) or not row[k].strip() for k in ("event_id", "summary", "event_domain", "source_url")):
+        return False
+    if row["event_domain"] not in DOMAINS or row.get("status", "ACTIVE") not in ("ACTIVE", "WITHDRAWN"):
+        return False
+    if any(not isinstance(row.get(k), list) or any(not isinstance(v, str) for v in row[k])
+           for k in ("person_uids", "organization_ids")):
+        return False
+    try:
+        url = urlsplit(row["source_url"])
+        _date(row.get("occurred_date"))
+    except ValueError:
+        return False
+    return bool(url.scheme == "https" and url.hostname and not url.username and not url.password
+                and evidence_verified(files, row, "raw_sha256", validated_rows))
+
+
+def _matches(row: dict, filters: Mapping) -> bool:
+    for field, values in (("person_uid", "person_uids"), ("organization_id", "organization_ids")):
+        if field in filters and filters[field] not in (row.get(values) or []):
+            return False
+    for field in ("event_domain", "season"):
+        if field in filters and row.get(field) != filters[field]:
+            return False
+    when = row.get("occurred_date")
+    if not isinstance(when, str):
+        return "date_from" not in filters and "date_to" not in filters
+    return filters.get("date_from", "") <= when <= filters.get("date_to", "9999-12-31")
+
+
+class OfficialEvents:
+    def __init__(self, files: Mapping[str, bytes], validated_rows: frozenset[str] = frozenset()) -> None:
+        self._groups = defaultdict(list)
+        self._invalid = []
+        self._cursor_key = secrets.token_bytes(32)
+        for row in jsonl_rows(files.get("official_events.jsonl", b"")):
+            if _valid(row, files, validated_rows):
+                self._groups[row["event_id"]].append(row)
+            else:
+                self._invalid.append(row)
+
+    def select(self, filters: Mapping, tier: str, cutoff: HistoricalCutoff | None = None) -> tuple[list[dict], int]:
+        gaps = sum(_matches(row, filters) and _visible(row, tier) for row in self._invalid)
+        selected = []
+        minimum = datetime.min.replace(tzinfo=timezone.utc)
+        for candidates in self._groups.values():
+            if cutoff is not None and tier in ("public", "club_media"):
+                latest = max(known_instant(row.get("known_time")) or minimum for row in candidates)
+                if not all(_visible(row, tier) for row in candidates
+                           if (known_instant(row.get("known_time")) or minimum) == latest):
+                    continue
+            eligible = []
+            for row in candidates:
+                if cutoff is not None and not cutoff.includes(row.get("known_time")):
+                    if known_instant(row.get("known_time")) is None and _visible(row, tier) and _matches(row, filters):
+                        gaps += 1
+                    continue
+                eligible.append(row)
+            if not eligible:
+                continue
+            newest = max(known_instant(row.get("known_time")) or minimum for row in eligible)
+            latest = [row for row in eligible if (known_instant(row.get("known_time")) or minimum) == newest]
+            # Capture timestamps are transport metadata. Rights are checked across equivalent copies.
+            comparable = [{k: v for k, v in row.items() if k not in ("captured_at", "rights", "visibility")} for row in latest]
+            if any(row != comparable[0] for row in comparable[1:]):
+                gaps += all(_visible(row, tier) for row in latest) and any(_matches(row, filters) for row in latest)
+                continue
+            chosen = latest[0]
+            if chosen.get("status") == "WITHDRAWN" or not all(_visible(row, tier) for row in latest):
+                continue
+            if _matches(chosen, filters):
+                selected.append({field: chosen[field] for field in FIELDS if field in chosen})
+        selected.sort(key=lambda row: row["event_id"])
+        selected.sort(key=lambda row: row["occurred_date"], reverse=True)
+        return selected, gaps
+
+    def query(self, args: Mapping, tier: str, release: str, cutoff: HistoricalCutoff | None = None) -> dict:
+        filters = {k: args[k] for k in FILTERS if k in args}
+        for key, value in filters.items():
+            if not isinstance(value, str) or not value.strip() or len(value) > 128:
+                raise ValueError("INVALID_EVENT_FILTER")
+            if key.startswith("date_"):
+                _date(value)
+        if "event_domain" in filters and filters["event_domain"] not in DOMAINS:
+            raise ValueError("INVALID_EVENT_DOMAIN")
+        if filters.get("date_from", "") > filters.get("date_to", "9999-12-31"):
+            raise ValueError("INVALID_EVENT_DATE_RANGE")
+        if cutoff is None and not any(key != "event_domain" for key in filters):
+            raise ValueError("EVENT_FILTER_REQUIRED")
+        limit = args.get("limit", 20)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("INVALID_EVENT_LIMIT")
+        binding = json.dumps([filters, tier, release, args.get("as_of"), limit], sort_keys=True).encode()
+
+        def cursor(offset: int) -> str:
+            digest = hmac.new(self._cursor_key, binding + b":" + str(offset).encode(), hashlib.sha256).hexdigest()
+            return f"{offset}.{digest}"
+
+        start = 0
+        if "cursor" in args:
+            supplied = args["cursor"]
+            if not isinstance(supplied, str) or not re.fullmatch(r"[1-9][0-9]{0,9}\.[a-f0-9]{64}", supplied):
+                raise ValueError("INVALID_EVENT_CURSOR")
+            start = int(supplied.split(".", 1)[0])
+            if not hmac.compare_digest(supplied, cursor(start)):
+                raise ValueError("INVALID_EVENT_CURSOR")
+        events, gaps = self.select(filters, tier, cutoff)
+        end = start + limit
+        return {
+            "events": events[start:end], "gap_count": gaps, "snapshot_version": release,
+            "effective_as_of": cutoff.label if cutoff else None, "total_count": len(events),
+            "next_cursor": cursor(end) if end < len(events) else None,
+        }

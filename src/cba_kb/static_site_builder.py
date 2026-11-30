@@ -1707,6 +1707,7 @@ def build_multi_club_public_site(
         else:
             nav_members = list(roster_persons)
 
+        historical = set(entry.get("historical_person_uids") or ())
         c_info = {
             "organization_id": org_id,
             "club_name": club_name,
@@ -1717,6 +1718,9 @@ def build_multi_club_public_site(
             "club_is_wiki_v241": str(club_card.get("card_style") or "").strip() == "wiki_v241",
             "observed_until": str(resolved_observed_until or club_card.get("observed_until") or "").strip(),
             "nav_members": nav_members,
+            "historical_members": [
+                p for p in roster_persons if p["person_uid"] in historical
+            ],
         }
         validated_clubs.append(c_info)
         for tok in (org_id, club_name, short_name, org_slug):
@@ -1730,7 +1734,7 @@ def build_multi_club_public_site(
         c_seen_fnrefs: set[int] = set()
         c_body_html = _markdown_to_html(
             c_info["club_md"],
-            entity_links=club_entity_links,
+            entity_links=[pair for pair in club_entity_links if pair[0] in c_info["club_md"]],
             max_citation_index=len(c_info["club_citations"]),
             seen_fnrefs=c_seen_fnrefs,
             strip_references_section=bool(c_info["club_citations"] and c_info["club_is_wiki_v241"]),
@@ -1762,6 +1766,12 @@ def build_multi_club_public_site(
             if dir_items
             else ""
         )
+        if c_info["historical_members"]:
+            earlier = "".join(
+                f'<li><a href="../../persons/{html.escape(p["slug"], quote=True)}.html">'
+                f'{html.escape(p["person_name"])}</a></li>' for p in c_info["historical_members"]
+            )
+            dir_html += f'<section class="entity-index"><h2>上一季成员</h2><ul>{earlier}</ul></section>'
         c_json_ld: Dict[str, Any] = {
             "@context": "https://schema.org",
             "@type": "SportsTeam",
@@ -1790,6 +1800,7 @@ def build_multi_club_public_site(
     # 4. Render shared lifetime person pages at persons/<slug>.html
     rendered_persons: List[Tuple[Dict[str, Any], str]] = []
     stories_for_rel = list(story_records or ())
+    shared_person_links = _build_person_entity_links(validated_persons, href_prefix="")
     for person in validated_persons:
         p_obs = resolved_observed_until or person["observed_until"]
         p_is_wiki_v241 = person["card_style"] == "wiki_v241"
@@ -1815,12 +1826,10 @@ def build_multi_club_public_site(
             co_entity_links.append((c_info["club_name"], f"../clubs/{c_info['org_slug']}/index.html"))
             if c_info["short_name"] != c_info["club_name"]:
                 co_entity_links.append((c_info["short_name"], f"../clubs/{c_info['org_slug']}/index.html"))
+        body = person["markdown"]
         co_entity_links.extend(
-            _build_person_entity_links(
-                validated_persons,
-                href_prefix="",
-                exclude_slug=person["slug"],
-            )
+            (name, href) for name, href in shared_person_links
+            if href != f'{person["slug"]}.html' and name in body
         )
 
         p_seen_fnrefs: set[int] = set()

@@ -13,6 +13,9 @@ Strictly local, zero-network, zero-Drive-API:
 """
 from __future__ import annotations
 
+import copy
+
+
 import csv
 import hashlib
 import json
@@ -1846,6 +1849,7 @@ def build_person_card(
     social_profiles: Optional[Mapping[str, Any] | Sequence[Mapping[str, Any]]] = None,
     social_posts: Optional[Sequence[Mapping[str, Any]]] = None,
     roster_ledger: Optional[Sequence[Mapping[str, Any]]] = None,
+    resolved_candidate: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Assemble and render an on-demand research card for any player in local KB.
 
@@ -1885,17 +1889,27 @@ def build_person_card(
         else list(discovered.get("negative_receipts") or [])
     )
 
-    resolution = resolve_person_query(
-        query,
-        master_rows=m_rows,
-        foreign_rows=f_rows,
-        identity_registry=id_reg,
-        person_registry=person_registry,
-        season=season,
-        roster_ledger=roster_ledger,
-        negative_receipts=neg_recs,
-        data_cutoff=discovered.get("data_cutoff"),
-    )
+    if resolved_candidate is not None:
+        if not query.startswith("PERS-") or resolved_candidate.get("person_uid") != query:
+            raise ValueError("RESOLVED_CANDIDATE_QUERY_MISMATCH")
+        candidate = copy.deepcopy(dict(resolved_candidate))
+        resolution = {
+            "status": "RESOLVED", "query": query, "person": candidate, "candidates": [candidate],
+            "local_data_cutoff": discovered.get("data_cutoff"),
+            "negative_receipt_hit": False, "negative_receipt": None,
+        }
+    else:
+        resolution = resolve_person_query(
+            query,
+            master_rows=m_rows,
+            foreign_rows=f_rows,
+            identity_registry=id_reg,
+            person_registry=person_registry,
+            season=season,
+            roster_ledger=roster_ledger,
+            negative_receipts=neg_recs,
+            data_cutoff=discovered.get("data_cutoff"),
+        )
 
     if resolution["status"] == "NOT_FOUND_IN_LOCAL_KB" and isinstance(person_registry, Mapping):
         from .person_registry import resolve_person_identity

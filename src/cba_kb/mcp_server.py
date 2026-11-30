@@ -337,7 +337,10 @@ class TieredKnowledgeMCPServer:
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
-                    "tools": [copy.deepcopy(t) for t in self.tools],
+                    "tools": [
+                        copy.deepcopy(t) for t in self.tools
+                        if t["name"] != "query_official_events" or getattr(self.dataset, "supports_official_events", False)
+                    ],
                 },
             }
 
@@ -389,10 +392,11 @@ class TieredKnowledgeMCPServer:
         arguments: Mapping[str, Any],
         auth_context: Any,
     ) -> Dict[str, Any]:
+        dataset = self.dataset
         started = time.perf_counter()
         is_error = False
         try:
-            result = self.dataset.call_tool(tool_name, arguments, auth_context=auth_context)
+            result = dataset.call_tool(tool_name, arguments, auth_context=auth_context)
             response = {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -433,7 +437,7 @@ class TieredKnowledgeMCPServer:
                 self.audit_logger.log_tool_call(
                     auth_context=auth_context,
                     tool_name=tool_name,
-                    release_id=getattr(self.dataset, "release_id", "unknown"),
+                    release_id=getattr(dataset, "release_id", "unknown"),
                     latency_ms=elapsed_ms,
                     is_error=is_error,
                 )
