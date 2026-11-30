@@ -11,21 +11,28 @@ media/tracking audits, and emits a redacted `refresh_receipt.json`.
 from __future__ import annotations
 
 import csv
+import fcntl
 import gzip
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import tarfile
+from tempfile import TemporaryDirectory
+from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .club_card_builder import build_club_panorama_card
 from .club_sharding import build_sharded_bundle
 from .common import atomic
+from .demand_ledger import normalize_demand_receipts
+from .identity_links import EVIDENCE_RECEIPT, IdentityLinks, evidence_row_fingerprint, jsonl_bytes, jsonl_rows, original_verified
+from .official_events import OfficialEvents
 from .mcp_tools import _normalize_and_bridge_stats_records, _parse_json_or_jsonl_bytes
-from .person_card_builder import build_person_card
+from .person_card_builder import _build_candidate_pool, build_person_card
 from .social_workbench import apply_social_workbench_csv, ingest_social_feed_batch
 from .static_site_builder import _assert_no_redacted_links, build_multi_club_public_site
 from .story_record import cluster_and_merge_stories, is_hollow_story_template
@@ -218,6 +225,60 @@ def _run_deterministic_audits(
     }
 
 
+def _collector_digest(root: Path) -> str | None:
+    document = _read_json_if_exists(root / "collector_shard_manifest.json", None)
+    if document is None:
+        return None
+    if not isinstance(document, dict) or not {"schema", "shared_core", "shards"} <= document.keys():
+        raise ValueError("INVALID_COLLECTOR_SHARD_MANIFEST")
+    core = {key: document[key] for key in ("schema", "shared_core", "shards")}
+    digest = hashlib.sha256(json.dumps(core, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    if document.get("manifest_sha256") != digest:
+        raise ValueError("INVALID_COLLECTOR_MANIFEST_DIGEST")
+    return digest
+
+
+def _verified_notices(staging: Path) -> tuple[IdentityLinks | None, list[dict]]:
+    evidence_dir = staging / "evidence"
+    inputs = {}
+    for path in evidence_dir.glob("*.txt"):
+        if path.is_file() and not path.is_symlink():
+            inputs[f"evidence/{path.name}"] = path.read_bytes()
+    fingerprints = []
+    for filename, field in (
+        ("official_events.jsonl", "raw_sha256"), ("identity_links.jsonl", "evidence_sha256"),
+        ("ruleset_versions.jsonl", "evidence_sha256"),
+    ):
+        path = staging / filename
+        if not path.is_file():
+            continue
+        inputs[filename] = path.read_bytes()
+        fingerprints.extend(
+            evidence_row_fingerprint(row) for row in jsonl_rows(inputs[filename])
+            if original_verified(inputs, row.get(field))
+        )
+    audit = staging / "identity_unmerge_ledger.jsonl"
+    if audit.is_file():
+        inputs[audit.name] = audit.read_bytes()
+    if fingerprints:
+        atomic(staging / EVIDENCE_RECEIPT, json.dumps(sorted(set(fingerprints))).encode())
+    if evidence_dir.is_dir():
+        shutil.rmtree(evidence_dir)
+    links = IdentityLinks(inputs) if "identity_links.jsonl" in inputs or audit.name in inputs else None
+    return links, OfficialEvents(inputs).select({}, "public")[0]
+
+
+def _append_notices(card: dict, notices: list[dict]) -> None:
+    if notices:
+        lines = ["", "## 官方通告", ""]
+        for notice in notices:
+            summary = str(notice["summary"]).replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+            summary = " ".join(summary.splitlines())
+            url = notice["source_url"].replace("(", "%28").replace(")", "%29")
+            lines.append(f'- {summary} [公告来源]({url})')
+        card["markdown"] = card["markdown"].rstrip() + "\n" + "\n".join(lines) + "\n"
+
+
 def refresh_instance_shards(
     instance_dir: Path | str,
     output_dir: Path | str,
@@ -226,11 +287,64 @@ def refresh_instance_shards(
     build_single_bundle: bool = True,
     reference_year: int = 2026,
 ) -> Dict[str, Any]:
-    """One-shot idempotent Data Plane pipeline: staging -> cards/site -> shards -> audits."""
+    """Build a complete replacement before updating the committed output."""
     inst = Path(instance_dir)
     out = Path(output_dir)
     if not inst.is_dir():
-        raise ValueError(f"INSTANCE_DIR_NOT_FOUND:{inst}")
+        raise ValueError("INSTANCE_DIR_NOT_FOUND")
+    if inst.resolve() == out.resolve() or out.resolve() in inst.resolve().parents:
+        raise ValueError("INVALID_REFRESH_OUTPUT")
+    if out.is_symlink() or (out.exists() and not out.is_dir()):
+        raise ValueError("INVALID_REFRESH_OUTPUT")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = out.with_name(f".{out.name}.refresh-lock")
+    descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        backup = out.with_name(f".{out.name}.previous-refresh")
+        if backup.exists():
+            if out.exists():
+                shutil.rmtree(backup)
+            else:
+                backup.rename(out)
+        with TemporaryDirectory(prefix=f".{out.name}.candidate-", dir=out.parent) as scratch:
+            candidate = Path(scratch)
+            result = _build_refresh_output(
+                inst, candidate, previous=out,
+                reject_synthetic_stubs=reject_synthetic_stubs,
+                build_single_bundle=build_single_bundle, reference_year=reference_year,
+            )
+            if out.exists():
+                out.rename(backup)
+            try:
+                candidate.rename(out)
+            except OSError:
+                if backup.exists():
+                    backup.rename(out)
+                raise
+            if backup.exists():
+                shutil.rmtree(backup)
+            return result
+
+
+def _build_refresh_output(
+    inst: Path,
+    out: Path,
+    *,
+    previous: Path,
+    reject_synthetic_stubs: bool,
+    build_single_bundle: bool,
+    reference_year: int,
+) -> dict:
+    collector_manifest = _collector_digest(inst)
+    demand_path = inst / "demand_receipts.jsonl"
+    previous_demand = previous / "staging" / demand_path.name
+    normalized_receipts = None
+    old_receipts = previous_demand.read_bytes() if previous_demand.is_file() else b""
+    if demand_path.is_file() and not demand_path.is_symlink():
+        normalized_receipts = normalize_demand_receipts(old_receipts + b"\n" + demand_path.read_bytes())
+    elif old_receipts:
+        normalized_receipts = normalize_demand_receipts(old_receipts)
 
     staging = out / "staging"
     if staging.exists():
@@ -242,13 +356,33 @@ def refresh_instance_shards(
     for path in sorted(inst.rglob("*")):
         if not path.is_file() or path.is_symlink():
             continue
+        if out in path.parents or previous in path.parents:
+            continue
         rel = path.relative_to(inst).as_posix()
-        if _should_skip_source_rel(rel):
+        if rel in (EVIDENCE_RECEIPT, ".identity-links.lock") or path.name.endswith(".refresh-lock") or _should_skip_source_rel(rel):
             continue
         dest = staging / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(path.read_bytes())
+        dest.write_bytes(normalized_receipts if rel == demand_path.name and normalized_receipts is not None else path.read_bytes())
         copied_files += 1
+
+    if normalized_receipts is not None:
+        atomic(staging / demand_path.name, normalized_receipts)
+
+    audit_path = staging / "identity_unmerge_ledger.jsonl"
+    prior_audit = previous / "staging" / audit_path.name
+    if prior_audit.is_file():
+        new_rows = jsonl_rows(audit_path.read_bytes()) if audit_path.is_file() else []
+        all_rows = jsonl_rows(prior_audit.read_bytes())
+        seen = {evidence_row_fingerprint(row) for row in all_rows}
+        for row in new_rows:
+            fingerprint = evidence_row_fingerprint(row)
+            if fingerprint not in seen:
+                all_rows.append(row)
+                seen.add(fingerprint)
+        atomic(audit_path, jsonl_bytes(all_rows))
+
+    identity_links, notices = _verified_notices(staging)
 
     # 2. Story candidate promotion & clustering
     story_count = _promote_and_cluster_stories(staging)
@@ -286,7 +420,7 @@ def refresh_instance_shards(
             gf.unlink()
 
     norm_season, norm_games = _normalize_and_bridge_stats_records(
-        raw_season_stats, raw_game_logs, persons, organizations
+        raw_season_stats, raw_game_logs, persons, organizations, identity_links
     )
     if norm_season:
         atomic(
@@ -336,13 +470,33 @@ def refresh_instance_shards(
         club_tokens_by_oid[oid] = toks
         all_org_tokens.update(toks)
 
+    end_year = int(target_season.split("-")[0])
+    previous_season = f"{end_year - 1}-{end_year}"
+    active_seasons = {target_season, previous_season}
+    historic_uids_by_org = defaultdict(set)
+    for row in roster_ledger:
+        if row.get("season") == previous_season and row.get("person_uid"):
+            historic_uids_by_org[row.get("organization_id")].add(row["person_uid"])
+    retired = {
+        person.get("person_uid") for person in persons if isinstance(person, Mapping)
+        and (tenures := [row for row in person.get("role_tenures") or [] if isinstance(row, Mapping)])
+        and all((row.get("season_end") or "") < previous_season and row.get("season_end") for row in tenures)
+    }
+    retired.difference_update(row.get("person_uid") for row in roster_ledger if row.get("season") in active_seasons)
+    notices_by_person, notices_by_org = defaultdict(list), defaultdict(list)
+    for notice in notices:
+        for uid in notice["person_uids"]:
+            notices_by_person[uid].append(notice)
+        for oid in notice["organization_ids"]:
+            notices_by_org[oid].append(notice)
+
     # Collect union of all person queries across person_registry, master_rows, foreign_rows, roster_ledger, staff_snapshots
     person_queries: List[str] = []
     seen_queries: set[str] = set()
 
     def _add_query(q: Any) -> None:
         sq = str(q or "").strip()
-        if sq and sq.casefold() not in seen_queries:
+        if sq and sq not in retired and sq.casefold() not in seen_queries:
             seen_queries.add(sq.casefold())
             person_queries.append(sq)
 
@@ -375,7 +529,31 @@ def refresh_instance_shards(
         if isinstance(reg_doc, Mapping) and reg_doc.get("schema")
         else {"schema": "cba-kb.person-registry.v1", "persons": persons}
     )
+    exact_candidates = defaultdict(list)
+    for candidate in _build_candidate_pool(
+        master_rows=master_rows, foreign_rows=foreign_rows, identity_registry=identity_registry,
+        person_registry=person_registry_arg, season=target_season, roster_ledger=roster_ledger,
+    ):
+        uid = candidate.get("person_uid")
+        if uid:
+            exact_candidates[uid].append(candidate)
+    registry_by_uid = {row.get("person_uid"): row for row in persons if isinstance(row, Mapping)}
+    roster_by_person, roster_by_name = defaultdict(list), defaultdict(list)
+    for row in roster_ledger:
+        if row.get("person_uid"):
+            roster_by_person[row["person_uid"]].append(row)
+        else:
+            name = str(row.get("player_name") or row.get("canonical_name") or "").strip().casefold()
+            roster_by_name[name].append(row)
+
     for q in person_queries:
+        candidates = exact_candidates.get(q, [])
+        resolved = candidates[0] if q.startswith("PERS-") and len(candidates) == 1 else None
+        local_registry, local_roster = person_registry_arg, roster_ledger
+        if resolved is not None and q in registry_by_uid:
+            local_registry = {**person_registry_arg, "persons": [registry_by_uid[q]]}
+            name = str(resolved.get("player_name") or "").strip().casefold()
+            local_roster = roster_by_person[q] + roster_by_name[name]
         pcard = build_person_card(
             q,
             season=target_season,
@@ -384,14 +562,15 @@ def refresh_instance_shards(
             identity_registry=identity_registry,
             season_stats_records=norm_season,
             game_stats_records=norm_games,
-            person_registry=person_registry_arg,
+            person_registry=local_registry,
             story_records=stories,
             person_bio_profiles=bio_profiles if isinstance(bio_profiles, Mapping) else None,
             overseas_tenures=overseas_tenures or None,
             youth_national_tenures=youth_tenures or None,
             social_profiles=social_profiles_doc if social_profiles_doc else None,
             social_posts=social_posts or None,
-            roster_ledger=roster_ledger or None,
+            roster_ledger=local_roster or None,
+            resolved_candidate=resolved,
             visibility="public_safe",
             card_style="wiki_v241",
             output_dir=cards_dir / "persons",
@@ -407,6 +586,7 @@ def refresh_instance_shards(
             continue
         if dedup_key:
             seen_built_keys.add(dedup_key)
+        _append_notices(pcard, notices_by_person.get(pcard.get("person_uid"), []))
         all_person_cards.append(pcard)
 
     club_entries: List[Dict[str, Any]] = []
@@ -432,6 +612,7 @@ def refresh_instance_shards(
             output_dir=cards_dir / oid,
             observed_until=observed_until,
         )
+        _append_notices(club_card, notices_by_org.get(oid, []))
         org_tokens = club_tokens_by_oid[oid]
         departed_uids: set[str] = set()
         active_uids: set[str] = set()
@@ -476,6 +657,7 @@ def refresh_instance_shards(
             "club_card": club_card,
             "org_slug": oid.lower(),
             "active_person_uids": sorted(active_uids),
+            "historical_person_uids": sorted(historic_uids_by_org[oid] - active_uids),
         })
 
     if club_entries:
@@ -522,6 +704,8 @@ def refresh_instance_shards(
         "unresolved_person_queries": unresolved_person_queries,
         "reference_year": reference_year,
     }
+    if collector_manifest is not None:
+        receipt["collector_manifest_sha256"] = collector_manifest
     atomic(
         out / "refresh_receipt.json",
         (json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"),

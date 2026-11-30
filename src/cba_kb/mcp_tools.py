@@ -27,6 +27,10 @@ import tarfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from .demand_ledger import normalize_demand_receipts, record_supply_hit
+from .identity_links import EVIDENCE_RECEIPT, HEX_DIGEST, IdentityLinks, SYSTEMS, evidence_verified, jsonl_rows
+from .known_time import HistoricalCutoff, known_instant, parse_as_of
+from .official_events import FILTERS, OfficialEvents
 from .mcp_auth import (
     AuthContext,
     tier_allows_internal,
@@ -66,6 +70,7 @@ _ALL_DOSSIER_SECTIONS: Tuple[str, ...] = (
     "stories",
     "social",
     "references",
+    "official_events",
 )
 
 TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
@@ -273,6 +278,26 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
 ]
 
 
+_HISTORICAL_TOOLS = frozenset({
+    "get_person_dossier", "get_club_roster", "query_stats_and_games", "verify_statement",
+})
+for definition in TIERED_TOOL_DEFINITIONS:
+    if definition["name"] in _HISTORICAL_TOOLS:
+        definition["inputSchema"]["properties"]["as_of"] = {"type": "string"}
+TIERED_TOOL_DEFINITIONS.append({
+    "name": "query_official_events",
+    "description": "查询带出处、修订记录和公开权利校验的官方事件。",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            **{field: {"type": "string"} for field in (*FILTERS, "as_of", "cursor")},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        },
+        "additionalProperties": False,
+    },
+})
+
+
 def _is_forbidden_bundle_path(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/")
     parts = [p.lower() for p in PurePosixPath(norm).parts if p and p != "."]
@@ -445,11 +470,13 @@ def _normalize_and_bridge_stats_records(
     game_logs: Sequence[Mapping[str, Any]],
     persons: Sequence[Mapping[str, Any]],
     organizations: Sequence[Mapping[str, Any]],
+    identity_links: IdentityLinks | None = None,
+    cutoff: HistoricalCutoff | None = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Deterministically bridge collector-native nested stats/game_logs to top-level PERS-* & flat metrics."""
     s_list = [r for r in (season_stats or ()) if isinstance(r, Mapping)]
     g_list = [r for r in (game_logs or ()) if isinstance(r, Mapping)]
-    if all(_is_pre_flattened_season(r) for r in s_list) and all(_is_pre_flattened_game(r) for r in g_list):
+    if not identity_links and all(_is_pre_flattened_season(r) for r in s_list) and all(_is_pre_flattened_game(r) for r in g_list):
         return [dict(r) for r in s_list], [dict(r) for r in g_list]
 
     org_name_by_token: Dict[str, str] = {}
@@ -519,6 +546,10 @@ def _normalize_and_bridge_stats_records(
 
     def _resolve_uid(row: Mapping[str, Any]) -> str:
         cur = str(row.get("person_uid") or "").strip()
+        external = str(row.get("cba_player_id") or row.get("provider_player_id") or "").strip()
+        if identity_links is not None and identity_links.manages("CBA_PLAYER_ID", external):
+            confirmed = identity_links.lookup("CBA_PLAYER_ID", external, cutoff)
+            return next(iter(confirmed)) if len(confirmed) == 1 else ""
         if cur.startswith("PERS-"):
             return cur
         for key in ("player_uid",):
@@ -561,6 +592,8 @@ def _normalize_and_bridge_stats_records(
         uid = _resolve_uid(item)
         if uid:
             item["person_uid"] = uid
+        else:
+            item.pop("person_uid", None)
         if not str(item.get("club") or "").strip():
             club_disp = _resolve_club_display(item, "team_name", "team_id")
             if club_disp:
@@ -579,6 +612,8 @@ def _normalize_and_bridge_stats_records(
         uid = _resolve_uid(item)
         if uid:
             item["person_uid"] = uid
+        else:
+            item.pop("person_uid", None)
         if not str(item.get("club") or "").strip():
             club_disp = _resolve_club_display(item, "team_name", "team_id")
             if club_disp:
@@ -621,6 +656,10 @@ class KnowledgeDataset:
         social_profiles: Optional[List[Dict[str, Any]]] = None,
         social_posts: Optional[List[Dict[str, Any]]] = None,
         demand_ledger_path: Optional[Path | str] = None,
+        identity_links: IdentityLinks | None = None,
+        official_events: OfficialEvents | None = None,
+        rulesets: Sequence[Mapping] = (),
+        supports_official_events: bool = False,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -652,7 +691,7 @@ class KnowledgeDataset:
         self.organizations = organizations
         self.master_rows = master_rows
         norm_season, norm_games = _normalize_and_bridge_stats_records(
-            season_stats, game_logs, dedup_persons, organizations
+            season_stats, game_logs, dedup_persons, organizations, identity_links
         )
         self.season_stats = norm_season
         self.game_logs = norm_games
@@ -673,6 +712,16 @@ class KnowledgeDataset:
         self.demand_ledger_path = Path(demand_ledger_path) if demand_ledger_path is not None else None
 
         self._person_by_uid = person_by_uid
+        self.identity_links = identity_links
+        self.official_events = official_events or OfficialEvents({})
+        self.rulesets = rulesets
+        self.supports_official_events = supports_official_events
+        self.published_demands: list[dict] = []
+        self.shard_manifest_sha256: str | None = None
+        self.shard_club_count: int | None = None
+        self._cutoff: HistoricalCutoff | None = None
+        self._raw_season_stats = season_stats
+        self._raw_game_logs = game_logs
 
     @property
     def release_id(self) -> str:
@@ -700,6 +749,7 @@ class KnowledgeDataset:
         files: Mapping[str, bytes],
         *,
         demand_ledger_path: Optional[Path | str] = None,
+        audited_shards: bool = False,
     ) -> "KnowledgeDataset":
         persons: List[Dict[str, Any]] = []
         bio_profiles: Dict[str, Dict[str, Any]] = {}
@@ -801,7 +851,13 @@ class KnowledgeDataset:
             elif fname_low in ("social_posts.jsonl", "social_posts.json"):
                 social_posts.extend(_parse_json_or_jsonl_bytes(data))
 
-        return cls(
+        verified = frozenset()
+        if audited_shards and EVIDENCE_RECEIPT in files:
+            entries = json.loads(files[EVIDENCE_RECEIPT])
+            if not isinstance(entries, list) or not all(isinstance(entry, str) and HEX_DIGEST.fullmatch(entry) for entry in entries):
+                raise ValueError("INVALID_ORIGINALS_RECEIPT")
+            verified = frozenset(entries)
+        dataset = cls(
             persons=persons,
             bio_profiles=bio_profiles,
             organizations=organizations,
@@ -821,7 +877,22 @@ class KnowledgeDataset:
             social_profiles=social_profiles,
             social_posts=social_posts,
             demand_ledger_path=demand_ledger_path,
+            identity_links=IdentityLinks(files, verified) if "identity_links.jsonl" in files or "identity_unmerge_ledger.jsonl" in files else None,
+            official_events=OfficialEvents(files, verified),
+            supports_official_events=(
+                "official_events.jsonl" in files or bool(operational_checkpoint.get("official_events_enabled"))
+                or any(bool(context.get("seasons")) for context in club_contexts.values())
+            ),
+            rulesets=[row for row in jsonl_rows(files.get("ruleset_versions.jsonl", b""))
+                      if evidence_verified(files, row, "evidence_sha256", verified)],
         )
+
+        if audited_shards and "demand_receipts.jsonl" in files:
+            dataset.published_demands = [
+                row for row in jsonl_rows(normalize_demand_receipts(files["demand_receipts.jsonl"]))
+                if row["stage"] == "PUBLISHED" and row["status"] == "SUCCEEDED" and row.get("result_ref")
+            ]
+        return dataset
 
     @classmethod
     def from_data_dir(
@@ -854,7 +925,7 @@ class KnowledgeDataset:
         from .club_sharding import load_sharded_file_map
 
         files = load_sharded_file_map(shard_dir, clubs=clubs)
-        return cls._from_file_map(files, demand_ledger_path=demand_ledger_path)
+        return cls._from_file_map(files, demand_ledger_path=demand_ledger_path, audited_shards=True)
 
     @classmethod
     def from_bundle_tarball(
@@ -1031,6 +1102,15 @@ class KnowledgeDataset:
             raise ValueError("Missing required argument: query")
         entity_kind = str(arguments.get("entity_kind") or "any").strip()
         club_hint = str(arguments.get("club_hint") or "").strip()
+        system, separator, external = query.partition(":")
+        if self.identity_links is not None and separator and system in SYSTEMS and entity_kind in ("any", "person"):
+            matches = [
+                self._person_match_dict(self._person_by_uid[uid])
+                for uid in sorted(self.identity_links.lookup(system, external, self._cutoff))
+                if uid in self._person_by_uid
+            ]
+            status = "RESOLVED" if len(matches) == 1 else "AMBIGUOUS" if matches else "NOT_FOUND"
+            return {"status": status, "matches": matches, "clarification_needed": len(matches) > 1}
         q_cf = _normalize_text(query)
 
         exact_id_matches: List[Dict[str, Any]] = []
@@ -1116,6 +1196,7 @@ class KnowledgeDataset:
                     self.demand_ledger_path,
                     query_key=query,
                     miss_reason="ENTITY_NOT_FOUND",
+                    query_type="resolve_entity",
                     club_hint=club_hint or None,
                 )
             return {
@@ -1124,6 +1205,11 @@ class KnowledgeDataset:
                 "clarification_needed": False,
             }
         if len(matches) == 1:
+            if self.demand_ledger_path and self.shard_manifest_sha256 and self.published_demands:
+                record_supply_hit(
+                    self.demand_ledger_path, subject_ref=matches[0]["entity_id"],
+                    published=self.published_demands, snapshot_digest=self.shard_manifest_sha256,
+                )
             return {
                 "status": "RESOLVED",
                 "matches": matches,
@@ -1286,6 +1372,11 @@ class KnowledgeDataset:
                 visibility=social_vis,
             )
 
+        if "official_events" in sections:
+            result["official_events"], result["official_event_gap_count"] = self.official_events.select(
+                {"person_uid": uid}, tier, self._cutoff,
+            )
+
         if "references" in sections:
             ref_sources = [person, bio, stats_rows, overseas_rows, youth_rows, person_stories]
             result["references"] = _extract_https_urls(ref_sources)
@@ -1386,8 +1477,16 @@ class KnowledgeDataset:
             },
             "contract_distribution": contract_dist,
             "coaching_staff": coaching_staff,
+            "ruleset_version": self._ruleset_version(season),
             "effective_tier": tier,
         }
+        if org_id:
+            event_filter = {"organization_id": org_id}
+            if season:
+                event_filter["season"] = season
+            result["official_events"], result["official_event_gap_count"] = self.official_events.select(
+                event_filter, tier, self._cutoff,
+            )
         return _sanitize_value_for_tier(result, tier)
 
     # ------------------------------------------------------------------
@@ -1406,9 +1505,11 @@ class KnowledgeDataset:
         person_uid = str(arguments.get("person_uid") or "").strip()
         name = str(arguments.get("name") or "").strip()
         if not person_uid and name:
-            person, _ = self._resolve_single_person(person_uid=None, name=name)
+            person, unresolved = self._resolve_single_person(person_uid=None, name=name)
             if person is not None:
                 person_uid = str(person["person_uid"])
+            elif unresolved is not None and unresolved["status"] == "AMBIGUOUS":
+                return {**unresolved, "rows": [], "count": 0}
 
         season = str(arguments.get("season") or "").strip()
         match_type = str(arguments.get("match_type") or "").strip()
@@ -1476,6 +1577,7 @@ class KnowledgeDataset:
                     "weighted_assists_per_game": weighted_apg,
                 },
                 "effective_tier": tier,
+                "ruleset_version": self._ruleset_version(season),
             }
             return _sanitize_value_for_tier(result, tier)
 
@@ -1600,6 +1702,26 @@ class KnowledgeDataset:
         allow_quotes = tier_allows_quote_spans(tier)
         season_match = _SEASON_RE.search(sentence)
         season = season_match.group(0) if season_match else (season_hint or "")
+
+        subject = self._find_person_in_sentence(sentence, person_hint)
+        if subject is not None:
+            filters = {"person_uid": subject["person_uid"]}
+            if season:
+                filters["season"] = season
+            notices, _ = self.official_events.select(filters, tier, self._cutoff)
+            normalized = sentence.strip().rstrip("。！？")
+            match = next((row for row in notices if normalized == row["summary"].strip().rstrip("。！？")), None)
+            if match is not None:
+                peers = [
+                    row for row in notices if row["event_domain"] == match["event_domain"]
+                    and row["occurred_date"] == match["occurred_date"]
+                    and row["organization_ids"] == match["organization_ids"]
+                ]
+                disputed = any(row.get("details") != match.get("details") for row in peers)
+                return {
+                    "sentence": sentence, "verdict": "MULTI_SOURCE_DISCREPANCY" if disputed else "VERIFIED_MATCH",
+                    "citations": list(dict.fromkeys(row["source_url"] for row in peers)),
+                }
 
         # 1) Check 3-facet coaching staff (coach_role_facets.json)
         if any(kw in sentence for kw in ("主教练", "主帅", "执教", "教练")):
@@ -1858,6 +1980,64 @@ class KnowledgeDataset:
     # ------------------------------------------------------------------
     # Unified Dispatcher
     # ------------------------------------------------------------------
+    def _historical_view(self, cutoff: HistoricalCutoff) -> tuple["KnowledgeDataset", int]:
+        view = copy.copy(self)
+        view._cutoff = cutoff
+        view.demand_ledger_path = None
+        gaps = 0
+
+        def available(rows: Iterable[dict]) -> list[dict]:
+            nonlocal gaps
+            kept = []
+            for row in rows:
+                instant = row.get("known_time")
+                if cutoff.includes(instant):
+                    kept.append(row)
+                elif known_instant(instant) is None:
+                    gaps += 1
+            return kept
+
+        for attribute in (
+            "organizations", "master_rows", "stories", "roster_ledger", "registration_time_slices",
+            "overseas_tenures", "youth_tenures", "social_profiles", "social_posts",
+        ):
+            setattr(view, attribute, available(getattr(self, attribute)))
+        view.persons = [
+            {**person, "role_tenures": available(person.get("role_tenures") or []),
+             "aliases": [], "current_club": None, "primary_club": None}
+            for person in available(self.persons)
+        ]
+        view._person_by_uid = {person["person_uid"]: person for person in view.persons if person.get("person_uid")}
+        view.bio_profiles = {
+            uid: row for uid, row in self.bio_profiles.items() if cutoff.includes(row.get("known_time"))
+        }
+        view.coach_role_facets = self.coach_role_facets if cutoff.includes(self.coach_role_facets.get("known_time")) else {}
+        view.club_contexts = {}
+        view.shenzhen_pilot_context = {}
+        view.season_stats, view.game_logs = _normalize_and_bridge_stats_records(
+            available(self._raw_season_stats), available(self._raw_game_logs), view.persons,
+            view.organizations, self.identity_links, cutoff,
+        )
+        return view, gaps
+
+    def _ruleset_version(self, season: str) -> str:
+        rows = [
+            row for row in self.rulesets if row.get("season") == season
+            and isinstance(row.get("ruleset_version"), str)
+            and known_instant(row.get("known_time")) is not None
+            and (self._cutoff is None or self._cutoff.includes(row.get("known_time")))
+        ]
+        if not rows:
+            return "UNKNOWN"
+        latest = max(known_instant(row["known_time"]) for row in rows)
+        versions = {row["ruleset_version"] for row in rows if known_instant(row["known_time"]) == latest}
+        return next(iter(versions)) if len(versions) == 1 else "UNKNOWN"
+
+    def tool_query_official_events(self, args: Mapping, auth_context: AuthContext) -> dict:
+        cutoff = parse_as_of(args["as_of"]) if "as_of" in args else None
+        result = self.official_events.query(args, auth_context.effective_tier, self.release_id, cutoff)
+        return _sanitize_value_for_tier(result, auth_context.effective_tier)
+
     def call_tool(
         self,
         tool_name: str,
@@ -1872,6 +2052,7 @@ class KnowledgeDataset:
             "get_club_roster": self.tool_get_club_roster,
             "query_stats_and_games": self.tool_query_stats_and_games,
             "verify_statement": self.tool_verify_statement,
+            "query_official_events": self.tool_query_official_events,
         }
         handler = dispatch.get(tool_name)
         if handler is None:
@@ -1884,4 +2065,9 @@ class KnowledgeDataset:
         if extra_keys:
             raise ValueError(f"Unexpected arguments for {tool_name}: {sorted(extra_keys)}")
 
+        if "as_of" in arguments and tool_name in _HISTORICAL_TOOLS:
+            cutoff = parse_as_of(arguments["as_of"])
+            view, gaps = self._historical_view(cutoff)
+            result = getattr(view, handler.__name__)(arguments, auth_context)
+            return {**result, "effective_as_of": cutoff.label, "gap_count": gaps}
         return handler(arguments, auth_context)

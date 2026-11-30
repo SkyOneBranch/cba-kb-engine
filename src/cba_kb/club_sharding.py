@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import io
 import json
+import re
 import tarfile
 import tempfile
 import threading
@@ -61,12 +62,15 @@ def _write_deterministic_tar_gz(dest_path: Path, members: Sequence[Tuple[str, by
 
 
 def _read_tar_gz_verified(tar_path: Path, expected_sha256: Optional[str] = None) -> Dict[str, bytes]:
+    if tar_path.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError("SHARD_COMPRESSED_SIZE_LIMIT")
     raw = tar_path.read_bytes()
     actual_sha = hashlib.sha256(raw).hexdigest()
     if expected_sha256 and actual_sha != expected_sha256.strip().lower():
         raise ValueError(f"SHARD_SHA256_MISMATCH:{tar_path.name}")
 
     files: Dict[str, bytes] = {}
+    size = 0
     with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
         with tarfile.open(fileobj=gz, mode="r|") as tf:
             for member in tf:
@@ -85,6 +89,11 @@ def _read_tar_gz_verified(tar_path: Path, expected_sha256: Optional[str] = None)
                 clean_rel = "/".join(p for p in parts if p not in ("", "."))
                 if _is_forbidden_shard_member(clean_rel):
                     raise ValueError(f"FORBIDDEN_SHARD_MEMBER:{clean_rel!r}")
+                size += member.size
+                if not clean_rel or clean_rel in files:
+                    raise ValueError("DUPLICATE_SHARD_MEMBER")
+                if size > 128 * 1024 * 1024 or len(files) >= 20_000:
+                    raise ValueError("SHARD_EXPANDED_SIZE_LIMIT")
                 fobj = tf.extractfile(member)
                 files[clean_rel] = fobj.read() if fobj is not None else b""
     return files
@@ -190,6 +199,24 @@ def build_sharded_bundle(
     return manifest
 
 
+def _verified_manifest_member(root: Path, metadata: object) -> dict[str, bytes]:
+    if not isinstance(metadata, dict):
+        raise ValueError("INVALID_SHARD_ENTRY")
+    name, digest = metadata.get("path"), metadata.get("sha256")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.tar\.gz", name):
+        raise ValueError("INVALID_SHARD_PATH")
+    path = root
+    for component in PurePosixPath(name).parts:
+        if component in (".", ".."):
+            raise ValueError("INVALID_SHARD_PATH")
+        path /= component
+        if path.is_symlink():
+            raise ValueError("INVALID_SHARD_PATH")
+    if not isinstance(digest, str) or not re.fullmatch(r"[A-Fa-f0-9]{64}", digest):
+        raise ValueError("INVALID_SHARD_SHA256")
+    return _read_tar_gz_verified(path, digest)
+
+
 def load_sharded_file_map(
     shard_dir: Path | str,
     *,
@@ -198,22 +225,24 @@ def load_sharded_file_map(
     """Load `shared_core.tar.gz` and selected club shards into an in-memory file map."""
     root = Path(shard_dir)
     manifest_path = root / "shard_manifest.json"
-    if not manifest_path.is_file():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         raise ValueError(f"SHARD_MANIFEST_NOT_FOUND:{root}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("schema") != SHARD_MANIFEST_SCHEMA:
-        raise ValueError(f"INVALID_SHARD_MANIFEST_SCHEMA:{manifest.get('schema')}")
+    if not isinstance(manifest, dict) or manifest.get("schema") != SHARD_MANIFEST_SCHEMA:
+        raise ValueError("INVALID_SHARD_MANIFEST_SCHEMA")
 
-    core_meta = manifest["shared_core"]
-    files = _read_tar_gz_verified(root / core_meta["path"], expected_sha256=core_meta.get("sha256"))
+    files = _verified_manifest_member(root, manifest.get("shared_core"))
 
     shards_meta = manifest.get("shards") or {}
-    target_clubs = list(clubs) if clubs else sorted(shards_meta.keys())
+    if not isinstance(shards_meta, dict):
+        raise ValueError("INVALID_SHARDS_MAP")
+    target_clubs = list(dict.fromkeys(clubs)) if clubs else sorted(shards_meta)
     for cid in target_clubs:
         if cid not in shards_meta:
             raise ValueError(f"CLUB_SHARD_NOT_FOUND:{cid}")
-        s_meta = shards_meta[cid]
-        shard_files = _read_tar_gz_verified(root / s_meta["path"], expected_sha256=s_meta.get("sha256"))
+        shard_files = _verified_manifest_member(root, shards_meta[cid])
+        if files.keys() & shard_files.keys():
+            raise ValueError("DUPLICATE_MEMBER_ACROSS_SHARDS")
         files.update(shard_files)
     return files
 
@@ -255,6 +284,7 @@ class ShardedHotReloadManager:
         self.background_poll = bool(background_poll)
         self._clock = clock
         self._lock = threading.Lock()
+        self._prepared_candidate = None
         self.current_manifest_sha256: Optional[str] = None
         self.club_count: int = 0
         self.last_check_ts: Optional[float] = None
@@ -317,6 +347,9 @@ class ShardedHotReloadManager:
             assert self.shard_dir is not None
             files = load_sharded_file_map(self.shard_dir, clubs=self.clubs)
 
+        if self._read_remote_or_local_manifest_bytes() != manifest_bytes:
+            raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
+
         if self.reject_synthetic_stubs:
             from .stub_hygiene import assert_no_synthetic_stubs
 
@@ -325,8 +358,10 @@ class ShardedHotReloadManager:
                 if low.endswith((".json", ".jsonl", ".csv", ".md", ".html", ".txt")):
                     assert_no_synthetic_stubs(content, label=rel_path)
 
-        dataset = KnowledgeDataset._from_file_map(files, demand_ledger_path=self.demand_ledger_path)
-        club_count = len(manifest.get("shards") or {})
+        dataset = KnowledgeDataset._from_file_map(files, demand_ledger_path=self.demand_ledger_path, audited_shards=True)
+        club_count = len(self.clubs or manifest["shards"])
+        dataset.shard_manifest_sha256 = manifest_sha
+        dataset.shard_club_count = club_count
         return dataset, manifest_sha, club_count
 
     def initial_load(self) -> Any:
@@ -337,6 +372,38 @@ class ShardedHotReloadManager:
             self.last_check_ts = self._clock()
             self.last_error = None
             return ds
+
+    @staticmethod
+    def _assert_revocations(previous: Any, candidate: Any) -> None:
+        old = getattr(previous, "identity_links", None)
+        new = getattr(candidate, "identity_links", None)
+        if old is not None:
+            from .identity_links import IdentityLinks
+
+            if not (new or IdentityLinks({})).retains_revocations(old):
+                raise ValueError("IDENTITY_REVOCATIONS_REGRESSED")
+
+    def prepare_candidate(self) -> tuple[Any, str, int, str | None]:
+        """Verify and load a complete candidate without activating it."""
+        with self._lock:
+            self._prepared_candidate = (*self._load_dataset_from_source(), self.current_manifest_sha256)
+            return self._prepared_candidate
+
+    def activate_candidate(self, server: Any, candidate: tuple[Any, str, int, str | None]) -> dict:
+        """Publish a prepared snapshot if its predecessor is still active."""
+        dataset, digest, club_count, predecessor = candidate
+        with self._lock:
+            current = self.current_manifest_sha256
+            if candidate is not self._prepared_candidate or current != predecessor or current == digest:
+                return {"reloaded": False, "current_manifest_sha256": current, "release_id": server.dataset.release_id}
+            self._assert_revocations(server.dataset, dataset)
+            self._prepared_candidate = None
+            server.dataset = dataset
+            self.current_manifest_sha256 = digest
+            self.club_count = club_count
+            self.last_check_ts = self._clock()
+            self.last_error = None
+            return {"reloaded": True, "current_manifest_sha256": digest, "release_id": dataset.release_id}
 
     def maybe_reload(self, server: Any, *, force: bool = False) -> Dict[str, Any]:
         """Check manifest (respecting TTL unless force=True) and atomically swap server.dataset."""
@@ -370,6 +437,14 @@ class ShardedHotReloadManager:
                     "release_id": getattr(getattr(server, "dataset", None), "release_id", None),
                     "club_count": self.club_count,
                 }
+            if self._prepared_candidate is not None and not force:
+                return {
+                    "checked": False, "reloaded": False,
+                    "previous_manifest_sha256": self.current_manifest_sha256,
+                    "current_manifest_sha256": self.current_manifest_sha256,
+                    "release_id": server.dataset.release_id, "club_count": self.club_count,
+                }
+            self._prepared_candidate = None
             self.last_check_ts = now
             prev_sha = self.current_manifest_sha256
             try:
@@ -386,6 +461,7 @@ class ShardedHotReloadManager:
                         "club_count": self.club_count,
                     }
                 new_ds, loaded_sha, club_count = self._load_dataset_from_source()
+                self._assert_revocations(getattr(server, "dataset", None), new_ds)
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 return {

@@ -89,16 +89,17 @@ def handle_mcp_http_request(
                 {"Allow": "GET", "Content-Type": "application/json; charset=utf-8"},
                 json.dumps({"error": "METHOD_NOT_ALLOWED"}).encode("utf-8"),
             )
-        manifest_sha = getattr(mgr, "current_manifest_sha256", None) if mgr is not None else None
-        club_count = getattr(mgr, "club_count", None) if mgr is not None else None
+        dataset = server.dataset
+        manifest_sha = getattr(dataset, "shard_manifest_sha256", None)
+        club_count = getattr(dataset, "shard_club_count", None)
         if club_count is None:
-            club_count = len(getattr(server.dataset, "club_contexts", {}) or {})
+            club_count = len(getattr(dataset, "club_contexts", {}) or {})
         health_payload = {
             "status": "ok",
-            "release_id": server.dataset.release_id,
-            "observed_until": server.dataset.observed_until,
-            "entity_count": server.dataset.entity_count,
-            "manifest_sha256_prefix": manifest_sha[:12] if isinstance(manifest_sha, str) and manifest_sha else None,
+            "release_id": dataset.release_id,
+            "observed_until": dataset.observed_until,
+            "entity_count": dataset.entity_count,
+            "manifest_sha256_prefix": manifest_sha[:12] if manifest_sha else None,
             "club_count": club_count,
         }
         return (

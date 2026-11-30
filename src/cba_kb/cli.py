@@ -583,6 +583,15 @@ def main():
     q.add_argument('--prefix',default='cloud_shards/')
     q.add_argument('--clubs',default='')
     q.add_argument('--no-incremental',action='store_true',default=False)
+    for command in ("identity-link", "identity-unmerge"):
+        identity = sub.add_parser(command)
+        identity.add_argument("--instance-dir", type=Path, required=True)
+        identity.add_argument("--operator-acl", type=Path)
+        if command == "identity-link":
+            identity.add_argument("--link-file", type=Path, required=True)
+        else:
+            identity.add_argument("--link-id", required=True)
+            identity.add_argument("--reason", required=True)
     q=sub.add_parser('refresh-instance-shards')
     q.add_argument('--instance-dir',type=Path,required=True)
     q.add_argument('--output-dir',type=Path,required=True)
@@ -2562,6 +2571,13 @@ def main():
                 prefix=a.prefix,
                 clubs=clubs_list,
                 incremental=not bool(a.no_incremental),
+            )
+        elif a.command in ("identity-link", "identity-unmerge"):
+            from .identity_links import mutate_identity
+
+            result = mutate_identity(
+                a.instance_dir, a.operator_acl, link_file=getattr(a, "link_file", None),
+                link_id=getattr(a, "link_id", None), reason=getattr(a, "reason", None),
             )
         elif a.command == 'refresh-instance-shards':
             from .instance_refresh import refresh_instance_shards
