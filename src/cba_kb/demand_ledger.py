@@ -82,6 +82,7 @@ def record_demand_miss(
     with _ledger_lock(p.with_suffix(p.suffix + ".lock")) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         entries = load_demand_ledger(p)
+        _export_demands(p, entries)
         matched: Optional[Dict[str, Any]] = None
         for entry in entries:
             if (
@@ -123,7 +124,48 @@ def record_demand_miss(
                 result_entry["subject_ref"] = norm_key
         payload = "\n".join(json.dumps(e, ensure_ascii=False, sort_keys=True) for e in entries) + "\n"
         atomic(p, payload.encode("utf-8"))
+        _export_demands(p, [result_entry])
         return result_entry
+
+
+_DEMAND_EXPORT_FIELDS = (
+    "schema", "demand_id", "query_type", "subject_ref", "miss_reason", "season_hint",
+    "first_seen_utc", "last_seen_utc", "hit_count",
+)
+
+
+def _export_demands(ledger: Path, rows: list[dict]) -> None:
+    """Project the local committed counts while holding the aggregate lock."""
+    from .identity_links import jsonl_bytes, jsonl_rows
+
+    candidates = [
+        {key: row.get(key) for key in _DEMAND_EXPORT_FIELDS}
+        for row in rows if row.get("demand_id") and row.get("query_type")
+    ]
+    if not candidates:
+        return
+    target = ledger.parent / "handoff" / "demand_ledger.jsonl"
+    target.parent.mkdir(exist_ok=True)
+    if target.parent.is_symlink():
+        raise ValueError("INVALID_DEMAND_HANDOFF")
+    descriptor = os.open(target, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(descriptor, "a+b") as handle:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("INVALID_DEMAND_HANDOFF")
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.seek(0)
+        contents = handle.read()
+        complete_end = contents.rfind(b"\n") + 1
+        seen = {(row["demand_id"], row["hit_count"]) for row in jsonl_rows(contents[:complete_end])}
+        if complete_end != len(contents):
+            handle.truncate(complete_end)
+        for row in candidates:
+            key = row["demand_id"], row["hit_count"]
+            if key not in seen:
+                handle.write(jsonl_bytes([row]))
+                seen.add(key)
+        handle.flush()
+        os.fsync(descriptor)
 
 
 _RECEIPT_PRODUCERS = {"COLLECTED": "collector", "PUBLISHED": "collector", "LOADED": "engine", "HIT": "engine"}
@@ -149,6 +191,38 @@ def normalize_demand_receipts(blob: bytes) -> bytes:
             raise ValueError("CONFLICTING_DEMAND_RECEIPT")
         unique[key] = row
     return jsonl_bytes([unique[key] for key in sorted(unique)])
+
+
+_RECEIPT_FIELDS = frozenset({
+    "demand_id", "attempt_id", "stage", "status", "producer", "result_ref",
+    "updated_at", "error_code", "shard_manifest_sha256",
+})
+
+
+def ingest_demand_receipts(blob: bytes) -> tuple[bytes, dict[str, int]]:
+    """Adapt external receipt lines before running the canonical validator."""
+    from collections import Counter
+    from .identity_links import jsonl_bytes
+
+    reasons = Counter()
+    rows = []
+    for line in blob.split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            reasons["INVALID_JSON"] += 1
+            continue
+        if isinstance(row, dict) and (
+            "stage" in row or row.get("status") in ("SUCCEEDED", "FAILED")
+        ):
+            rows.append({key: value for key, value in row.items() if key in _RECEIPT_FIELDS})
+        elif isinstance(row, dict) and row.get("status") in ("COLLECTED", "PUBLISHED"):
+            reasons[f'EXTERNAL_{row["status"]}'] += 1
+        else:
+            reasons["UNKNOWN_FORMAT"] += 1
+    return normalize_demand_receipts(jsonl_bytes(rows)), dict(reasons)
 
 
 def record_supply_stage(

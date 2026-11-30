@@ -1,0 +1,3 @@
+# REQ-254 acceptance supplement for the public Collector v0.7.4 pointer
+
+Collector v0.7.4 (public commit `5eebe6134a340539d1e4f9c031e08a52cfbfc641`) publishes `current` as a relative symlink to `snapshots/<batch-id>`. This supplements A06's direct child case with that exact relative layout and a supported file manifest. The intermediate `snapshots` directory and target batch must be real directories. The final directory name must match the manifest batch ID. General relative depth, traversal and absolute symlinks stay invalid. The original freeze manifest, specification and test bytes are unchanged.

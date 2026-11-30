@@ -28,7 +28,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from .club_card_builder import build_club_panorama_card
 from .club_sharding import build_sharded_bundle, refresh_attestation_key
 from .common import atomic, publish_directory
-from .demand_ledger import normalize_demand_receipts
+from .demand_ledger import ingest_demand_receipts, normalize_demand_receipts
+from .file_handoff import legacy_collector_digest, pin_snapshot, read_member, snapshot_paths, validate_originals, verified_snapshot
 from .identity_links import EVIDENCE_RECEIPT, IdentityLinks, evidence_row_fingerprint, jsonl_bytes, jsonl_rows, original_verified
 from .official_events import OfficialEvents
 from .mcp_tools import _normalize_and_bridge_stats_records, _parse_json_or_jsonl_bytes
@@ -225,25 +226,13 @@ def _run_deterministic_audits(
     }
 
 
-def _collector_digest(root: Path) -> str | None:
-    document = _read_json_if_exists(root / "collector_shard_manifest.json", None)
-    if document is None:
-        return None
-    if not isinstance(document, dict) or not {"schema", "shared_core", "shards"} <= document.keys():
-        raise ValueError("INVALID_COLLECTOR_SHARD_MANIFEST")
-    core = {key: document[key] for key in ("schema", "shared_core", "shards")}
-    digest = hashlib.sha256(json.dumps(core, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    if document.get("manifest_sha256") != digest:
-        raise ValueError("INVALID_COLLECTOR_MANIFEST_DIGEST")
-    return digest
-
-
 def _verified_notices(staging: Path) -> tuple[IdentityLinks | None, list[dict]]:
     evidence_dir = staging / "evidence"
     inputs = {}
-    for path in evidence_dir.glob("*.txt"):
-        if path.is_file() and not path.is_symlink():
-            inputs[f"evidence/{path.name}"] = path.read_bytes()
+    if evidence_dir.is_dir():
+        for relative in snapshot_paths(evidence_dir):
+            inputs[f"evidence/{relative}"] = read_member(evidence_dir, relative)
+    validate_originals(inputs)
     fingerprints = []
     for filename, field in (
         ("official_events.jsonl", "raw_sha256"), ("identity_links.jsonl", "evidence_sha256"),
@@ -300,7 +289,9 @@ def refresh_instance_shards(
         raise ValueError("INVALID_REFRESH_OUTPUT")
     if out.is_symlink() or (out.exists() and not out.is_dir()):
         raise ValueError("INVALID_REFRESH_OUTPUT")
-    inst, out = inst.resolve(), out.resolve()
+    inst, out = pin_snapshot(inst.absolute()), out.resolve()
+    if inst == out or inst in out.parents and (inst / "manifest.json").exists():
+        raise ValueError("INVALID_REFRESH_OUTPUT")
     configured_key = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
     if configured_key and inst.resolve() in Path(configured_key).resolve().parents:
         raise ValueError("ATTESTATION_KEY_INSIDE_SOURCE")
@@ -337,51 +328,68 @@ def _build_refresh_output(
     build_single_bundle: bool,
     reference_year: int,
 ) -> dict:
-    collector_manifest = _collector_digest(inst)
-    demand_path = inst / "demand_receipts.jsonl"
-    previous_demand = previous / "staging" / demand_path.name
+    paths = sorted(snapshot_paths(inst, exclude=(out, previous)))
+    source_manifest, verified = verified_snapshot(inst, paths)
+
+    def source_bytes(relative):
+        return verified[relative] if source_manifest else read_member(inst, relative)
+
+    legacy_name = "collector_shard_manifest.json"
+    collector_manifest = legacy_collector_digest(source_bytes(legacy_name) if legacy_name in paths else None)
+    demand_name = "demand_receipts.jsonl"
+    previous_demand = previous / "staging" / demand_name
     normalized_receipts = None
-    old_receipts = previous_demand.read_bytes() if previous_demand.is_file() else b""
-    if demand_path.is_file() and not demand_path.is_symlink():
-        normalized_receipts = normalize_demand_receipts(old_receipts + b"\n" + demand_path.read_bytes())
+    quarantine = {}
+    old_receipts = (
+        ingest_demand_receipts(normalize_demand_receipts(previous_demand.read_bytes()))[0]
+        if previous_demand.is_file() else b""
+    )
+    if demand_name in paths:
+        new_receipts, quarantine = ingest_demand_receipts(source_bytes(demand_name))
+        normalized_receipts = normalize_demand_receipts(old_receipts + b"\n" + new_receipts)
     elif old_receipts:
         normalized_receipts = normalize_demand_receipts(old_receipts)
 
     staging = out / "staging"
-    if staging.exists():
-        shutil.rmtree(staging)
     staging.mkdir(parents=True, exist_ok=True)
 
-    # 1. Assemble clean active staging (skipping *freeze* / REQ* / secrets / media)
+    # Copy only verified snapshot bytes. Inbox feeds use a private scratch directory.
     copied_files = 0
-    for path in sorted(inst.rglob("*")):
-        if not path.is_file() or path.is_symlink():
+    feeds_dir = out / ".incoming-social-feeds"
+    for rel in paths:
+        if rel.startswith("inbox/social_feeds/"):
+            target = feeds_dir / rel.removeprefix("inbox/social_feeds/")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(source_bytes(rel))
             continue
-        if out in path.parents or previous in path.parents:
-            continue
-        rel = path.relative_to(inst).as_posix()
-        if rel in (EVIDENCE_RECEIPT, ".identity-links.lock") or path.name.endswith(".refresh-lock") or _should_skip_source_rel(rel):
+        if (
+            rel in (EVIDENCE_RECEIPT, ".identity-links.lock", "manifest.json", "shard_manifest.json")
+            or Path(rel).name.endswith(".refresh-lock") or _should_skip_source_rel(rel)
+        ):
             continue
         dest = staging / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(normalized_receipts if rel == demand_path.name and normalized_receipts is not None else path.read_bytes())
+        dest.write_bytes(normalized_receipts if rel == demand_name else source_bytes(rel))
         copied_files += 1
 
     if normalized_receipts is not None:
-        atomic(staging / demand_path.name, normalized_receipts)
+        atomic(staging / demand_name, normalized_receipts)
 
     audit_path = staging / "identity_unmerge_ledger.jsonl"
-    prior_audit = previous / "staging" / audit_path.name
-    if prior_audit.is_file():
-        new_rows = jsonl_rows(audit_path.read_bytes()) if audit_path.is_file() else []
-        all_rows = jsonl_rows(prior_audit.read_bytes())
-        seen = {evidence_row_fingerprint(row) for row in all_rows}
-        for row in new_rows:
-            fingerprint = evidence_row_fingerprint(row)
-            if fingerprint not in seen:
-                all_rows.append(row)
-                seen.add(fingerprint)
-        atomic(audit_path, jsonl_bytes(all_rows))
+    previous_staging = previous / "staging"
+    audits = []
+    for path in (previous_staging / audit_path.name, audit_path):
+        if path.is_file():
+            audits.extend(jsonl_rows(path.read_bytes()))
+    for path in (previous_staging / "identity_links.jsonl", staging / "identity_links.jsonl"):
+        if path.is_file():
+            audits.extend(
+                row for row in jsonl_rows(path.read_bytes())
+                if row.get("status") == "UNMERGED" or "operated_at" in row
+            )
+    if audits:
+        unique = {evidence_row_fingerprint(row): row for row in audits}
+        atomic(audit_path, jsonl_bytes(list(unique.values())))
 
     identity_links, notices = _verified_notices(staging)
 
@@ -393,7 +401,6 @@ def _build_refresh_output(
     profiles_out = staging / "social_profiles.json"
     if wb_csv.is_file():
         apply_social_workbench_csv(wb_csv, output_path=profiles_out, reject_synthetic_stubs=reject_synthetic_stubs)
-    feeds_dir = inst / "inbox" / "social_feeds"
     if feeds_dir.is_dir():
         ingest_social_feed_batch(
             feeds_dir,
@@ -401,6 +408,8 @@ def _build_refresh_output(
             profiles_path=profiles_out if profiles_out.is_file() else None,
             reject_synthetic_stubs=reject_synthetic_stubs,
         )
+
+        shutil.rmtree(feeds_dir)
 
     # 4. Deterministic season_stats & game_logs PERS-* bridge & flatten
     reg_doc = _read_json_if_exists(staging / "person_registry.json", {})
@@ -710,6 +719,10 @@ def _build_refresh_output(
         "unresolved_person_queries": unresolved_person_queries,
         "reference_year": reference_year,
     }
+    if source_manifest is not None:
+        receipt["source_manifest_sha256"] = source_manifest
+    if quarantine:
+        receipt["demand_receipts_quarantined"] = quarantine
     if collector_manifest is not None:
         receipt["collector_manifest_sha256"] = collector_manifest
     atomic(

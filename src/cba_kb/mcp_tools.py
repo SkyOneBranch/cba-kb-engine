@@ -911,17 +911,22 @@ class KnowledgeDataset:
         *,
         demand_ledger_path: Optional[Path | str] = None,
     ) -> "KnowledgeDataset":
+        from .file_handoff import (
+            legacy_collector_digest, pin_snapshot, read_member, snapshot_paths, validate_originals, verified_snapshot,
+        )
+
         root = Path(data_dir)
-        if not root.is_dir():
+        if not root.is_dir() and not root.is_symlink():
             raise ValueError(f"DATA_DIR_NOT_FOUND: {root}")
-        files: Dict[str, bytes] = {}
-        for path in sorted(root.rglob("*")):
-            if not path.is_file() or path.is_symlink():
-                continue
-            rel = path.relative_to(root).as_posix()
-            if _is_forbidden_bundle_path(rel):
-                continue
-            files[rel] = path.read_bytes()
+        root = pin_snapshot(root)
+        paths = sorted(snapshot_paths(root))
+        source_manifest, verified = verified_snapshot(root, paths)
+        files: Dict[str, bytes] = {
+            rel: verified[rel] if source_manifest else read_member(root, rel)
+            for rel in paths if rel not in ("manifest.json", ".identity-links.lock") and not _is_forbidden_bundle_path(rel)
+        }
+        legacy_collector_digest(files.get("collector_shard_manifest.json"))
+        validate_originals(files, allow_legacy_txt_gap=source_manifest is None)
         return cls._from_file_map(files, demand_ledger_path=demand_ledger_path)
 
     @classmethod

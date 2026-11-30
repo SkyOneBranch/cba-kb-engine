@@ -1,0 +1,19 @@
+{
+  "requirement_id": "REQ-254",
+  "status": "FROZEN_ENGINE_SYNTHETIC_ACCEPTANCE",
+  "author": "Codex",
+  "base_sha": "78416432683e34e3b65fe2ad102b5f390a384968",
+  "test_files_sha256": {
+    "tests/test_tolerant_reader_handoff.py": "d555fc2f3617e9dd46cdef663b52bad73d7f7c26cb33d44eda34c5dae0d82b37"
+  },
+  "specification_sha256": {
+    "docs/validation/REQ-254_v2.5.4_frozen_spec.md": "a81e055d776fdbf845373e6849b2972dcacb979e8a1f2f55bc3660aa8b35b66b"
+  },
+  "baseline_pytest": {
+    "failed": 34,
+    "passed": 7,
+    "collection_errors": 0,
+    "exit_code": 1,
+    "log_sha256": "90c611f7bf0d012407c821537e4e21d86401102b25fe894240e5351e310bfbca"
+  }
+}
