@@ -1,0 +1,26 @@
+{
+  "requirement_id": "REQ-253",
+  "status": "FROZEN_ENGINE_SYNTHETIC_ACCEPTANCE",
+  "author": "Codex",
+  "base_sha": "b81177c7728367bac42e8e136351edfc4662352c",
+  "original_release_base_sha": "62b1ff3126d0d86c163480696ccda82a82f770ab",
+  "collector_readonly_comparison_sha": "762206121e7cfb7520595eba11e24c5b62b21eaa",
+  "collector_production_wire": "PENDING_BILATERAL_CONFIRMATION",
+  "test_files_sha256": {
+    "tests/acceptance/test_req253_league_wide_identity_events_known_time_and_portal.py": "49077c8f2d1ad66eb5172c24cb73c62ff74e2a06cb608af368e7bd22fcc72b03"
+  },
+  "specification_sha256": {
+    "docs/validation/REQ-253_Frozen_Specification.md": "d706bfe4f0b603388932e7d60f1e289848915d4341c4d58ffea84a29dbdd778d"
+  },
+  "baseline_pytest": {
+    "case_count": 62,
+    "failed_requirement_assertions": 53,
+    "passed_compatibility": 9,
+    "collection_errors": 0,
+    "skip": 0,
+    "xfail": 0,
+    "exit_code": 1,
+    "log_sha256": "58ce2e04dba3774041a69b330a343679d4a4db45b159c11069fef9836814428e"
+  },
+  "evidence_notes": "Execute the frozen file over the base SHA. Red cases exercise missing behavior via existing runnable interfaces; baseline green cases protect existing compatible behavior. The retained log has machine paths replaced with placeholders."
+}
