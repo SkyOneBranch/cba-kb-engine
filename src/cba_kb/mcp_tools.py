@@ -584,12 +584,18 @@ def _normalize_and_bridge_stats_records(
             return org_name_by_token[tid]
         return str(row.get(id_key) or "").strip()
 
+    def is_unconfirmed_managed_row(row: Mapping[str, Any], uid: str) -> bool:
+        external = str(row.get("cba_player_id") or row.get("provider_player_id") or "").strip()
+        return not uid and identity_links is not None and identity_links.manages("CBA_PLAYER_ID", external)
+
     norm_season: List[Dict[str, Any]] = []
     for raw in season_stats or ():
         if not isinstance(raw, Mapping):
             continue
         item = copy.deepcopy(dict(raw))
         uid = _resolve_uid(item)
+        if is_unconfirmed_managed_row(item, uid):
+            continue
         if uid:
             item["person_uid"] = uid
         else:
@@ -610,6 +616,8 @@ def _normalize_and_bridge_stats_records(
             continue
         item = copy.deepcopy(dict(raw))
         uid = _resolve_uid(item)
+        if is_unconfirmed_managed_row(item, uid):
+            continue
         if uid:
             item["person_uid"] = uid
         else:

@@ -277,6 +277,10 @@ def _append_notices(card: dict, notices: list[dict]) -> None:
             url = notice["source_url"].replace("(", "%28").replace(")", "%29")
             lines.append(f'- {summary} [公告来源]({url})')
         card["markdown"] = card["markdown"].rstrip() + "\n" + "\n".join(lines) + "\n"
+        payload = card["markdown"].encode("utf-8")
+        card["card_sha256"] = hashlib.sha256(payload).hexdigest()
+        if card.get("card_path"):
+            atomic(Path(card["card_path"]), payload)
 
 
 def refresh_instance_shards(
