@@ -81,7 +81,7 @@ def _is_attested(manifest: dict, key: bytes | None) -> bool:
 def _is_forbidden_shard_member(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/")
     low = norm.lower()
-    if any(low.endswith(ext) for ext in _FORBIDDEN_MEDIA_EXTS):
+    if low.endswith(".shard-attestation-key") or any(low.endswith(ext) for ext in _FORBIDDEN_MEDIA_EXTS):
         return True
     parts = [p.lower() for p in PurePosixPath(norm).parts if p and p != "."]
     if any(kw in part for part in parts for kw in _FORBIDDEN_KEYWORDS):
@@ -205,11 +205,13 @@ def build_sharded_bundle(
         assert_no_synthetic_stubs(src, label="sharded_source")
 
     org_aliases = _build_org_alias_map(src)
+    configured_key = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
+    key_path = Path(configured_key).resolve() if configured_key else None
     shared_members: List[Tuple[str, bytes]] = []
     shard_members: Dict[str, List[Tuple[str, bytes]]] = {oid: [] for oid in org_aliases}
 
     for path in sorted(src.rglob("*")):
-        if not path.is_file() or path.is_symlink():
+        if not path.is_file() or path.is_symlink() or (key_path is not None and path.resolve() == key_path):
             continue
         rel = path.relative_to(src).as_posix()
         if _is_forbidden_shard_member(rel) or (rel == EVIDENCE_RECEIPT and attestation_key is None):

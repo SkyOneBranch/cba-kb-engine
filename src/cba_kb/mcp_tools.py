@@ -951,12 +951,10 @@ class KnowledgeDataset:
     def _from_shard_snapshot(cls, files, manifest, blob, *, local_output, demand_ledger_path, clubs):
         from .club_sharding import _is_attested, refresh_attestation_key
 
-        audited = False
-        if "engine_attestation" in manifest:
-            key = refresh_attestation_key(local_output)
-            audited = _is_attested(manifest, key)
-            if key is not None and not audited:
-                raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
+        key = refresh_attestation_key(local_output)
+        audited = _is_attested(manifest, key)
+        if key is not None and not audited:
+            raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
         dataset = cls._from_file_map(files, demand_ledger_path=demand_ledger_path, audited_shards=audited)
         dataset.shard_manifest_sha256 = hashlib.sha256(blob).hexdigest()
         dataset.shard_club_count = len(set(clubs)) if clubs else len(manifest.get("shards") or {})

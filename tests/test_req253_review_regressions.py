@@ -82,9 +82,12 @@ def test_evidence_proof_requires_refresh_authority(tmp_path):
     manifest_path = shard_dir / "shard_manifest.json"
     manifest = json.loads(manifest_path.read_bytes())
     assert "engine_attestation" in manifest
-    qa._json(manifest_path, {**manifest, "engine_attestation": "0" * 64})
-    with pytest.raises(ValueError, match="INVALID_ENGINE_SHARD_ATTESTATION"):
-        KnowledgeDataset.from_sharded_dir(shard_dir)
+    wrong_signature = {**manifest, "engine_attestation": "0" * 64}
+    del manifest["engine_attestation"]
+    for invalid in (wrong_signature, manifest):
+        qa._json(manifest_path, invalid)
+        with pytest.raises(ValueError, match="INVALID_ENGINE_SHARD_ATTESTATION"):
+            KnowledgeDataset.from_sharded_dir(shard_dir)
 
 
 def test_rotating_remote_manifest_leaves_committed_cache_untouched(tmp_path):
@@ -364,3 +367,16 @@ def test_historical_aliases_and_bio_gaps_follow_subject_and_cutoff(tmp_path):
     result = qa._call(qa._server(source), "get_person_dossier", args)
     assert result["summary"]["aliases"] == ["岑中卫", "岑资深"]
     assert result["bio"] == {} and result["gap_count"] == 1
+
+
+def test_shard_builder_excludes_attestation_keys(tmp_path, monkeypatch):
+    source = qa._base(tmp_path / "source")
+    default = source / ".local-output.shard-attestation-key"
+    configured = source / "deployment-authority"
+    default.write_bytes(b"a" * 32)
+    configured.write_bytes(b"b" * 32)
+    monkeypatch.setenv("CBA_KB_SHARD_ATTESTATION_KEY_FILE", str(configured))
+    bundle = tmp_path / "bundle"
+    build_sharded_bundle(source, bundle)
+    files = load_sharded_file_map(bundle)
+    assert default.name not in files and configured.name not in files
