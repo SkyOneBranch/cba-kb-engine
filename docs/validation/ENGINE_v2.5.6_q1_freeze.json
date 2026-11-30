@@ -1,0 +1,37 @@
+{
+  "schema": "cba-kb.acceptance-freeze.v1",
+  "status": "Q1_ADDENDUM_CANDIDATE_REVIEW_PENDING",
+  "requirement_id": "ENGINE-v2.5.6-E1-E6",
+  "author": "Independent Codex Stage A",
+  "base_sha": "7db1f6910337632df229364c48c3f5fad71b522c",
+  "initial_commit_sha": "b6b164b3ffaca3185d9c49e894880a5c6630a756",
+  "initial_freeze_sha256": "c68c4aa16c10742d4a44415b42f15e057106d75473cc4555010d66f48a8c1da9",
+  "prior_q1": {
+    "reviewer": "Independent Antigravity Q1 Reviewer",
+    "model": "Gemini 4 Neon (Medium)",
+    "time": "2026-11-30T22:57:00+08:00",
+    "reviewed_head_sha": "b6b164b3ffaca3185d9c49e894880a5c6630a756",
+    "verdict": "FAIL",
+    "as_provided_sha256": "f44349478649fd1357f542ea4c563b64dc1ef557b87b7d4031b001dfd43ff679"
+  },
+  "specification_sha256": {
+    "docs/validation/ENGINE_v2.5.6_stage_a.md": "f41deb8910d1e3728a18745b4acc5650c81b8cf9d47ca0d444c06d8eae96b1cd",
+    "docs/validation/ENGINE_v2.5.6_q1_addendum.md": "5fe4fa947215488b38e591b69ba5d59ed66421a9011d2ed4a43e4ac48f24ad36"
+  },
+  "test_files_sha256": {
+    "tests/acceptance/test_engine_v256_stage_a.py": "5061e17487af30ebc2f246a92c4778a21cf7e9c233b30ae7c59f4991be4e60b6",
+    "tests/acceptance/test_engine_v256_q1_addendum.py": "9f96b0b82942bd802181d7284efc3a726e760f140b36ecc819212bd2dad6f9ea"
+  },
+  "baseline_pytest": {
+    "functional_or_behavioral_failures": 21,
+    "missing_new_cli_option_failures": 2,
+    "failed": 23,
+    "passed": 4,
+    "collection_errors": 0,
+    "exit_code": 1,
+    "log_sha256": "8b2f7475d36b29e503c2693e6722960eccb177c5ea6281fc2b659154b056a72c",
+    "junit_sha256": "405b4b4959a5f26213fe976cf4a33e874f9cabbf4f1274527277c970bc536264"
+  },
+  "controller_path_tier": "T0",
+  "effective_stage_tier": "T1"
+}
