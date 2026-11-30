@@ -385,7 +385,7 @@ def validate_social_post(post: Mapping[str, Any]) -> Dict[str, Any]:
     if status not in ("ACTIVE", "WITHDRAWN"):
         raise SocialWorkbenchError(f"INVALID_POST_STATUS:{status}")
 
-    confirmed = bool(post.get("transcript_human_confirmed", False))
+    confirmed = post.get("transcript_human_confirmed") is True
     return {
         "schema": SOCIAL_POST_SCHEMA,
         "post_id": post_id,
@@ -402,6 +402,14 @@ def validate_social_post(post: Mapping[str, Any]) -> Dict[str, Any]:
         "status": status,
         "raw_sha256": str(post.get("raw_sha256") or "").strip().lower(),
     }
+
+
+def _public_social_rights(row: Mapping[str, Any]) -> bool:
+    if "rights" in row:
+        rights = row["rights"]
+        if not isinstance(rights, Mapping) or rights.get("public_export_allowed") is not True:
+            return False
+    return row.get("visibility", "public_safe") == "public_safe"
 
 
 def project_social_for_person(
@@ -424,7 +432,7 @@ def project_social_for_person(
         status = str(raw_acc.get("account_status") or "").strip().upper()
         if status in ("WITHDRAWN", "IMPERSONATOR", "NONE"):
             continue
-        if is_public and status != "HUMAN_VERIFIED":
+        if is_public and (status != "HUMAN_VERIFIED" or not _public_social_rights(raw_acc)):
             continue
         accounts.append({
             "platform": str(raw_acc.get("platform") or "").upper(),
@@ -441,6 +449,8 @@ def project_social_for_person(
     projected_posts: List[Dict[str, Any]] = []
     for raw_post in posts or ():
         if not isinstance(raw_post, Mapping):
+            continue
+        if is_public and not _public_social_rights(raw_post):
             continue
         try:
             validated = validate_social_post(raw_post)
@@ -464,7 +474,7 @@ def project_social_for_person(
             else "[本人社媒动态 · SELF_STATEMENT]"
         )
         projected_posts.append({
-            **validated,
+            **{key: value for key, value in validated.items() if key != "raw_sha256" or not is_public},
             "epistemic_tag": ep_tag,
             "is_self_statement": not is_club_official,
         })
@@ -515,7 +525,7 @@ def project_social_for_organization(
         status = str(raw_acc.get("account_status") or "").strip().upper()
         if status in ("WITHDRAWN", "IMPERSONATOR", "NONE"):
             continue
-        if is_public and status != "HUMAN_VERIFIED":
+        if is_public and (status != "HUMAN_VERIFIED" or not _public_social_rights(raw_acc)):
             continue
         plat = str(raw_acc.get("platform") or "").upper()
         clean_url = clean_social_url_and_share_text(str(raw_acc.get("clean_profile_url") or ""))
@@ -537,6 +547,8 @@ def project_social_for_organization(
     for raw_post in posts or ():
         if not isinstance(raw_post, Mapping):
             continue
+        if is_public and not _public_social_rights(raw_post):
+            continue
         try:
             validated = validate_social_post(raw_post)
         except SocialWorkbenchError:
@@ -555,7 +567,7 @@ def project_social_for_organization(
             continue
         is_club_official = validated["epistemic_source_kind"] == "CLUB_OFFICIAL_ANNOUNCEMENT"
         projected_posts.append({
-            **validated,
+            **{key: value for key, value in validated.items() if key != "raw_sha256" or not is_public},
             "epistemic_tag": "[俱乐部官方蓝V · CLUB_OFFICIAL]" if is_club_official else "[本人社媒动态 · SELF_STATEMENT]",
             "is_self_statement": not is_club_official,
         })

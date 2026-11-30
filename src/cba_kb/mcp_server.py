@@ -396,7 +396,12 @@ class TieredKnowledgeMCPServer:
         started = time.perf_counter()
         is_error = False
         try:
+            rights_current = getattr(dataset, "public_rights_current", None)
+            if callable(rights_current) and not rights_current():
+                raise ValueError("PUBLIC_SCOPE_BLOCKED")
             result = dataset.call_tool(tool_name, arguments, auth_context=auth_context)
+            if callable(rights_current) and not rights_current():
+                raise ValueError("PUBLIC_SCOPE_BLOCKED")
             response = {
                 "jsonrpc": "2.0",
                 "id": msg_id,

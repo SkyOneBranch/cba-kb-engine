@@ -34,6 +34,21 @@ _FORBIDDEN_KEYWORDS = ("mcp_acl", "secret", "token")
 _FORBIDDEN_MEDIA_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".mp3", ".wav", ".m4a", ".aac")
 
 
+def refresh_rights_path(output: Path) -> Path:
+    return output.with_name(f".{output.name}.refresh-revocations")
+
+
+def local_public_rights_generation(output: Path) -> str | None:
+    from .file_handoff import read_member
+
+    locator = refresh_rights_path(output)
+    try:
+        payload = read_member(locator.parent, locator.name)
+    except FileNotFoundError:
+        return None
+    return hashlib.sha256(payload).hexdigest()
+
+
 def refresh_attestation_key(output: Path | None, *, create: bool = False) -> bytes | None:
     """Read the operator-owned signing key outside the published artifact."""
     setting = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
@@ -192,6 +207,7 @@ def build_sharded_bundle(
     *,
     reject_synthetic_stubs: bool = False,
     attestation_key: bytes | None = None,
+    public_rights_generation: str | None = None,
 ) -> Dict[str, Any]:
     """Build `shard_manifest.json` + `shared_core.tar.gz` + `shards/<org_id>.tar.gz`."""
     src = Path(source_dir)
@@ -244,6 +260,8 @@ def build_sharded_bundle(
         },
         "shards": shards_meta,
     }
+    if public_rights_generation is not None:
+        manifest["public_rights_generation"] = public_rights_generation
     if attestation_key is not None:
         manifest["engine_attestation"] = _attestation(manifest, attestation_key)
     atomic(
@@ -543,7 +561,8 @@ class ShardedHotReloadManager:
                     "current_manifest_sha256": prev_sha,
                     "release_id": getattr(getattr(server, "dataset", None), "release_id", None),
                     "club_count": self.club_count,
-                    "preserved_previous": True,
+                    "preserved_previous": not callable(getattr(self._active_dataset, "public_rights_current", None))
+                    or self._active_dataset.public_rights_current(),
                     "error": self.last_error,
                 }
 
