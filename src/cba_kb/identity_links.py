@@ -14,6 +14,7 @@ import re
 import stat
 
 from .common import atomic
+from .file_handoff import original_digest, read_member, snapshot_paths, validate_originals
 from .known_time import HistoricalCutoff, known_instant
 
 LINK_SCHEMA = "cba-kb.identity-link.v1"
@@ -40,8 +41,8 @@ def jsonl_bytes(rows: list[dict]) -> bytes:
 def original_verified(files: Mapping[str, bytes], digest: object) -> bool:
     if not isinstance(digest, str) or not HEX_DIGEST.fullmatch(digest):
         return False
-    artifact = files.get(f"evidence/{digest}.txt")
-    return artifact is not None and hmac.compare_digest(hashlib.sha256(artifact).hexdigest(), digest)
+    originals = [value for path, value in files.items() if original_digest(path) == digest]
+    return bool(originals) and all(hashlib.sha256(data).hexdigest() == digest for data in originals)
 
 
 EVIDENCE_RECEIPT = "verified_originals.json"
@@ -72,6 +73,18 @@ def _link_key(row: Mapping) -> tuple[str, str, str] | None:
     return system, external, uid
 
 
+def revocation_key(row: Mapping) -> tuple[str, str, str]:
+    key = _link_key(row)
+    operated = row.get("operated_at")
+    valid_time = (
+        "operated_at" not in row and row.get("status") == "UNMERGED"
+        or known_instant(operated) is not None and operated.endswith(("Z", "+00:00"))
+    )
+    if key is None or not valid_time or ("link_id" in row and not isinstance(row["link_id"], str)):
+        raise ValueError("INVALID_IDENTITY_REVOCATION")
+    return key
+
+
 def _confirmed_link(row: Mapping, files: Mapping[str, bytes], validated_rows: frozenset[str] = frozenset()) -> bool:
     confidence = row.get("confidence_tier")
     return (
@@ -90,15 +103,15 @@ class IdentityLinks:
         self._managed = set()
         self._revoked_ids = set()
         rows = jsonl_rows(files.get("identity_links.jsonl", b""))
-        for row in jsonl_rows(files.get("identity_unmerge_ledger.jsonl", b"")) + rows:
-            if row.get("status") == "UNMERGED" or "operated_at" in row:
-                key = _link_key(row)
-                if key is not None:
-                    self._revocations.add(key)
-                    self._managed.add(key[:2])
-                link_id = row.get("link_id")
-                if isinstance(link_id, str):
-                    self._revoked_ids.add(link_id)
+        revocations = jsonl_rows(files.get("identity_unmerge_ledger.jsonl", b""))
+        revocations.extend(row for row in rows if row.get("status") == "UNMERGED" or "operated_at" in row)
+        for row in revocations:
+            key = revocation_key(row)
+            self._revocations.add(key)
+            self._managed.add(key[:2])
+            link_id = row.get("link_id")
+            if isinstance(link_id, str):
+                self._revoked_ids.add(link_id)
         for row in rows:
             key = _link_key(row)
             if key is None or row.get("schema") != LINK_SCHEMA:
@@ -171,21 +184,26 @@ def mutate_identity(
             raise ValueError("INVALID_IDENTITY_STORE")
         links = jsonl_rows(link_path.read_bytes()) if link_path.exists() else []
         audits = jsonl_rows(audit_path.read_bytes()) if audit_path.exists() else []
+        revoked = audits + [
+            row for row in links if row.get("status") == "UNMERGED" or "operated_at" in row
+        ]
+        keys = {revocation_key(row) for row in revoked}
+        evidence = root / "evidence"
+        if evidence.is_symlink() or (evidence.exists() and not evidence.is_dir()):
+            raise ValueError("INVALID_EVIDENCE_DIRECTORY")
+        evidence_paths = list(snapshot_paths(evidence)) if evidence.is_dir() else []
+        originals = {
+            f"evidence/{relative}": read_member(evidence, relative)
+            for relative in evidence_paths if original_digest(f"evidence/{relative}") is not None
+        }
+        validate_originals(originals)
         if link_file is not None:
             link = json.loads(link_file.read_bytes())
             if not isinstance(link, dict):
                 raise ValueError("INVALID_IDENTITY_LINK")
-            digest = link.get("evidence_sha256")
-            originals = {}
-            if isinstance(digest, str) and HEX_DIGEST.fullmatch(digest):
-                relative = f"evidence/{digest}.txt"
-                original = root / relative
-                if original.is_file() and not original.is_symlink() and not original.parent.is_symlink():
-                    originals[relative] = original.read_bytes()
             if not _confirmed_link(link, originals) or link.get("status") != "ACTIVE":
                 raise ValueError("UNVERIFIED_IDENTITY_LINK")
-            revoked = audits + [prior for prior in links if prior.get("status") == "UNMERGED"]
-            if any(_link_key(prior) == _link_key(link) or prior.get("link_id") == link["link_id"] for prior in revoked):
+            if _link_key(link) in keys or any(row.get("link_id") == link["link_id"] for row in revoked):
                 raise ValueError("IDENTITY_LINK_REVOKED")
             matches = [prior for prior in links if prior.get("link_id") == link["link_id"]]
             if matches and matches != [link]:

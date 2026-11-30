@@ -32,7 +32,11 @@ def _date(value: object) -> str:
 
 
 def _visible(row: dict, tier: str) -> bool:
+    if tier not in ("public", "club_media", "club_scout", "owner"):
+        return False
     visibility = row.get("visibility")
+    if visibility is None:
+        visibility = "internal_full"
     if tier in ("club_scout", "owner"):
         return visibility in ("public_safe", "club_media", "internal_full")
     rights = row.get("rights")
