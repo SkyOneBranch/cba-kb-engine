@@ -2578,6 +2578,7 @@ def main():
             result = mutate_identity(
                 a.instance_dir, a.operator_acl, link_file=getattr(a, "link_file", None),
                 link_id=getattr(a, "link_id", None), reason=getattr(a, "reason", None),
+                require_pinned_acl=a.instance_root is not None,
             )
         elif a.command == 'refresh-instance-shards':
             from .instance_refresh import refresh_instance_shards

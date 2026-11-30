@@ -109,7 +109,7 @@ class OfficialEvents:
             # Capture timestamps are transport metadata. Rights are checked across equivalent copies.
             comparable = [{k: v for k, v in row.items() if k not in ("captured_at", "rights", "visibility")} for row in latest]
             if any(row != comparable[0] for row in comparable[1:]):
-                gaps += any(_visible(row, tier) and _matches(row, filters) for row in latest)
+                gaps += all(_visible(row, tier) for row in latest) and any(_matches(row, filters) for row in latest)
                 continue
             chosen = latest[0]
             if chosen.get("status") == "WITHDRAWN" or not all(_visible(row, tier) for row in latest):

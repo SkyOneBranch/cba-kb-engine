@@ -131,7 +131,7 @@ def _authorize(acl: Path | None) -> str:
     expected_acl = os.environ.get("CBA_KB_IDENTITY_ADMIN_ACL")
     if expected_acl and acl.resolve() != Path(expected_acl).resolve():
         raise ValueError("IDENTITY_ADMIN_REQUIRED")
-    fd = os.open(acl, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(acl, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         mode = os.fstat(handle.fileno())
         if not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.geteuid() or mode.st_mode & 0o077:
@@ -150,18 +150,19 @@ def _authorize(acl: Path | None) -> str:
 
 def mutate_identity(
     root: Path, acl: Path | None, *, link_file: Path | None = None,
-    link_id: str | None = None, reason: str | None = None,
+    link_id: str | None = None, reason: str | None = None, require_pinned_acl: bool = False,
 ) -> dict:
+    if not os.environ.get("CBA_KB_IDENTITY_ADMIN_ACL"):
+        # Managed instances must pin their ACL in deployment configuration.
+        local_acl = root.resolve().parent / "operator-acl.json"
+        if require_pinned_acl or os.environ.get("CBA_KB_INSTANCE_ROOT") or acl is None or acl.absolute() != local_acl:
+            raise ValueError("IDENTITY_ADMIN_REQUIRED")
     actor = _authorize(acl)
     if not root.is_dir() or root.is_symlink():
         raise ValueError("INVALID_INSTANCE_DIRECTORY")
     root_stat = root.stat()
     if root_stat.st_uid != os.geteuid() or root_stat.st_mode & 0o022:
         raise ValueError("IDENTITY_STORE_NOT_OWNER_CONTROLLED")
-    # Managed installations pin the ACL independently of command-line input.
-    # Development under the store owner may supply an ACL explicitly.
-    if not os.environ.get("CBA_KB_IDENTITY_ADMIN_ACL") and acl is not None and acl.resolve().parent != root.resolve().parent:
-        raise ValueError("IDENTITY_ADMIN_ACL_NOT_LOCAL")
     link_path, audit_path = root / "identity_links.jsonl", root / "identity_unmerge_ledger.jsonl"
     fd = os.open(root / ".identity-links.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as lock:
@@ -183,7 +184,8 @@ def mutate_identity(
                     originals[relative] = original.read_bytes()
             if not _confirmed_link(link, originals) or link.get("status") != "ACTIVE":
                 raise ValueError("UNVERIFIED_IDENTITY_LINK")
-            if any(_link_key(prior) == _link_key(link) or prior.get("link_id") == link["link_id"] for prior in audits):
+            revoked = audits + [prior for prior in links if prior.get("status") == "UNMERGED"]
+            if any(_link_key(prior) == _link_key(link) or prior.get("link_id") == link["link_id"] for prior in revoked):
                 raise ValueError("IDENTITY_LINK_REVOKED")
             matches = [prior for prior in links if prior.get("link_id") == link["link_id"]]
             if matches and matches != [link]:

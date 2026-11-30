@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import csv
+import hashlib
 import io
 import json
 import re
@@ -27,7 +28,7 @@ import tarfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .demand_ledger import normalize_demand_receipts, record_supply_hit
+from .demand_ledger import DEMAND_LEDGER_SCHEMA, load_demand_ledger, normalize_demand_receipts, record_supply_stage
 from .identity_links import EVIDENCE_RECEIPT, HEX_DIGEST, IdentityLinks, SYSTEMS, evidence_verified, jsonl_rows
 from .known_time import HistoricalCutoff, known_instant, parse_as_of
 from .official_events import FILTERS, OfficialEvents
@@ -725,6 +726,7 @@ class KnowledgeDataset:
         self.rulesets = rulesets
         self.supports_official_events = supports_official_events
         self.published_demands: list[dict] = []
+        self._loaded_demand_ids: dict[str, set[str]] = {}
         self.shard_manifest_sha256: str | None = None
         self.shard_club_count: int | None = None
         self._cutoff: HistoricalCutoff | None = None
@@ -930,10 +932,35 @@ class KnowledgeDataset:
         clubs: Optional[Sequence[str]] = None,
         demand_ledger_path: Optional[Path | str] = None,
     ) -> "KnowledgeDataset":
-        from .club_sharding import load_sharded_file_map
+        from .club_sharding import _load_manifest_members, _local_manifest, _parse_manifest
 
-        files = load_sharded_file_map(shard_dir, clubs=clubs)
-        return cls._from_file_map(files, demand_ledger_path=demand_ledger_path, audited_shards=True)
+        root = Path(shard_dir)
+        blob = _local_manifest(root)
+        manifest = _parse_manifest(blob)
+        files = _load_manifest_members(root, manifest, clubs)
+        if _local_manifest(root) != blob:
+            raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
+        dataset = cls._from_shard_snapshot(
+            files, manifest, blob, local_output=root.parent if root.name == "shards" else None,
+            demand_ledger_path=demand_ledger_path, clubs=clubs,
+        )
+        dataset.record_loaded_supply()
+        return dataset
+
+    @classmethod
+    def _from_shard_snapshot(cls, files, manifest, blob, *, local_output, demand_ledger_path, clubs):
+        from .club_sharding import _is_attested, refresh_attestation_key
+
+        audited = False
+        if "engine_attestation" in manifest:
+            key = refresh_attestation_key(local_output)
+            audited = _is_attested(manifest, key)
+            if key is not None and not audited:
+                raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
+        dataset = cls._from_file_map(files, demand_ledger_path=demand_ledger_path, audited_shards=audited)
+        dataset.shard_manifest_sha256 = hashlib.sha256(blob).hexdigest()
+        dataset.shard_club_count = len(set(clubs)) if clubs else len(manifest.get("shards") or {})
+        return dataset
 
     @classmethod
     def from_bundle_tarball(
@@ -1117,8 +1144,7 @@ class KnowledgeDataset:
                 for uid in sorted(self.identity_links.lookup(system, external, self._cutoff))
                 if uid in self._person_by_uid
             ]
-            status = "RESOLVED" if len(matches) == 1 else "AMBIGUOUS" if matches else "NOT_FOUND"
-            return {"status": status, "matches": matches, "clarification_needed": len(matches) > 1}
+            return self._resolve_response(matches, query, club_hint)
         q_cf = _normalize_text(query)
 
         exact_id_matches: List[Dict[str, Any]] = []
@@ -1196,6 +1222,36 @@ class KnowledgeDataset:
             if narrowed:
                 matches = narrowed
 
+        return self._resolve_response(matches, query, club_hint)
+
+    def record_loaded_supply(self) -> None:
+        if not self.demand_ledger_path or not self.shard_manifest_sha256 or not self.published_demands:
+            return
+        published_ids = {row["demand_id"] for row in self.published_demands}
+        subjects = {}
+        for row in load_demand_ledger(self.demand_ledger_path):
+            demand = row.get("demand_id")
+            if row.get("schema") != DEMAND_LEDGER_SCHEMA or not isinstance(demand, str) or demand not in published_ids:
+                continue
+            subject = row.get("subject_ref")
+            query = row.get("query_key_normalized")
+            if subject is None and self.identity_links is not None and isinstance(query, str):
+                system, separator, external = query.partition(":")
+                if separator and system in SYSTEMS:
+                    matches = self.identity_links.lookup(system, external)
+                    if len(matches) == 1:
+                        subject = next(iter(matches))
+            if isinstance(subject, str) and (
+                subject in self._person_by_uid or any(org.get("organization_id") == subject for org in self.organizations)
+            ):
+                subjects.setdefault(subject, set()).add(demand)
+        record_supply_stage(
+            self.demand_ledger_path, demand_ids=set().union(*subjects.values()),
+            published=self.published_demands, snapshot_digest=self.shard_manifest_sha256, stage="LOADED",
+        )
+        self._loaded_demand_ids = subjects
+
+    def _resolve_response(self, matches: list[dict], query: str, club_hint: str) -> dict:
         if not matches:
             if self.demand_ledger_path is not None:
                 from .demand_ledger import record_demand_miss
@@ -1214,9 +1270,9 @@ class KnowledgeDataset:
             }
         if len(matches) == 1:
             if self.demand_ledger_path and self.shard_manifest_sha256 and self.published_demands:
-                record_supply_hit(
-                    self.demand_ledger_path, subject_ref=matches[0]["entity_id"],
-                    published=self.published_demands, snapshot_digest=self.shard_manifest_sha256,
+                record_supply_stage(
+                    self.demand_ledger_path, demand_ids=self._loaded_demand_ids.get(matches[0]["entity_id"], set()),
+                    published=self.published_demands, snapshot_digest=self.shard_manifest_sha256, stage="HIT",
                 )
             return {
                 "status": "RESOLVED",
@@ -1712,11 +1768,23 @@ class KnowledgeDataset:
         season = season_match.group(0) if season_match else (season_hint or "")
 
         subject = self._find_person_in_sentence(sentence, person_hint)
-        if subject is not None:
-            filters = {"person_uid": subject["person_uid"]}
+        filters = {"person_uid": subject["person_uid"]} if subject is not None else {}
+        if not filters and club_hint:
+            clubs = [
+                org["organization_id"] for org in self.organizations
+                if org.get("organization_id") and any(
+                    self._club_matches(org.get(field), club_hint)
+                    for field in ("organization_id", "short_name", "canonical_name")
+                )
+            ]
+            if len(clubs) == 1:
+                filters["organization_id"] = clubs[0]
+        if filters:
             if season:
                 filters["season"] = season
             notices, _ = self.official_events.select(filters, tier, self._cutoff)
+            if subject is None:
+                notices = [row for row in notices if not row.get("person_uids")]
             normalized = sentence.strip().rstrip("。！？")
             match = next((row for row in notices if normalized == row["summary"].strip().rstrip("。！？")), None)
             if match is not None:
@@ -1725,7 +1793,11 @@ class KnowledgeDataset:
                     and row["occurred_date"] == match["occurred_date"]
                     and row["organization_ids"] == match["organization_ids"]
                 ]
-                disputed = any(row.get("details") != match.get("details") for row in peers)
+                disputed = any(
+                    row.get("details") != match.get("details")
+                    or row["summary"].strip().rstrip("。！？") != normalized
+                    for row in peers
+                )
                 return {
                     "sentence": sentence, "verdict": "MULTI_SOURCE_DISCREPANCY" if disputed else "VERIFIED_MATCH",
                     "citations": list(dict.fromkeys(row["source_url"] for row in peers)),
@@ -1988,20 +2060,77 @@ class KnowledgeDataset:
     # ------------------------------------------------------------------
     # Unified Dispatcher
     # ------------------------------------------------------------------
-    def _historical_view(self, cutoff: HistoricalCutoff) -> tuple["KnowledgeDataset", int]:
+    def _historical_view(self, cutoff: HistoricalCutoff, tool: str, args: Mapping, tier: str) -> tuple["KnowledgeDataset", int]:
         view = copy.copy(self)
         view._cutoff = cutoff
         view.demand_ledger_path = None
         gaps = 0
 
-        def available(rows: Iterable[dict]) -> list[dict]:
+        person_uid = args.get("person_uid") or args.get("person_hint")
+        person_name = _normalize_text(args.get("name"))
+        club = args.get("club") or args.get("club_hint")
+        season = args.get("season") or args.get("season_hint")
+        mode = args.get("mode", "season_stats")
+        sections = args.get("sections", _ALL_DOSSIER_SECTIONS)
+        relevant = {
+            "get_person_dossier": {"persons"},
+            "get_club_roster": {"organizations", "roster_ledger", "registration_time_slices", "master_rows", "club_contexts"},
+            "query_stats_and_games": {"season_stats" if mode == "season_stats" else "game_logs"},
+            "verify_statement": set(),
+        }[tool]
+        if tool == "get_person_dossier":
+            section_sources = {
+                "summary": ("role_tenures",), "bio": ("bio_profiles",),
+                "career_stats": ("season_stats",), "recent_games": ("game_logs",),
+                "stories": ("stories",), "overseas": ("overseas_tenures",), "youth_national": ("youth_tenures",),
+                "social": ("social_profiles", "social_posts"),
+                "references": ("bio_profiles", "season_stats", "overseas_tenures", "youth_tenures", "stories"),
+            }
+            relevant.update(source for section in sections for source in section_sources.get(str(section), ()))
+
+        def visible(row: Mapping) -> bool:
+            visibility = row.get("visibility")
+            return (
+                visibility in (None, "public_safe")
+                or (visibility == "club_media" and tier != "public")
+                or (visibility == "internal_full" and tier_allows_internal(tier))
+            )
+
+        def allows_gap(row: Mapping, source: str) -> bool:
+            if source not in relevant:
+                return False
+            if source in ("stories", "social_profiles", "social_posts") and not tier_allows_internal(tier):
+                policy = row.get("visibility_policy")
+                if source != "stories" or not isinstance(policy, Mapping) or policy.get("public_export_allowed") is not True:
+                    return False
+            if person_uid and row.get("person_uid") != person_uid:
+                if source != "stories" or not any(
+                    isinstance(subject, Mapping) and subject.get("person_uid") == person_uid
+                    for subject in row.get("participants") or ()
+                ):
+                    return False
+            if person_name:
+                names = (row.get("player_name"), row.get("canonical_name"), row.get("name"))
+                if person_name not in {_normalize_text(name) for name in names}:
+                    return False
+            if club and not any(self._club_matches(row.get(key), club) for key in (
+                "club", "organization_id", "club_id", "short_name", "canonical_name",
+            )):
+                return False
+            if season and row.get("season") != season and source not in ("organizations", "club_contexts"):
+                return False
+            return not args.get("match_type") or row.get("match_type") == args["match_type"]
+
+        def available(rows: Iterable[dict], source: str = "") -> list[dict]:
             nonlocal gaps
             kept = []
             for row in rows:
+                if not visible(row):
+                    continue
                 instant = row.get("known_time")
                 if cutoff.includes(instant):
                     kept.append(row)
-                elif known_instant(instant) is None:
+                elif known_instant(instant) is None and allows_gap(row, source):
                     gaps += 1
             return kept
 
@@ -2009,21 +2138,36 @@ class KnowledgeDataset:
             "organizations", "master_rows", "stories", "roster_ledger", "registration_time_slices",
             "overseas_tenures", "youth_tenures", "social_profiles", "social_posts",
         ):
-            setattr(view, attribute, available(getattr(self, attribute)))
+            setattr(view, attribute, available(getattr(self, attribute), attribute))
         view.persons = [
-            {**person, "role_tenures": available(person.get("role_tenures") or []),
-             "aliases": [], "current_club": None, "primary_club": None}
-            for person in available(self.persons)
+            {**person, "role_tenures": available(
+                ({**row, "person_uid": person.get("person_uid")} for row in person.get("role_tenures") or ()
+                 if isinstance(row, Mapping)),
+                "role_tenures",
+             ),
+             "aliases": [
+                 name for alias in person.get("aliases") or ()
+                 for name in ([alias] if isinstance(alias, str) else
+                              [alias.get("alias")] if isinstance(alias, Mapping)
+                              and cutoff.includes(alias.get("known_time")) else [])
+                 if isinstance(name, str)
+             ], "current_club": None, "primary_club": None}
+            for person in available(self.persons, "persons")
         ]
         view._person_by_uid = {person["person_uid"]: person for person in view.persons if person.get("person_uid")}
         view.bio_profiles = {
-            uid: row for uid, row in self.bio_profiles.items() if cutoff.includes(row.get("known_time"))
+            row["person_uid"]: row for row in available(
+                ({**bio, "person_uid": uid} for uid, bio in self.bio_profiles.items()), "bio_profiles",
+            )
         }
         view.coach_role_facets = self.coach_role_facets if cutoff.includes(self.coach_role_facets.get("known_time")) else {}
-        view.club_contexts = {}
+        view.club_contexts = {
+            oid: context for oid, context in self.club_contexts.items()
+            if available([{**context, "organization_id": oid}], "club_contexts")
+        }
         view.shenzhen_pilot_context = {}
         view.season_stats, view.game_logs = _normalize_and_bridge_stats_records(
-            available(self._raw_season_stats), available(self._raw_game_logs), view.persons,
+            available(self._raw_season_stats, "season_stats"), available(self._raw_game_logs, "game_logs"), view.persons,
             view.organizations, self.identity_links, cutoff,
         )
         return view, gaps
@@ -2063,7 +2207,7 @@ class KnowledgeDataset:
             "query_official_events": self.tool_query_official_events,
         }
         handler = dispatch.get(tool_name)
-        if handler is None:
+        if handler is None or (tool_name == "query_official_events" and not self.supports_official_events):
             raise KeyError(f"Unknown tool: {tool_name}")
 
         # Enforce additionalProperties: false from TIERED_TOOL_DEFINITIONS
@@ -2075,7 +2219,7 @@ class KnowledgeDataset:
 
         if "as_of" in arguments and tool_name in _HISTORICAL_TOOLS:
             cutoff = parse_as_of(arguments["as_of"])
-            view, gaps = self._historical_view(cutoff)
+            view, gaps = self._historical_view(cutoff, tool_name, arguments, auth_context.effective_tier)
             result = getattr(view, handler.__name__)(arguments, auth_context)
             return {**result, "effective_as_of": cutoff.label, "gap_count": gaps}
         return handler(arguments, auth_context)

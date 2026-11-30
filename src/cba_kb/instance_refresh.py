@@ -26,8 +26,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .club_card_builder import build_club_panorama_card
-from .club_sharding import build_sharded_bundle
-from .common import atomic
+from .club_sharding import build_sharded_bundle, refresh_attestation_key
+from .common import atomic, publish_directory
 from .demand_ledger import normalize_demand_receipts
 from .identity_links import EVIDENCE_RECEIPT, IdentityLinks, evidence_row_fingerprint, jsonl_bytes, jsonl_rows, original_verified
 from .official_events import OfficialEvents
@@ -55,7 +55,7 @@ def _should_skip_source_rel(rel: str) -> bool:
     name_low = parts[-1].lower()
     if any(name_low.endswith(ext) for ext in _FORBIDDEN_MEDIA_EXTS):
         return True
-    if any(kw in name_low for kw in _FORBIDDEN_SECRET_NAMES):
+    if name_low.endswith(".shard-attestation-key") or any(kw in name_low for kw in _FORBIDDEN_SECRET_NAMES):
         return True
     return False
 
@@ -300,6 +300,10 @@ def refresh_instance_shards(
         raise ValueError("INVALID_REFRESH_OUTPUT")
     if out.is_symlink() or (out.exists() and not out.is_dir()):
         raise ValueError("INVALID_REFRESH_OUTPUT")
+    inst, out = inst.resolve(), out.resolve()
+    configured_key = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
+    if configured_key and inst.resolve() in Path(configured_key).resolve().parents:
+        raise ValueError("ATTESTATION_KEY_INSIDE_SOURCE")
     out.parent.mkdir(parents=True, exist_ok=True)
     lock_path = out.with_name(f".{out.name}.refresh-lock")
     descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -317,17 +321,9 @@ def refresh_instance_shards(
                 inst, candidate, previous=out,
                 reject_synthetic_stubs=reject_synthetic_stubs,
                 build_single_bundle=build_single_bundle, reference_year=reference_year,
+                attestation_key=refresh_attestation_key(out, create=True),
             )
-            if out.exists():
-                out.rename(backup)
-            try:
-                candidate.rename(out)
-            except OSError:
-                if backup.exists():
-                    backup.rename(out)
-                raise
-            if backup.exists():
-                shutil.rmtree(backup)
+            publish_directory(candidate, out)
             return result
 
 
@@ -336,6 +332,7 @@ def _build_refresh_output(
     out: Path,
     *,
     previous: Path,
+    attestation_key: bytes,
     reject_synthetic_stubs: bool,
     build_single_bundle: bool,
     reference_year: int,
@@ -500,7 +497,10 @@ def _build_refresh_output(
 
     def _add_query(q: Any) -> None:
         sq = str(q or "").strip()
-        if sq and sq not in retired and sq.casefold() not in seen_queries:
+        # Rebuild previously published historical cards from current, audited inputs.
+        old_page = previous / "public_site" / "persons" / f"{sq.lower()}.html"
+        published = bool(re.fullmatch(r"PERS-[A-Za-z0-9-]+", sq) and old_page.is_file() and not old_page.is_symlink())
+        if sq and (sq not in retired or published) and sq.casefold() not in seen_queries:
             seen_queries.add(sq.casefold())
             person_queries.append(sq)
 
@@ -677,7 +677,9 @@ def _build_refresh_output(
 
     # 6. Build sharded bundle + optional single tarball
     shards_dir = out / "shards"
-    manifest = build_sharded_bundle(staging, shards_dir, reject_synthetic_stubs=reject_synthetic_stubs)
+    build_sharded_bundle(
+        staging, shards_dir, reject_synthetic_stubs=reject_synthetic_stubs, attestation_key=attestation_key,
+    )
     single_sha: Optional[str] = None
     if build_single_bundle:
         single_sha = _write_single_bundle_tarball(staging, out / "instance_bundle.tar.gz")

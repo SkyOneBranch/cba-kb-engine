@@ -9,6 +9,8 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import os
+import stat
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +47,15 @@ def load_demand_ledger(ledger_path: Path | str) -> List[Dict[str, Any]]:
     return out
 
 
+def _ledger_lock(path: Path):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    handle = os.fdopen(fd, "a+b")
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        handle.close()
+        raise ValueError("INVALID_DEMAND_LOCK")
+    return handle
+
+
 def record_demand_miss(
     ledger_path: Path | str,
     *,
@@ -68,7 +79,7 @@ def record_demand_miss(
     ts = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     p.parent.mkdir(parents=True, exist_ok=True)
-    with p.with_suffix(p.suffix + ".lock").open("a+b") as lock:
+    with _ledger_lock(p.with_suffix(p.suffix + ".lock")) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         entries = load_demand_ledger(p)
         matched: Optional[Dict[str, Any]] = None
@@ -140,35 +151,35 @@ def normalize_demand_receipts(blob: bytes) -> bytes:
     return jsonl_bytes([unique[key] for key in sorted(unique)])
 
 
-def record_supply_hit(
-    ledger_path: Path, *, subject_ref: str, published: list[dict], snapshot_digest: str,
+def record_supply_stage(
+    ledger_path: Path, *, demand_ids: set[str], published: list[dict], snapshot_digest: str, stage: str,
 ) -> None:
-    """Bind a successful confirmed query to its published demand and active snapshot."""
+    """Record a load or a subsequent successful query on the same snapshot."""
     from .identity_links import jsonl_bytes, jsonl_rows
 
-    demands = {
-        row["demand_id"] for row in load_demand_ledger(ledger_path)
-        if row.get("schema") == DEMAND_LEDGER_SCHEMA and row.get("subject_ref") == subject_ref
-        and isinstance(row.get("demand_id"), str)
-    }
-    matching = [row for row in published if row["demand_id"] in demands]
+    matching = [row for row in published if row["demand_id"] in demand_ids]
     if not matching:
         return
     path = ledger_path.with_name("engine_demand_receipts.jsonl")
-    with path.with_suffix(".lock").open("a+b") as lock:
+    with _ledger_lock(path.with_suffix(".lock")) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = jsonl_rows(path.read_bytes()) if path.is_file() else []
-        seen = {(row["demand_id"], row["attempt_id"], row["stage"]) for row in previous}
+        seen = {(row["demand_id"], row["attempt_id"], row["stage"]): row for row in previous}
         updated = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        additions = []
         for row in matching:
-            for stage in ("LOADED", "HIT"):
-                key = row["demand_id"], row["attempt_id"], stage
-                if key in seen:
-                    continue
-                seen.add(key)
-                previous.append({
-                    "demand_id": key[0], "attempt_id": key[1], "stage": stage, "status": "SUCCEEDED",
-                    "producer": "engine", "updated_at": updated, "result_ref": row.get("result_ref"),
-                    "shard_manifest_sha256": snapshot_digest,
-                })
-        atomic(path, jsonl_bytes(previous))
+            demand, attempt = row["demand_id"], row["attempt_id"]
+            if (demand, attempt, stage) in seen:
+                continue
+            loaded = seen.get((demand, attempt, "LOADED"), {})
+            if stage == "HIT" and (
+                loaded.get("shard_manifest_sha256") != snapshot_digest or loaded.get("status") != "SUCCEEDED"
+            ):
+                continue
+            additions.append({
+                "demand_id": demand, "attempt_id": attempt, "stage": stage, "status": "SUCCEEDED",
+                "producer": "engine", "updated_at": updated, "result_ref": row.get("result_ref"),
+                "shard_manifest_sha256": snapshot_digest,
+            })
+        if additions:
+            atomic(path, jsonl_bytes([*previous, *additions]))

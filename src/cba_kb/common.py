@@ -88,3 +88,27 @@ def lock(path):
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def publish_directory(candidate: Path, target: Path) -> None:
+    """Publish a sibling directory with one atomic filesystem operation."""
+    import ctypes
+    import sys
+
+    if target.is_symlink() or (target.exists() and not target.is_dir()):
+        raise ValueError("INVALID_DIRECTORY_TARGET")
+    if not target.exists():
+        candidate.rename(target)
+    else:
+        libc = ctypes.CDLL(None, use_errno=True)
+        source, destination = os.fsencode(candidate), os.fsencode(target)
+        if sys.platform == "darwin":
+            result = libc.renamex_np(source, destination, 2)  # RENAME_SWAP
+        elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+            result = libc.renameat2(-100, source, -100, destination, 2)  # AT_FDCWD, RENAME_EXCHANGE
+        else:
+            raise OSError("ATOMIC_DIRECTORY_EXCHANGE_UNAVAILABLE")
+        if result != 0:
+            number = ctypes.get_errno()
+            raise OSError(number, os.strerror(number), target)
+    _fsync_parent_dir(target.parent)
