@@ -75,3 +75,25 @@ def test_external_publish_diagnostic_does_not_generate_engine_receipts(tmp_path)
     assert refresh(source, out)["demand_receipts_quarantined"] == {"EXTERNAL_PUBLISHED": 1}
     assert qa._call(sharded(out, demand), "resolve_entity", args)["status"] == "NOT_FOUND"
     assert not demand.with_name("engine_demand_receipts.jsonl").exists()
+
+
+def test_current_accepts_collector_v074_snapshot_layout(tmp_path):
+    root, out = tmp_path / "runtime", tmp_path / "out"
+    batch = qa._base(root / "snapshots" / "batch-qa254", release="batch-qa254")
+    path = manifest(batch)
+    (root / "current").symlink_to("snapshots/batch-qa254", target_is_directory=True)
+    loaded = KnowledgeDataset.from_data_dir(root)
+    assert loaded.release_id == "batch-qa254"
+    assert refresh(root, out)["source_manifest_sha256"] == sha256(path.read_bytes()).hexdigest()
+    assert qa._call(sharded(out), "kb_status", {})["release_id"] == "batch-qa254"
+
+
+def test_current_rejects_a_symlinked_snapshots_directory(tmp_path):
+    root = tmp_path / "runtime"
+    batch = qa._base(tmp_path / "external" / "batch-qa254")
+    manifest(batch)
+    root.mkdir()
+    (root / "snapshots").symlink_to(batch.parent, target_is_directory=True)
+    (root / "current").symlink_to("snapshots/batch-qa254", target_is_directory=True)
+    with pytest.raises(ValueError, match="INVALID_SNAPSHOT_CURRENT"):
+        KnowledgeDataset.from_data_dir(root)

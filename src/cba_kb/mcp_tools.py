@@ -915,7 +915,10 @@ class KnowledgeDataset:
             legacy_collector_digest, pin_snapshot, read_member, snapshot_paths, validate_originals, verified_snapshot,
         )
 
-        root = pin_snapshot(Path(data_dir))
+        root = Path(data_dir)
+        if not root.is_dir() and not root.is_symlink():
+            raise ValueError(f"DATA_DIR_NOT_FOUND: {root}")
+        root = pin_snapshot(root)
         paths = sorted(snapshot_paths(root))
         source_manifest, verified = verified_snapshot(root, paths)
         files: Dict[str, bytes] = {

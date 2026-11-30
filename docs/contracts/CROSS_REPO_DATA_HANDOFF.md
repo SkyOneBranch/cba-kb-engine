@@ -8,4 +8,4 @@ Engine appends revocation records to `identity_unmerge_ledger.jsonl`. Consumers 
 
 Consumers ignore compatible additions and apply documented defaults for missing optional fields. Core fields, declared hashes and authorization are validated. The repositories communicate only through immutable snapshots and one-way JSONL over Oracle, R2, or shared local directories. Synchronous RPC or CLI callbacks, cross-repository runtime SHA pins, and a bidirectional state machine are prohibited.
 
-See the [versioned wire formats and acceptance rules](../validation/REQ-254_v2.5.4_frozen_spec.md).
+See the [versioned wire formats and acceptance rules](../validation/REQ-254_v2.5.4_frozen_spec.md) and the [Collector pointer supplement](../validation/REQ-254_Collector_Pointer_Addendum.md).

@@ -31,7 +31,12 @@ def pin_snapshot(root: Path) -> Path:
             raise ValueError("INVALID_SNAPSHOT_CURRENT")
         return root
     target = os.readlink(current)
-    if not _safe_relative(target) or "/" in target:
+    if not _safe_relative(target):
+        raise ValueError("INVALID_SNAPSHOT_CURRENT")
+    parts = target.split("/")
+    if len(parts) > 1 and (
+        len(parts) != 2 or parts[0] != "snapshots" or (root / "snapshots").is_symlink()
+    ):
         raise ValueError("INVALID_SNAPSHOT_CURRENT")
     batch = root / target
     if batch == current or batch.is_symlink() or not batch.is_dir():
