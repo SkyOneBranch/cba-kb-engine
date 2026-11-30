@@ -147,10 +147,11 @@ def test_xhs_projection_cleans_tracking_and_limits_unverified_transcript(tmp_pat
     qa._manifest(batch)
     qa._ok(qa._run(wire, out))
     assert base in qa._club(out, qa.GD) and tracked not in qa._club(out, qa.GD)
-    for tier in ("public", "club_media"):
-        dossier = qa._call(out, "get_person_dossier",
-                           {"person_uid": qa.DOMESTIC, "sections": ["social"]}, tier)
-        assert dossier["social"]["posts"] == []
+    dossier = qa._call(out, "get_person_dossier", {"person_uid": qa.DOMESTIC, "sections": ["social"]})
+    assert dossier["social"]["posts"] == []
+    media = qa._call(out, "get_person_dossier",
+                     {"person_uid": qa.DOMESTIC, "sections": ["social"]}, "club_media")
+    assert media["social"]["posts"][0]["transcript_human_confirmed"] is False
 
 
 def test_collector_stats_keep_grain_and_avoid_name_only_merge(tmp_path):

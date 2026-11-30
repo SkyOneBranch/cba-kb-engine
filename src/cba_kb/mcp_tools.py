@@ -1484,11 +1484,11 @@ class KnowledgeDataset:
         if "social" in sections:
             from .social_workbench import project_social_for_person
 
-            social_vis = "internal_full" if tier_allows_internal(tier) else "public_safe"
+            social_vis = "public_safe" if tier == "public" else "internal_full"
             result["social"] = project_social_for_person(
                 uid,
-                profiles=self.social_profiles,
-                posts=self.social_posts,
+                profiles=[row for row in self.social_profiles if record_visible_to_tier(row, tier)],
+                posts=[row for row in self.social_posts if record_visible_to_tier(row, tier)],
                 visibility=social_vis,
             )
 
