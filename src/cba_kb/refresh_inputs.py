@@ -104,6 +104,31 @@ def _instant(value):
     return instant.astimezone(timezone.utc).isoformat()
 
 
+def _registration_time(value):
+    if value is None:
+        return None
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return date.fromisoformat(value).isoformat()
+    return _instant(value)
+
+
+def _same_registration_time(left, right):
+    if left is None or right is None:
+        return left == right
+    return left == right or ((len(left) == 10 or len(right) == 10) and left[:10] == right[:10])
+
+
+def _registration_order(row):
+    return row.get("effective_at") or "", row.get("published_at") or ""
+
+
+def _legacy_registration_time(row):
+    try:
+        return _registration_time(row.get("effective_at") or row.get("published_at") or row.get("known_time"))
+    except ValueError:
+        return None
+
+
 def _url_host(value):
     if not isinstance(value, str) or any(c.isspace() for c in value):
         return None
@@ -303,8 +328,8 @@ def registration_rows(source, people, orgs, quarantine):
             quarantine["REGISTRATION_FIELD_INVALID"] += 1
             continue
         try:
-            effective = _instant(row.get("effective_at") or row.get("published_at"))
-            published = _instant(row["published_at"]) if row.get("published_at") else effective
+            published = _registration_time(row.get("published_at"))
+            effective = _registration_time(row.get("effective_at")) or published
         except ValueError:
             quarantine["REGISTRATION_TIME_INVALID"] += 1
             continue
@@ -323,14 +348,14 @@ def registration_rows(source, people, orgs, quarantine):
         if not public:
             quarantine["REGISTRATION_PUBLIC_RIGHTS_UNVERIFIED"] += 1
         try:
-            valid_to = _instant(row["valid_to"]) if row.get("valid_to") is not None else None
+            valid_to = _registration_time(row.get("valid_to"))
         except ValueError:
             quarantine["REGISTRATION_TIME_INVALID"] += 1
             continue
-        if valid_to and valid_to <= effective:
+        if valid_to and (not effective or valid_to <= effective or _same_registration_time(valid_to, effective)):
             quarantine["REGISTRATION_INVALID_INTERVAL"] += 1
             continue
-        if status not in {"REGISTERED", "ACTIVE"} and (not evidenced or not _authority(url)):
+        if status not in {"REGISTERED", "ACTIVE"} and (not effective or not evidenced or not _authority(url)):
             quarantine["REGISTRATION_OPERATION_UNVERIFIED"] += 1
             continue
         output.append(dict(
@@ -374,23 +399,29 @@ def registration_projection(old, incoming, legacy, scopes, observed_until, quara
         if until > cutoff or not all(registration_scope(scope)):
             continue
         incoming_keys = {registration_key(row) for row in incoming
-                         if row["public"] and row["effective_at"] <= until}
+                         if row["public"] and (not row.get("effective_at") or row["effective_at"] <= until)}
         for row in [*old, *legacy]:
             key = registration_key(row)
-            if (registration_scope(row) == registration_scope(scope)
-                    and key not in incoming_keys and (row.get("effective_at") or "") <= until):
+            when = _legacy_registration_time(row)
+            if (registration_scope(row) == registration_scope(scope) and key not in incoming_keys
+                    and when and when <= until and (len(when) != 10 or when != until[:10])):
                 closed = dict(row, status="CANCELLED", effective_at=until, published_at=until,
                               valid_to=None, reason="AUTHORITATIVE_ABSENCE")
                 facts[canonical_json_bytes(closed)] = closed
 
     by_key = defaultdict(list)
     for row in facts.values():
-        if row["effective_at"] <= cutoff and row["published_at"] <= cutoff:
+        if all(value <= cutoff for value in _registration_order(row)):
             by_key[registration_key(row)].append(row)
     current = {}
     for key, revisions in by_key.items():
-        moment = max((row["effective_at"], row["published_at"]) for row in revisions)
-        latest = [row for row in revisions if (row["effective_at"], row["published_at"]) == moment]
+        newest = max(revisions, key=_registration_order)
+        moment = newest.get("effective_at")
+        latest = [row for row in revisions if
+                  _same_registration_time(row.get("effective_at"), moment) and (
+                      _registration_order(row) == _registration_order(newest)
+                      or (moment and (len(moment) == 10 or len(row["effective_at"]) == 10))
+                  )]
         allowed = [row for row in latest if row["status"] in {"REGISTERED", "ACTIVE"}]
         if any(row.get("reason") == "AUTHORITATIVE_ABSENCE" for row in latest):
             blocked[key] = "AUTHORITATIVE_ABSENCE"
@@ -418,7 +449,7 @@ def registration_projection(old, incoming, legacy, scopes, observed_until, quara
             valid = [prior for prior in revisions if prior["public"] and prior["status"] in {"REGISTERED", "ACTIVE"}
                      and (not prior.get("valid_to") or prior["valid_to"] > cutoff)]
             if valid:
-                current[key] = max(valid, key=lambda prior: (prior["effective_at"], prior["published_at"]))
+                current[key] = max(valid, key=_registration_order)
             else:
                 blocked[key] = "REGISTRATION_RIGHTS_UNVERIFIED"
         elif (identity_links and row.get("producer_player_id")
@@ -431,8 +462,9 @@ def registration_projection(old, incoming, legacy, scopes, observed_until, quara
     for key, row in current.items():
         positions[(row["season"], row["role"], row["person_uid"])].append(key)
     for keys in positions.values():
-        when = max(current[key]["effective_at"] for key in keys)
-        tied = [key for key in keys if current[key]["effective_at"] == when]
+        newest = max(keys, key=lambda key: _registration_order(current[key]))
+        when = current[newest]["effective_at"]
+        tied = [key for key in keys if _same_registration_time(current[key]["effective_at"], when)]
         if len({key[0] for key in tied}) > 1:
             quarantine["REGISTRATION_CONFLICT"] += len(tied)
             tied = []
@@ -480,16 +512,33 @@ def collector_accounts(source, orgs, people, quarantine):
     return profiles
 
 
-def deduplicate_stats(rows, *, games=False):
+def deduplicate_stats(rows, *, games=False, merges=None):
+    dimensions = ("person_uid", "competition", "season")
+    dimensions += (("game_id", "team_id") if games else ("match_type", "scope", "team_id"))
+    dimensions += ("semantic_grain",)
     records = {}
     for row in rows:
-        if games:
-            required = ("person_uid", "competition", "season", "game_id", "team_id", "semantic_grain")
+        grain = tuple(row.get(name) for name in dimensions)
+        identifier = row.get("record_id")
+        if identifier:
+            # IDs are only interchangeable within the same fact. Keep unresolved legacy keys.
+            identity = grain if grain[0] else (row.get("player_name"), *grain[1:])
+            key = ("record", identifier, identity)
+        elif all(value is not None for value in grain):
+            key = ("grain", grain)
         else:
-            required = ("person_uid", "competition", "season", "match_type", "scope", "team_id", "semantic_grain")
-        values = tuple(row.get(name) for name in required)
-        key = (("row", row.get("record_id")) if row.get("record_id") else
-               ("fact", *values) if all(value is not None for value in values) else canonical_json_bytes(row))
+            key = canonical_json_bytes(row)
         records[key] = row
-    replaced = {row.get("supersedes_record_id") for row in records.values() if row.get("supersedes_record_id")}
-    return [row for row in records.values() if row.get("record_id") not in replaced]
+    for key, row in list(records.items()):
+        if (not isinstance(key, tuple) or key[0] != "record" or key not in records
+                or not row.get("person_uid") or any(value is None for value in key[2])):
+            continue
+        target_id = row.get("supersedes_record_id")
+        target_key = ("record", target_id, key[2])
+        target = records.get(target_key) if target_id and target_id != key[1] else None
+        if target:
+            # Supersession cannot remove an unrelated or differently scoped historical fact.
+            del records[target_key]
+            if merges is not None:
+                merges.append((target, row))
+    return list(records.values())

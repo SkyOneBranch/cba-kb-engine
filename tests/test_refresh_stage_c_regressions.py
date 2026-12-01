@@ -98,3 +98,43 @@ def test_staff_merges_into_existing_coach_facets(tmp_path):
         assert [row["person_name"] for row in staff] == ["虚构旧教练", "虚构新教练"]
         roster = qa._call(out, "get_club_roster", {"club": qa.GD, "season": qa.SEASON})
         assert uid in json.dumps(roster["coaching_staff"])
+
+
+def test_unknown_registration_time_never_closes_by_absence(tmp_path):
+    older, newer, out = (tmp_path / name for name in ("older", "newer", "portal"))
+    old_batch, new_batch = qa._wire(older), qa._wire(newer)
+    rows = _rows(old_batch / "registration_roster.jsonl")
+    rows[1].pop("published_at")
+    qa._write(old_batch, "registration_roster.jsonl", rows)
+    qa._manifest(old_batch)
+    qa._ok(qa._run(older, out))
+
+    qa._write(new_batch, "registration_roster.jsonl", [rows[0], *rows[2:]])
+    qa._write(new_batch, "coverage_scope.json", {"schema": "cba-kb.coverage-scope.v1", "scopes": [{
+        "domain": "registration", "organization_id": qa.SZ, "season": qa.SEASON,
+        "role": "PLAYER", "registration_type": "FOREIGN", "status": "AUTHORITATIVE_COMPLETE",
+        "effective_at": qa.STAMP, "source_url": qa.SOURCE, "raw_sha256": rows[1]["raw_sha256"],
+    }]})
+    qa._manifest(new_batch)
+    for source in (newer, older):
+        qa._ok(qa._run(source, out))
+        roster = qa._call(out, "get_club_roster", {"club": qa.SZ, "season": qa.SEASON})
+        assert qa.FOREIGN in json.dumps(roster["active_roster"])
+        saved = _rows(out / "staging/club_season_roster_ledger.jsonl")
+        current = next(row for row in saved if row["person_uid"] == qa.FOREIGN)
+        assert current["effective_at"] is None
+        assert current["published_at"] is None
+
+
+def test_registration_date_precision_does_not_resolve_same_day_conflict(tmp_path):
+    wire, out = tmp_path / "wire", tmp_path / "portal"
+    batch = qa._wire(wire)
+    rows = _rows(batch / "registration_roster.jsonl")
+    rows.append(dict(rows[0], organization_id=qa.SZ, published_at="2026-11-16"))
+    qa._write(batch, "registration_roster.jsonl", rows)
+    qa._manifest(batch)
+    result = qa._ok(qa._run(wire, out))
+    assert result["input_rows_quarantined"]["REGISTRATION_CONFLICT"] >= 1
+    for org in (qa.GD, qa.SZ):
+        roster = qa._call(out, "get_club_roster", {"club": org, "season": qa.SEASON})
+        assert qa.DOMESTIC not in json.dumps(roster["active_roster"])

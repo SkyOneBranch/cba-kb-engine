@@ -41,7 +41,7 @@ from .refresh_inputs import (
     registration_key, registration_projection, registration_rows, trusted_controls,
 )
 from .refresh_publish import (
-    INVENTORY, REGISTRATIONS, RefreshPublication, applies, audit_content, persist_operations,
+    INVENTORY, REGISTRATIONS, RefreshPublication, applies, audit_content, identifier_hash, persist_operations,
     portal_inventory, read_json, receipt_fields, registration_record_id, site_pages, story_inventory,
     story_merges, write_json,
 )
@@ -547,9 +547,106 @@ def _apply_staff_projection(staging, clubs, snapshots):
         facets = {}
     by_club = facets.setdefault("clubs", {})
     for org_id in {key[0] for key in normalized}:
-        entries = [row for key, row in normalized.items() if key[0] == org_id]
-        by_club.setdefault(org_id, {}).setdefault("staff", entries)
+        club = by_club.setdefault(org_id, {})
+        staff = {}
+        for row in club.get("staff") or ():
+            if isinstance(row, dict):
+                key = (org_id, row.get("season"), row.get("person_uid") or row.get("person_name") or row.get("name"),
+                       row.get("listed_role_raw") or row.get("league_listed_role") or row.get("role"))
+                staff[key] = row
+        staff.update({key: row for key, row in normalized.items() if key[0] == org_id})
+        club["staff"] = list(staff.values())
     write_json(staging / "coach_role_facets.json", facets)
+
+
+def _stats_inputs(files, *, collector=None):
+    seasons, games = [], []
+    for name, blob in sorted(files.items()):
+        path = Path(name)
+        if path.suffix not in {".json", ".jsonl"} or _should_skip_source_rel(name):
+            continue
+        career = path.stem == "career_stats"
+        if collector is not None and career != collector:
+            continue
+        if len(path.parts) == 1 and (career or path.stem.startswith("season_stats")):
+            seasons.extend(_parse_json_or_jsonl_bytes(blob))
+        elif path.parent == Path("game_logs"):
+            games.extend(_parse_json_or_jsonl_bytes(blob))
+    return seasons, games
+
+
+def _project_stats(source, history, previous, persons, organizations, identity_links, revocations, deletions):
+    prior = _stats_inputs(_old_business(previous))
+    historical = [_stats_inputs(item.files, collector=False) for item in history]
+    strict_history = [_stats_inputs(item.files, collector=True) for item in history]
+    if source.manifest_sha is None:
+        historical.append(_stats_inputs(source.files, collector=False))
+        latest = _stats_inputs(source.files, collector=True)
+    else:
+        latest = _stats_inputs(source.files)
+    legacy = [[row for tables in historical for row in tables[index]] for index in (0, 1)]
+    collector = [[row for tables in [*strict_history, latest] for row in tables[index]] for index in (0, 1)]
+    historical_rows = _normalize_and_bridge_stats_records(*legacy, persons, organizations, identity_links)
+    prior_rows = _normalize_and_bridge_stats_records(
+        *prior, persons, organizations, identity_links, allow_name_bridge=False,
+    )
+    incoming = _normalize_and_bridge_stats_records(
+        *collector, persons, organizations, identity_links, allow_name_bridge=False,
+    )
+
+    org_by_team = {}
+    for org in organizations:
+        oid = org.get("organization_id")
+        for value in (oid, org.get("cba_team_id"), org.get("canonical_name"), org.get("short_name")):
+            if value and oid:
+                org_by_team[str(value)] = oid
+
+    outputs, audit = [], []
+    for index, domain in enumerate(("season_stats", "game_logs")):
+        candidates = [*prior_rows[index], *historical_rows[index],
+                      *(row for row in incoming[index] if row.get("person_uid"))]
+        for row in candidates:
+            if not row.get("person_uid"):
+                row["unresolved_refresh_identity"] = True
+
+        def record_key(row):
+            return row.get("record_id") or identifier_hash(row)
+
+        def disposition(kind, key, reason, target=None):
+            audit.append(dict(domain=domain, disposition=kind, source_keys=[key], target_key=target, reason=reason))
+
+        admitted = []
+        for row in candidates:
+            identifier = record_key(row)
+            orgs = {org_by_team.get(str(row.get(field))) for field in ("organization_id", "team_id", "club")}
+            operations = [op for op in [*deletions, *revocations] if applies(op, domain, identifier, orgs)]
+            if operations:
+                restricted = any("channels" in op for op in operations)
+                disposition("RESTRICTED" if restricted else "WITHDRAWN", identifier,
+                            "PUBLIC_RIGHTS_REVOKED" if restricted else "SOURCE_DELETED")
+            else:
+                admitted.append(row)
+
+        merges = []
+        result = deduplicate_stats(admitted, games=index == 1, merges=merges)
+        for original, replacement in merges:
+            disposition("MERGED", record_key(original), "EQUIVALENT_STATS_GRAIN", record_key(replacement))
+        old = {record_key(row): row for row in prior[index]}
+        for row in result:
+            key = record_key(row)
+            if key in old:
+                unchanged = old[key] == row
+                disposition("RETAINED" if unchanged else "UPDATED", key,
+                            "SAME_RECORD" if unchanged else "NORMALIZED_REVISION", key)
+            else:
+                disposition("ADDED", key, "HISTORICAL_OR_COLLECTOR_RECORD", key)
+        retained = {record_key(row) for row in prior_rows[index]}
+        for row in prior[index]:
+            key = record_key(row)
+            if row.get("record_id") and key not in retained:
+                disposition("WITHDRAWN", key, "IDENTITY_UNMERGED")
+        outputs.append(result)
+    return outputs[0], outputs[1], audit
 
 
 def _audit_shard_projections(root, key):
@@ -698,29 +795,13 @@ def _build_refresh_output(
     org_doc = _read_json_if_exists(staging / "organization_profiles.json", {})
     organizations = (org_doc.get("organizations") or []) if isinstance(org_doc, dict) else (org_doc if isinstance(org_doc, list) else [])
 
-    raw_season_stats: List[Dict[str, Any]] = []
-    for sf in [*sorted(staging.glob("season_stats*.json*")), *sorted(staging.glob("career_stats.json*"))]:
-        raw_season_stats.extend(_parse_json_or_jsonl_bytes(sf.read_bytes()))
-        sf.unlink()
-
-    raw_game_logs: List[Dict[str, Any]] = []
+    for path in [*staging.glob("season_stats*.json*"), *staging.glob("career_stats.json*"),
+                 *(staging / "game_logs").glob("*.json*")]:
+        path.unlink()
     glogs_dir = staging / "game_logs"
-    if glogs_dir.is_dir():
-        for gf in sorted(glogs_dir.glob("*.json*")):
-            raw_game_logs.extend(_parse_json_or_jsonl_bytes(gf.read_bytes()))
-            gf.unlink()
-
-    strict_stats = "career_stats.jsonl" in source.files or (
-        source.version == "0.2.0" and "registration_roster.jsonl" in source.files
+    norm_season, norm_games, stats_dispositions = _project_stats(
+        source, history, previous, persons, organizations, identity_links, revocations, deletions,
     )
-    norm_season, norm_games = _normalize_and_bridge_stats_records(
-        raw_season_stats, raw_game_logs, persons, organizations, identity_links, allow_name_bridge=not strict_stats,
-    )
-    if strict_stats:
-        norm_season = [row for row in norm_season if row.get("person_uid")]
-        norm_games = [row for row in norm_games if row.get("person_uid")]
-    norm_season = deduplicate_stats(norm_season)
-    norm_games = deduplicate_stats(norm_games, games=True)
     if norm_season:
         atomic(
             staging / "season_stats.jsonl",
@@ -1012,6 +1093,7 @@ def _build_refresh_output(
         legacy_inventory=legacy_inventory,
     )
     write_json(out / INVENTORY, inventory)
+    dispositions.extend(stats_dispositions)
     write_json(out / "content_diff.json", {"records": dispositions})
 
     # Card construction has already consumed the original biography provenance.

@@ -72,6 +72,11 @@ def history_digest(history):
 
 
 class _Page(HTMLParser):
+    _BLOCK_TAGS = {
+        "article", "aside", "br", "dd", "div", "dt", "footer", "h1", "h2", "h3", "h4",
+        "h5", "h6", "header", "hr", "li", "main", "nav", "p", "section", "td", "th",
+    }
+
     def __init__(self, text):
         super().__init__()
         self.links = set()
@@ -80,12 +85,16 @@ class _Page(HTMLParser):
         self.feed(text)
 
     def handle_starttag(self, tag, attrs):
+        if tag in self._BLOCK_TAGS:
+            self.text.append("\n")
         if tag in {"script", "style"}:
             self._in_script = True
         if tag in {"a", "link"}:
             self.links.update(value for name, value in attrs if name == "href" and value)
 
     def handle_endtag(self, tag):
+        if tag in self._BLOCK_TAGS:
+            self.text.append("\n")
         if tag in {"script", "style"}:
             self._in_script = False
 
@@ -94,7 +103,7 @@ class _Page(HTMLParser):
             self.text.append(text)
 
     def contains(self, phrases, links):
-        text = " ".join(self.text)
+        text = "".join(self.text)
         return all(phrase in text for phrase in phrases) and set(links) <= self.links
 
 
