@@ -593,6 +593,7 @@ def main():
             identity.add_argument("--link-id", required=True)
             identity.add_argument("--reason", required=True)
     q=sub.add_parser('refresh-instance-shards')
+    q.add_argument('--history-dir', type=Path, action='append', default=[])
     q.add_argument('--instance-dir',type=Path,required=True)
     q.add_argument('--output-dir',type=Path,required=True)
     q.add_argument('--allow-synthetic-stubs',action='store_true',default=False)
@@ -2585,6 +2586,7 @@ def main():
             result = refresh_instance_shards(
                 a.instance_dir,
                 a.output_dir,
+                history_dirs=a.history_dir,
                 reject_synthetic_stubs=not bool(a.allow_synthetic_stubs),
                 build_single_bundle=not bool(a.no_single_bundle),
                 reference_year=a.reference_year,
@@ -2722,7 +2724,12 @@ def main():
         print(json.dumps(result,ensure_ascii=False,indent=2))
     except Exception as exc:
         # OAuth/HTTP errors may contain sensitive parameters: never log raw transport errors.
-        if isinstance(exc,(ValueError,RuntimeError)):p.exit(1,str(exc)+'\n')
+        if isinstance(exc,(ValueError,RuntimeError)):
+            message = str(exc)
+            if a.command == 'refresh-instance-shards':
+                from .instance_refresh import public_refresh_error
+                message = public_refresh_error(message)
+            p.exit(1, message + '\n')
         p.exit(1,f'{type(exc).__name__}: operation failed; check credentials/network and retry.\n')
 
 

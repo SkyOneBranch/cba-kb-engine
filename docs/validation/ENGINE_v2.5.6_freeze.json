@@ -1,0 +1,25 @@
+{
+  "schema": "cba-kb.acceptance-freeze.v1",
+  "requirement_id": "ENGINE-v2.5.6-E1-E6",
+  "status": "COMMIT_1_CANDIDATE_Q1_PENDING",
+  "author": "Independent Codex Stage A",
+  "base_sha": "7db1f6910337632df229364c48c3f5fad71b522c",
+  "specification_sha256": {
+    "docs/validation/ENGINE_v2.5.6_stage_a.md": "f41deb8910d1e3728a18745b4acc5650c81b8cf9d47ca0d444c06d8eae96b1cd"
+  },
+  "test_files_sha256": {
+    "tests/acceptance/test_engine_v256_stage_a.py": "5061e17487af30ebc2f246a92c4778a21cf7e9c233b30ae7c59f4991be4e60b6"
+  },
+  "baseline_pytest": {
+    "functional_or_behavioral_failures": 13,
+    "missing_new_cli_option_failures": 1,
+    "failed": 14,
+    "passed": 3,
+    "collection_errors": 0,
+    "exit_code": 1,
+    "log_sha256": "16a1362775151e252bfbbd72751e1b71b338a7d08607dfcfecfefae56711100e",
+    "junit_sha256": "6861a9cfd09991df962e47283d66f74d495e5306ac4cbf357e277ba99f8e2518"
+  },
+  "controller_path_tier": "T0",
+  "effective_stage_tier": "T1"
+}

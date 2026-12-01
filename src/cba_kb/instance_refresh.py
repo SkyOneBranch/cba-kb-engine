@@ -21,26 +21,35 @@ import re
 import shutil
 import tarfile
 from tempfile import TemporaryDirectory
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .club_card_builder import build_club_panorama_card
-from .club_sharding import build_sharded_bundle, refresh_attestation_key
+from .club_sharding import (
+    build_sharded_bundle, local_public_rights_generation, refresh_attestation_key, refresh_rights_path,
+)
 from .common import atomic, publish_directory
 from .demand_ledger import ingest_demand_receipts, normalize_demand_receipts
-from .file_handoff import legacy_collector_digest, pin_snapshot, read_member, snapshot_paths, validate_originals, verified_snapshot
+from .file_handoff import legacy_collector_digest, pin_snapshot, read_member, snapshot_paths, validate_originals
 from .identity_links import EVIDENCE_RECEIPT, IdentityLinks, evidence_row_fingerprint, jsonl_bytes, jsonl_rows, original_verified
 from .official_events import OfficialEvents
 from .kc_visibility import project_bio_without_evidence_digests
-from .mcp_tools import _normalize_and_bridge_stats_records, _parse_json_or_jsonl_bytes
+from .mcp_tools import _normalize_and_bridge_stats_records, _parse_json_or_jsonl_bytes, record_visible_to_tier
+from .refresh_inputs import (
+    COLLECTOR_ROWS, CONTROLS, assemble_business_files, collector_accounts, deduplicate_stats, read_input,
+    registration_key, registration_projection, registration_rows, trusted_controls,
+)
+from .refresh_publish import (
+    INVENTORY, REGISTRATIONS, RefreshPublication, applies, audit_content, persist_operations,
+    portal_inventory, read_json, receipt_fields, registration_record_id, site_pages, story_inventory,
+    story_merges, write_json,
+)
 from .person_card_builder import _build_candidate_pool, build_person_card
 from .social_workbench import apply_social_workbench_csv, ingest_social_feed_batch
 from .static_site_builder import _assert_no_redacted_links, build_multi_club_public_site
 from .story_record import cluster_and_merge_stories, is_hollow_story_template
 from .stub_hygiene import assert_no_synthetic_stubs
-
-REFRESH_RECEIPT_SCHEMA = "cba-kb.instance-refresh-receipt.v1"
 
 _FORBIDDEN_MEDIA_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".mp3", ".wav", ".m4a", ".aac")
 _FORBIDDEN_SECRET_NAMES = ("mcp_acl", ".credentials", "client_secret", "token.json")
@@ -68,10 +77,10 @@ def _read_json_if_exists(path: Path, default: Any) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _promote_and_cluster_stories(staging: Path) -> int:
+def _promote_and_cluster_stories(staging: Path) -> tuple[list, list]:
     story_files = [p for p in (staging / "story_records.jsonl", staging / "story_records.json") if p.is_file()]
     if not story_files:
-        return 0
+        return [], []
     raw_stories: List[Dict[str, Any]] = []
     for sf in story_files:
         raw_stories.extend(_parse_json_or_jsonl_bytes(sf.read_bytes()))
@@ -94,7 +103,7 @@ def _promote_and_cluster_stories(staging: Path) -> int:
     atomic(out_jsonl, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in clustered).encode("utf-8"))
     if (staging / "story_records.json").is_file() and staging / "story_records.json" != out_jsonl:
         (staging / "story_records.json").unlink()
-    return len(clustered)
+    return clustered, story_merges(promoted, clustered)
 
 
 def _discover_configured_clubs(staging: Path, organizations: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -273,70 +282,322 @@ def _append_notices(card: dict, notices: list[dict]) -> None:
             atomic(Path(card["card_path"]), payload)
 
 
+def _append_registration_sources(card, rows):
+    sources = sorted({
+        (row["season"], row["source_url"])
+        for row in rows if row.get("collector_registration") and row.get("source_url")
+    })
+    if not sources:
+        return
+    lines = ["", "## 注册资料来源", ""]
+    for season, url in sources:
+        safe_url = url.replace("(", "%28").replace(")", "%29").replace("<", "%3C").replace(">", "%3E")
+        lines.append(f"- [{season} 注册资料]({safe_url})")
+    card["markdown"] = card["markdown"].rstrip() + "\n" + "\n".join(lines) + "\n"
+    payload = card["markdown"].encode("utf-8")
+    card["card_sha256"] = hashlib.sha256(payload).hexdigest()
+    if card.get("card_path"):
+        atomic(Path(card["card_path"]), payload)
+
+
+def public_refresh_error(message):
+    if re.fullmatch(r"[A-Z][A-Z0-9_]*(?::[0-9]+)?", message):
+        return message
+    code = message.split(":", 1)[0]
+    return code if re.fullmatch(r"[A-Z][A-Z0-9_]+", code) else "REFRESH_INPUT_INVALID"
+
+
+def _refresh_candidate_inputs(instance_dir, output_dir, history_dirs):
+    out = Path(output_dir)
+    if out.is_symlink() or (out.exists() and not out.is_dir()):
+        raise ValueError("INVALID_REFRESH_OUTPUT")
+    out = out.resolve()
+    source_paths = [Path(instance_dir).absolute(), *(Path(root).absolute() for root in history_dirs)]
+    pinned = []
+    admitted_roots = []
+    for root in source_paths:
+        resolved_root = root.resolve()
+        if any(resolved_root.is_relative_to(other) or other.is_relative_to(resolved_root)
+               for other in (out, *admitted_roots)):
+            raise ValueError("REFRESH_INPUT_OUTPUT_OVERLAP")
+        admitted_roots.append(resolved_root)
+        source = pin_snapshot(root)
+        resolved = source.resolve()
+        if any(resolved.is_relative_to(other) or other.is_relative_to(resolved) for other in (out, *pinned)):
+            raise ValueError("REFRESH_INPUT_OUTPUT_OVERLAP")
+        configured_key = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
+        if configured_key and Path(configured_key).resolve().is_relative_to(resolved):
+            raise ValueError("ATTESTATION_KEY_INSIDE_SOURCE")
+        pinned.append(resolved)
+    return out, pinned
+
+
+def _old_business(previous):
+    staging = previous / "staging"
+    if not staging.is_dir():
+        return {}
+    # A prior current snapshot is not an authorized historical event feed.
+    return {name: read_member(staging, name) for name in snapshot_paths(staging)
+            if Path(name).stem not in {"official_events", "identity_links", "ruleset_versions"}}
+
+
 def refresh_instance_shards(
     instance_dir: Path | str,
     output_dir: Path | str,
     *,
+    history_dirs: Sequence[Path | str] = (),
     reject_synthetic_stubs: bool = True,
     build_single_bundle: bool = True,
     reference_year: int = 2026,
 ) -> Dict[str, Any]:
-    """Build a complete replacement before updating the committed output."""
-    inst = Path(instance_dir)
-    out = Path(output_dir)
-    if not inst.is_dir():
+    """Build, audit, and read back a complete local publication."""
+    if not Path(instance_dir).is_dir():
         raise ValueError("INSTANCE_DIR_NOT_FOUND")
-    if inst.resolve() == out.resolve() or out.resolve() in inst.resolve().parents:
-        raise ValueError("INVALID_REFRESH_OUTPUT")
-    if out.is_symlink() or (out.exists() and not out.is_dir()):
-        raise ValueError("INVALID_REFRESH_OUTPUT")
-    inst, out = pin_snapshot(inst.absolute()), out.resolve()
-    if inst == out or inst in out.parents and (inst / "manifest.json").exists():
-        raise ValueError("INVALID_REFRESH_OUTPUT")
-    configured_key = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
-    if configured_key and inst.resolve() in Path(configured_key).resolve().parents:
-        raise ValueError("ATTESTATION_KEY_INSIDE_SOURCE")
+    out, paths = _refresh_candidate_inputs(instance_dir, output_dir, history_dirs)
     out.parent.mkdir(parents=True, exist_ok=True)
     lock_path = out.with_name(f".{out.name}.refresh-lock")
-    descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(descriptor, "wb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        backup = out.with_name(f".{out.name}.previous-refresh")
-        if backup.exists():
-            if out.exists():
-                shutil.rmtree(backup)
-            else:
-                backup.rename(out)
-        with TemporaryDirectory(prefix=f".{out.name}.candidate-", dir=out.parent) as scratch:
-            candidate = Path(scratch)
-            result = _build_refresh_output(
-                inst, candidate, previous=out,
-                reject_synthetic_stubs=reject_synthetic_stubs,
-                build_single_bundle=build_single_bundle, reference_year=reference_year,
-                attestation_key=refresh_attestation_key(out, create=True),
+        transaction = RefreshPublication(out)
+        blocked_scope = transaction.restricted.is_dir() and not out.is_dir()
+        try:
+            source = read_input(paths[0])
+            revocations = persist_operations(
+                refresh_rights_path(out), source, "public_rights_revocations.jsonl",
             )
-            publish_directory(candidate, out)
-            return result
+            operation_ids = sorted(row["operation_id"] for row in revocations)
+            if operation_ids and out.is_dir() and operation_ids != read_json(out / "refresh_applied_revocations.json", []):
+                transaction.block_public()
+                blocked_scope = True
+            history = [read_input(root) for root in paths[1:]]
+            deletions = persist_operations(
+                out.with_name(f".{out.name}.refresh-deletions"), source, "source_deletions.jsonl",
+            )
+            previous = transaction.previous()
+            with TemporaryDirectory(prefix=f".{out.name}.candidate-", dir=out.parent) as scratch:
+                candidate = Path(scratch)
+                files = assemble_business_files(source, [item.files for item in history], [_old_business(previous)])
+                key = refresh_attestation_key(out, create=True)
+                result, rows, tier_checks = _build_refresh_output(
+                    source, files, candidate, previous=previous, history=history,
+                    public_rights_generation=local_public_rights_generation(out), revocations=revocations, deletions=deletions, reject_synthetic_stubs=reject_synthetic_stubs,
+                    build_single_bundle=build_single_bundle, reference_year=reference_year, attestation_key=key,
+                )
+                if operation_ids:
+                    write_json(candidate / "refresh_applied_revocations.json", operation_ids)
+                for item in [source, *history]:
+                    item.assert_unchanged()
+                receipt = receipt_fields(transaction, source, history, candidate, result, rows, tier_checks)
+                return transaction.publish(candidate, receipt, publish_directory)
+        except Exception as exc:
+            if blocked_scope and not out.exists():
+                raise ValueError("PUBLIC_SCOPE_BLOCKED") from None
+            if isinstance(exc, json.JSONDecodeError):
+                raise ValueError("REFRESH_JSON_INVALID") from None
+            raise
+
+
+def _legacy_registration(row):
+    kind = row.get("registration_type")
+    if kind not in {"DOMESTIC", "FOREIGN", "STAFF"}:
+        category = str(row.get("movement_category") or "")
+        kind = "FOREIGN" if "FOREIGN" in category or row.get("contract_type") == "外援" else "DOMESTIC"
+    return dict(
+        row, organization_id=row.get("organization_id") or row.get("club"),
+        role=row.get("role") or "PLAYER", registration_type=kind,
+        canonical_name=row.get("canonical_name") or row.get("player_name") or "",
+        public=True,
+    )
+
+
+def _apply_collector_projection(
+    source, history, out, previous, staging, observed_until, target_season, persons, clubs, ledger,
+    master, foreign, staff, accounts, identity_links, quarantine, revocations, deletions,
+):
+    people = {row["person_uid"]: row for row in persons if isinstance(row, dict) and row.get("person_uid")}
+    orgs = {row["organization_id"]: row for row in clubs if row.get("organization_id")}
+    prior = read_json(previous / REGISTRATIONS, [])
+    transitions = []
+    historical_rows = [row for item in history for row in registration_rows(item, people, orgs, quarantine)]
+    incoming = registration_rows(source, people, orgs, quarantine)
+    coverage = trusted_controls(source, "coverage_scope.json")
+    if "coverage_scope.json" in source.files and not coverage:
+        quarantine["COVERAGE_PROOF_UNVERIFIED"] += 1
+    if prior or historical_rows or incoming or coverage:
+        legacy = [_legacy_registration(row) for row in ledger if not row.get("collector_registration")]
+        facts, effective, inactive = registration_projection(
+            prior + historical_rows, incoming, legacy, coverage, observed_until, quarantine, identity_links,
+        )
+        write_json(out / REGISTRATIONS, facts)
+        for (org, season, _role, kind, uid), reason in inactive.items():
+            if reason not in {"REGISTRATION_CONFLICT", "REGISTRATION_RIGHTS_UNVERIFIED"}:
+                transitions.append(dict(domain="registration", record_id=registration_record_id(org, season, kind, uid),
+                                        organization_id=org, reason=reason))
+        managed_keys = set(effective) | set(inactive)
+        ledger[:] = [row for row in legacy if registration_key(row) not in managed_keys]
+        latest = {}
+        for key, row in effective.items():
+            uid = row["person_uid"]
+            record_id = row.get("record_id") or registration_record_id(key[0], key[1], key[3], uid)
+            if any(applies(op, "registration", record_id, (key[0],)) for op in [*revocations, *deletions]):
+                transitions.append(dict(domain="registration",
+                                        record_id=registration_record_id(key[0], key[1], key[3], uid),
+                                        organization_id=key[0], reason="REGISTRATION_RESTRICTED_OR_DELETED"))
+                continue
+            org = orgs.get(row["organization_id"])
+            if org is None:
+                continue
+            person = people.get(uid)
+            if person is None:
+                person = {"person_uid": uid, "canonical_name": row["canonical_name"], "status": "ACTIVE",
+                          "aliases": [], "role_tenures": []}
+                people[uid] = person
+                persons.append(person)
+            org_id, kind, role, season = (
+                row["organization_id"], row["registration_type"], row["role"], row["season"],
+            )
+            label = org.get("short_name") or org.get("canonical_name") or org_id
+            data = {
+                "person_uid": uid, "player_uid": uid, "organization_id": org_id, "club": org_id,
+                "club_id": org_id, "club_official": label, "organization_name": label,
+                "season": season, "role": role, "registration_type": kind,
+                "source_url": row["source_url"], "published_at": row["published_at"],
+                "effective_at": row["effective_at"], "known_time": row["published_at"],
+                "registration_status": "REGISTERED",
+                "collector_registration": True,
+            }
+            ledger.append(dict(
+                data, status="ACTIVE", player_name=row["canonical_name"],
+                movement_category="FOREIGN_REGISTERED" if kind == "FOREIGN" else "REGISTERED",
+            ))
+            if kind == "STAFF":
+                staff.append(dict(data, person_name=row["canonical_name"], listed_role_raw=role))
+            elif kind == "FOREIGN":
+                foreign.append(dict(data, player_zh=row["canonical_name"]))
+            else:
+                master.append(dict(data, player=row["canonical_name"]))
+            if season == target_season:
+                latest[uid] = label
+            tenures = person.setdefault("role_tenures", [])
+            tenure = {"organization_id": org_id, "organization_name": label, "role": role,
+                      "season_start": season, "season_end": season}
+            if tenure not in tenures:
+                tenures.append(tenure)
+        for row in legacy:
+            key = registration_key(row)
+            if key in inactive:
+                ledger.append(dict(row, status="DEPARTED", movement_category="DEPARTED_OR_TRANSFERRED"))
+        managed = {row["person_uid"] for row in facts}
+        for uid in managed & people.keys():
+            person = people[uid]
+            person["current_club"] = latest.get(uid)
+            for tenure in person.get("role_tenures", []):
+                if tenure.get("season") and not tenure.get("season_start"):
+                    tenure["season_start"] = tenure["season_end"] = tenure["season"]
+        atomic(staging / "club_season_roster_ledger.jsonl", jsonl_bytes(ledger))
+        registry = _read_json_if_exists(staging / "person_registry.json", {})
+        write_json(staging / "person_registry.json", {
+            **(registry if isinstance(registry, dict) else {"schema": "cba-kb.person-registry.v1"}),
+            "persons": persons,
+        })
+    else:
+        managed = set()
+
+    if not isinstance(accounts, dict):
+        return managed, transitions
+    provided = [row for item in [*history, source] for row in collector_accounts(item, orgs, people, quarantine)]
+    if provided or revocations or deletions:
+        def account_key(row):
+            return (row.get("person_uid") or row.get("organization_id"), row.get("platform"),
+                    row.get("account_handle_or_id"))
+        profiles = {account_key(row): row for row in [*accounts.get("profiles", []), *provided]}
+        accounts["profiles"] = [row for row in profiles.values() if not any(
+            applies(op, "social_account", row.get("account_handle_or_id"),
+                    (row.get("organization_id"), row.get("person_uid")))
+            for op in [*revocations, *deletions]
+        )]
+        accounts.setdefault("schema", "cba-kb.social-profiles.v1")
+        write_json(staging / "social_profiles.json", accounts)
+    return managed, transitions
+
+
+def _apply_staff_projection(staging, clubs, snapshots):
+    org_ids = {str(org.get("cba_team_id")): org["organization_id"] for org in clubs if org.get("cba_team_id")}
+    normalized = {}
+    for row in snapshots + _load_table_rows(staging, ("team_staff_snapshots.jsonl",), ()):
+        org = row.get("organization_id") or org_ids.get(str(row.get("team_id")))
+        if not org or not row.get("season"):
+            continue
+        members = row.get("staff") if isinstance(row.get("staff"), list) else [row]
+        for member in members:
+            if not isinstance(member, dict):
+                continue
+            name = member.get("person_name") or member.get("name")
+            role = member.get("listed_role_raw") or member.get("role")
+            if not name or not role:
+                continue
+            key = (org, row["season"], member.get("person_uid") or name, role)
+            normalized[key] = dict(member, person_name=name, organization_id=org, season=row["season"],
+                                   listed_role_raw=role, league_listed_role=role,
+                                   source_url=member.get("source_url") or row.get("source_url"))
+    snapshots[:] = list(normalized.values())
+    facets = _read_json_if_exists(staging / "coach_role_facets.json", {})
+    if not isinstance(facets, dict):
+        facets = {}
+    by_club = facets.setdefault("clubs", {})
+    for org_id in {key[0] for key in normalized}:
+        entries = [row for key, row in normalized.items() if key[0] == org_id]
+        by_club.setdefault(org_id, {}).setdefault("staff", entries)
+    write_json(staging / "coach_role_facets.json", facets)
+
+
+def _audit_shard_projections(root, key):
+    from .club_sharding import _is_attested, _load_manifest_members, _local_manifest, _parse_manifest
+    from .mcp_auth import AuthContext
+    from .official_events import _visible
+    from .mcp_tools import KnowledgeDataset
+
+    manifest = _parse_manifest(_local_manifest(root))
+    if not _is_attested(manifest, key):
+        raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
+    files = _load_manifest_members(root, manifest, None)
+    dataset = KnowledgeDataset._from_file_map(files, audited_shards=True)
+    events = defaultdict(list)
+    for row in jsonl_rows(files.get("official_events.jsonl", b"")):
+        events[(row.get("event_id"), row.get("revision_id"))].append(row)
+    checks = {}
+    for tier in ("public", "club_media", "club_scout", "owner"):
+        context = AuthContext(tier, "local_refresh", "local", tier != "public")
+        status = dataset.tool_kb_status({}, context)
+        notices, _ = dataset.official_events.select({}, tier)
+        if status["effective_tier"] != tier or any(
+            not any(_visible(row, tier) for row in events[(notice.get("event_id"), notice.get("revision_id"))])
+            for notice in notices
+        ):
+            raise ValueError("REFRESH_TIER_PROJECTION_FAILED")
+        checks[tier] = "PASS"
+    return checks
 
 
 def _build_refresh_output(
-    inst: Path,
+    source,
+    files,
     out: Path,
     *,
     previous: Path,
+    history,
+    public_rights_generation,
+    revocations,
+    deletions,
     attestation_key: bytes,
     reject_synthetic_stubs: bool,
     build_single_bundle: bool,
     reference_year: int,
-) -> dict:
-    paths = sorted(snapshot_paths(inst, exclude=(out, previous)))
-    source_manifest, verified = verified_snapshot(inst, paths)
-
-    def source_bytes(relative):
-        return verified[relative] if source_manifest else read_member(inst, relative)
-
-    legacy_name = "collector_shard_manifest.json"
-    collector_manifest = legacy_collector_digest(source_bytes(legacy_name) if legacy_name in paths else None)
+) -> tuple[dict, list, dict]:
+    paths = sorted(files)
+    source_manifest = source.manifest_sha
+    collector_manifest = legacy_collector_digest(source.files.get("collector_shard_manifest.json"))
     demand_name = "demand_receipts.jsonl"
     previous_demand = previous / "staging" / demand_name
     normalized_receipts = None
@@ -346,7 +607,7 @@ def _build_refresh_output(
         if previous_demand.is_file() else b""
     )
     if demand_name in paths:
-        new_receipts, quarantine = ingest_demand_receipts(source_bytes(demand_name))
+        new_receipts, quarantine = ingest_demand_receipts(files[demand_name])
         normalized_receipts = normalize_demand_receipts(old_receipts + b"\n" + new_receipts)
     elif old_receipts:
         normalized_receipts = normalize_demand_receipts(old_receipts)
@@ -361,16 +622,17 @@ def _build_refresh_output(
         if rel.startswith("inbox/social_feeds/"):
             target = feeds_dir / rel.removeprefix("inbox/social_feeds/")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(source_bytes(rel))
+            target.write_bytes(files[rel])
             continue
         if (
-            rel in (EVIDENCE_RECEIPT, ".identity-links.lock", "manifest.json", "shard_manifest.json")
+            rel in CONTROLS or rel in COLLECTOR_ROWS
+            or rel in (EVIDENCE_RECEIPT, ".identity-links.lock", "manifest.json", "shard_manifest.json")
             or Path(rel).name.endswith(".refresh-lock") or _should_skip_source_rel(rel)
         ):
             continue
         dest = staging / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(normalized_receipts if rel == demand_name else source_bytes(rel))
+        dest.write_bytes(normalized_receipts if rel == demand_name else files[rel])
         copied_files += 1
 
     if normalized_receipts is not None:
@@ -394,8 +656,26 @@ def _build_refresh_output(
 
     identity_links, notices = _verified_notices(staging)
 
-    # 2. Story candidate promotion & clustering
-    story_count = _promote_and_cluster_stories(staging)
+    # Story rights are applied independently to the two public surfaces.
+    clustered, merges = _promote_and_cluster_stories(staging)
+    clustered = [row for row in clustered if not any(
+        applies(op, "story", row.get("story_id"), row.get("organization_ids") or ()) for op in deletions
+    )]
+    stories = [row for row in clustered if not any(
+        "public_site" in op["channels"] and applies(op, "story", row.get("story_id"), row.get("organization_ids") or ())
+        for op in revocations
+    )]
+    shard_stories = [
+        {**row, "visibility_policy": {**(row.get("visibility_policy") or {}), "public_export_allowed": False}}
+        if any("mcp_public" in op["channels"] and applies(
+            op, "story", row.get("story_id"), row.get("organization_ids") or ())
+            for op in revocations) else row
+        for row in clustered
+    ]
+    if (staging / "story_records.jsonl").exists():
+        atomic(staging / "story_records.jsonl", jsonl_bytes(shard_stories))
+    story_count = sum((row.get("visibility_policy") or {}).get("public_export_allowed") is True
+                      for row in shard_stories)
 
     # 3. Social workbench & feed batch application
     wb_csv = staging / "social_accounts_workbench.csv"
@@ -414,12 +694,12 @@ def _build_refresh_output(
 
     # 4. Deterministic season_stats & game_logs PERS-* bridge & flatten
     reg_doc = _read_json_if_exists(staging / "person_registry.json", {})
-    persons = reg_doc.get("persons") if isinstance(reg_doc, dict) else (reg_doc if isinstance(reg_doc, list) else [])
+    persons = (reg_doc.get("persons") or []) if isinstance(reg_doc, dict) else (reg_doc if isinstance(reg_doc, list) else [])
     org_doc = _read_json_if_exists(staging / "organization_profiles.json", {})
-    organizations = org_doc.get("organizations") if isinstance(org_doc, dict) else (org_doc if isinstance(org_doc, list) else [])
+    organizations = (org_doc.get("organizations") or []) if isinstance(org_doc, dict) else (org_doc if isinstance(org_doc, list) else [])
 
     raw_season_stats: List[Dict[str, Any]] = []
-    for sf in sorted(staging.glob("season_stats*.json*")):
+    for sf in [*sorted(staging.glob("season_stats*.json*")), *sorted(staging.glob("career_stats.json*"))]:
         raw_season_stats.extend(_parse_json_or_jsonl_bytes(sf.read_bytes()))
         sf.unlink()
 
@@ -430,9 +710,17 @@ def _build_refresh_output(
             raw_game_logs.extend(_parse_json_or_jsonl_bytes(gf.read_bytes()))
             gf.unlink()
 
-    norm_season, norm_games = _normalize_and_bridge_stats_records(
-        raw_season_stats, raw_game_logs, persons, organizations, identity_links
+    strict_stats = "career_stats.jsonl" in source.files or (
+        source.version == "0.2.0" and "registration_roster.jsonl" in source.files
     )
+    norm_season, norm_games = _normalize_and_bridge_stats_records(
+        raw_season_stats, raw_game_logs, persons, organizations, identity_links, allow_name_bridge=not strict_stats,
+    )
+    if strict_stats:
+        norm_season = [row for row in norm_season if row.get("person_uid")]
+        norm_games = [row for row in norm_games if row.get("person_uid")]
+    norm_season = deduplicate_stats(norm_season)
+    norm_games = deduplicate_stats(norm_games, games=True)
     if norm_season:
         atomic(
             staging / "season_stats.jsonl",
@@ -450,10 +738,13 @@ def _build_refresh_output(
     checkpoint = _read_json_if_exists(staging / "operational_checkpoint.json", {})
     observed_until = str(checkpoint.get("observed_until") or "2026-11-28")
     target_season = str(checkpoint.get("target_season") or "2026-2027")
-    stories = _parse_json_or_jsonl_bytes((staging / "story_records.jsonl").read_bytes()) if (staging / "story_records.jsonl").is_file() else []
     roster_ledger = _parse_json_or_jsonl_bytes((staging / "club_season_roster_ledger.jsonl").read_bytes()) if (staging / "club_season_roster_ledger.jsonl").is_file() else []
-    master_rows = _load_table_rows(staging, ("master_rows.json", "master_rows.jsonl"), ("*注册权威总表*.csv", "master_rows.csv"))
-    foreign_rows = _load_table_rows(staging, ("foreign_rows.json", "foreign_rows.jsonl"), ("*外籍球员注册*.csv", "foreign_rows.csv"))
+    master_rows = [row for row in _load_table_rows(
+        staging, ("master_rows.json", "master_rows.jsonl"), ("*注册权威总表*.csv", "master_rows.csv")
+    ) if record_visible_to_tier(row, "public")]
+    foreign_rows = [row for row in _load_table_rows(
+        staging, ("foreign_rows.json", "foreign_rows.jsonl"), ("*外籍球员注册*.csv", "foreign_rows.csv")
+    ) if record_visible_to_tier(row, "public")]
     identity_registry = _read_json_if_exists(staging / "identity_registry.json", None)
     bio_profiles = _read_json_if_exists(staging / "person_bio_profiles.json", None) or _read_json_if_exists(staging / "bio_profiles.json", None)
     overseas_tenures = _load_table_rows(staging, ("overseas_tenures.json", "overseas_tenures.jsonl"), ())
@@ -461,6 +752,23 @@ def _build_refresh_output(
     staff_snapshots = _load_table_rows(staging, ("staff_snapshots.json", "staff_snapshots.jsonl"), ())
     social_profiles_doc = _read_json_if_exists(staging / "social_profiles.json", {})
     social_posts = _load_table_rows(staging, ("social_posts.jsonl", "social_posts.json"), ())
+    filtered_posts = [row for row in social_posts if not any(
+        applies(op, "social_post", row.get("post_id"), (row.get("organization_id"), row.get("person_uid")))
+        for op in [*revocations, *deletions]
+    )]
+    if filtered_posts != social_posts:
+        staged_posts = staging / "social_posts.json"
+        staged_posts.unlink(missing_ok=True)
+        atomic(staging / "social_posts.jsonl", jsonl_bytes(filtered_posts))
+    social_posts = filtered_posts
+    source_quarantine = Counter()
+    managed_registrations, registration_transitions = _apply_collector_projection(
+        source, history, out, previous, staging, observed_until, target_season, persons, clubs, roster_ledger,
+        master_rows, foreign_rows, staff_snapshots, social_profiles_doc, identity_links, source_quarantine,
+        revocations, deletions,
+    )
+    if staff_snapshots or (staging / "team_staff_snapshots.jsonl").exists():
+        _apply_staff_projection(staging, clubs, staff_snapshots)
 
     cards_dir = out / "cards"
     public_site_root = out / "public_site"
@@ -560,6 +868,8 @@ def _build_refresh_output(
             name = str(row.get("player_name") or row.get("canonical_name") or "").strip().casefold()
             roster_by_name[name].append(row)
 
+    public_stats = [row for row in norm_season if record_visible_to_tier(row, "public")]
+    public_games = [row for row in norm_games if record_visible_to_tier(row, "public")]
     for q in person_queries:
         candidates = exact_candidates.get(q, [])
         resolved = candidates[0] if q.startswith("PERS-") and len(candidates) == 1 else None
@@ -567,15 +877,15 @@ def _build_refresh_output(
         if resolved is not None and q in registry_by_uid:
             local_registry = {**person_registry_arg, "persons": [registry_by_uid[q]]}
             name = str(resolved.get("player_name") or "").strip().casefold()
-            local_roster = roster_by_person[q] + roster_by_name[name]
+            local_roster = roster_by_person[q] + (roster_by_name[name] if q not in managed_registrations else [])
         pcard = build_person_card(
             q,
             season=target_season,
             master_rows=master_rows,
             foreign_rows=foreign_rows,
             identity_registry=identity_registry,
-            season_stats_records=norm_season,
-            game_stats_records=norm_games,
+            season_stats_records=public_stats,
+            game_stats_records=public_games,
             person_registry=local_registry,
             story_records=stories,
             person_bio_profiles=bio_profiles if isinstance(bio_profiles, Mapping) else None,
@@ -585,6 +895,7 @@ def _build_refresh_output(
             social_posts=social_posts or None,
             roster_ledger=local_roster or None,
             resolved_candidate=resolved,
+            managed_current_club=(registry_by_uid.get(q) or {}).get("current_club") if q in managed_registrations else "",
             visibility="public_safe",
             card_style="wiki_v241",
             output_dir=cards_dir / "persons",
@@ -592,14 +903,15 @@ def _build_refresh_output(
         if pcard.get("status") != "BUILT":
             status_val = str(pcard.get("status") or "UNKNOWN")
             if q.casefold() in registry_query_set:
-                raise ValueError(f"REFRESH_PERSON_CARD_BUILD_FAILED:{q}:{status_val}")
-            unresolved_person_queries.append({"query": q, "status": status_val})
+                raise ValueError("REFRESH_PERSON_CARD_BUILD_FAILED")
+            unresolved_person_queries.append({"status": status_val})
             continue
         dedup_key = str(pcard.get("person_uid") or pcard.get("person_name") or "").strip().casefold()
         if dedup_key and dedup_key in seen_built_keys:
             continue
         if dedup_key:
             seen_built_keys.add(dedup_key)
+        _append_registration_sources(pcard, roster_by_person.get(pcard.get("person_uid"), ()))
         _append_notices(pcard, notices_by_person.get(pcard.get("person_uid"), []))
         all_person_cards.append(pcard)
 
@@ -631,7 +943,7 @@ def _build_refresh_output(
         departed_uids: set[str] = set()
         active_uids: set[str] = set()
         for row in roster_ledger:
-            if not isinstance(row, Mapping):
+            if not isinstance(row, Mapping) or not record_visible_to_tier(row, "public"):
                 continue
             if str(row.get("season") or "").strip() != target_season:
                 continue
@@ -659,7 +971,7 @@ def _build_refresh_output(
 
         for pcard in all_person_cards:
             puid = str(pcard.get("person_uid") or "").strip()
-            if not puid or puid in departed_uids:
+            if not puid or puid in departed_uids or puid in managed_registrations:
                 continue
             reg_p = pcard.get("registration_profile") if isinstance(pcard.get("registration_profile"), Mapping) else {}
             p_sub = pcard.get("person") if isinstance(pcard.get("person"), Mapping) else {}
@@ -684,6 +996,23 @@ def _build_refresh_output(
             story_records=stories,
         )
         broken_links_total += int(site_receipt.get("broken_internal_links") or 0)
+    pages, actual_broken = site_pages(public_site_root)
+    broken_links_total = max(broken_links_total, actual_broken)
+    if broken_links_total:
+        raise ValueError(f"AUDIT_BROKEN_INTERNAL_LINKS:{broken_links_total}")
+    inventory = story_inventory(stories, pages)
+    inventory.update(portal_inventory(club_entries, all_person_cards, roster_ledger, notices, pages))
+    legacy_inventory = None
+    if previous.is_dir() and not (previous / INVENTORY).exists():
+        legacy_pages, _ = site_pages(previous / "public_site")
+        old_stories = _load_table_rows(previous / "staging", ("story_records.jsonl", "story_records.json"), ())
+        legacy_inventory = story_inventory(old_stories, legacy_pages)
+    dispositions = audit_content(
+        previous, inventory, pages, merges, revocations, [*deletions, *registration_transitions],
+        legacy_inventory=legacy_inventory,
+    )
+    write_json(out / INVENTORY, inventory)
+    write_json(out / "content_diff.json", {"records": dispositions})
 
     # Card construction has already consumed the original biography provenance.
     for name in ("person_bio_profiles.json", "bio_profiles.json"):
@@ -698,6 +1027,7 @@ def _build_refresh_output(
     shards_dir = out / "shards"
     build_sharded_bundle(
         staging, shards_dir, reject_synthetic_stubs=reject_synthetic_stubs, attestation_key=attestation_key,
+        public_rights_generation=public_rights_generation,
     )
     single_sha: Optional[str] = None
     if build_single_bundle:
@@ -714,7 +1044,6 @@ def _build_refresh_output(
 
     # 8. Redacted refresh receipt
     receipt = {
-        "schema": REFRESH_RECEIPT_SCHEMA,
         "release_id": str(checkpoint.get("release_id") or "unknown"),
         "observed_until": observed_until,
         "copied_files": copied_files,
@@ -735,8 +1064,7 @@ def _build_refresh_output(
         receipt["demand_receipts_quarantined"] = quarantine
     if collector_manifest is not None:
         receipt["collector_manifest_sha256"] = collector_manifest
-    atomic(
-        out / "refresh_receipt.json",
-        (json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-    )
-    return receipt
+    if source_quarantine:
+        receipt["input_rows_quarantined"] = dict(source_quarantine)
+    tier_checks = _audit_shard_projections(shards_dir, attestation_key)
+    return receipt, dispositions, tier_checks

@@ -366,6 +366,21 @@ def _normalize_text(val: Any) -> str:
     return str(val or "").strip().casefold()
 
 
+def record_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
+    """Apply declared rights while preserving older rows without a rights envelope."""
+    visibility = row.get("visibility")
+    if visibility not in (None, "public_safe", "club_media", "internal_full"):
+        return False
+    if tier_allows_internal(tier):
+        return True
+    if visibility == "internal_full" or (visibility == "club_media" and tier == "public"):
+        return False
+    if "rights" in row:
+        rights = row["rights"]
+        return isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
+    return "visibility" not in row
+
+
 def _sanitize_value_for_tier(value: Any, tier: str) -> Any:
     """Recursively scrub internal-only fields, filenames, and quote spans per tier."""
     if tier_allows_internal(tier):
@@ -474,11 +489,13 @@ def _normalize_and_bridge_stats_records(
     organizations: Sequence[Mapping[str, Any]],
     identity_links: IdentityLinks | None = None,
     cutoff: HistoricalCutoff | None = None,
+    *,
+    allow_name_bridge: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Deterministically bridge collector-native nested stats/game_logs to top-level PERS-* & flat metrics."""
     s_list = [r for r in (season_stats or ()) if isinstance(r, Mapping)]
     g_list = [r for r in (game_logs or ()) if isinstance(r, Mapping)]
-    if not identity_links and all(_is_pre_flattened_season(r) for r in s_list) and all(_is_pre_flattened_game(r) for r in g_list):
+    if allow_name_bridge and not identity_links and all(_is_pre_flattened_season(r) for r in s_list) and all(_is_pre_flattened_game(r) for r in g_list):
         return [dict(r) for r in s_list], [dict(r) for r in g_list]
 
     org_name_by_token: Dict[str, str] = {}
@@ -490,6 +507,7 @@ def _normalize_and_bridge_stats_records(
         for tok in (
             o.get("organization_id"),
             o.get("team_id"),
+            o.get("cba_team_id"),
             ext.get("cba_team_id"),
             ext.get("team_id"),
             o.get("canonical_name"),
@@ -500,7 +518,7 @@ def _normalize_and_bridge_stats_records(
             if s and display:
                 org_name_by_token[s] = display
 
-    by_cba_id: Dict[str, str] = {}
+    by_cba_id: Dict[str, set[str]] = {}
     by_player_uid: Dict[str, str] = {}
     by_club_name: Dict[Tuple[str, str], List[str]] = {}
     by_name: Dict[str, List[str]] = {}
@@ -512,7 +530,13 @@ def _normalize_and_bridge_stats_records(
         if not uid:
             continue
         ext = p.get("external_ids") if isinstance(p.get("external_ids"), Mapping) else {}
+        declared_links = [
+            link["record_key"].partition(":")[2] for link in p.get("record_links") or ()
+            if isinstance(link, Mapping) and str(link.get("record_key", "")).startswith("cba_player_id:")
+            and link.get("link_status", "same") == "same"
+        ]
         for cid_val in (
+            *declared_links, *(p.get("provider_player_ids") or ()),
             p.get("cba_player_id"),
             ext.get("cba_player_id"),
             ext.get("provider_player_id"),
@@ -520,7 +544,7 @@ def _normalize_and_bridge_stats_records(
         ):
             k = str(cid_val or "").strip()
             if k:
-                by_cba_id[k] = uid
+                by_cba_id.setdefault(k, set()).add(uid)
         for puid_val in (p.get("player_uid"), ext.get("player_uid")):
             k = str(puid_val or "").strip()
             if k:
@@ -553,7 +577,11 @@ def _normalize_and_bridge_stats_records(
             confirmed = identity_links.lookup("CBA_PLAYER_ID", external, cutoff)
             return next(iter(confirmed)) if len(confirmed) == 1 else ""
         if cur.startswith("PERS-"):
-            return cur
+            registered = by_cba_id.get(external, set())
+            return cur if not registered or registered == {cur} else ""
+        stable_player = str(row.get("player_uid") or "")
+        if stable_player.startswith("PERS-"):
+            return stable_player
         for key in ("player_uid",):
             val = str(row.get(key) or "").strip()
             if val in by_player_uid:
@@ -561,7 +589,10 @@ def _normalize_and_bridge_stats_records(
         for key in ("cba_player_id", "provider_player_id"):
             val = str(row.get(key) or "").strip()
             if val in by_cba_id:
-                return by_cba_id[val]
+                matches = by_cba_id[val]
+                return next(iter(matches)) if len(matches) == 1 else ""
+        if not allow_name_bridge:
+            return ""
         pname = _normalize_text(row.get("player_name") or row.get("canonical_name"))
         if pname:
             for c_key in (row.get("club"), row.get("team_name"), row.get("team_id")):
@@ -963,8 +994,23 @@ class KnowledgeDataset:
             raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
         dataset = cls._from_file_map(files, demand_ledger_path=demand_ledger_path, audited_shards=audited)
         dataset.shard_manifest_sha256 = hashlib.sha256(blob).hexdigest()
+        dataset._publication_rights_root = local_output
+        dataset._publication_rights_generation = manifest.get("public_rights_generation")
+        if not dataset.public_rights_current():
+            raise ValueError("PUBLIC_SCOPE_BLOCKED")
         dataset.shard_club_count = len(set(clubs)) if clubs else len(manifest.get("shards") or {})
         return dataset
+
+    def public_rights_current(self) -> bool:
+        from .club_sharding import local_public_rights_generation
+
+        output = getattr(self, "_publication_rights_root", None)
+        if output is None:
+            return True
+        try:
+            return local_public_rights_generation(output) == self._publication_rights_generation
+        except (OSError, ValueError):
+            return False
 
     @classmethod
     def from_bundle_tarball(
@@ -1351,9 +1397,11 @@ class KnowledgeDataset:
         }
 
         bio = self.bio_profiles.get(uid, {})
-        stats_rows = [s for s in self.season_stats if str(s.get("person_uid") or "") == uid]
+        stats_rows = [s for s in self.season_stats
+                      if str(s.get("person_uid") or "") == uid and record_visible_to_tier(s, tier)]
         game_rows = sorted(
-            [g for g in self.game_logs if str(g.get("person_uid") or "") == uid],
+            [g for g in self.game_logs
+             if str(g.get("person_uid") or "") == uid and record_visible_to_tier(g, tier)],
             key=lambda g: str(g.get("game_date") or ""),
             reverse=True,
         )
@@ -1373,12 +1421,14 @@ class KnowledgeDataset:
                 continue
             story_copy = copy.deepcopy(s)
             if not tier_allows_internal(tier):
-                # Strip internal_verbatim_or_note from participants
-                for pt in story_copy.get("participants") or []:
-                    if isinstance(pt, dict):
-                        pt.pop("internal_verbatim_or_note", None)
-                if not tier_allows_quote_spans(tier):
-                    story_copy.pop("quote_anchors", None)
+                from .story_record import _is_public_export_allowed, _public_canonical_source
+
+                if not _is_public_export_allowed(story_copy):
+                    continue
+                story_copy["canonical_source"] = _public_canonical_source(story_copy.get("canonical_source"))
+                story_copy.pop("supporting_sources", None)
+                story_copy.pop("deduped_reprints", None)
+                story_copy = project_bio_without_evidence_digests(story_copy)
             person_stories.append(story_copy)
 
         if "summary" in sections:
@@ -1437,8 +1487,8 @@ class KnowledgeDataset:
             social_vis = "public_safe" if tier == "public" else "internal_full"
             result["social"] = project_social_for_person(
                 uid,
-                profiles=self.social_profiles,
-                posts=self.social_posts,
+                profiles=[row for row in self.social_profiles if record_visible_to_tier(row, tier)],
+                posts=[row for row in self.social_posts if record_visible_to_tier(row, tier)],
                 visibility=social_vis,
             )
 
@@ -1448,7 +1498,10 @@ class KnowledgeDataset:
             )
 
         if "references" in sections:
-            ref_sources = [person, bio, stats_rows, overseas_rows, youth_rows, person_stories]
+            registration = [row["source_url"] for row in self.roster_ledger
+                            if row.get("collector_registration") and row.get("person_uid") == uid
+                            and row.get("source_url")]
+            ref_sources = [person, bio, stats_rows, overseas_rows, youth_rows, person_stories, registration]
             result["references"] = _extract_https_urls(ref_sources)
 
         return _sanitize_value_for_tier(result, tier)
@@ -1493,6 +1546,8 @@ class KnowledgeDataset:
 
         ledger_entries: List[Dict[str, Any]] = []
         for entry in self.roster_ledger:
+            if not record_visible_to_tier(entry, tier):
+                continue
             if not self._club_matches(entry.get("club"), club_query):
                 continue
             if season and str(entry.get("season") or "").strip() != season:
@@ -1509,8 +1564,8 @@ class KnowledgeDataset:
             movement_ledger.setdefault(cat, []).append(entry)
             ctype = str(entry.get("contract_type") or "UNKNOWN")
             contract_dist[ctype] = contract_dist.get(ctype, 0) + 1
-            if str(entry.get("status") or "").upper() == "ACTIVE":
-                if ctype == "外援" or "FOREIGN" in cat.upper():
+            if str(entry.get("status") or "").upper() == "ACTIVE" and entry.get("registration_type") != "STAFF":
+                if ctype == "外援" or entry.get("registration_type") == "FOREIGN" or "FOREIGN" in cat.upper():
                     active_foreign.append(entry)
                 else:
                     active_domestic.append(entry)
@@ -1518,6 +1573,8 @@ class KnowledgeDataset:
         # Fallback / supplement from MASTER.csv if ledger had no active domestic
         if not active_domestic:
             for row in self.master_rows:
+                if not record_visible_to_tier(row, tier):
+                    continue
                 if not self._club_matches(row.get("club"), club_query):
                     continue
                 if season and str(row.get("season") or "").strip() != season:
@@ -1533,6 +1590,9 @@ class KnowledgeDataset:
                     if isinstance(c_data, Mapping):
                         if not season or str(c_data.get("season") or "") in ("", season):
                             coaching_staff = copy.deepcopy(dict(c_data))
+                            if season and isinstance(coaching_staff.get("staff"), list):
+                                coaching_staff["staff"] = [row for row in coaching_staff["staff"]
+                                                           if row.get("season") in (None, "", season)]
                             break
 
         result = {
@@ -1589,6 +1649,8 @@ class KnowledgeDataset:
         if mode == "season_stats":
             rows: List[Dict[str, Any]] = []
             for s in self.season_stats:
+                if not record_visible_to_tier(s, tier):
+                    continue
                 if person_uid and str(s.get("person_uid") or "") != person_uid:
                     continue
                 if not person_uid and name and _normalize_text(name) not in _normalize_text(s.get("player_name")):
@@ -1663,6 +1725,8 @@ class KnowledgeDataset:
 
         games: List[Dict[str, Any]] = []
         for g in self.game_logs:
+            if not record_visible_to_tier(g, tier):
+                continue
             if person_uid and str(g.get("person_uid") or "") != person_uid:
                 continue
             if not person_uid and name and _normalize_text(name) not in _normalize_text(g.get("player_name")):

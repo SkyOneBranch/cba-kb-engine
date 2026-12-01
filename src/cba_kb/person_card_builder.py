@@ -1196,6 +1196,8 @@ def _stats_record_matches_person(
 ) -> bool:
     """Exact ID-first stats matching with zero homonym cross-contamination (REQ-242 P0-E1)."""
     r_uid = _norm_key(rec.get("player_uid"))
+    if rec.get("person_uid") and _norm_key(rec["person_uid"]) in uids:
+        return True
     r_pid = _norm_key(rec.get("provider_player_id") or rec.get("player_id"))
     r_name = _norm_key(rec.get("player_name"))
 
@@ -1410,7 +1412,7 @@ def build_career_season_stats_tables(
     exact `provider_player_ids` matching, honest coverage metadata, and zero double-counting
     between WHOLE_SEASON and TEAM_SPLIT rows (REQ-241 P0-2, REQ-242 P0-E1)."""
     uids = {
-        _norm_key(person.get("player_uid")),
+        _norm_key(person.get("person_uid")), _norm_key(person.get("player_uid")),
         *(_norm_key(u) for u in (linked_player_uids or ())),
     }
     uids.discard("")
@@ -1850,6 +1852,7 @@ def build_person_card(
     social_posts: Optional[Sequence[Mapping[str, Any]]] = None,
     roster_ledger: Optional[Sequence[Mapping[str, Any]]] = None,
     resolved_candidate: Optional[Mapping[str, Any]] = None,
+    managed_current_club: str | None = "",
 ) -> Dict[str, Any]:
     """Assemble and render an on-demand research card for any player in local KB.
 
@@ -2046,6 +2049,8 @@ def build_person_card(
             or person.get("current_club")
         ),
     )
+    if managed_current_club != "":
+        effective_club = managed_current_club
     person["current_club"] = effective_club
 
     prior_season_baseline: Optional[Dict[str, Any]] = None
@@ -2311,7 +2316,7 @@ def build_person_card(
                 if resolved_person_uid and pd.get("person_uid") == resolved_person_uid:
                     resolved_bio = pd
                     break
-                if _norm_key(pd.get("canonical_name")) == _norm_key(player_name):
+                if not resolved_person_uid and _norm_key(pd.get("canonical_name")) == _norm_key(player_name):
                     resolved_bio = pd
                     break
         if resolved_bio is not None:
