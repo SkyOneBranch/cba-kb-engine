@@ -847,12 +847,28 @@ def _run_wiki_ratchet_gates(
         if career.get("regular_season_rows") or career.get("playoffs_rows"):
             if "球员生涯数据" not in p_html or "<table" not in p_html:
                 raise ValueError(f"RATCHET_GATE3_MISSING_CAREER_STATS_TABLE:{uid}")
-            lead_text = str(pcard.get("lead_plain_text") or "")
-            if (
-                "年轻球员" in lead_text
-                or "系球队年轻球员" in p_html
-                or "系CBA注册年轻球员" in p_html
-            ):
+            lead_text = str(pcard.get("lead_plain_text") or "").strip()
+            if not lead_text and isinstance(pcard.get("lead_paragraph"), Mapping):
+                lead_text = str(pcard["lead_paragraph"].get("lead_plain_text") or "").strip()
+            article_match = re.search(
+                r"<article\b[^>]*>(.*?)</article>",
+                p_html,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            lead_scope_html = article_match.group(1) if article_match else p_html
+            lead_scope_html = re.split(
+                r"<(?:h2|section|blockquote)\b",
+                lead_scope_html,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0]
+            lead_p_match = re.search(
+                r"<p\b[^>]*>(.*?)</p>",
+                lead_scope_html,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            html_lead_text = re.sub(r"<[^>]+>", "", lead_p_match.group(1)) if lead_p_match else ""
+            if "年轻球员" in lead_text or "年轻球员" in html_lead_text:
                 raise ValueError(f"RATCHET_GATE3_VETERAN_MISLABELED:{uid}")
         recent = pcard.get("recent_games_summary") if isinstance(pcard.get("recent_games_summary"), Mapping) else {}
         if recent.get("recent_games"):
