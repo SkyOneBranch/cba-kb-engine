@@ -1501,21 +1501,61 @@ class KnowledgeDataset:
             person_stories.append(story_copy)
 
         if "summary" in sections:
+            def _fact_visible(f: Mapping[str, Any]) -> bool:
+                if tier_allows_internal(tier):
+                    return True
+                return f.get("public_export_allowed") is True and f.get("visibility") == "public_safe"
+
             person_facts = [
                 f for f in self.canonical_facts
-                if str(f.get("person_uid") or "") == uid
+                if str(f.get("person_uid") or "") == uid and _fact_visible(f)
             ]
-            latest_fact = max(
-                person_facts,
-                key=lambda f: (str(f.get("effective_at") or ""), str(f.get("published_at") or "")),
-            ) if person_facts else None
-            person_master = [
-                m for m in self.master_rows
-                if str(m.get("person_uid") or m.get("player_uid") or "") == uid
-            ]
-            latest_master = person_master[-1] if person_master else None
+            winning_by_uid = (
+                self.published_projection_view.get("winning_contracts_by_uid")
+                if isinstance(self.published_projection_view, Mapping)
+                else None
+            )
+            winning_proj = (
+                winning_by_uid.get(uid)
+                if self._cutoff is None and isinstance(winning_by_uid, Mapping)
+                else None
+            )
             contract_summary = None
-            if latest_fact is not None:
+            if isinstance(winning_proj, Mapping):
+                contract_summary = copy.deepcopy(dict(winning_proj))
+            elif person_facts:
+                max_eff = max(
+                    (str(f.get("effective_at") or ""), str(f.get("published_at") or ""))
+                    for f in person_facts
+                )
+                latest_candidates = [
+                    f for f in person_facts
+                    if (str(f.get("effective_at") or ""), str(f.get("published_at") or "")) == max_eff
+                ]
+                if len(latest_candidates) > 1:
+                    from .canonical_projection import resolve_atomic_contract_rows
+
+                    flat_rows = [
+                        {
+                            **f,
+                            **(f.get("contract") if isinstance(f.get("contract"), Mapping) else {}),
+                        }
+                        for f in latest_candidates
+                    ]
+                    win_flat, _, _ = resolve_atomic_contract_rows(flat_rows)
+                    latest_fact = {
+                        **win_flat,
+                        "contract": {
+                            "contract_category": win_flat.get("contract_category"),
+                            "contract_expires_on": win_flat.get("contract_expires_on"),
+                            "contract_term_raw": win_flat.get("contract_term_raw"),
+                            "registration_stage": win_flat.get("registration_stage"),
+                            "registration_method": win_flat.get("registration_method"),
+                            "former_club_raw": win_flat.get("former_club_raw"),
+                        },
+                    }
+                else:
+                    latest_fact = latest_candidates[0]
                 c = latest_fact.get("contract") if isinstance(latest_fact.get("contract"), Mapping) else {}
                 contract_summary = {
                     "season": latest_fact.get("season"),
@@ -1529,17 +1569,23 @@ class KnowledgeDataset:
                     "registration_method": c.get("registration_method"),
                     "former_club_raw": c.get("former_club_raw"),
                 }
-            elif latest_master is not None:
-                contract_summary = {
-                    "season": latest_master.get("season"),
-                    "organization_id": latest_master.get("organization_id"),
-                    "display_status": latest_master.get("display_status") or latest_master.get("registration_status"),
-                    "contract_category": latest_master.get("contract_category"),
-                    "contract_expires_on": latest_master.get("contract_expires_on"),
-                    "contract_term_raw": latest_master.get("contract_term_raw"),
-                    "registration_method": latest_master.get("registration_method"),
-                    "former_club_raw": latest_master.get("former_club_raw"),
-                }
+            else:
+                person_master = [
+                    m for m in self.master_rows
+                    if str(m.get("person_uid") or m.get("player_uid") or "") == uid
+                ]
+                latest_master = person_master[-1] if person_master else None
+                if latest_master is not None:
+                    contract_summary = {
+                        "season": latest_master.get("season"),
+                        "organization_id": latest_master.get("organization_id"),
+                        "display_status": latest_master.get("display_status") or latest_master.get("registration_status"),
+                        "contract_category": latest_master.get("contract_category"),
+                        "contract_expires_on": latest_master.get("contract_expires_on"),
+                        "contract_term_raw": latest_master.get("contract_term_raw"),
+                        "registration_method": latest_master.get("registration_method"),
+                        "former_club_raw": latest_master.get("former_club_raw"),
+                    }
             result["summary"] = {
                 "person_uid": uid,
                 "canonical_name": person.get("canonical_name"),
@@ -1693,7 +1739,10 @@ class KnowledgeDataset:
             for row in self.master_rows:
                 if not record_visible_to_tier(row, tier):
                     continue
-                if not self._club_matches(row.get("club"), club_query):
+                if not (
+                    self._club_matches(row.get("organization_id"), club_query)
+                    or self._club_matches(row.get("club"), club_query)
+                ):
                     continue
                 if season and str(row.get("season") or "").strip() != season:
                     continue
@@ -2333,31 +2382,120 @@ class KnowledgeDataset:
             setattr(view, attribute, available(getattr(self, attribute), attribute))
         view.canonical_facts = [
             f for f in self.canonical_facts
-            if cutoff.includes(f.get("known_time") or f.get("published_at") or f.get("effective_at"))
+            if cutoff.includes(f.get("known_time") or f.get("published_at"))
+            and cutoff.includes(f.get("effective_at") or f.get("published_at"))
+            and (
+                tier_allows_internal(tier)
+                or (f.get("public_export_allowed") is True and f.get("visibility") == "public_safe")
+            )
         ]
         fact_uids_at_cutoff = {
             str(f.get("person_uid") or "") for f in view.canonical_facts if f.get("person_uid")
         }
-        # Recompute active/cancelled status per (org, season, role, person_uid) at cutoff
-        latest_fact_by_key: Dict[tuple, Dict[str, Any]] = {}
+        # Re-resolve each entity's effective state at `cutoff` (reconstructing pre-cancellation active rosters)
+        grouped_at_cutoff: Dict[tuple, List[Dict[str, Any]]] = {}
         for f in view.canonical_facts:
-            k = (f.get("organization_id"), f.get("season"), f.get("role"), f.get("person_uid"))
-            prev_f = latest_fact_by_key.get(k)
-            if prev_f is None or (str(f.get("effective_at") or ""), str(f.get("published_at") or "")) >= (
-                str(prev_f.get("effective_at") or ""), str(prev_f.get("published_at") or "")
-            ):
-                latest_fact_by_key[k] = f
-        cancelled_keys_at_cutoff = {
-            (k[0], k[1], k[3])
-            for k, f in latest_fact_by_key.items()
-            if str(f.get("status_code") or "").upper() in {"CANCELLED", "CANCELED", "DELETED"}
+            k = (
+                f.get("organization_id"),
+                f.get("season"),
+                f.get("role") or "PLAYER",
+                f.get("registration_type") or "DOMESTIC",
+                f.get("person_uid"),
+            )
+            grouped_at_cutoff.setdefault(k, []).append(f)
+
+        cancelled_keys_at_cutoff: set[tuple] = set()
+        reconstructed_active_rows: List[Dict[str, Any]] = []
+        orgs_by_oid = {
+            str(o.get("organization_id") or ""): o
+            for o in self.organizations
+            if isinstance(o, Mapping) and o.get("organization_id")
         }
-        if cancelled_keys_at_cutoff:
-            view.master_rows = [
+        for k, f_list in grouped_at_cutoff.items():
+            max_eff = max(
+                (str(f.get("effective_at") or ""), str(f.get("published_at") or ""))
+                for f in f_list
+            )
+            latest_list = [
+                f for f in f_list
+                if (str(f.get("effective_at") or ""), str(f.get("published_at") or "")) == max_eff
+            ]
+            if len(latest_list) > 1:
+                from .canonical_projection import resolve_atomic_contract_rows
+
+                flat_cands = [
+                    {**f, **(f.get("contract") if isinstance(f.get("contract"), Mapping) else {})}
+                    for f in latest_list
+                ]
+                win_row, _, _ = resolve_atomic_contract_rows(flat_cands)
+                winner_f = {
+                    **win_row,
+                    "contract": {
+                        "contract_category": win_row.get("contract_category"),
+                        "contract_expires_on": win_row.get("contract_expires_on"),
+                        "contract_term_raw": win_row.get("contract_term_raw"),
+                        "registration_stage": win_row.get("registration_stage"),
+                        "registration_method": win_row.get("registration_method"),
+                        "former_club_raw": win_row.get("former_club_raw"),
+                    },
+                }
+            else:
+                winner_f = latest_list[0]
+            st_code = str(winner_f.get("status_code") or "").upper()
+            oid_k, season_k, role_k, kind_k, uid_k = k
+            if st_code in {"CANCELLED", "CANCELED", "DELETED"}:
+                cancelled_keys_at_cutoff.add((oid_k, season_k, uid_k))
+            elif st_code in {"REGISTERED", "ACTIVE", "PRE_REGISTERED"} and kind_k == "DOMESTIC":
+                c_map = winner_f.get("contract") if isinstance(winner_f.get("contract"), Mapping) else {}
+                org_obj = orgs_by_oid.get(str(oid_k or ""), {})
+                club_label = str(org_obj.get("canonical_name") or org_obj.get("short_name") or oid_k or "")
+                reconstructed_active_rows.append(
+                    {
+                        "person_uid": uid_k,
+                        "player_uid": uid_k,
+                        "player": winner_f.get("canonical_name"),
+                        "player_name": winner_f.get("canonical_name"),
+                        "canonical_name": winner_f.get("canonical_name"),
+                        "organization_id": oid_k,
+                        "club": club_label,
+                        "club_official": club_label,
+                        "organization_name": club_label,
+                        "season": season_k,
+                        "role": role_k,
+                        "registration_type": kind_k,
+                        "status_code": st_code,
+                        "display_status": winner_f.get("display_status"),
+                        "registration_status": winner_f.get("display_status"),
+                        "contract_category": c_map.get("contract_category"),
+                        "contract_expires_on": c_map.get("contract_expires_on"),
+                        "contract_term_raw": c_map.get("contract_term_raw"),
+                        "registration_stage": c_map.get("registration_stage"),
+                        "registration_method": c_map.get("registration_method"),
+                        "former_club_raw": c_map.get("former_club_raw"),
+                        "effective_at": winner_f.get("effective_at"),
+                        "published_at": winner_f.get("published_at"),
+                        "known_time": winner_f.get("known_time"),
+                        "visibility": winner_f.get("visibility"),
+                    }
+                )
+
+        if cancelled_keys_at_cutoff or reconstructed_active_rows:
+            reconstructed_keys = {
+                (r.get("organization_id"), r.get("season"), r.get("person_uid"))
+                for r in reconstructed_active_rows
+            }
+            kept_master = [
                 m for m in view.master_rows
                 if (m.get("organization_id"), m.get("season"), m.get("person_uid") or m.get("player_uid"))
-                not in cancelled_keys_at_cutoff
+                not in (cancelled_keys_at_cutoff | reconstructed_keys)
             ]
+            view.master_rows = kept_master + reconstructed_active_rows
+            if cancelled_keys_at_cutoff:
+                view.roster_ledger = [
+                    r for r in view.roster_ledger
+                    if (r.get("organization_id"), r.get("season"), r.get("person_uid") or r.get("player_uid"))
+                    not in cancelled_keys_at_cutoff
+                ]
         avail_persons = available(self.persons, "persons")
         avail_uids = {str(p.get("person_uid") or "") for p in avail_persons}
         for p in self.persons:

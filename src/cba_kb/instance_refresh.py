@@ -30,6 +30,7 @@ from .canonical_projection import (
     CanonicalRegistrationFact,
     PublishedProjectionView,
     build_lineage_accounting_ledger,
+    classify_person_age_status,
     display_role_zh,
     extract_atomic_contract_group,
     ingest_ten_year_domestic_corpus,
@@ -37,6 +38,7 @@ from .canonical_projection import (
     normalize_coach_role_code,
     normalize_registration_status_zh,
     validate_display_slot_value,
+    validate_public_html_visible_text,
 )
 from .club_card_builder import build_club_panorama_card
 from .club_sharding import (
@@ -470,7 +472,18 @@ def _apply_collector_projection(
         if row["person_uid"] not in isolated_uids
     ]
     for reg_r in (*historical_rows, *incoming):
-        validate_display_slot_value(reg_r.get("canonical_name"), slot_name="registration.canonical_name")
+        for slot_key in (
+            "canonical_name",
+            "registration_stage",
+            "registration_method",
+            "contract_category",
+            "contract_term_raw",
+            "former_club_raw",
+            "notice_deadline_raw",
+            "registration_status_raw",
+            "remarks",
+        ):
+            validate_display_slot_value(reg_r.get(slot_key), slot_name=f"registration.{slot_key}")
     coverage = trusted_controls(source, "coverage_scope.json")
     if "coverage_scope.json" in source.files and not coverage:
         quarantine["COVERAGE_PROOF_UNVERIFIED"] += 1
@@ -483,27 +496,39 @@ def _apply_collector_projection(
             conflicts_out=reg_conflicts, dispositions_out=reg_dispositions,
         )
         write_json(out / REGISTRATIONS, facts)
-        # Build Canonical Fact Layer temporal facts
+        # Build Canonical Fact Layer temporal facts (strictly preserving public visibility & revocation boundary)
         c_facts: list[dict] = []
         for idx_f, f_row in enumerate(facts):
             st_code, disp_st = normalize_registration_status_zh(
                 f_row.get("status"), f_row.get("registration_status_raw"),
             )
+            f_org = str(f_row.get("organization_id") or "")
+            f_season = str(f_row.get("season") or "")
+            f_kind = str(f_row.get("registration_type") or "DOMESTIC")
+            f_uid = str(f_row.get("person_uid") or "")
+            f_rec_id = f_row.get("record_id") or registration_record_id(f_org, f_season, f_kind, f_uid)
+            is_revoked_or_deleted = any(
+                applies(op, "registration", f_rec_id, (f_org,))
+                for op in [*revocations, *deletions]
+            )
+            is_public_fact = bool(f_row.get("public")) and not is_revoked_or_deleted
             grp = extract_atomic_contract_group(f_row)
             cf = CanonicalRegistrationFact(
-                fact_id=str(f_row.get("record_id") or f"FACT-{idx_f}-{f_row.get('person_uid')}"),
-                person_uid=str(f_row.get("person_uid") or ""),
+                fact_id=str(f_row.get("record_id") or f"FACT-{idx_f}-{f_uid}"),
+                person_uid=f_uid,
                 canonical_name=str(f_row.get("canonical_name") or ""),
-                organization_id=str(f_row.get("organization_id") or ""),
-                season=str(f_row.get("season") or ""),
+                organization_id=f_org,
+                season=f_season,
                 role=str(f_row.get("role") or "PLAYER"),
-                registration_type=str(f_row.get("registration_type") or "DOMESTIC"),
+                registration_type=f_kind,
                 status_code=st_code,
                 display_status=disp_st,
                 published_at=f_row.get("published_at"),
                 effective_at=f_row.get("effective_at"),
                 known_time=f_row.get("published_at") or f_row.get("effective_at"),
                 contract=grp,
+                visibility="public_safe" if is_public_fact else "internal_full",
+                public_export_allowed=is_public_fact,
                 evidence_refs=tuple(f_row.get("evidence_refs") or ([f_row["evidence_sha256"]] if f_row.get("evidence_sha256") else [])),
             )
             c_facts.append(cf.to_dict())
@@ -980,10 +1005,11 @@ def _run_wiki_ratchet_gates(
         if missing_stat_uids:
             raise ValueError(f"RATCHET_GATE3_STATS_REGRESSION:{sorted(missing_stat_uids)[0]}")
 
-    # Gate 4: Zero banned engineering tokens across all public HTML
+    # Gate 4: Zero banned engineering tokens across all public HTML (including case-insensitive display slots)
     if public_site_root.is_dir():
         for html_file in sorted(public_site_root.rglob("*.html")):
             content = html_file.read_text(encoding="utf-8")
+            validate_public_html_visible_text(content, label=html_file.name)
             for label, pattern in _RATCHET_BANNED_HTML_PATTERNS:
                 if pattern.search(content):
                     raise ValueError(f"RATCHET_GATE4_BANNED_HTML_TOKEN:{label}:{html_file.name}")
@@ -1227,6 +1253,7 @@ def _build_refresh_output(
         if all_csv_rows:
             verified_ten_year_rows, undecided_by_org, ten_year_lineage_inputs = ingest_ten_year_domestic_corpus(
                 all_csv_rows, id_reg_doc, persons, organizations, source_sha256=csv_sha,
+                unmerge_rows=unmerge_rows, revocations=revocations,
             )
             write_json(
                 staging / "organization_profiles.json",
@@ -1293,16 +1320,25 @@ def _build_refresh_output(
     staff_snapshots = _load_table_rows(staging, ("staff_snapshots.json", "staff_snapshots.jsonl"), ())
     social_profiles_doc = _read_json_if_exists(staging / "social_profiles.json", {})
     social_posts = _load_table_rows(staging, ("social_posts.jsonl", "social_posts.json"), ())
-    minor_uids = {
+    minor_or_unknown_uids = {
         str(p.get("person_uid") or "")
         for p in persons
-        if isinstance(p, Mapping) and p.get("person_uid") and is_minor_person(p, reference_year=reference_year)
+        if isinstance(p, Mapping)
+        and p.get("person_uid")
+        and is_minor_person(p, reference_year=reference_year, observed_until=observed_until, fail_closed_unknown=True)
+    }
+    confirmed_minor_uids = {
+        str(p.get("person_uid") or "")
+        for p in persons
+        if isinstance(p, Mapping)
+        and p.get("person_uid")
+        and classify_person_age_status(p, reference_year=reference_year, observed_until=observed_until) == "MINOR"
     }
     minor_blocked_posts: List[Dict[str, Any]] = []
     filtered_posts: List[Dict[str, Any]] = []
     for row in social_posts:
         p_uid = str(row.get("person_uid") or "")
-        if p_uid and p_uid in minor_uids:
+        if p_uid and p_uid in minor_or_unknown_uids:
             minor_blocked_posts.append(row)
             continue
         if any(
@@ -1311,10 +1347,10 @@ def _build_refresh_output(
         ):
             continue
         filtered_posts.append(row)
-    if minor_uids and isinstance(social_profiles_doc, dict) and isinstance(social_profiles_doc.get("profiles"), list):
+    if confirmed_minor_uids and isinstance(social_profiles_doc, dict) and isinstance(social_profiles_doc.get("profiles"), list):
         social_profiles_doc["profiles"] = [
             prof for prof in social_profiles_doc["profiles"]
-            if str(prof.get("person_uid") or "") not in minor_uids
+            if str(prof.get("person_uid") or "") not in confirmed_minor_uids
         ]
         write_json(staging / "social_profiles.json", social_profiles_doc)
     if filtered_posts != social_posts or uid_remap:
@@ -1624,6 +1660,30 @@ def _build_refresh_output(
 
     # REQ-260: Emit Published Projection View + Bidirectional 100% Lineage Accounting Ledger
     generation_id = str(checkpoint.get("release_id") or source_manifest or f"gen-{observed_until}")
+    public_temporal_facts = tuple(
+        f for f in req260_canonical_facts
+        if f.get("public_export_allowed") is True and f.get("visibility") == "public_safe"
+    )
+    winning_contracts_by_uid: Dict[str, Dict[str, Any]] = {}
+    for m_row in master_rows:
+        if not isinstance(m_row, Mapping) or m_row.get("identity_track") == "UNDECIDED":
+            continue
+        m_uid = str(m_row.get("person_uid") or m_row.get("player_uid") or "").strip()
+        if not m_uid:
+            continue
+        winning_contracts_by_uid[m_uid] = {
+            "season": m_row.get("season"),
+            "organization_id": m_row.get("organization_id"),
+            "club_official": m_row.get("club_official") or m_row.get("organization_name"),
+            "status_code": m_row.get("status_code") or "REGISTERED",
+            "display_status": m_row.get("display_status") or m_row.get("registration_status"),
+            "contract_category": m_row.get("contract_category"),
+            "contract_expires_on": m_row.get("contract_expires_on"),
+            "contract_term_raw": m_row.get("contract_term_raw"),
+            "registration_stage": m_row.get("registration_stage"),
+            "registration_method": m_row.get("registration_method"),
+            "former_club_raw": m_row.get("former_club_raw"),
+        }
     projected_clubs = tuple(
         {
             "organization_id": str(c.get("organization_id") or ""),
@@ -1642,6 +1702,7 @@ def _build_refresh_output(
             "current_club": p.get("current_club"),
             "display_role": display_role_zh(p.get("primary_role")),
             "roles": list(p.get("roles") or ()),
+            "winning_contract": winning_contracts_by_uid.get(str(p.get("person_uid") or "")),
         }
         for p in persons
         if isinstance(p, Mapping) and p.get("person_uid")
@@ -1653,36 +1714,72 @@ def _build_refresh_output(
         visibility="public",
         clubs=projected_clubs,
         persons=projected_persons,
-        temporal_facts=tuple(req260_canonical_facts),
+        temporal_facts=public_temporal_facts,
     ).to_dict()
+    projection_view["winning_contracts_by_uid"] = winning_contracts_by_uid
     write_json(out / "published_projection_view.json", projection_view)
     write_json(staging / "published_projection_view.json", projection_view)
 
-    # Bidirectional 100% Lineage Accounting Ledger
+    # Bidirectional 100% Lineage Accounting Ledger (real input hashes, fail-closed on orphans/unaccounted)
     lineage_inputs: List[Dict[str, Any]] = list(ten_year_lineage_inputs)
     lineage_outputs: List[Dict[str, Any]] = []
-    default_sha = str(source_manifest or hashlib.sha256(generation_id.encode("utf-8")).hexdigest())
+    default_sha = (
+        str(source_manifest).lower()
+        if isinstance(source_manifest, str) and len(source_manifest) == 64
+        else hashlib.sha256(generation_id.encode("utf-8")).hexdigest()
+    )
+
+    # Register real organization & person registry source inputs with exact record SHA-256
+    org_input_sha: Dict[str, str] = {}
+    for c in organizations:
+        if isinstance(c, Mapping) and c.get("organization_id"):
+            oid_c = str(c["organization_id"])
+            c_sha = hashlib.sha256(json.dumps(c, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            org_input_sha[oid_c] = c_sha
+            lineage_inputs.append({
+                "input_id": f"organization:{oid_c}",
+                "domain": "organization_profiles",
+                "disposition": "PROJECTED_ACTIVE",
+                "output_ids": [f"club:{oid_c}"],
+                "source_sha256": c_sha,
+            })
+
+    person_input_sha: Dict[str, str] = {}
+    for p in persons:
+        if isinstance(p, Mapping) and p.get("person_uid"):
+            uid_p = str(p["person_uid"])
+            p_sha = hashlib.sha256(json.dumps(p, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            person_input_sha[uid_p] = p_sha
+            lineage_inputs.append({
+                "input_id": f"person:{uid_p}",
+                "domain": "person_registry",
+                "disposition": "PROJECTED_ACTIVE",
+                "output_ids": [f"person:{uid_p}"],
+                "source_sha256": p_sha,
+            })
 
     for fact in req260_canonical_facts:
-        ev_refs = fact.get("evidence_refs") or ()
-        src_sha = str(ev_refs[0]) if ev_refs else default_sha
+        ev_refs = [r for r in (fact.get("evidence_refs") or ()) if isinstance(r, str) and len(r) == 64]
+        src_sha = ev_refs[0].lower() if ev_refs else default_sha
         fid = str(fact.get("fact_id") or "")
         uid_f = str(fact.get("person_uid") or "")
         oid_f = str(fact.get("organization_id") or "")
+        is_pub = fact.get("public_export_allowed") is True and fact.get("visibility") == "public_safe"
         lineage_inputs.append({
             "input_id": fid,
             "domain": "registration_roster",
-            "disposition": "PROJECTED_ACTIVE",
-            "output_ids": [f"person:{uid_f}", f"club:{oid_f}"],
+            "disposition": "PROJECTED_ACTIVE" if is_pub else "RESTRICTED",
+            "output_ids": [f"person:{uid_f}", f"club:{oid_f}"] if is_pub else [],
             "source_sha256": src_sha,
         })
     for rid, disp, r_sha in req260_reg_dispositions:
+        valid_r_sha = str(r_sha).lower() if isinstance(r_sha, str) and len(r_sha) == 64 else default_sha
         lineage_inputs.append({
             "input_id": str(rid),
             "domain": "registration_roster",
             "disposition": str(disp),
             "output_ids": [],
-            "source_sha256": str(r_sha or default_sha),
+            "source_sha256": valid_r_sha,
         })
 
     # story_candidates.jsonl -> CANDIDATE_HELD (never publicly promoted)
@@ -1735,7 +1832,7 @@ def _build_refresh_output(
             "output_id": f"club:{oid_c}",
             "domain": "club_projection",
             "source_input_ids": [f"organization:{oid_c}"],
-            "source_sha256s": [default_sha],
+            "source_sha256s": [org_input_sha[oid_c]],
         })
     for p in projected_persons:
         uid_p = p["person_uid"]
@@ -1743,9 +1840,15 @@ def _build_refresh_output(
             "output_id": f"person:{uid_p}",
             "domain": "person_projection",
             "source_input_ids": [f"person:{uid_p}"],
-            "source_sha256s": [default_sha],
+            "source_sha256s": [person_input_sha[uid_p]],
         })
     lineage_ledger = build_lineage_accounting_ledger(lineage_inputs, lineage_outputs).to_dict()
+    if lineage_ledger["summary"]["unaccounted_inputs"] != 0 or lineage_ledger["summary"]["orphan_outputs"] != 0:
+        raise ValueError(
+            f"LINEAGE_LEDGER_INTEGRITY_FAILED:"
+            f"unaccounted={lineage_ledger['summary']['unaccounted_inputs']}:"
+            f"orphans={lineage_ledger['summary']['orphan_outputs']}"
+        )
     write_json(out / "lineage_accounting_ledger.json", lineage_ledger)
     write_json(staging / "lineage_accounting_ledger.json", lineage_ledger)
 

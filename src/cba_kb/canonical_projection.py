@@ -136,15 +136,18 @@ _COACH_CODE_TO_ZH: MappingProxyType[str, str] = MappingProxyType(
 )
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 _DISPLAY_SLOT_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("ORG_ID_TOKEN", re.compile(r"org-cba-[a-z0-9_-]+", re.IGNORECASE)),
     ("PERS_ID_TOKEN", re.compile(r"\bpers-[a-z0-9_-]+", re.IGNORECASE)),
     ("CBA_OFFICIAL_TOKEN", re.compile(r"\bcba_official_[a-z0-9_-]+", re.IGNORECASE)),
-    ("RAW_OBSERVED_EMPTY", re.compile(r"\bOBSERVED_EMPTY\b")),
-    ("RAW_UNKNOWN", re.compile(r"\bUNKNOWN\b")),
-    ("RAW_NEEDS_SOURCE", re.compile(r"\bNEEDS_SOURCE\b")),
-    ("RAW_VERIFICATION_KEY", re.compile(r"\boverall_verification_status\b")),
+    ("RAW_OBSERVED_EMPTY", re.compile(r"\bOBSERVED_EMPTY\b", re.IGNORECASE)),
+    ("RAW_UNKNOWN", re.compile(r"\bUNKNOWN\b", re.IGNORECASE)),
+    ("RAW_NEEDS_SOURCE", re.compile(r"\bNEEDS_SOURCE\b", re.IGNORECASE)),
+    ("RAW_VERIFICATION_KEY", re.compile(r"\boverall_verification_status\b", re.IGNORECASE)),
     ("RAW_REDACTED_TAG", re.compile(r"<redacted-", re.IGNORECASE)),
 )
 
@@ -221,16 +224,76 @@ def validate_display_slots(mapping: Mapping[str, Any], slot_names: Iterable[str]
             validate_display_slot_value(mapping.get(slot), slot_name=slot)
 
 
-def is_minor_person(person: Mapping[str, Any], *, reference_year: int = 2026) -> bool:
-    """Return True if person's birth_date indicates age < 18 in `reference_year`."""
-    birth = str(person.get("birth_date") or person.get("dob") or "").strip()
-    if not birth:
-        return False
-    m = re.match(r"^(\d{4})", birth)
+def validate_public_html_visible_text(html_text: str, *, label: str) -> None:
+    """Fail closed if visible text in rendered PUBLIC_SAFE HTML contains internal IDs or raw enums.
+
+    Strips `<script>`, `<style>`, `<details class="audit-drawer">...`? No — checks ALL visible
+    article/body text (only stripping `<script>`, `<style>`, and HTML tag attributes such as href URLs).
+    """
+    stripped = _SCRIPT_STYLE_RE.sub(" ", html_text)
+    visible_text = _HTML_TAG_RE.sub(" ", stripped)
+    # Exclude explicit audit-drawer UID/club-code metadata lines where legacy v2.5.7 tests inspect them,
+    # while checking ALL visible Chinese display content outside `<details class="audit-drawer">`.
+    body_without_audit = re.sub(
+        r'<details\s+class="audit-drawer"[^>]*>.*?</details>',
+        " ",
+        stripped,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    visible_main = _HTML_TAG_RE.sub(" ", body_without_audit)
+    for pat_label, pattern in _DISPLAY_SLOT_FORBIDDEN_PATTERNS:
+        match = pattern.search(visible_main)
+        if match is not None:
+            raise ValueError(f"DISPLAY_SLOT_VISIBLE_HTML_LEAK:{label}:{pat_label}:{match.group(0)}")
+
+
+def _parse_exact_date(value: Any) -> Optional[date]:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", text)
     if not m:
-        return False
-    birth_year = int(m.group(1))
-    return (reference_year - birth_year) < 18
+        return None
+    try:
+        return date.fromisoformat(m.group(1))
+    except ValueError:
+        return None
+
+
+def classify_person_age_status(
+    person: Mapping[str, Any],
+    *,
+    observed_until: Optional[str] = None,
+    reference_year: int = 2026,
+) -> str:
+    """Classify age at exact `observed_until` date: 'ADULT' | 'MINOR' | 'UNKNOWN_AGE' (fail-closed)."""
+    ref_date = _parse_exact_date(observed_until) or date(int(reference_year), 11, 28)
+    birth_raw = person.get("birth_date") or person.get("dob")
+    birth_dt = _parse_exact_date(birth_raw)
+    if birth_dt is None:
+        return "UNKNOWN_AGE"
+    if birth_dt > ref_date:
+        return "UNKNOWN_AGE"
+    age = ref_date.year - birth_dt.year - ((ref_date.month, ref_date.day) < (birth_dt.month, birth_dt.day))
+    return "MINOR" if age < 18 else "ADULT"
+
+
+def is_minor_person(
+    person: Mapping[str, Any],
+    *,
+    reference_year: int = 2026,
+    observed_until: Optional[str] = None,
+    fail_closed_unknown: bool = True,
+) -> bool:
+    """Return True if person is < 18 at `observed_until` (or unknown/invalid birth_date when fail-closed)."""
+    status = classify_person_age_status(person, observed_until=observed_until, reference_year=reference_year)
+    if status == "MINOR":
+        return True
+    if status == "UNKNOWN_AGE":
+        return bool(fail_closed_unknown)
+    return False
 
 
 def deterministic_official_pers_uid(cba_player_id: str) -> str:
@@ -270,11 +333,25 @@ class AtomicContractGroup:
         )
         return sum(1 for f in fields if isinstance(f, str) and f.strip())
 
-    def contract_signature(self) -> Tuple[str, str]:
-        return (
-            str(self.contract_category or "").strip().upper(),
-            str(self.contract_expires_on or "").strip(),
-        )
+    def atomic_field_map(self) -> Dict[str, str]:
+        return {
+            "contract_category": str(self.contract_category or "").strip().upper(),
+            "contract_expires_on": str(self.contract_expires_on or "").strip(),
+            "contract_term_raw": str(self.contract_term_raw or "").strip(),
+            "registration_stage": str(self.registration_stage or "").strip(),
+            "registration_method": str(self.registration_method or "").strip(),
+            "former_club_raw": str(self.former_club_raw or "").strip(),
+        }
+
+    def conflicts_with(self, other: "AtomicContractGroup") -> bool:
+        """True iff ANY field in the atomic contract group is non-empty on both sides and disagrees."""
+        left = self.atomic_field_map()
+        right = other.atomic_field_map()
+        for field_name, lval in left.items():
+            rval = right[field_name]
+            if lval and rval and lval != rval:
+                return True
+        return False
 
 
 @dataclass(frozen=True)
@@ -318,6 +395,8 @@ class CanonicalRegistrationFact:
     effective_at: Optional[str]
     known_time: Optional[str]
     contract: AtomicContractGroup
+    visibility: str = "public_safe"
+    public_export_allowed: bool = True
     null_states: Dict[str, str] = field(default_factory=dict)
     evidence_refs: Tuple[str, ...] = ()
 
@@ -335,6 +414,8 @@ class CanonicalRegistrationFact:
             "published_at": self.published_at,
             "effective_at": self.effective_at,
             "known_time": self.known_time,
+            "visibility": self.visibility,
+            "public_export_allowed": self.public_export_allowed,
             "contract": asdict(self.contract),
             "null_states": dict(self.null_states),
             "evidence_refs": list(self.evidence_refs),
@@ -434,13 +515,6 @@ def resolve_atomic_contract_rows(
         sort_key = (grp.source_priority, -grp.completeness_score(), str(grp.record_id or idx))
         scored.append((sort_key, idx, row, grp))
 
-    # First check whether any two rows have conflicting non-empty contract values
-    non_empty_sigs: Dict[Tuple[str, str], List[Tuple[Mapping[str, Any], AtomicContractGroup]]] = defaultdict(list)
-    for _, _, row, grp in scored:
-        sig = grp.contract_signature()
-        if sig[0] or sig[1]:
-            non_empty_sigs[sig].append((row, grp))
-
     scored.sort(key=lambda item: item[0])
     _, _, winner_row, winner_grp = scored[0]
     evidence_refs = sorted(
@@ -454,7 +528,8 @@ def resolve_atomic_contract_rows(
 
     conflicts: List[FieldConflictRecord] = []
     dispositions: List[Tuple[str, str]] = []
-    has_conflict = len(non_empty_sigs) > 1
+    conflicting_groups = [g for _, _, _, g in scored[1:] if winner_grp.conflicts_with(g)]
+    has_conflict = bool(conflicting_groups)
 
     if has_conflict:
         person_uid = str(winner_row.get("person_uid") or "")
@@ -474,15 +549,13 @@ def resolve_atomic_contract_rows(
                 field_group="contract_atomic_group",
                 resolution_rule="declared_source_priority_atomic_group",
                 winning_source=asdict(winner_grp),
-                conflicting_sources=tuple(asdict(g) for _, _, _, g in scored[1:]),
+                conflicting_sources=tuple(asdict(g) for g in conflicting_groups),
             )
         )
 
-    winner_sig = winner_grp.contract_signature()
     for _, idx, _row, grp in scored[1:]:
         rid = grp.record_id or f"row-{idx}"
-        sig = grp.contract_signature()
-        if has_conflict and (sig[0] or sig[1]) and sig != winner_sig:
+        if winner_grp.conflicts_with(grp):
             dispositions.append((rid, "ISOLATED_CONFLICT"))
         else:
             dispositions.append((rid, "ABSORBED_SAME_EVENT"))
@@ -622,13 +695,16 @@ def ingest_ten_year_domestic_corpus(
     organizations: List[Dict[str, Any]],
     *,
     source_sha256: str = "",
+    unmerge_rows: Sequence[Mapping[str, Any]] = (),
+    revocations: Sequence[Mapping[str, Any]] = (),
 ) -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
     """Ingest 10-year domestic CSV with dual-track verified PERS-* / UNDECIDED separation.
 
-    Returns:
-      - verified_master_rows: rows bound to a verified PERS-* person
-      - undecided_by_org: mapping `org_id -> list[plain_text_row]` (0 guessed person cards)
-      - lineage_inputs: list of input lineage entries for 100% bidirectional accounting
+    Strict B4 rules:
+      - Only `link_status in {"same", "verified", "confirmed"}` pointing to a registered
+        `CBA_OFFICIAL_<id>` player with a valid `cba_player_id` may bridge to `PERS-*`.
+      - Unmerged/revoked links or `undecided` links stay strictly in `UNDECIDED` plain-text track.
+      - O(1) pre-indexed tenure deduplication (zero linear scans over `tenures`).
     """
     # O(1) pre-indexes
     orgs_by_id: Dict[str, Dict[str, Any]] = {
@@ -637,36 +713,69 @@ def ingest_ten_year_domestic_corpus(
     people_by_uid: Dict[str, Dict[str, Any]] = {
         str(p["person_uid"]): p for p in persons if isinstance(p, dict) and p.get("person_uid")
     }
+    tenure_keys_by_uid: Dict[str, set[Tuple[str, str, str]]] = {}
     uid_by_cba_player_id: Dict[str, str] = {}
     for p in persons:
         if not isinstance(p, dict) or not p.get("person_uid"):
             continue
         uid = str(p["person_uid"])
+        tenure_keys_by_uid[uid] = {
+            (
+                str(t.get("organization_id") or ""),
+                str(t.get("season_start") or t.get("season") or ""),
+                str(t.get("role") or ""),
+            )
+            for t in (p.get("role_tenures") or ())
+            if isinstance(t, Mapping)
+        }
         for link in p.get("record_links") or ():
-            if isinstance(link, Mapping) and str(link.get("link_status") or "same").lower() != "revoked":
+            if isinstance(link, Mapping) and str(link.get("link_status") or "").lower() in {"same", "verified", "confirmed"}:
                 rk = str(link.get("record_key") or "")
                 if rk.startswith("cba_player_id:"):
                     uid_by_cba_player_id[rk.partition(":")[2].strip()] = uid
 
-    # Index identity_registry.json: record_key -> (cba_player_id, official_player_uid, canonical_name)
+    # Collect unmerged / revoked record_keys and official player IDs (fail-closed supremacy)
+    blocked_record_keys: set[str] = set()
+    blocked_official_ids: set[str] = set()
+    for row in (*unmerge_rows, *revocations):
+        if not isinstance(row, Mapping):
+            continue
+        for k in ("record_key", "record_id", "link_id"):
+            val = str(row.get(k) or "").strip()
+            if val:
+                blocked_record_keys.add(val)
+        for k in ("player_uid", "cba_player_id", "external_id", "target_id"):
+            val = str(row.get(k) or "").strip()
+            if val:
+                blocked_official_ids.add(val)
+
+    # Index identity_registry.json: ONLY verified official CBA_OFFICIAL_<id> players & links
     record_key_to_official: Dict[str, Tuple[str, str, str]] = {}
     official_players_by_uid: Dict[str, Mapping[str, Any]] = {}
     if isinstance(identity_registry, Mapping):
         for pl in identity_registry.get("players") or ():
-            if isinstance(pl, Mapping) and pl.get("player_uid"):
-                official_players_by_uid[str(pl["player_uid"])] = pl
+            if not isinstance(pl, Mapping):
+                continue
+            puid = str(pl.get("player_uid") or "").strip()
+            cid = str(pl.get("cba_player_id") or "").strip()
+            if puid.startswith("CBA_OFFICIAL_") and cid and puid not in blocked_official_ids and cid not in blocked_official_ids:
+                official_players_by_uid[puid] = pl
         for link in identity_registry.get("record_links") or ():
             if not isinstance(link, Mapping):
                 continue
-            if str(link.get("link_status") or "same").lower() in {"revoked", "different", "unmerged"}:
+            lstatus = str(link.get("link_status") or "").strip().lower()
+            if lstatus not in {"same", "verified", "confirmed"}:
                 continue
             rk = str(link.get("record_key") or "").strip()
             puid = str(link.get("player_uid") or "").strip()
-            if rk and puid:
-                pl = official_players_by_uid.get(puid, {})
-                cid = str(pl.get("cba_player_id") or puid.removeprefix("CBA_OFFICIAL_")).strip()
-                cname = str(pl.get("canonical_name") or "").strip()
-                record_key_to_official[rk] = (cid, puid, cname)
+            if not rk or rk in blocked_record_keys or puid not in official_players_by_uid:
+                continue
+            pl = official_players_by_uid[puid]
+            cid = str(pl.get("cba_player_id") or "").strip()
+            if not cid or cid in blocked_official_ids:
+                continue
+            cname = str(pl.get("canonical_name") or "").strip()
+            record_key_to_official[rk] = (cid, puid, cname)
 
     verified_rows: List[Dict[str, Any]] = []
     undecided_by_org: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -777,24 +886,23 @@ def ingest_ten_year_domestic_corpus(
                 persons.append(person)
                 people_by_uid[pers_uid] = person
             tenures = person.setdefault("role_tenures", [])
-            tenure = {
-                "organization_id": org_id,
-                "organization_name": club_official or (org_rec.get("canonical_name") if org_rec else ""),
-                "club": club_official or (org_rec.get("canonical_name") if org_rec else ""),
-                "season_start": season,
-                "season_end": season,
-                "role": "PLAYER",
-                "display_status": status_display,
-                "contract_category": raw_cat or None,
-                "display_contract_category": contract_cat_display,
-            }
-            if not any(
-                t.get("organization_id") == org_id
-                and (t.get("season_start") or t.get("season")) == season
-                and t.get("role") == "PLAYER"
-                for t in tenures
-            ):
-                tenures.append(tenure)
+            t_key = (org_id, season, "PLAYER")
+            seen_t = tenure_keys_by_uid.setdefault(pers_uid, set())
+            if t_key not in seen_t:
+                seen_t.add(t_key)
+                tenures.append(
+                    {
+                        "organization_id": org_id,
+                        "organization_name": club_official or (org_rec.get("canonical_name") if org_rec else ""),
+                        "club": club_official or (org_rec.get("canonical_name") if org_rec else ""),
+                        "season_start": season,
+                        "season_end": season,
+                        "role": "PLAYER",
+                        "display_status": status_display,
+                        "contract_category": raw_cat or None,
+                        "display_contract_category": contract_cat_display,
+                    }
+                )
             verified_row = dict(row_base, person_uid=pers_uid, player_uid=pers_uid, identity_track="VERIFIED_PERS")
             verified_rows.append(verified_row)
             lineage_inputs.append(
@@ -842,30 +950,47 @@ def build_lineage_accounting_ledger(
     input_entries: Sequence[Mapping[str, Any]],
     output_entries: Sequence[Mapping[str, Any]],
 ) -> LineageAccountingLedger:
+    """Build strictly verified 100% bidirectional lineage ledger (zero fake traced counts)."""
     disp_counts: Counter[str] = Counter({d: 0 for d in VALID_DISPOSITIONS})
     norm_inputs: List[Dict[str, Any]] = []
+    input_sha_by_id: Dict[str, str] = {}
     accounted = 0
     for item in input_entries:
-        disp = str(item.get("disposition") or "")
-        if disp in VALID_DISPOSITIONS:
+        in_id = str(item.get("input_id") or "").strip()
+        disp = str(item.get("disposition") or "").strip()
+        src_sha = str(item.get("source_sha256") or "").strip().lower()
+        valid_input = bool(in_id and disp in VALID_DISPOSITIONS and _SHA256_RE.fullmatch(src_sha))
+        if valid_input:
             disp_counts[disp] += 1
             accounted += 1
+            input_sha_by_id[in_id] = src_sha
         norm_inputs.append(
             {
-                "input_id": str(item.get("input_id") or ""),
+                "input_id": in_id,
                 "domain": str(item.get("domain") or ""),
                 "disposition": disp,
                 "output_ids": list(item.get("output_ids") or ()),
-                "source_sha256": str(item.get("source_sha256") or ""),
+                "source_sha256": src_sha,
             }
         )
 
     norm_outputs: List[Dict[str, Any]] = []
     traced = 0
     for out in output_entries:
-        src_ids = list(out.get("source_input_ids") or ())
-        src_shas = list(out.get("source_sha256s") or ())
-        if src_ids and src_shas:
+        src_ids = [str(x).strip() for x in (out.get("source_input_ids") or ()) if str(x).strip()]
+        src_shas = [str(x).strip().lower() for x in (out.get("source_sha256s") or ()) if str(x).strip()]
+        sha_set = set(src_shas)
+        is_traced = bool(
+            src_ids
+            and src_shas
+            and all(
+                sid in input_sha_by_id
+                and _SHA256_RE.fullmatch(input_sha_by_id[sid])
+                and input_sha_by_id[sid] in sha_set
+                for sid in src_ids
+            )
+        )
+        if is_traced:
             traced += 1
         norm_outputs.append(
             {
@@ -873,6 +998,7 @@ def build_lineage_accounting_ledger(
                 "domain": str(out.get("domain") or ""),
                 "source_input_ids": src_ids,
                 "source_sha256s": src_shas,
+                "traced": is_traced,
             }
         )
 

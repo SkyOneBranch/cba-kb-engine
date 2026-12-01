@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -972,6 +973,7 @@ def test_m3_whitelist_seed_assembler_ignores_freeze_dirs(tmp_path: Path) -> None
         capture_output=True,
         text=True,
         check=False,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")},
     )
     assert proc.returncode == 0, f"assemble-history-seed failed: {proc.stderr or proc.stdout}"
 
