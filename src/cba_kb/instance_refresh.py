@@ -1320,13 +1320,6 @@ def _build_refresh_output(
     staff_snapshots = _load_table_rows(staging, ("staff_snapshots.json", "staff_snapshots.jsonl"), ())
     social_profiles_doc = _read_json_if_exists(staging / "social_profiles.json", {})
     social_posts = _load_table_rows(staging, ("social_posts.jsonl", "social_posts.json"), ())
-    minor_or_unknown_uids = {
-        str(p.get("person_uid") or "")
-        for p in persons
-        if isinstance(p, Mapping)
-        and p.get("person_uid")
-        and is_minor_person(p, reference_year=reference_year, observed_until=observed_until, fail_closed_unknown=True)
-    }
     confirmed_minor_uids = {
         str(p.get("person_uid") or "")
         for p in persons
@@ -1334,17 +1327,33 @@ def _build_refresh_output(
         and p.get("person_uid")
         and classify_person_age_status(p, reference_year=reference_year, observed_until=observed_until) == "MINOR"
     }
+    unknown_age_uids = {
+        str(p.get("person_uid") or "")
+        for p in persons
+        if isinstance(p, Mapping)
+        and p.get("person_uid")
+        and classify_person_age_status(p, reference_year=reference_year, observed_until=observed_until) == "UNKNOWN_AGE"
+    }
     minor_blocked_posts: List[Dict[str, Any]] = []
     filtered_posts: List[Dict[str, Any]] = []
     for row in social_posts:
         p_uid = str(row.get("person_uid") or "")
-        if p_uid and p_uid in minor_or_unknown_uids:
+        if p_uid and p_uid in confirmed_minor_uids:
             minor_blocked_posts.append(row)
             continue
         if any(
             applies(op, "social_post", row.get("post_id"), (row.get("organization_id"), row.get("person_uid")))
             for op in [*revocations, *deletions]
         ):
+            continue
+        if p_uid and p_uid in unknown_age_uids:
+            # Fail-closed on public export for unknown age while preserving authorized internal tiers
+            downgraded = dict(row)
+            if downgraded.get("visibility") in (None, "", "public_safe"):
+                downgraded["visibility"] = "club_media"
+            if isinstance(downgraded.get("rights"), Mapping):
+                downgraded["rights"] = {**downgraded["rights"], "public_export_allowed": False}
+            filtered_posts.append(downgraded)
             continue
         filtered_posts.append(row)
     if confirmed_minor_uids and isinstance(social_profiles_doc, dict) and isinstance(social_profiles_doc.get("profiles"), list):
