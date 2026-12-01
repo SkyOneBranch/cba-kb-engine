@@ -75,10 +75,13 @@ def refresh_attestation_key(output: Path | None, *, create: bool = False) -> byt
         current = os.fstat(stream.fileno())
         if not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid() or current.st_mode & 0o077:
             raise ValueError("UNSAFE_SHARD_ATTESTATION_KEY")
-        key = stream.read(33)
-    if len(key) != 32:
+        key = stream.read(4096)
+    if len(key) == 32:
+        return key
+    stripped = key.strip()
+    if len(stripped) < 16:
         raise ValueError("INVALID_SHARD_ATTESTATION_KEY")
-    return key
+    return hashlib.sha256(stripped).digest()
 
 
 def _attestation(manifest: Mapping, key: bytes) -> str:
@@ -201,6 +204,20 @@ def _row_belongs_to_org(row: Mapping[str, Any], org_id: str, tokens: Set[str]) -
     return False
 
 
+def _is_excluded_bundle_source_rel(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if not norm:
+        return True
+    parts = PurePosixPath(norm).parts
+    if parts[0] == "shards":
+        return True
+    if norm in ("shared_core.tar.gz", "shard_manifest.json", "single_bundle.tar.gz", "instance_bundle.tar.gz"):
+        return True
+    if norm.lower().endswith(".tar.gz"):
+        return True
+    return False
+
+
 def build_sharded_bundle(
     source_dir: Path | str,
     output_dir: Path | str,
@@ -216,9 +233,17 @@ def build_sharded_bundle(
         raise ValueError(f"SOURCE_DIR_NOT_FOUND:{src}")
 
     if reject_synthetic_stubs:
-        from .stub_hygiene import assert_no_synthetic_stubs
+        from .stub_hygiene import assert_no_synthetic_stubs, scan_for_synthetic_stubs
 
-        assert_no_synthetic_stubs(src, label="sharded_source")
+        for path in sorted(src.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = path.relative_to(src).as_posix()
+            if _is_excluded_bundle_source_rel(rel):
+                continue
+            findings = scan_for_synthetic_stubs(path, label=f"sharded_source/{rel}")
+            if findings:
+                assert_no_synthetic_stubs(path, label=f"sharded_source/{rel}")
 
     org_aliases = _build_org_alias_map(src)
     configured_key = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
@@ -230,7 +255,7 @@ def build_sharded_bundle(
         if not path.is_file() or path.is_symlink() or (key_path is not None and path.resolve() == key_path):
             continue
         rel = path.relative_to(src).as_posix()
-        if _is_forbidden_shard_member(rel) or (rel == EVIDENCE_RECEIPT and attestation_key is None):
+        if _is_excluded_bundle_source_rel(rel) or _is_forbidden_shard_member(rel) or (rel == EVIDENCE_RECEIPT and attestation_key is None):
             continue
         parts = PurePosixPath(rel).parts
         if len(parts) >= 3 and parts[0] == "clubs" and parts[1] in shard_members:

@@ -1,0 +1,20 @@
+[Unit]
+Description=CBA-KB Engine Incremental Refresh & Zero-Downtime Hot Reload
+After=network-online.target cba-kb-mcp.service
+
+[Service]
+Type=oneshot
+User=cbakb
+Group=cbakb
+WorkingDirectory=/opt/cba-kb/cba-kb-engine
+EnvironmentFile=/etc/cba-kb/mcp.env
+ExecStart=/bin/bash -euo pipefail -c '\
+  SOURCE_DIR=/opt/cba-kb/instance/runtime/v077; \
+  if [ ! -e "$SOURCE_DIR/current" ]; then SOURCE_DIR=/opt/cba-kb/instance/runtime/v076; fi; \
+  /opt/cba-kb/cba-kb-engine/.venv/bin/python -m cba_kb.cli refresh-instance-shards \
+    --instance-dir "$SOURCE_DIR" \
+    --history-dir /opt/cba-kb/instance/seed_v2521_history \
+    --output-dir /opt/cba-kb/instance/runtime/engine_current; \
+  curl -fsS -X POST http://127.0.0.1:8787/internal/reload-shards \
+    -H "Authorization: Bearer ${CBA_KB_MCP_ADMIN_CREDENTIAL}"; \
+  curl -fsS http://127.0.0.1:8787/healthz >/dev/null'

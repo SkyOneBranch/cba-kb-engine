@@ -712,6 +712,47 @@ def compose_wiki_lead_paragraph(
     reg_gp = reg_summary.get("games_played") if isinstance(reg_summary, Mapping) else None
     has_played_games = isinstance(reg_gp, (int, float)) and reg_gp > 0
 
+    tenure_seasons: set[str] = set()
+    for t in (unified.get("role_tenures") or ()):
+        if isinstance(t, Mapping):
+            for sk in ("season", "season_start", "season_end"):
+                sv = str(t.get(sk) or "").strip()
+                if sv:
+                    tenure_seasons.add(sv)
+    for hr in (reg.get("historical_registrations") or ()):
+        if isinstance(hr, Mapping):
+            sv = str(hr.get("season") or "").strip()
+            if sv:
+                tenure_seasons.add(sv)
+    contract_tokens = " ".join(
+        str(x or "").strip().upper()
+        for x in (
+            dom_cur.get("contract_category"),
+            dom_cur.get("contract_type"),
+            dom_cur.get("contract_term_official"),
+            bio.get("contract_category"),
+            bio.get("contract_type"),
+        )
+    )
+    has_veteran_contract = any(
+        tok in contract_tokens
+        for tok in ("C类", "D类", "E类", "老将", "顶薪", "TYPE_C", "TYPE_D", "TYPE_E")
+    ) or bool(re.search(r"\b[CDE]\b", contract_tokens))
+    has_historical_stats = bool(
+        isinstance(career_season_stats, Mapping)
+        and (
+            career_season_stats.get("regular_season_rows")
+            or career_season_stats.get("playoffs_rows")
+            or (isinstance(seasons_count, int) and seasons_count > 0)
+        )
+    )
+    is_veteran_or_experienced = bool(
+        len(tenure_seasons) > 1
+        or (season_label and any(s < season_label for s in tenure_seasons))
+        or has_historical_stats
+        or has_veteran_contract
+    )
+
     # Classify into one of 5 canonical lead templates (REQ-242 P0-E4 + REQ-251 MEDIA_CHRONICLER)
     eff_role_up = str(entity_role or current_role_raw or "").strip().upper()
     is_chronicler = eff_role_up in {"CHRONICLER", "JOURNALIST", "REPORTER", "MEDIA_CHRONICLER"}
@@ -733,6 +774,7 @@ def compose_wiki_lead_paragraph(
         and not is_coach_template
         and not is_departed_or_staged
         and not has_played_games
+        and not is_veteran_or_experienced
         and (
             youth_origin
             or (isinstance(career_season_stats, Mapping) and not career_season_stats.get("regular_season_rows"))

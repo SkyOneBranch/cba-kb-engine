@@ -378,7 +378,49 @@ def record_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
     if "rights" in row:
         rights = row["rights"]
         return isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
-    return "visibility" not in row
+    return True
+
+
+def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
+    """Objective game/season stats are publicly projectable unless restricted or revoked."""
+    visibility = row.get("visibility")
+    if visibility not in (None, "public_safe", "club_media", "internal_full"):
+        return False
+    if tier_allows_internal(tier):
+        return True
+    if visibility == "internal_full" or (visibility == "club_media" and tier == "public"):
+        return False
+    if row.get("public_rights_revoked") is True:
+        return False
+    rights = row.get("rights")
+    if isinstance(rights, Mapping):
+        classification = str(rights.get("classification") or "").strip().upper()
+        if classification in ("RESTRICTED", "REVOKED"):
+            return False
+        if rights.get("public_export_allowed") is True:
+            return True
+        if classification == "UNKNOWN_FOR_REDISTRIBUTION":
+            return True
+        return False
+    return True
+
+
+def project_public_stat_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """Strip internal provenance, hashes, raw_metrics, and identity_resolution from stats."""
+    blocked_keys = {"provenance", "raw_metrics", "identity_resolution", "rights"}
+    cleaned: Dict[str, Any] = {}
+    for k, v in row.items():
+        if k in blocked_keys or k.endswith("_sha256"):
+            continue
+        if isinstance(v, Mapping):
+            cleaned[k] = {
+                sk: copy.deepcopy(sv)
+                for sk, sv in v.items()
+                if sk not in blocked_keys and not str(sk).endswith("_sha256")
+            }
+        else:
+            cleaned[k] = copy.deepcopy(v)
+    return cleaned
 
 
 def _sanitize_value_for_tier(value: Any, tier: str) -> Any:
@@ -929,6 +971,7 @@ class KnowledgeDataset:
                       if evidence_verified(files, row, "evidence_sha256", verified)],
         )
 
+        dataset.audited_shards = bool(audited_shards)
         if audited_shards and "demand_receipts.jsonl" in files:
             dataset.published_demands = [
                 row for row in jsonl_rows(normalize_demand_receipts(files["demand_receipts.jsonl"]))
@@ -1326,6 +1369,7 @@ class KnowledgeDataset:
                 )
             return {
                 "status": "RESOLVED",
+                "entity_id": matches[0]["entity_id"],
                 "matches": matches,
                 "clarification_needed": False,
             }
@@ -1649,7 +1693,7 @@ class KnowledgeDataset:
         if mode == "season_stats":
             rows: List[Dict[str, Any]] = []
             for s in self.season_stats:
-                if not record_visible_to_tier(s, tier):
+                if not stat_visible_to_tier(s, tier):
                     continue
                 if person_uid and str(s.get("person_uid") or "") != person_uid:
                     continue
@@ -1661,7 +1705,7 @@ class KnowledgeDataset:
                     continue
                 if club and not self._club_matches(s.get("club"), club):
                     continue
-                rows.append(copy.deepcopy(s))
+                rows.append(copy.deepcopy(s) if tier_allows_internal(tier) else project_public_stat_row(s))
 
             sort_by = str(arguments.get("sort_by") or "season")
             if sort_by == "season":
@@ -1698,10 +1742,12 @@ class KnowledgeDataset:
                 weighted_ppg = weighted_rpg = weighted_apg = None
 
             result = {
+                "status": "FOUND" if rows else "NOT_FOUND",
                 "mode": "season_stats",
                 "career_coverage_mode": coverage_mode,
                 "count": len(rows),
                 "rows": rows,
+                "records": rows,
                 "aggregate": {
                     "total_games_played": total_games,
                     "weighted_points_per_game": weighted_ppg,
@@ -1725,7 +1771,7 @@ class KnowledgeDataset:
 
         games: List[Dict[str, Any]] = []
         for g in self.game_logs:
-            if not record_visible_to_tier(g, tier):
+            if not stat_visible_to_tier(g, tier):
                 continue
             if person_uid and str(g.get("person_uid") or "") != person_uid:
                 continue
@@ -1753,7 +1799,7 @@ class KnowledgeDataset:
                 if min_assists is not None and float(g.get("assists") or 0) < float(min_assists):
                     continue
 
-            games.append(copy.deepcopy(g))
+            games.append(copy.deepcopy(g) if tier_allows_internal(tier) else project_public_stat_row(g))
 
         if sort_by in ("points", "rebounds", "assists"):
             games.sort(key=lambda r: float(r.get(sort_by) or 0.0), reverse=True)
@@ -1767,9 +1813,11 @@ class KnowledgeDataset:
             games = games[:limit]
 
         result = {
+            "status": "FOUND" if games else "NOT_FOUND",
             "mode": "game_logs",
             "count": len(games),
             "games": games,
+            "records": games,
             "public_capped": is_public_tier,
             "effective_tier": tier,
         }

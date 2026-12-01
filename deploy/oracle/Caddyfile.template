@@ -1,0 +1,16 @@
+<ORACLE_PUBLIC_HOST> {
+    encode zstd gzip
+
+    # Block all internal admin/reload endpoints from public access
+    respond /internal/* 403
+
+    @mcp path /healthz /mcp /mcp/*
+    handle @mcp {
+        reverse_proxy localhost:8787
+    }
+
+    handle {
+        root * /opt/cba-kb/instance/runtime/engine_current/public_site
+        file_server
+    }
+}

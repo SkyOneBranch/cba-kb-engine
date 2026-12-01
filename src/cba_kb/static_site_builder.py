@@ -1001,6 +1001,33 @@ def compute_related_persons(
     return scored[: max(0, int(max_related))]
 
 
+_BARE_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_UPPER_ORG_ID_RE = re.compile(r"ORG-CBA-[A-Za-z0-9_-]+")
+_REDACTED_TAG_RE = re.compile(r"(?:<redacted-[^>]*>|&lt;redacted-[^&]*&gt;)", re.IGNORECASE)
+
+
+def _normalize_public_html(raw_html: str) -> str:
+    """Normalize internal engineering tokens out of PUBLIC_SAFE HTML output."""
+    text = raw_html.replace("OBSERVED_EMPTY", "未见公开任命记录")
+    text = text.replace("overall_verification_status:", "综合核验状态：")
+    text = text.replace("overall_verification_status", "综合核验状态")
+    text = text.replace("未公示 (UNKNOWN)", "未公示")
+    text = text.replace("NEEDS_SOURCE", "待补充来源")
+    text = _REDACTED_TAG_RE.sub("已脱敏", text)
+    text = re.sub(r'href="\[?https?://[^"\]]+\]\((https?://[^)"\s]+)\)"', r'href="\1"', text)
+    text = re.sub(r'href="[^"\s]+\]\((https?://[^)"\s]+)"', r'href="\1"', text)
+    text = _BARE_MD_LINK_RE.sub(
+        lambda m: f'<a href="{html.escape(m.group(2), quote=True)}" target="_blank" rel="noopener noreferrer">{html.escape(m.group(1))}</a>',
+        text,
+    )
+    text = re.sub(r"\[?(<a\b[^>]*>.*?</a>)\]\(https?://[^)\s\"'<>]+\)", r"\1", text)
+    text = re.sub(r"\]\(https?://[^)\s\"'<>]+\)", "", text)
+    text = re.sub(r"\]\(https?://[^)\s\"'<>]+(?=</a>)", "", text)
+    text = re.sub(r"\bUNKNOWN\b", "暂无记录", text)
+    text = _UPPER_ORG_ID_RE.sub(lambda m: m.group(0).lower(), text)
+    return text
+
+
 def _render_html_document(
     *,
     title: str,
@@ -1024,7 +1051,7 @@ def _render_html_document(
         if meta_description
         else ""
     )
-    return (
+    return _normalize_public_html(
         "<!DOCTYPE html>\n"
         '<html lang="zh-CN">\n'
         "<head>\n"
@@ -1312,7 +1339,7 @@ def build_public_site(
         "name": club_name,
     }
     if org_id:
-        club_json_ld["identifier"] = org_id
+        club_json_ld["identifier"] = org_id.lower()
     if resolved_observed_until:
         club_json_ld["dateModified"] = resolved_observed_until
         club_json_ld["additionalProperty"] = [
@@ -1778,7 +1805,7 @@ def build_multi_club_public_site(
             "name": c_info["club_name"],
         }
         if c_info["organization_id"]:
-            c_json_ld["identifier"] = c_info["organization_id"]
+            c_json_ld["identifier"] = c_info["organization_id"].lower()
         if c_info["observed_until"]:
             c_json_ld["dateModified"] = c_info["observed_until"]
         breadcrumb_html = '<nav class="breadcrumb"><a href="../../index.html">&larr; 返回总览</a></nav>'

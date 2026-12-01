@@ -1279,13 +1279,16 @@ def _build_season_stats_table_rows(
             continue
         rec_metrics = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
         prov = rec.get("provenance") if isinstance(rec.get("provenance"), dict) else {}
-        core_metrics = {col: rec_metrics.get(col) for col in CORE_SEASON_STATS_COLUMNS}
+        core_metrics = {
+            col: rec_metrics.get(col) if rec_metrics.get(col) is not None else rec.get(col)
+            for col in CORE_SEASON_STATS_COLUMNS
+        }
         rows.append({
             "season": str(rec.get("season") or ""),
             "match_type": str(rec.get("match_type") or "").strip() or "UNKNOWN",
             "scope": str(rec.get("scope") or "").strip() or "UNKNOWN",
             "team_id": rec.get("team_id"),
-            "team_name": rec.get("team_name"),
+            "team_name": rec.get("team_name") or rec.get("club"),
             "record_id": rec.get("record_id"),
             "captured_at": prov.get("captured_at"),
             "locator": prov.get("locator") or rec.get("record_id"),
@@ -1444,8 +1447,11 @@ def build_career_season_stats_tables(
         s_str = str(rec.get("season") or "").strip()
         rec_metrics = rec.get("metrics") if isinstance(rec.get("metrics"), Mapping) else {}
         prov = rec.get("provenance") if isinstance(rec.get("provenance"), Mapping) else {}
-        core_metrics = {col: rec_metrics.get(col) for col in CORE_SEASON_STATS_COLUMNS}
-        raw_tname = str(rec.get("team_name") or "").strip()
+        core_metrics = {
+            col: rec_metrics.get(col) if rec_metrics.get(col) is not None else rec.get(col)
+            for col in CORE_SEASON_STATS_COLUMNS
+        }
+        raw_tname = str(rec.get("team_name") or rec.get("club") or "").strip()
         raw_tid = rec.get("team_id")
         if raw_tname and not raw_tname.isdigit():
             resolved_team_name = raw_tname
@@ -1737,8 +1743,22 @@ def _summarize_recent_games_safe(
     try:
         return summarize_recent_games(records, window=window)
     except GameStatsValidationError:
-        if not records or not all(isinstance(r, Mapping) and isinstance(r.get("metrics"), Mapping) for r in records):
+        normalized_records: List[Dict[str, Any]] = []
+        for r in records:
+            if not isinstance(r, Mapping):
+                continue
+            if isinstance(r.get("metrics"), Mapping):
+                normalized_records.append(dict(r))
+            elif any(k in r for k in ("points", "rebounds", "assists", "steals", "blocks", "minutes_played")):
+                metrics = {
+                    k: r[k]
+                    for k in ("points", "rebounds", "assists", "steals", "blocks", "minutes_played")
+                    if r.get(k) is not None
+                }
+                normalized_records.append({**r, "metrics": metrics})
+        if not normalized_records:
             raise
+        records = normalized_records
         ordered = sorted(
             (dict(r) for r in records),
             key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")),

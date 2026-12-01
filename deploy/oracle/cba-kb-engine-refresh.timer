@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule CBA-KB Engine Refresh twice daily (03:20 and 08:50 Asia/Shanghai)
+
+[Timer]
+OnCalendar=*-*-* 03:20:00 Asia/Shanghai
+OnCalendar=*-*-* 08:50:00 Asia/Shanghai
+Persistent=true
+Unit=cba-kb-engine-refresh.service
+
+[Install]
+WantedBy=timers.target

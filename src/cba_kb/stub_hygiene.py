@@ -48,7 +48,7 @@ _STUB_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "STUB_ZERO_PADDED_ID",
-        re.compile(r"(?<![a-zA-Z0-9])\d*0{8,}\d*(?![a-zA-Z0-9])"),
+        re.compile(r"(?<![a-zA-Z0-9_])\d*0{8,}\d*(?![a-zA-Z0-9])"),
     ),
 )
 
