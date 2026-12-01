@@ -39,6 +39,7 @@ RESTRICTED_RIGHTS = {
     "classification": "RESTRICTED",
     "public_export_allowed": False,
 }
+BEARER_SCHEME = "Bearer"
 
 BANNED_HTML_PATTERNS = [
     ("OBSERVED_EMPTY", re.compile(r"OBSERVED_EMPTY")),
@@ -172,7 +173,7 @@ def _mcp_call(shard_dir: Path, tool: str, arguments: dict, tier: str = "public")
     server = TieredKnowledgeMCPServer(dataset, acl=acl)
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if tier != "public":
-        headers["Authorization"] = f"Bearer qa257-{tier.replace('_', '-')}"
+        headers["Authorization"] = f"{BEARER_SCHEME} qa257-{tier.replace('_', '-')}"
     status, _, body = handle_mcp_http_request(
         "POST",
         "/mcp",
