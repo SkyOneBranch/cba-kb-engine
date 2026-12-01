@@ -430,8 +430,8 @@ def test_e1_three_tier_identity_merge_and_mcp_resolution(tmp_path: Path) -> None
     assert pdf_entries[0]["person_uid"] == seed_pdf_uid
 
     person_pages = list((out_dir / "public_site" / "persons").glob("*.html"))
-    vet_pages = [p for p in person_pages if "周启航" in p.read_text(encoding="utf-8")]
-    pdf_pages = [p for p in person_pages if "林致远" in p.read_text(encoding="utf-8")]
+    vet_pages = [p for p in person_pages if "<title>周启航" in p.read_text(encoding="utf-8")]
+    pdf_pages = [p for p in person_pages if "<title>林致远" in p.read_text(encoding="utf-8")]
     assert len(vet_pages) == 1
     assert len(pdf_pages) == 1
 

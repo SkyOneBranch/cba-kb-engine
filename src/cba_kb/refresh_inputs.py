@@ -296,19 +296,25 @@ def assemble_business_files(latest, history, previous):
     return files
 
 
-def registration_rows(source, people, orgs, quarantine):
+def registration_rows(source, people, orgs, quarantine, *, uid_remap=None):
     owner_by_id = defaultdict(set)
     for uid, profile in people.items():
         ids = list(profile.get("provider_player_ids") or [])
+        for single_key in ("cba_player_id", "provider_player_id"):
+            sv = profile.get(single_key)
+            if sv is not None and str(sv).strip():
+                ids.append(sv)
         for link in profile.get("record_links") or []:
             key = link.get("record_key", "") if isinstance(link, dict) else ""
             if isinstance(key, str) and key.startswith("cba_player_id:") and link.get("link_status", "same") == "same":
                 ids.append(key.partition(":")[2])
         for pid in ids:
             owner_by_id[str(pid)].add(uid)
+    remap = uid_remap or {}
     output = []
     for row in json_objects(source.files.get("registration_roster.jsonl"), "REGISTRATION_INPUT_INVALID"):
-        uid, org = row.get("person_uid"), row.get("organization_id")
+        raw_uid, org = row.get("person_uid"), row.get("organization_id")
+        uid = remap.get(raw_uid, raw_uid) if isinstance(raw_uid, str) else raw_uid
         pid = row.get("provider_player_id")
         if type(pid) not in (str, int):
             pid = None
@@ -607,18 +613,46 @@ def _build_org_lookup(organizations: list[dict]) -> dict[str, str]:
     return lookup
 
 
-def _person_strong_ids(person: dict, extra_pids: set[str], ext_links_by_uid: dict[str, set[str]]) -> set[str]:
-    ids: set[str] = set(extra_pids)
+def _split_strong_id(sid: str) -> tuple[str, str] | None:
+    if ":" not in sid:
+        return None
+    sys_name, _, ext_id = sid.partition(":")
+    sys_up = sys_name.strip().upper()
+    ext_s = ext_id.strip()
+    if not sys_up or not ext_s:
+        return None
+    return sys_up, ext_s
+
+
+def _person_strong_ids(
+    person: dict,
+    extra_pids: set[str],
+    ext_links_by_uid: dict[str, set[str]],
+    revoked_keys: set[tuple[str, str, str]] = frozenset(),
+) -> set[str]:
+    uid = str(person.get("person_uid") or "").strip()
+    candidates: set[str] = set(extra_pids)
+    for single_key in ("cba_player_id", "provider_player_id"):
+        sv = person.get(single_key)
+        if sv is not None and str(sv).strip():
+            candidates.add(f"cba_player_id:{str(sv).strip()}")
     for pid in person.get("provider_player_ids") or ():
         if pid is not None and str(pid).strip():
-            ids.add(f"cba_player_id:{str(pid).strip()}")
+            candidates.add(f"cba_player_id:{str(pid).strip()}")
     for link in person.get("record_links") or ():
         if isinstance(link, dict) and link.get("link_status", "same") == "same":
             key = str(link.get("record_key") or "").strip()
             if key:
-                ids.add(key)
-    ids.update(ext_links_by_uid.get(str(person.get("person_uid") or ""), ()))
-    return ids
+                candidates.add(key)
+    candidates.update(ext_links_by_uid.get(uid, ()))
+
+    filtered: set[str] = set()
+    for sid in candidates:
+        parsed = _split_strong_id(sid)
+        if parsed is not None and (parsed[0], parsed[1], uid) in revoked_keys:
+            continue
+        filtered.add(sid)
+    return filtered
 
 
 def resolve_identity_merges(
@@ -691,30 +725,7 @@ def resolve_identity_merges(
 
     uid_remap: dict[str, str] = {}
     merge_ledger: list[dict] = []
-
-    # P1: Strong External ID merge
-    by_ext_id: dict[str, set[str]] = defaultdict(set)
-    for uid, p in by_uid.items():
-        for sid in _person_strong_ids(p, reg_pids_by_uid.get(uid, set()), ext_links_by_uid):
-            by_ext_id[sid.casefold()].add(uid)
-
-    for sid, group in sorted(by_ext_id.items()):
-        if len(group) < 2:
-            continue
-        canonical = _pick_canonical(group)
-        for uid in sorted(group):
-            if uid == canonical:
-                continue
-            if frozenset((uid, canonical)) in blocked_pairs:
-                continue
-            if uid not in uid_remap:
-                uid_remap[uid] = canonical
-                merge_ledger.append({
-                    "tier": "P1_STRONG_EXTERNAL_ID",
-                    "source_person_uid": uid,
-                    "target_person_uid": canonical,
-                    "evidence_key": sid,
-                })
+    cluster_members: dict[str, set[str]] = {uid: {uid} for uid in by_uid}
 
     def _resolve_root(uid: str) -> str:
         seen = set()
@@ -723,6 +734,52 @@ def resolve_identity_merges(
             seen.add(cur)
             cur = uid_remap[cur]
         return cur
+
+    def _can_merge_roots(root_a: str, root_b: str) -> bool:
+        if root_a == root_b:
+            return False
+        members_a = cluster_members.get(root_a, {root_a})
+        members_b = cluster_members.get(root_b, {root_b})
+        for ua in members_a:
+            for ub in members_b:
+                if frozenset((ua, ub)) in blocked_pairs:
+                    return False
+        return True
+
+    def _merge_roots(src_root: str, dst_root: str) -> None:
+        uid_remap[src_root] = dst_root
+        cluster_members.setdefault(dst_root, {dst_root}).update(cluster_members.get(src_root, {src_root}))
+
+    # P1: Strong External ID merge (and block revoked-ID pairs from P2 re-merge)
+    by_ext_id: dict[str, set[str]] = defaultdict(set)
+    for uid, p in by_uid.items():
+        for sid in _person_strong_ids(p, reg_pids_by_uid.get(uid, set()), ext_links_by_uid, revoked_keys):
+            by_ext_id[sid.casefold()].add(uid)
+
+    for sys_up, ext_s, revoked_uid in revoked_keys:
+        owners = by_ext_id.get(f"{sys_up}:{ext_s}".casefold(), set())
+        for owner_uid in owners:
+            if owner_uid != revoked_uid:
+                blocked_pairs.add(frozenset((revoked_uid, owner_uid)))
+
+    for sid, group in sorted(by_ext_id.items()):
+        if len(group) < 2:
+            continue
+        canonical = _pick_canonical(group)
+        for uid in sorted(group):
+            src_root = _resolve_root(uid)
+            dst_root = _resolve_root(canonical)
+            if src_root == dst_root:
+                continue
+            if not _can_merge_roots(src_root, dst_root):
+                continue
+            _merge_roots(src_root, dst_root)
+            merge_ledger.append({
+                "tier": "P1_STRONG_EXTERNAL_ID",
+                "source_person_uid": src_root,
+                "target_person_uid": dst_root,
+                "evidence_key": sid,
+            })
 
     # Helper to get normalized (org_id, role, season_year) tenures for a canonical uid
     def _uid_tenures(uid: str) -> list[tuple[str, str, int | None]]:
@@ -757,7 +814,7 @@ def resolve_identity_merges(
             src_p = by_uid.get(src_root, {})
             if str(src_p.get("status") or "").strip().upper() == "RETIRED":
                 continue
-            src_sids = _person_strong_ids(src_p, reg_pids_by_uid.get(src_root, set()), ext_links_by_uid)
+            src_sids = _person_strong_ids(src_p, reg_pids_by_uid.get(src_root, set()), ext_links_by_uid, revoked_keys)
             if src_sids:
                 continue
             src_tenures = _uid_tenures(src_root)
@@ -766,12 +823,12 @@ def resolve_identity_merges(
             candidates: set[str] = set()
             for dst_uid in group:
                 dst_root = _resolve_root(dst_uid)
-                if dst_root == src_root or frozenset((src_root, dst_root)) in blocked_pairs:
+                if not _can_merge_roots(src_root, dst_root):
                     continue
                 dst_p = by_uid.get(dst_root, {})
                 if str(dst_p.get("status") or "").strip().upper() == "RETIRED":
                     continue
-                dst_sids = _person_strong_ids(dst_p, reg_pids_by_uid.get(dst_root, set()), ext_links_by_uid)
+                dst_sids = _person_strong_ids(dst_p, reg_pids_by_uid.get(dst_root, set()), ext_links_by_uid, revoked_keys)
                 if not dst_sids and (src_root in seed_set) == (dst_root in seed_set):
                     continue
                 dst_tenures = _uid_tenures(dst_root)
@@ -785,8 +842,8 @@ def resolve_identity_merges(
                 partner = next(iter(candidates))
                 canonical = _pick_canonical({src_root, partner})
                 other = partner if canonical == src_root else src_root
-                if other != canonical and frozenset((other, canonical)) not in blocked_pairs:
-                    uid_remap[other] = canonical
+                if _can_merge_roots(other, canonical):
+                    _merge_roots(other, canonical)
                     merge_ledger.append({
                         "tier": "P2_SAME_CLUB_ADJACENT_SEASON",
                         "source_person_uid": other,
@@ -844,7 +901,7 @@ def resolve_identity_merges(
         oid = org_lookup.get(str(row.get("organization_id") or row.get("club") or "").strip().casefold(), "")
         pid = row.get("provider_player_id")
         has_strong_id = (pid is not None and bool(str(pid).strip())) or bool(
-            _person_strong_ids(merged_by_uid.get(uid, {}), set(), ext_links_by_uid)
+            _person_strong_ids(merged_by_uid.get(uid, {}), set(), ext_links_by_uid, revoked_keys)
         )
         other_org_uids = {
             other_oid: uids - {uid}
@@ -870,7 +927,7 @@ def resolve_identity_merges(
 
 
 def rewrite_rows_uid(rows: list[dict], uid_remap: dict[str, str]) -> list[dict]:
-    """Rewrite person_uid / player_uid across any table using uid_remap."""
+    """Rewrite person_uid / player_uid / person_uids / participants[].person_uid using uid_remap."""
     if not uid_remap:
         return rows
     out: list[dict] = []
@@ -883,5 +940,17 @@ def rewrite_rows_uid(rows: list[dict], uid_remap: dict[str, str]) -> list[dict]:
             val = updated.get(key)
             if isinstance(val, str) and val in uid_remap:
                 updated[key] = uid_remap[val]
+        if isinstance(updated.get("person_uids"), list):
+            updated["person_uids"] = [
+                uid_remap.get(u, u) if isinstance(u, str) else u
+                for u in updated["person_uids"]
+            ]
+        if isinstance(updated.get("participants"), list):
+            updated["participants"] = [
+                {**p, "person_uid": uid_remap.get(p["person_uid"], p["person_uid"])}
+                if isinstance(p, dict) and isinstance(p.get("person_uid"), str)
+                else p
+                for p in updated["participants"]
+            ]
         out.append(updated)
     return out

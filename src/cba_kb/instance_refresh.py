@@ -445,14 +445,14 @@ def _apply_collector_projection(
     prior = rewrite_rows_uid(read_json(previous / REGISTRATIONS, []), dict(uid_remap))
     transitions = []
     historical_rows = [
-        {**row, "person_uid": uid_remap.get(row["person_uid"], row["person_uid"])}
-        for item in history for row in registration_rows(item, people, orgs, quarantine)
-        if uid_remap.get(row["person_uid"], row["person_uid"]) not in isolated_uids
+        row
+        for item in history for row in registration_rows(item, people, orgs, quarantine, uid_remap=uid_remap)
+        if row["person_uid"] not in isolated_uids
     ]
     incoming = [
-        {**row, "person_uid": uid_remap.get(row["person_uid"], row["person_uid"])}
-        for row in registration_rows(source, people, orgs, quarantine)
-        if uid_remap.get(row["person_uid"], row["person_uid"]) not in isolated_uids
+        row
+        for row in registration_rows(source, people, orgs, quarantine, uid_remap=uid_remap)
+        if row["person_uid"] not in isolated_uids
     ]
     coverage = trusted_controls(source, "coverage_scope.json")
     if "coverage_scope.json" in source.files and not coverage:
@@ -659,7 +659,11 @@ def _project_stats(
         for row in candidates:
             identifier = record_key(row)
             orgs = {org_by_team.get(str(row.get(field))) for field in ("organization_id", "team_id", "club")}
-            operations = [op for op in [*deletions, *revocations] if applies(op, domain, identifier, orgs)]
+            match_ids = [cand for cand in (identifier, row.get("person_uid"), "*") if cand]
+            operations = [
+                op for op in [*deletions, *revocations]
+                if any(applies(op, domain, mid, orgs) for mid in match_ids)
+            ]
             if operations:
                 restricted = any("channels" in op for op in operations)
                 disposition("RESTRICTED" if restricted else "WITHDRAWN", identifier,
@@ -795,7 +799,7 @@ def _run_wiki_ratchet_gates(
                     if same_org_split or name in prev_stat_names:
                         raise ValueError(f"RATCHET_GATE1_IDENTITY_SPLIT:{name}")
 
-    # Gate 2: Club roster hyperlink coverage >= 95% (excluding CHRONICLER)
+    # Gate 2: Club roster hyperlink coverage >= 95% via parsed <a href> targets (excluding CHRONICLER)
     chronicler_uids = {
         str(p.get("person_uid") or "")
         for p in persons
@@ -811,13 +815,20 @@ def _run_wiki_ratchet_gates(
             continue
         club_html_path = public_site_root / "clubs" / str(entry.get("org_slug") or "") / "index.html"
         if not club_html_path.is_file():
-            continue
+            raise ValueError(f"RATCHET_GATE2_MISSING_CLUB_PAGE:{entry.get('org_slug')}")
         club_html = club_html_path.read_text(encoding="utf-8")
-        linked = sum(1 for uid in active_uids if f"{uid.lower()}.html" in club_html)
+        href_targets = set(re.findall(r'href="([^"]+)"', club_html))
+        linked = sum(
+            1 for uid in active_uids
+            if any(target.endswith(f"/{uid.lower()}.html") or target == f"{uid.lower()}.html" for target in href_targets)
+        )
         if linked / len(active_uids) < 0.95:
             raise ValueError(f"RATCHET_GATE2_HYPERLINK_COVERAGE:{entry.get('org_slug')}:{linked}/{len(active_uids)}")
+        for cuid in chronicler_uids:
+            if any(target.endswith(f"/{cuid.lower()}.html") for target in href_targets):
+                raise ValueError(f"RATCHET_GATE3_CHRONICLER_IN_ROSTER:{entry.get('org_slug')}:{cuid}")
 
-    # Gate 3: Stats table & CHRONICLER purity
+    # Gate 3: Stats table & CHRONICLER / veteran purity
     stats_uids = {str(r.get("person_uid") or "") for r in public_stats if r.get("person_uid")}
     for pcard in all_person_cards:
         uid = str(pcard.get("person_uid") or "")
@@ -840,7 +851,12 @@ def _run_wiki_ratchet_gates(
         prev_active_stat_uids = {
             str(r.get("person_uid") or "")
             for r in prev_stat_rows
-            if isinstance(r, Mapping) and r.get("person_uid") and str(r.get("record_id") or "") not in revoked_ids
+            if isinstance(r, Mapping)
+            and r.get("person_uid")
+            and stat_visible_to_tier(r, "public")
+            and str(r.get("record_id") or "") not in revoked_ids
+            and str(r.get("person_uid") or "") not in revoked_ids
+            and "*" not in revoked_ids
         }
         missing_stat_uids = prev_active_stat_uids - stats_uids
         if missing_stat_uids:
@@ -1010,6 +1026,14 @@ def _build_refresh_output(
             "persons": persons,
         },
     )
+    if uid_remap:
+        if (staging / "story_records.jsonl").is_file():
+            stories_remapped = rewrite_rows_uid(_parse_json_or_jsonl_bytes((staging / "story_records.jsonl").read_bytes()), uid_remap)
+            atomic(staging / "story_records.jsonl", jsonl_bytes(stories_remapped))
+            stories = rewrite_rows_uid(stories, uid_remap)
+        if (staging / "official_events.jsonl").is_file():
+            events_remapped = rewrite_rows_uid(_parse_json_or_jsonl_bytes((staging / "official_events.jsonl").read_bytes()), uid_remap)
+            atomic(staging / "official_events.jsonl", jsonl_bytes(events_remapped))
     write_json(out / "refresh_identity_merges.json", {"merges": identity_merges, "uid_remap": uid_remap})
     if unresolved_registrations:
         write_json(out / "unresolved_registrations.json", {"registrations": unresolved_registrations})
@@ -1075,11 +1099,15 @@ def _build_refresh_output(
         applies(op, "social_post", row.get("post_id"), (row.get("organization_id"), row.get("person_uid")))
         for op in [*revocations, *deletions]
     )]
-    if filtered_posts != social_posts:
+    if filtered_posts != social_posts or uid_remap:
         staged_posts = staging / "social_posts.json"
         staged_posts.unlink(missing_ok=True)
-        atomic(staging / "social_posts.jsonl", jsonl_bytes(filtered_posts))
-    social_posts = rewrite_rows_uid(filtered_posts, uid_remap)
+        remapped_posts = rewrite_rows_uid(filtered_posts, uid_remap)
+        if remapped_posts or (staging / "social_posts.jsonl").is_file():
+            atomic(staging / "social_posts.jsonl", jsonl_bytes(remapped_posts))
+        social_posts = remapped_posts
+    else:
+        social_posts = filtered_posts
     roster_ledger = rewrite_rows_uid(roster_ledger, uid_remap)
     master_rows = rewrite_rows_uid(master_rows, uid_remap)
     foreign_rows = rewrite_rows_uid(foreign_rows, uid_remap)
@@ -1393,4 +1421,16 @@ def _build_refresh_output(
     if source_quarantine:
         receipt["input_rows_quarantined"] = dict(source_quarantine)
     tier_checks = _audit_shard_projections(shards_dir, attestation_key)
+    # B8: Allow independent Caddy user to traverse out (0o751) & read public_site (0o755/0o644) while keeping private dirs 0o700
+    os.chmod(out, 0o751)
+    for priv_dir in (staging, shards_dir, cards_dir):
+        if priv_dir.is_dir():
+            os.chmod(priv_dir, 0o700)
+    if public_site_root.is_dir():
+        os.chmod(public_site_root, 0o755)
+        for p in public_site_root.rglob("*"):
+            if p.is_dir():
+                os.chmod(p, 0o755)
+            elif p.is_file():
+                os.chmod(p, 0o644)
     return receipt, dispositions, tier_checks

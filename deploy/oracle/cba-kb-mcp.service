@@ -9,10 +9,13 @@ User=cbakb
 Group=cbakb
 WorkingDirectory=/opt/cba-kb/cba-kb-engine
 EnvironmentFile=/etc/cba-kb/mcp.env
-ExecStart=/opt/cba-kb/cba-kb-engine/.venv/bin/python -m cba_kb.cli serve-mcp \
+ExecStart=/opt/cba-kb/cba-kb-engine/.venv/bin/python -m cba_kb.cli mcp-serve \
+  --transport streamable-http \
   --shard-dir /opt/cba-kb/instance/runtime/engine_current/shards \
   --host 127.0.0.1 \
-  --port 8787
+  --port 8787 \
+  --acl /etc/cba-kb/mcp_acl.json \
+  --demand-ledger /opt/cba-kb/instance/logs/demand_ledger.jsonl
 Restart=always
 RestartSec=3
 MemoryMax=1G

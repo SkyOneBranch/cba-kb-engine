@@ -392,8 +392,10 @@ def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
         return False
     if row.get("public_rights_revoked") is True:
         return False
-    rights = row.get("rights")
-    if isinstance(rights, Mapping):
+    if "rights" in row:
+        rights = row["rights"]
+        if not isinstance(rights, Mapping):
+            return False
         classification = str(rights.get("classification") or "").strip().upper()
         if classification in ("RESTRICTED", "REVOKED"):
             return False
@@ -405,22 +407,24 @@ def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
     return True
 
 
+def _scrub_stat_value(val: Any, blocked_keys: set[str]) -> Any:
+    if isinstance(val, Mapping):
+        return {
+            sk: _scrub_stat_value(sv, blocked_keys)
+            for sk, sv in val.items()
+            if sk not in blocked_keys and not str(sk).endswith("_sha256")
+        }
+    if isinstance(val, list):
+        return [_scrub_stat_value(item, blocked_keys) for item in val]
+    if isinstance(val, tuple):
+        return [_scrub_stat_value(item, blocked_keys) for item in val]
+    return copy.deepcopy(val)
+
+
 def project_public_stat_row(row: Mapping[str, Any]) -> Dict[str, Any]:
     """Strip internal provenance, hashes, raw_metrics, and identity_resolution from stats."""
     blocked_keys = {"provenance", "raw_metrics", "identity_resolution", "rights"}
-    cleaned: Dict[str, Any] = {}
-    for k, v in row.items():
-        if k in blocked_keys or k.endswith("_sha256"):
-            continue
-        if isinstance(v, Mapping):
-            cleaned[k] = {
-                sk: copy.deepcopy(sv)
-                for sk, sv in v.items()
-                if sk not in blocked_keys and not str(sk).endswith("_sha256")
-            }
-        else:
-            cleaned[k] = copy.deepcopy(v)
-    return cleaned
+    return _scrub_stat_value(row, blocked_keys)
 
 
 def _sanitize_value_for_tier(value: Any, tier: str) -> Any:

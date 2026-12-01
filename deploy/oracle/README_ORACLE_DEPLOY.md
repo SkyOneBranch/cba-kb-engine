@@ -8,16 +8,18 @@ Create `/etc/cba-kb/shard_attestation.key` (`chmod 0600`, owned by `cbakb:cbakb`
 
 ```ini
 CBA_KB_SHARD_ATTESTATION_KEY_FILE=/etc/cba-kb/shard_attestation.key
-CBA_KB_MCP_ACL_FILE=/etc/cba-kb/mcp_acl.json
+CBA_KB_MCP_ACL_PATH=/etc/cba-kb/mcp_acl.json
 CBA_KB_MCP_ADMIN_CREDENTIAL=<ADMIN_CREDENTIAL_PLACEHOLDER>
 CBA_KB_DEMAND_LEDGER=/opt/cba-kb/instance/logs/demand_ledger.jsonl
 ```
 
 Both `cba-kb-mcp.service` and `cba-kb-engine-refresh.service` run as `cbakb:cbakb` and share `CBA_KB_SHARD_ATTESTATION_KEY_FILE` so hot-reloaded shards always verify with `audited_shards == True`.
 
-## 2. Atomic Output Directory (`engine_current`)
+## 2. Atomic Output Directory (`engine_current`) & Caddy Permissions
 
 `/opt/cba-kb/instance/runtime/engine_current` MUST be a real directory (never a symlink) so `refresh-instance-shards` can execute kernel-level `renameat2(..., RENAME_EXCHANGE)` atomic swaps while preserving rollback/ratchet baselines.
+
+`refresh-instance-shards` sets `0751` on `engine_current` (traverse-only for other users), `0700` on `shards/` and `staging/`, and `0755`/`0644` on `public_site/` so an independent `caddy` service user can serve static public HTML without reading internal shards.
 
 ## 3. Caddy HTTPS Reverse Proxy
 
