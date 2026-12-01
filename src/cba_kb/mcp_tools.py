@@ -591,7 +591,7 @@ def _normalize_and_bridge_stats_records(
             if val in by_cba_id:
                 matches = by_cba_id[val]
                 return next(iter(matches)) if len(matches) == 1 else ""
-        if not allow_name_bridge:
+        if not allow_name_bridge or row.get("unresolved_refresh_identity"):
             return ""
         pname = _normalize_text(row.get("player_name") or row.get("canonical_name"))
         if pname:
