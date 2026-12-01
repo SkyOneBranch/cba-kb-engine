@@ -35,10 +35,13 @@ from .file_handoff import legacy_collector_digest, pin_snapshot, read_member, sn
 from .identity_links import EVIDENCE_RECEIPT, IdentityLinks, evidence_row_fingerprint, jsonl_bytes, jsonl_rows, original_verified
 from .official_events import OfficialEvents
 from .kc_visibility import project_bio_without_evidence_digests
-from .mcp_tools import _normalize_and_bridge_stats_records, _parse_json_or_jsonl_bytes, record_visible_to_tier
+from .mcp_tools import (
+    _normalize_and_bridge_stats_records, _parse_json_or_jsonl_bytes, project_public_stat_row,
+    record_visible_to_tier, stat_visible_to_tier,
+)
 from .refresh_inputs import (
-    COLLECTOR_ROWS, CONTROLS, assemble_business_files, collector_accounts, deduplicate_stats, read_input,
-    registration_key, registration_projection, registration_rows, trusted_controls,
+    COLLECTOR_ROWS, CONTROLS, assemble_business_files, collector_accounts, deduplicate_stats, json_objects, read_input,
+    registration_key, registration_projection, registration_rows, resolve_identity_merges, rewrite_rows_uid, trusted_controls,
 )
 from .refresh_publish import (
     INVENTORY, REGISTRATIONS, RefreshPublication, applies, audit_content, identifier_hash, persist_operations,
@@ -435,13 +438,22 @@ def _normalize_role_tenures(person):
 def _apply_collector_projection(
     source, history, out, previous, staging, observed_until, target_season, persons, clubs, ledger,
     master, foreign, staff, accounts, identity_links, quarantine, revocations, deletions,
+    *, uid_remap: Mapping[str, str] = (), isolated_uids: set[str] = frozenset(),
 ):
     people = {row["person_uid"]: row for row in persons if isinstance(row, dict) and row.get("person_uid")}
     orgs = {row["organization_id"]: row for row in clubs if row.get("organization_id")}
-    prior = read_json(previous / REGISTRATIONS, [])
+    prior = rewrite_rows_uid(read_json(previous / REGISTRATIONS, []), dict(uid_remap))
     transitions = []
-    historical_rows = [row for item in history for row in registration_rows(item, people, orgs, quarantine)]
-    incoming = registration_rows(source, people, orgs, quarantine)
+    historical_rows = [
+        row
+        for item in history for row in registration_rows(item, people, orgs, quarantine, uid_remap=uid_remap)
+        if row["person_uid"] not in isolated_uids
+    ]
+    incoming = [
+        row
+        for row in registration_rows(source, people, orgs, quarantine, uid_remap=uid_remap)
+        if row["person_uid"] not in isolated_uids
+    ]
     coverage = trusted_controls(source, "coverage_scope.json")
     if "coverage_scope.json" in source.files and not coverage:
         quarantine["COVERAGE_PROOF_UNVERIFIED"] += 1
@@ -526,7 +538,11 @@ def _apply_collector_projection(
 
     if not isinstance(accounts, dict):
         return managed, transitions
-    provided = [row for item in [*history, source] for row in collector_accounts(item, orgs, people, quarantine)]
+    provided = [
+        {**row, "person_uid": uid_remap.get(row["person_uid"], row["person_uid"])}
+        for item in [*history, source]
+        for row in collector_accounts(item, orgs, people, quarantine, require_manifest=(item is source))
+    ]
     if provided or revocations or deletions:
         def account_key(row):
             return (row.get("person_uid") or row.get("organization_id"), row.get("platform"),
@@ -595,7 +611,10 @@ def _stats_inputs(files, *, collector=None):
     return seasons, games
 
 
-def _project_stats(source, history, previous, persons, organizations, identity_links, revocations, deletions):
+def _project_stats(
+    source, history, previous, persons, organizations, identity_links, revocations, deletions,
+    *, uid_remap: Mapping[str, str] = (),
+):
     prior = _stats_inputs(_old_business(previous))
     historical = [_stats_inputs(item.files, collector=False) for item in history]
     strict_history = [_stats_inputs(item.files, collector=True) for item in history]
@@ -604,8 +623,9 @@ def _project_stats(source, history, previous, persons, organizations, identity_l
         latest = _stats_inputs(source.files, collector=True)
     else:
         latest = _stats_inputs(source.files)
-    legacy = [[row for tables in historical for row in tables[index]] for index in (0, 1)]
-    collector = [[row for tables in [*strict_history, latest] for row in tables[index]] for index in (0, 1)]
+    legacy = [rewrite_rows_uid([row for tables in historical for row in tables[index]], dict(uid_remap)) for index in (0, 1)]
+    collector = [rewrite_rows_uid([row for tables in [*strict_history, latest] for row in tables[index]], dict(uid_remap)) for index in (0, 1)]
+    prior = (rewrite_rows_uid(prior[0], dict(uid_remap)), rewrite_rows_uid(prior[1], dict(uid_remap)))
     historical_rows = _normalize_and_bridge_stats_records(*legacy, persons, organizations, identity_links)
     prior_rows = _normalize_and_bridge_stats_records(
         *prior, persons, organizations, identity_links, allow_name_bridge=False,
@@ -620,6 +640,10 @@ def _project_stats(source, history, previous, persons, organizations, identity_l
         for value in (oid, org.get("cba_team_id"), org.get("canonical_name"), org.get("short_name")):
             if value and oid:
                 org_by_team[str(value)] = oid
+
+    aliases_by_target: dict[str, set[str]] = defaultdict(set)
+    for src_u, dst_u in uid_remap.items():
+        aliases_by_target[dst_u].add(src_u)
 
     outputs, audit = [], []
     for index, domain in enumerate(("season_stats", "game_logs")):
@@ -639,7 +663,12 @@ def _project_stats(source, history, previous, persons, organizations, identity_l
         for row in candidates:
             identifier = record_key(row)
             orgs = {org_by_team.get(str(row.get(field))) for field in ("organization_id", "team_id", "club")}
-            operations = [op for op in [*deletions, *revocations] if applies(op, domain, identifier, orgs)]
+            puid = row.get("person_uid")
+            match_ids = [cand for cand in (identifier, puid, *aliases_by_target.get(puid, ()), "*") if cand]
+            operations = [
+                op for op in [*deletions, *revocations]
+                if any(applies(op, domain, mid, orgs) for mid in match_ids)
+            ]
             if operations:
                 restricted = any("channels" in op for op in operations)
                 disposition("RESTRICTED" if restricted else "WITHDRAWN", identifier,
@@ -695,6 +724,163 @@ def _audit_shard_projections(root, key):
             raise ValueError("REFRESH_TIER_PROJECTION_FAILED")
         checks[tier] = "PASS"
     return checks
+
+
+_RATCHET_BANNED_HTML_PATTERNS = (
+    ("OBSERVED_EMPTY", re.compile(r"OBSERVED_EMPTY")),
+    ("ORG-CBA-", re.compile(r"ORG-CBA-")),
+    ("UNKNOWN_WORD", re.compile(r"\bUNKNOWN\b")),
+    ("overall_verification_status", re.compile(r"overall_verification_status")),
+    ("NEEDS_SOURCE", re.compile(r"NEEDS_SOURCE")),
+    ("BARE_MD_LINK", re.compile(r"\]\(https?://")),
+    ("REDACTED_TAG", re.compile(r"<redacted-")),
+)
+
+
+def _run_wiki_ratchet_gates(
+    previous: Path,
+    public_site_root: Path,
+    persons: Sequence[Mapping[str, Any]],
+    club_entries: Sequence[Mapping[str, Any]],
+    all_person_cards: Sequence[Mapping[str, Any]],
+    public_stats: Sequence[Mapping[str, Any]],
+    public_games: Sequence[Mapping[str, Any]],
+    unmerge_rows: Sequence[Mapping[str, Any]],
+    revocations: Sequence[Mapping[str, Any]],
+    deletions: Sequence[Mapping[str, Any]],
+) -> None:
+    """Enforce the 4 REQ-257 monotonic Wiki ratchet gates before publication."""
+    # Gate 1: Unique identity monotonic ratchet (previous unique canonical_name cannot split)
+    unmerged_names = {
+        str(r.get("canonical_name") or "").strip()
+        for r in unmerge_rows
+        if isinstance(r, Mapping) and r.get("canonical_name")
+    }
+    unmerged_uids = {
+        str(u)
+        for r in unmerge_rows
+        if isinstance(r, Mapping)
+        for u in (r.get("person_uid"), r.get("target_person_uid"), r.get("source_person_uid"))
+        if isinstance(u, str) and u.startswith("PERS-")
+    }
+    prev_stats_path = previous / "staging" / "season_stats.jsonl"
+    prev_stat_rows = _parse_json_or_jsonl_bytes(prev_stats_path.read_bytes()) if prev_stats_path.is_file() else []
+    prev_stat_names = {
+        str(r.get("player_name") or "").strip()
+        for r in prev_stat_rows
+        if isinstance(r, Mapping) and r.get("player_name")
+    }
+
+    prev_reg_path = previous / "staging" / "person_registry.json"
+    if prev_reg_path.is_file():
+        prev_doc = _read_json_if_exists(prev_reg_path, {})
+        prev_persons = prev_doc.get("persons") if isinstance(prev_doc, Mapping) else prev_doc
+        prev_counts: Counter[str] = Counter()
+        for p in prev_persons or ():
+            if isinstance(p, Mapping) and p.get("canonical_name"):
+                prev_counts[str(p["canonical_name"]).strip()] += 1
+        cur_by_name: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+        for p in persons:
+            if isinstance(p, Mapping) and p.get("canonical_name") and p.get("person_uid"):
+                cur_by_name[str(p["canonical_name"]).strip()].append(p)
+        for name, cnt in prev_counts.items():
+            if cnt == 1 and name not in unmerged_names:
+                cur_list = cur_by_name.get(name, [])
+                cur_uids = [str(p["person_uid"]) for p in cur_list]
+                if len(cur_uids) > 1 and not any(u in unmerged_uids for u in cur_uids):
+                    org_sets = [
+                        {
+                            str(t.get("organization_id") or "")
+                            for t in (p.get("role_tenures") or ())
+                            if isinstance(t, Mapping) and t.get("organization_id")
+                        }
+                        for p in cur_list
+                    ]
+                    same_org_split = any(
+                        org_sets[i] & org_sets[j]
+                        for i in range(len(org_sets))
+                        for j in range(i + 1, len(org_sets))
+                    )
+                    if same_org_split or name in prev_stat_names:
+                        raise ValueError(f"RATCHET_GATE1_IDENTITY_SPLIT:{name}")
+
+    # Gate 2: Club roster hyperlink coverage >= 95% via parsed <a href> targets (excluding CHRONICLER)
+    chronicler_uids = {
+        str(p.get("person_uid") or "")
+        for p in persons
+        if isinstance(p, Mapping) and str(p.get("primary_role") or "").strip().upper() in {"CHRONICLER", "JOURNALIST", "REPORTER", "MEDIA_CHRONICLER"}
+    }
+    for entry in club_entries:
+        active_uids = [
+            str(u)
+            for u in entry.get("active_person_uids") or ()
+            if str(u).startswith("PERS-") and str(u) not in chronicler_uids
+        ]
+        if not active_uids:
+            continue
+        club_html_path = public_site_root / "clubs" / str(entry.get("org_slug") or "") / "index.html"
+        if not club_html_path.is_file():
+            raise ValueError(f"RATCHET_GATE2_MISSING_CLUB_PAGE:{entry.get('org_slug')}")
+        club_html = club_html_path.read_text(encoding="utf-8")
+        href_targets = set(re.findall(r'<a\b[^>]*\bhref="([^"]+)"', club_html))
+        linked = sum(
+            1 for uid in active_uids
+            if any(target.endswith(f"/{uid.lower()}.html") or target == f"{uid.lower()}.html" for target in href_targets)
+        )
+        if linked / len(active_uids) < 0.95:
+            raise ValueError(f"RATCHET_GATE2_HYPERLINK_COVERAGE:{entry.get('org_slug')}:{linked}/{len(active_uids)}")
+        for cuid in chronicler_uids:
+            if any(target.endswith(f"/{cuid.lower()}.html") for target in href_targets):
+                raise ValueError(f"RATCHET_GATE3_CHRONICLER_IN_ROSTER:{entry.get('org_slug')}:{cuid}")
+
+    # Gate 3: Stats table & CHRONICLER / veteran purity
+    stats_uids = {str(r.get("person_uid") or "") for r in public_stats if r.get("person_uid")}
+    for pcard in all_person_cards:
+        uid = str(pcard.get("person_uid") or "")
+        if not uid:
+            continue
+        p_html_path = public_site_root / "persons" / f"{uid.lower()}.html"
+        if not p_html_path.is_file():
+            continue
+        p_html = p_html_path.read_text(encoding="utf-8")
+        career = pcard.get("career_season_stats") if isinstance(pcard.get("career_season_stats"), Mapping) else {}
+        if career.get("regular_season_rows") or career.get("playoffs_rows"):
+            if "球员生涯数据" not in p_html or "<table" not in p_html:
+                raise ValueError(f"RATCHET_GATE3_MISSING_CAREER_STATS_TABLE:{uid}")
+            if "年轻球员" in p_html:
+                raise ValueError(f"RATCHET_GATE3_VETERAN_MISLABELED:{uid}")
+        recent = pcard.get("recent_games_summary") if isinstance(pcard.get("recent_games_summary"), Mapping) else {}
+        if recent.get("recent_games"):
+            if "近期单场数据" not in p_html or "<details" not in p_html:
+                raise ValueError(f"RATCHET_GATE3_MISSING_GAME_LOGS_DETAILS:{uid}")
+    if prev_stat_rows:
+        revoked_ids = {str(op.get("record_id") or "") for op in [*revocations, *deletions]}
+        revoked_orgs_star = {
+            str(op.get("organization_id") or "")
+            for op in [*revocations, *deletions]
+            if str(op.get("record_id") or "") == "*" and op.get("domain") in ("season_stats", "*")
+        }
+        prev_active_stat_uids = {
+            str(r.get("person_uid") or "")
+            for r in prev_stat_rows
+            if isinstance(r, Mapping)
+            and r.get("person_uid")
+            and stat_visible_to_tier(r, "public")
+            and str(r.get("record_id") or "") not in revoked_ids
+            and str(r.get("person_uid") or "") not in revoked_ids
+            and str(r.get("organization_id") or "") not in revoked_orgs_star
+        }
+        missing_stat_uids = prev_active_stat_uids - stats_uids
+        if missing_stat_uids:
+            raise ValueError(f"RATCHET_GATE3_STATS_REGRESSION:{sorted(missing_stat_uids)[0]}")
+
+    # Gate 4: Zero banned engineering tokens across all public HTML
+    if public_site_root.is_dir():
+        for html_file in sorted(public_site_root.rglob("*.html")):
+            content = html_file.read_text(encoding="utf-8")
+            for label, pattern in _RATCHET_BANNED_HTML_PATTERNS:
+                if pattern.search(content):
+                    raise ValueError(f"RATCHET_GATE4_BANNED_HTML_TOKEN:{label}:{html_file.name}")
 
 
 def _build_refresh_output(
@@ -765,7 +951,7 @@ def _build_refresh_output(
         if path.is_file():
             audits.extend(
                 row for row in jsonl_rows(path.read_bytes())
-                if row.get("status") == "UNMERGED" or "operated_at" in row
+                if row.get("status") in ("UNMERGED", "REVOKED") or "operated_at" in row
             )
     if audits:
         unique = {evidence_row_fingerprint(row): row for row in audits}
@@ -809,11 +995,74 @@ def _build_refresh_output(
 
         shutil.rmtree(feeds_dir)
 
-    # 4. Deterministic season_stats & game_logs PERS-* bridge & flatten
+    # 4. Deterministic three-tier identity resolution + season_stats & game_logs PERS-* bridge & flatten
     reg_doc = _read_json_if_exists(staging / "person_registry.json", {})
     persons = (reg_doc.get("persons") or []) if isinstance(reg_doc, dict) else (reg_doc if isinstance(reg_doc, list) else [])
     org_doc = _read_json_if_exists(staging / "organization_profiles.json", {})
     organizations = (org_doc.get("organizations") or []) if isinstance(org_doc, dict) else (org_doc if isinstance(org_doc, list) else [])
+
+    seed_uids: set[str] = set()
+    for seed_blob in [
+        *[item.files.get("person_registry.json") for item in history],
+        (previous / "staging" / "person_registry.json").read_bytes() if (previous / "staging" / "person_registry.json").is_file() else None,
+    ]:
+        if seed_blob:
+            try:
+                seed_parsed = json.loads(seed_blob)
+                seed_list = seed_parsed.get("persons") if isinstance(seed_parsed, dict) else seed_parsed
+                for sp in seed_list or ():
+                    if isinstance(sp, dict) and sp.get("person_uid"):
+                        seed_uids.add(str(sp["person_uid"]))
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+    raw_reg_rows = []
+    for item in [*history, source]:
+        raw_reg_rows.extend(json_objects(item.files.get("registration_roster.jsonl"), "REGISTRATION_INPUT_INVALID"))
+    unmerge_rows = jsonl_rows(audit_path.read_bytes()) if audit_path.is_file() else []
+    persons, uid_remap, identity_merges, _filtered_reg_rows, unresolved_registrations = resolve_identity_merges(
+        persons, raw_reg_rows, organizations, identity_links, unmerge_rows, seed_uids=seed_uids,
+    )
+    isolated_uids = {
+        str(r.get("person_uid") or "")
+        for r in unresolved_registrations
+        if str(r.get("person_uid") or "").startswith("PERS-")
+    }
+    for p in persons:
+        if isinstance(p, dict):
+            _normalize_role_tenures(p)
+    write_json(
+        staging / "person_registry.json",
+        {
+            **(reg_doc if isinstance(reg_doc, dict) and reg_doc.get("schema") else {"schema": "cba-kb.person-registry.v1"}),
+            "persons": persons,
+        },
+    )
+    if uid_remap:
+        if (staging / "story_records.jsonl").is_file():
+            stories_remapped = rewrite_rows_uid(_parse_json_or_jsonl_bytes((staging / "story_records.jsonl").read_bytes()), uid_remap)
+            atomic(staging / "story_records.jsonl", jsonl_bytes(stories_remapped))
+            stories = rewrite_rows_uid(stories, uid_remap)
+        if (staging / "official_events.jsonl").is_file():
+            orig_events = _parse_json_or_jsonl_bytes((staging / "official_events.jsonl").read_bytes())
+            events_remapped = rewrite_rows_uid(orig_events, uid_remap)
+            if events_remapped != orig_events:
+                events_bytes = jsonl_bytes(events_remapped)
+                atomic(staging / "official_events.jsonl", events_bytes)
+                receipt_path = staging / EVIDENCE_RECEIPT
+                if receipt_path.is_file():
+                    receipt_fps = set(json.loads(receipt_path.read_bytes()))
+                    for orig_ev, new_ev in zip(orig_events, events_remapped):
+                        if orig_ev != new_ev and evidence_row_fingerprint(orig_ev) in receipt_fps:
+                            receipt_fps.add(evidence_row_fingerprint(new_ev))
+                    atomic(receipt_path, json.dumps(sorted(receipt_fps)).encode())
+                    notices = OfficialEvents({
+                        "official_events.jsonl": events_bytes,
+                        EVIDENCE_RECEIPT: receipt_path.read_bytes(),
+                    }).select({}, "public")[0]
+    write_json(out / "refresh_identity_merges.json", {"merges": identity_merges, "uid_remap": uid_remap})
+    if unresolved_registrations:
+        write_json(out / "unresolved_registrations.json", {"registrations": unresolved_registrations})
 
     for path in [*staging.glob("season_stats*.json*"), *staging.glob("career_stats.json*"),
                  *(staging / "game_logs").glob("*.json*")]:
@@ -821,6 +1070,7 @@ def _build_refresh_output(
     glogs_dir = staging / "game_logs"
     norm_season, norm_games, stats_dispositions = _project_stats(
         source, history, previous, persons, organizations, identity_links, revocations, deletions,
+        uid_remap=uid_remap,
     )
     if norm_season:
         atomic(
@@ -848,6 +1098,25 @@ def _build_refresh_output(
     ) if record_visible_to_tier(row, "public")]
     identity_registry = _read_json_if_exists(staging / "identity_registry.json", None)
     bio_profiles = _read_json_if_exists(staging / "person_bio_profiles.json", None) or _read_json_if_exists(staging / "bio_profiles.json", None)
+    if bio_profiles is None and (staging / "person_bio_profiles.jsonl").is_file():
+        bio_rows = rewrite_rows_uid(_parse_json_or_jsonl_bytes((staging / "person_bio_profiles.jsonl").read_bytes()), uid_remap)
+        by_uid_bio = {
+            row["person_uid"]: row
+            for row in bio_rows
+            if isinstance(row, Mapping) and row.get("person_uid")
+        }
+        if by_uid_bio:
+            bio_profiles = {"profiles": list(by_uid_bio.values())}
+            write_json(staging / "person_bio_profiles.json", bio_profiles)
+    elif isinstance(bio_profiles, Mapping) and uid_remap:
+        if isinstance(bio_profiles.get("profiles"), Mapping):
+            remapped = {uid_remap.get(k, k): v for k, v in bio_profiles["profiles"].items()}
+            bio_profiles = {**bio_profiles, "profiles": remapped}
+        elif isinstance(bio_profiles.get("profiles"), list):
+            bio_profiles = {**bio_profiles, "profiles": rewrite_rows_uid(bio_profiles["profiles"], uid_remap)}
+        else:
+            bio_profiles = {uid_remap.get(k, k): v for k, v in bio_profiles.items()}
+        write_json(staging / "person_bio_profiles.json", bio_profiles)
     overseas_tenures = _load_table_rows(staging, ("overseas_tenures.json", "overseas_tenures.jsonl"), ())
     youth_tenures = _load_table_rows(staging, ("youth_national_tenures.json", "youth_national_tenures.jsonl"), ())
     staff_snapshots = _load_table_rows(staging, ("staff_snapshots.json", "staff_snapshots.jsonl"), ())
@@ -857,16 +1126,23 @@ def _build_refresh_output(
         applies(op, "social_post", row.get("post_id"), (row.get("organization_id"), row.get("person_uid")))
         for op in [*revocations, *deletions]
     )]
-    if filtered_posts != social_posts:
+    if filtered_posts != social_posts or uid_remap:
         staged_posts = staging / "social_posts.json"
         staged_posts.unlink(missing_ok=True)
-        atomic(staging / "social_posts.jsonl", jsonl_bytes(filtered_posts))
-    social_posts = filtered_posts
+        remapped_posts = rewrite_rows_uid(filtered_posts, uid_remap)
+        if remapped_posts or (staging / "social_posts.jsonl").is_file():
+            atomic(staging / "social_posts.jsonl", jsonl_bytes(remapped_posts))
+        social_posts = remapped_posts
+    else:
+        social_posts = filtered_posts
+    roster_ledger = rewrite_rows_uid(roster_ledger, uid_remap)
+    master_rows = rewrite_rows_uid(master_rows, uid_remap)
+    foreign_rows = rewrite_rows_uid(foreign_rows, uid_remap)
     source_quarantine = Counter()
     managed_registrations, registration_transitions = _apply_collector_projection(
         source, history, out, previous, staging, observed_until, target_season, persons, clubs, roster_ledger,
         master_rows, foreign_rows, staff_snapshots, social_profiles_doc, identity_links, source_quarantine,
-        revocations, deletions,
+        revocations, deletions, uid_remap=uid_remap, isolated_uids=isolated_uids,
     )
     if staff_snapshots or (staging / "team_staff_snapshots.jsonl").exists():
         _apply_staff_projection(staging, clubs, staff_snapshots)
@@ -947,11 +1223,10 @@ def _build_refresh_output(
         for p in persons
         if isinstance(p, Mapping) and (p.get("person_uid") or p.get("canonical_name"))
     }
-    person_registry_arg = (
-        dict(reg_doc)
-        if isinstance(reg_doc, Mapping) and reg_doc.get("schema")
-        else {"schema": "cba-kb.person-registry.v1", "persons": persons}
-    )
+    person_registry_arg = {
+        **(dict(reg_doc) if isinstance(reg_doc, Mapping) and reg_doc.get("schema") else {"schema": "cba-kb.person-registry.v1"}),
+        "persons": persons,
+    }
     exact_candidates = defaultdict(list)
     for candidate in _build_candidate_pool(
         master_rows=master_rows, foreign_rows=foreign_rows, identity_registry=identity_registry,
@@ -969,8 +1244,8 @@ def _build_refresh_output(
             name = str(row.get("player_name") or row.get("canonical_name") or "").strip().casefold()
             roster_by_name[name].append(row)
 
-    public_stats = [row for row in norm_season if record_visible_to_tier(row, "public")]
-    public_games = [row for row in norm_games if record_visible_to_tier(row, "public")]
+    public_stats = [project_public_stat_row(row) for row in norm_season if stat_visible_to_tier(row, "public")]
+    public_games = [project_public_stat_row(row) for row in norm_games if stat_visible_to_tier(row, "public")]
     for q in person_queries:
         candidates = exact_candidates.get(q, [])
         resolved = candidates[0] if q.startswith("PERS-") and len(candidates) == 1 else None
@@ -1112,6 +1387,10 @@ def _build_refresh_output(
         previous, inventory, pages, merges, revocations, [*deletions, *registration_transitions],
         legacy_inventory=legacy_inventory,
     )
+    _run_wiki_ratchet_gates(
+        previous, public_site_root, persons, club_entries, all_person_cards, public_stats, public_games,
+        unmerge_rows, revocations, deletions,
+    )
     write_json(out / INVENTORY, inventory)
     dispositions.extend(stats_dispositions)
     write_json(out / "content_diff.json", {"records": dispositions})
@@ -1169,4 +1448,16 @@ def _build_refresh_output(
     if source_quarantine:
         receipt["input_rows_quarantined"] = dict(source_quarantine)
     tier_checks = _audit_shard_projections(shards_dir, attestation_key)
+    # B8: Allow independent Caddy user to traverse out (0o751) & read public_site (0o755/0o644) while keeping private dirs 0o700
+    os.chmod(out, 0o751)
+    for priv_dir in (staging, shards_dir, cards_dir):
+        if priv_dir.is_dir():
+            os.chmod(priv_dir, 0o700)
+    if public_site_root.is_dir():
+        os.chmod(public_site_root, 0o755)
+        for p in public_site_root.rglob("*"):
+            if p.is_dir():
+                os.chmod(p, 0o755)
+            elif p.is_file():
+                os.chmod(p, 0o644)
     return receipt, dispositions, tier_checks

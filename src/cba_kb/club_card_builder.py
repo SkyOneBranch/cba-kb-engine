@@ -553,7 +553,7 @@ def build_club_panorama_card(
                     "| --- | --- | --- | --- |",
                 ])
                 for r in for_rows:
-                    p_zh = str(r.get("player_zh") or r.get("player_name") or "-").strip()
+                    p_zh = str(r.get("player_zh") or r.get("canonical_name") or r.get("player_name") or "-").strip()
                     p_en = str(r.get("player_en") or r.get("player_name_en") or r.get("player") or "-").strip()
                     pos = str(r.get("position") or "-").strip()
                     jersey = str(r.get("jersey_number") or "-").strip()
@@ -564,12 +564,13 @@ def build_club_panorama_card(
 
         if normalized_facets:
             lines.extend(["", "## 教练组与治理角色"])
+            empty_label = "未见公开任命记录" if is_public else "OBSERVED_EMPTY"
             for fd in normalized_facets:
                 c_name = str(fd.get("person_name") or fd.get("person_uid") or "-")
                 c_season = str(fd.get("season") or "-")
-                l_role = str(fd.get("league_listed_role") or "OBSERVED_EMPTY")
-                c_role = str(fd.get("club_appointed_role") or "OBSERVED_EMPTY")
-                g_role = str(fd.get("gameday_acting_role") or "OBSERVED_EMPTY")
+                l_role = str(fd.get("league_listed_role") or empty_label)
+                c_role = str(fd.get("club_appointed_role") or empty_label)
+                g_role = str(fd.get("gameday_acting_role") or empty_label)
                 lines.append(
                     f"- {c_name}（{c_season}）：联赛注册 `{l_role}`｜俱乐部任命 `{c_role}`｜临场执教 `{g_role}`"
                 )
@@ -646,8 +647,8 @@ def build_club_panorama_card(
             '<details class="audit-drawer">',
             "<summary>数据审计与观测边界</summary>",
             "",
-            f"- Organization ID: {organization_id}",
-            f"- observed_until: {observed_until or 'UNKNOWN'}",
+            f"- 俱乐部编号：{organization_id.lower()}" if is_public else f"- Organization ID: {organization_id}",
+            f"- 观测截止：{observed_until or '暂无记录'}" if is_public else f"- observed_until: {observed_until or 'UNKNOWN'}",
             f"- seasons_covered: {', '.join(season_list)}",
             *(["- Visibility: PUBLIC_SAFE"] if is_public else []),
             "",
