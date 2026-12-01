@@ -18,7 +18,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .kc_visibility import validate_card_visibility, verify_public_safe_card_text
+from .kc_visibility import project_public_bio, validate_card_visibility, verify_public_safe_card_text
 from .person_registry import CHRONICLER_ROLES, format_role_zh
 
 _SLUG_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
@@ -1180,9 +1180,9 @@ def build_public_site(
         person_sub = pcard.get("person") if isinstance(pcard.get("person"), Mapping) else {}
         bio_raw = pcard.get("bio_profile")
         if hasattr(bio_raw, "to_dict") and callable(bio_raw.to_dict):
-            bio_map = dict(bio_raw.to_dict())
+            bio_map = project_public_bio(bio_raw.to_dict())
         elif isinstance(bio_raw, Mapping):
-            bio_map = dict(bio_raw)
+            bio_map = project_public_bio(bio_raw)
         else:
             bio_map = None
         person_name = str(
@@ -1615,9 +1615,9 @@ def build_multi_club_public_site(
         person_sub = pcard.get("person") if isinstance(pcard.get("person"), Mapping) else {}
         bio_raw = pcard.get("bio_profile")
         if hasattr(bio_raw, "to_dict") and callable(bio_raw.to_dict):
-            bio_map = dict(bio_raw.to_dict())
+            bio_map = project_public_bio(bio_raw.to_dict())
         elif isinstance(bio_raw, Mapping):
-            bio_map = dict(bio_raw)
+            bio_map = project_public_bio(bio_raw)
         else:
             bio_map = None
         person_uid = str(

@@ -1199,6 +1199,9 @@ class TestP04GeoAssetsRelatedPersonsAndNavbox:
             )
         full_registry = make_person_registry(all_profiles)
         full_bios = make_person_bio_profiles(all_bios)
+        for profile in full_bios["profiles"]:
+            if profile["person_uid"] == "PERS-CLOUD-PLAY001":
+                profile["rights"] = {"public_export_allowed": True}
 
         club_card = build_club_panorama_card(
             "云海新锐俱乐部",

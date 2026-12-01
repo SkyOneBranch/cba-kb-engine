@@ -29,7 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .demand_ledger import DEMAND_LEDGER_SCHEMA, load_demand_ledger, normalize_demand_receipts, record_supply_stage
-from .kc_visibility import project_bio_without_evidence_digests
+from .kc_visibility import project_bio_without_evidence_digests, project_public_bio
 from .identity_links import EVIDENCE_RECEIPT, HEX_DIGEST, IdentityLinks, SYSTEMS, evidence_verified, jsonl_rows
 from .known_time import HistoricalCutoff, known_instant, parse_as_of
 from .official_events import FILTERS, OfficialEvents
@@ -1397,6 +1397,8 @@ class KnowledgeDataset:
         }
 
         bio = self.bio_profiles.get(uid, {})
+        if not tier_allows_internal(tier):
+            bio = project_public_bio(bio)
         stats_rows = [s for s in self.season_stats
                       if str(s.get("person_uid") or "") == uid and record_visible_to_tier(s, tier)]
         game_rows = sorted(
@@ -1445,9 +1447,7 @@ class KnowledgeDataset:
             }
 
         if "bio" in sections:
-            result["bio"] = (
-                copy.deepcopy(bio) if tier_allows_internal(tier) else project_bio_without_evidence_digests(bio)
-            )
+            result["bio"] = copy.deepcopy(bio)
 
         if "career_stats" in sections:
             modes = {str(s.get("career_coverage_mode") or "") for s in stats_rows if s.get("career_coverage_mode")}

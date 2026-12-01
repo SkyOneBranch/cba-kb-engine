@@ -277,3 +277,26 @@ def project_bio_without_evidence_digests(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [project_bio_without_evidence_digests(item) for item in value]
     return value
+
+
+def project_public_bio(bio: Mapping[str, Any]) -> dict:
+    """Keep legacy biography fields and require explicit rights for birth dates."""
+    rights = bio.get("rights")
+    permitted = isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
+    if ("rights" in bio and not permitted) or bio.get("visibility") not in (None, "public_safe"):
+        return {}
+    projected = project_bio_without_evidence_digests({
+        key: value for key, value in bio.items() if key not in ("provenance", "attribute_provenance")
+    })
+    if not permitted:
+        # Legacy biography shape may carry the same field in nested source metadata.
+        def without_birth_dates(value):
+            if isinstance(value, dict):
+                return {key: without_birth_dates(item) for key, item in value.items()
+                        if key.lower().replace("_", "") != "birthdate"}
+            if isinstance(value, list):
+                return [without_birth_dates(item) for item in value]
+            return value
+
+        projected = without_birth_dates(projected)
+    return projected

@@ -47,7 +47,7 @@ from .kc_render import (
     research_card_public_consumer_filename,
     validate_card_style,
 )
-from .kc_visibility import project_bio_without_evidence_digests, validate_card_visibility, verify_public_safe_card_text
+from .kc_visibility import project_public_bio, validate_card_visibility, verify_public_safe_card_text
 from .stats import CORE_SEASON_STATS_COLUMNS
 
 
@@ -2321,11 +2321,7 @@ def build_person_card(
                     break
         if resolved_bio is not None:
             if vis == "public_safe":
-                resolved_bio = project_bio_without_evidence_digests({
-                    k: v
-                    for k, v in resolved_bio.items()
-                    if k not in ("provenance", "attribute_provenance")
-                })
+                resolved_bio = project_public_bio(resolved_bio)
             payload["bio_profile"] = resolved_bio
 
         unified_map = payload.get("unified_profile") if isinstance(payload.get("unified_profile"), Mapping) else {}

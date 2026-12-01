@@ -411,6 +411,27 @@ def _legacy_registration(row):
     )
 
 
+def _tenure_key(tenure):
+    season = tenure.get("season")
+    return (
+        tenure.get("organization_id"), tenure.get("role"),
+        tenure.get("season_start") or season, tenure.get("season_end") or season,
+        tenure.get("valid_from"), tenure.get("valid_to"),
+    )
+
+
+def _normalize_role_tenures(person):
+    unique = {}
+    for row in person.get("role_tenures") or []:
+        key = _tenure_key(row)
+        if all(key[:4]):
+            row = {**row, "season_start": key[2], "season_end": key[3]}
+        else:
+            key = evidence_row_fingerprint(row)
+        unique[key] = {**unique.get(key, {}), **row}
+    person["role_tenures"] = list(unique.values())
+
+
 def _apply_collector_projection(
     source, history, out, previous, staging, observed_until, target_season, persons, clubs, ledger,
     master, foreign, staff, accounts, identity_links, quarantine, revocations, deletions,
@@ -482,7 +503,8 @@ def _apply_collector_projection(
             tenures = person.setdefault("role_tenures", [])
             tenure = {"organization_id": org_id, "organization_name": label, "role": role,
                       "season_start": season, "season_end": season}
-            if tenure not in tenures:
+            tenure_key = _tenure_key(tenure)
+            if not any(_tenure_key(existing) == tenure_key for existing in tenures):
                 tenures.append(tenure)
         for row in legacy:
             key = registration_key(row)
@@ -492,9 +514,7 @@ def _apply_collector_projection(
         for uid in managed & people.keys():
             person = people[uid]
             person["current_club"] = latest.get(uid)
-            for tenure in person.get("role_tenures", []):
-                if tenure.get("season") and not tenure.get("season_start"):
-                    tenure["season_start"] = tenure["season_end"] = tenure["season"]
+            _normalize_role_tenures(person)
         atomic(staging / "club_season_roster_ledger.jsonl", jsonl_bytes(ledger))
         registry = _read_json_if_exists(staging / "person_registry.json", {})
         write_json(staging / "person_registry.json", {
