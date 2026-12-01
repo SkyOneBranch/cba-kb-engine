@@ -641,6 +641,10 @@ def _project_stats(
             if value and oid:
                 org_by_team[str(value)] = oid
 
+    aliases_by_target: dict[str, set[str]] = defaultdict(set)
+    for src_u, dst_u in uid_remap.items():
+        aliases_by_target[dst_u].add(src_u)
+
     outputs, audit = [], []
     for index, domain in enumerate(("season_stats", "game_logs")):
         candidates = [*prior_rows[index], *historical_rows[index],
@@ -659,7 +663,8 @@ def _project_stats(
         for row in candidates:
             identifier = record_key(row)
             orgs = {org_by_team.get(str(row.get(field))) for field in ("organization_id", "team_id", "club")}
-            match_ids = [cand for cand in (identifier, row.get("person_uid"), "*") if cand]
+            puid = row.get("person_uid")
+            match_ids = [cand for cand in (identifier, puid, *aliases_by_target.get(puid, ()), "*") if cand]
             operations = [
                 op for op in [*deletions, *revocations]
                 if any(applies(op, domain, mid, orgs) for mid in match_ids)
@@ -817,7 +822,7 @@ def _run_wiki_ratchet_gates(
         if not club_html_path.is_file():
             raise ValueError(f"RATCHET_GATE2_MISSING_CLUB_PAGE:{entry.get('org_slug')}")
         club_html = club_html_path.read_text(encoding="utf-8")
-        href_targets = set(re.findall(r'href="([^"]+)"', club_html))
+        href_targets = set(re.findall(r'<a\b[^>]*\bhref="([^"]+)"', club_html))
         linked = sum(
             1 for uid in active_uids
             if any(target.endswith(f"/{uid.lower()}.html") or target == f"{uid.lower()}.html" for target in href_targets)
@@ -842,12 +847,19 @@ def _run_wiki_ratchet_gates(
         if career.get("regular_season_rows") or career.get("playoffs_rows"):
             if "球员生涯数据" not in p_html or "<table" not in p_html:
                 raise ValueError(f"RATCHET_GATE3_MISSING_CAREER_STATS_TABLE:{uid}")
+            if "年轻球员" in p_html:
+                raise ValueError(f"RATCHET_GATE3_VETERAN_MISLABELED:{uid}")
         recent = pcard.get("recent_games_summary") if isinstance(pcard.get("recent_games_summary"), Mapping) else {}
         if recent.get("recent_games"):
             if "近期单场数据" not in p_html or "<details" not in p_html:
                 raise ValueError(f"RATCHET_GATE3_MISSING_GAME_LOGS_DETAILS:{uid}")
     if prev_stat_rows:
         revoked_ids = {str(op.get("record_id") or "") for op in [*revocations, *deletions]}
+        revoked_orgs_star = {
+            str(op.get("organization_id") or "")
+            for op in [*revocations, *deletions]
+            if str(op.get("record_id") or "") == "*" and op.get("domain") in ("season_stats", "*")
+        }
         prev_active_stat_uids = {
             str(r.get("person_uid") or "")
             for r in prev_stat_rows
@@ -856,7 +868,7 @@ def _run_wiki_ratchet_gates(
             and stat_visible_to_tier(r, "public")
             and str(r.get("record_id") or "") not in revoked_ids
             and str(r.get("person_uid") or "") not in revoked_ids
-            and "*" not in revoked_ids
+            and str(r.get("organization_id") or "") not in revoked_orgs_star
         }
         missing_stat_uids = prev_active_stat_uids - stats_uids
         if missing_stat_uids:
@@ -939,7 +951,7 @@ def _build_refresh_output(
         if path.is_file():
             audits.extend(
                 row for row in jsonl_rows(path.read_bytes())
-                if row.get("status") == "UNMERGED" or "operated_at" in row
+                if row.get("status") in ("UNMERGED", "REVOKED") or "operated_at" in row
             )
     if audits:
         unique = {evidence_row_fingerprint(row): row for row in audits}
@@ -1032,8 +1044,22 @@ def _build_refresh_output(
             atomic(staging / "story_records.jsonl", jsonl_bytes(stories_remapped))
             stories = rewrite_rows_uid(stories, uid_remap)
         if (staging / "official_events.jsonl").is_file():
-            events_remapped = rewrite_rows_uid(_parse_json_or_jsonl_bytes((staging / "official_events.jsonl").read_bytes()), uid_remap)
-            atomic(staging / "official_events.jsonl", jsonl_bytes(events_remapped))
+            orig_events = _parse_json_or_jsonl_bytes((staging / "official_events.jsonl").read_bytes())
+            events_remapped = rewrite_rows_uid(orig_events, uid_remap)
+            if events_remapped != orig_events:
+                events_bytes = jsonl_bytes(events_remapped)
+                atomic(staging / "official_events.jsonl", events_bytes)
+                receipt_path = staging / EVIDENCE_RECEIPT
+                if receipt_path.is_file():
+                    receipt_fps = set(json.loads(receipt_path.read_bytes()))
+                    for orig_ev, new_ev in zip(orig_events, events_remapped):
+                        if orig_ev != new_ev and evidence_row_fingerprint(orig_ev) in receipt_fps:
+                            receipt_fps.add(evidence_row_fingerprint(new_ev))
+                    atomic(receipt_path, json.dumps(sorted(receipt_fps)).encode())
+                    notices = OfficialEvents({
+                        "official_events.jsonl": events_bytes,
+                        EVIDENCE_RECEIPT: receipt_path.read_bytes(),
+                    }).select({}, "public")[0]
     write_json(out / "refresh_identity_merges.json", {"merges": identity_merges, "uid_remap": uid_remap})
     if unresolved_registrations:
         write_json(out / "unresolved_registrations.json", {"registrations": unresolved_registrations})
@@ -1090,6 +1116,7 @@ def _build_refresh_output(
             bio_profiles = {**bio_profiles, "profiles": rewrite_rows_uid(bio_profiles["profiles"], uid_remap)}
         else:
             bio_profiles = {uid_remap.get(k, k): v for k, v in bio_profiles.items()}
+        write_json(staging / "person_bio_profiles.json", bio_profiles)
     overseas_tenures = _load_table_rows(staging, ("overseas_tenures.json", "overseas_tenures.jsonl"), ())
     youth_tenures = _load_table_rows(staging, ("youth_national_tenures.json", "youth_national_tenures.jsonl"), ())
     staff_snapshots = _load_table_rows(staging, ("staff_snapshots.json", "staff_snapshots.jsonl"), ())

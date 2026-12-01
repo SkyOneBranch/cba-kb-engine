@@ -396,7 +396,10 @@ def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
         rights = row["rights"]
         if not isinstance(rights, Mapping):
             return False
-        classification = str(rights.get("classification") or "").strip().upper()
+        raw_cls = rights.get("classification")
+        if raw_cls is not None and not isinstance(raw_cls, str):
+            return False
+        classification = str(raw_cls or "").strip().upper()
         if classification in ("RESTRICTED", "REVOKED"):
             return False
         if rights.get("public_export_allowed") is True:

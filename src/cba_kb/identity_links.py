@@ -77,7 +77,7 @@ def revocation_key(row: Mapping) -> tuple[str, str, str]:
     key = _link_key(row)
     operated = row.get("operated_at")
     valid_time = (
-        "operated_at" not in row and row.get("status") == "UNMERGED"
+        "operated_at" not in row and row.get("status") in {"UNMERGED", "REVOKED"}
         or known_instant(operated) is not None and operated.endswith(("Z", "+00:00"))
     )
     if key is None or not valid_time or ("link_id" in row and not isinstance(row["link_id"], str)):
@@ -104,7 +104,7 @@ class IdentityLinks:
         self._revoked_ids = set()
         rows = jsonl_rows(files.get("identity_links.jsonl", b""))
         revocations = jsonl_rows(files.get("identity_unmerge_ledger.jsonl", b""))
-        revocations.extend(row for row in rows if row.get("status") == "UNMERGED" or "operated_at" in row)
+        revocations.extend(row for row in rows if row.get("status") in ("UNMERGED", "REVOKED") or "operated_at" in row)
         for row in revocations:
             key = revocation_key(row)
             self._revocations.add(key)
