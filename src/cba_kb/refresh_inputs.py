@@ -384,8 +384,36 @@ def _calendar_cutoff(value):
         return datetime.combine(date.fromisoformat(value), time.max, timezone.utc).isoformat()
 
 
+def _staff_evidence_key(row):
+    if (row.get("registration_type") != "STAFF" or row.get("status") not in {"REGISTERED", "ACTIVE"}
+            or not row.get("public") or not row.get("evidence_sha256") or not row.get("source_url")):
+        return None
+    return canonical_json_bytes({key: value for key, value in row.items() if key != "person_uid"})
+
+
+def _replayed_staff_assertions(old, incoming):
+    identities = []
+    for rows in (old, incoming):
+        grouped = defaultdict(set)
+        for row in rows:
+            key = _staff_evidence_key(row)
+            if key is not None:
+                grouped[key].add(row["person_uid"])
+        identities.append(grouped)
+    previous, current = identities
+    # The same singleton evidence can be replayed with a regenerated identifier.
+    # Do not merge identity records or suppress two IDs asserted in the same batch.
+    return {key for key, uids in current.items() if len(uids) == len(previous.get(key, ())) == 1
+            and uids != previous[key]}
+
+
 def registration_projection(old, incoming, legacy, scopes, observed_until, quarantine, identity_links=None):
     cutoff = _calendar_cutoff(observed_until)
+    replayed = _replayed_staff_assertions(old, incoming)
+    retained_staff = [row for row in old if _staff_evidence_key(row) in replayed]
+    if replayed:
+        quarantine["STAFF_ASSERTION_REPLAY"] += len(replayed)
+        incoming = [row for row in incoming if _staff_evidence_key(row) not in replayed]
     facts = {canonical_json_bytes(row): row for row in [*old, *incoming]}
     blocked = {}
     for scope in scopes:
@@ -398,7 +426,7 @@ def registration_projection(old, incoming, legacy, scopes, observed_until, quara
             continue
         if until > cutoff or not all(registration_scope(scope)):
             continue
-        incoming_keys = {registration_key(row) for row in incoming
+        incoming_keys = {registration_key(row) for row in [*incoming, *retained_staff]
                          if row["public"] and (not row.get("effective_at") or row["effective_at"] <= until)}
         for row in [*old, *legacy]:
             key = registration_key(row)
