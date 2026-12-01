@@ -112,13 +112,20 @@ def _build_domestic_registration_blocks(
         season_str = str(rec.get("season") or "").strip()
         summary = {
             "season": season_str,
-            "club_official": str(rec.get("club_official") or rec.get("club") or "").strip(),
+            "club_official": str(rec.get("club_official") or rec.get("organization_name") or rec.get("club") or "").strip(),
             "registration_stage": str(rec.get("registration_stage") or "").strip(),
             "registration_method": str(rec.get("registration_method") or "").strip(),
-            "contract_category": str(rec.get("contract_category") or rec.get("contract_type") or "").strip(),
-            "contract_term_official": str(rec.get("contract_term_official") or rec.get("contract_term") or "").strip(),
-            "former_club": str(rec.get("former_club") or "").strip(),
-            "registration_status": str(rec.get("registration_status") or "").strip(),
+            "contract_category": str(
+                rec.get("display_contract_category") or rec.get("contract_category") or rec.get("contract_type") or ""
+            ).strip(),
+            "contract_expires_on": str(rec.get("contract_expires_on") or "").strip(),
+            "contract_term_official": str(
+                rec.get("contract_expires_on") or rec.get("contract_term_official") or rec.get("contract_term_raw") or rec.get("contract_term") or ""
+            ).strip(),
+            "former_club": str(rec.get("former_club_raw") or rec.get("display_former_club") or rec.get("former_club") or "").strip(),
+            "registration_status": str(
+                rec.get("display_status") or rec.get("registration_status_raw") or rec.get("registration_status") or ""
+            ).strip(),
             "remarks": str(rec.get("remarks") or "").strip(),
         }
         by_season[season_str] = summary
@@ -135,6 +142,19 @@ def _build_domestic_registration_blocks(
     domestic_current = by_season.get(target_key) or sorted_desc[0]
     domestic_history = sorted_desc[:3]
     return domestic_current, domestic_history
+
+
+def _resolve_display_club_label(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.upper().startswith("ORG-CBA-"):
+        from .canonical_projection import ORG_ID_TO_HISTORICAL_NAMES
+
+        names = ORG_ID_TO_HISTORICAL_NAMES.get(text.upper())
+        if names:
+            return names[-1]
+    return text
 
 
 def _build_foreign_registration_block(
@@ -454,7 +474,7 @@ def resolve_authoritative_current_club(
         elif p_uid_norm or p_name_norm:
             continue
 
-        club_val = str(row.get("club") or row.get("organization_name") or row.get("organization_id") or "").strip()
+        club_val = _resolve_display_club_label(row.get("club") or row.get("organization_name") or row.get("organization_id"))
         if not club_val:
             continue
         status = str(row.get("status") or "").strip().upper()
@@ -503,7 +523,7 @@ def resolve_authoritative_current_club(
     # Priority 3: role_tenures sorted descending by (season_end, season_start), tie-break by org_name
     valid_tenures = [t for t in (role_tenures or ()) if isinstance(t, Mapping)]
     valid_tenures.sort(
-        key=lambda t: str(t.get("organization_name") or t.get("club") or t.get("organization_id") or "").strip()
+        key=lambda t: _resolve_display_club_label(t.get("organization_name") or t.get("club") or t.get("organization_id"))
     )
     valid_tenures.sort(
         key=lambda t: (
@@ -513,7 +533,7 @@ def resolve_authoritative_current_club(
         reverse=True,
     )
     for t in valid_tenures:
-        org_n = str(t.get("organization_name") or t.get("club") or t.get("organization_id") or "").strip()
+        org_n = _resolve_display_club_label(t.get("organization_name") or t.get("club") or t.get("organization_id"))
         if org_n and _norm_key(org_n) not in departed_clubs:
             return org_n
 
@@ -640,7 +660,7 @@ def _build_candidate_pool(
             tenures = [dict(t) for t in (pr.get("role_tenures") or ()) if isinstance(t, Mapping)]
             pr_clubs_hist: List[str] = []
             for t in tenures:
-                org_n = str(t.get("organization_name") or t.get("organization_id") or "").strip()
+                org_n = _resolve_display_club_label(t.get("organization_name") or t.get("club") or t.get("organization_id"))
                 if org_n and org_n not in pr_clubs_hist:
                     pr_clubs_hist.append(org_n)
             for raw_c in (pr.get("current_club"), pr.get("primary_club")):
@@ -1288,7 +1308,7 @@ def _build_season_stats_table_rows(
             "match_type": str(rec.get("match_type") or "").strip() or "UNKNOWN",
             "scope": str(rec.get("scope") or "").strip() or "UNKNOWN",
             "team_id": rec.get("team_id"),
-            "team_name": rec.get("team_name") or rec.get("club"),
+            "team_name": _resolve_display_club_label(rec.get("team_name") or rec.get("club")),
             "record_id": rec.get("record_id"),
             "captured_at": prov.get("captured_at"),
             "locator": prov.get("locator") or rec.get("record_id"),
@@ -1945,7 +1965,7 @@ def build_person_card(
             clubs_hist: List[str] = []
             for t in tenures:
                 if isinstance(t, Mapping):
-                    org_n = str(t.get("organization_name") or t.get("organization_id") or "").strip()
+                    org_n = _resolve_display_club_label(t.get("organization_name") or t.get("club") or t.get("organization_id"))
                     if org_n and org_n not in clubs_hist:
                         clubs_hist.append(org_n)
             sorted_tenures = sorted(

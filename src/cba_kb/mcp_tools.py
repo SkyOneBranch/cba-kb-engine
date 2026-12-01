@@ -750,6 +750,8 @@ class KnowledgeDataset:
         official_events: OfficialEvents | None = None,
         rulesets: Sequence[Mapping] = (),
         supports_official_events: bool = False,
+        published_projection_view: Optional[Dict[str, Any]] = None,
+        canonical_facts: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -780,6 +782,8 @@ class KnowledgeDataset:
         self.bio_profiles = bio_profiles
         self.organizations = organizations
         self.master_rows = master_rows
+        self.published_projection_view = copy.deepcopy(published_projection_view) if isinstance(published_projection_view, Mapping) else {}
+        self.canonical_facts = [copy.deepcopy(dict(f)) for f in (canonical_facts or ()) if isinstance(f, Mapping)]
         norm_season, norm_games = _normalize_and_bridge_stats_records(
             season_stats, game_logs, dedup_persons, organizations, identity_links
         )
@@ -976,6 +980,18 @@ class KnowledgeDataset:
             ),
             rulesets=[row for row in jsonl_rows(files.get("ruleset_versions.jsonl", b""))
                       if evidence_verified(files, row, "evidence_sha256", verified)],
+            published_projection_view=(
+                json.loads(files["published_projection_view.json"].decode("utf-8"))
+                if "published_projection_view.json" in files
+                else None
+            ),
+            canonical_facts=(
+                (lambda obj: obj.get("facts", obj) if isinstance(obj, dict) else obj)(
+                    json.loads(files["canonical_facts.json"].decode("utf-8"))
+                )
+                if "canonical_facts.json" in files
+                else None
+            ),
         )
 
         dataset.audited_shards = bool(audited_shards)
@@ -1485,6 +1501,45 @@ class KnowledgeDataset:
             person_stories.append(story_copy)
 
         if "summary" in sections:
+            person_facts = [
+                f for f in self.canonical_facts
+                if str(f.get("person_uid") or "") == uid
+            ]
+            latest_fact = max(
+                person_facts,
+                key=lambda f: (str(f.get("effective_at") or ""), str(f.get("published_at") or "")),
+            ) if person_facts else None
+            person_master = [
+                m for m in self.master_rows
+                if str(m.get("person_uid") or m.get("player_uid") or "") == uid
+            ]
+            latest_master = person_master[-1] if person_master else None
+            contract_summary = None
+            if latest_fact is not None:
+                c = latest_fact.get("contract") if isinstance(latest_fact.get("contract"), Mapping) else {}
+                contract_summary = {
+                    "season": latest_fact.get("season"),
+                    "organization_id": latest_fact.get("organization_id"),
+                    "status_code": latest_fact.get("status_code"),
+                    "display_status": latest_fact.get("display_status"),
+                    "contract_category": c.get("contract_category"),
+                    "contract_expires_on": c.get("contract_expires_on"),
+                    "contract_term_raw": c.get("contract_term_raw"),
+                    "registration_stage": c.get("registration_stage"),
+                    "registration_method": c.get("registration_method"),
+                    "former_club_raw": c.get("former_club_raw"),
+                }
+            elif latest_master is not None:
+                contract_summary = {
+                    "season": latest_master.get("season"),
+                    "organization_id": latest_master.get("organization_id"),
+                    "display_status": latest_master.get("display_status") or latest_master.get("registration_status"),
+                    "contract_category": latest_master.get("contract_category"),
+                    "contract_expires_on": latest_master.get("contract_expires_on"),
+                    "contract_term_raw": latest_master.get("contract_term_raw"),
+                    "registration_method": latest_master.get("registration_method"),
+                    "former_club_raw": latest_master.get("former_club_raw"),
+                }
             result["summary"] = {
                 "person_uid": uid,
                 "canonical_name": person.get("canonical_name"),
@@ -1495,6 +1550,18 @@ class KnowledgeDataset:
                 "primary_role": person.get("primary_role"),
                 "roles": list(person.get("roles") or []),
                 "role_tenures": copy.deepcopy(person.get("role_tenures") or []),
+                "contract_summary": contract_summary,
+                "temporal_registrations": [
+                    {
+                        "season": f.get("season"),
+                        "organization_id": f.get("organization_id"),
+                        "status_code": f.get("status_code"),
+                        "display_status": f.get("display_status"),
+                        "effective_at": f.get("effective_at"),
+                        "published_at": f.get("published_at"),
+                    }
+                    for f in person_facts
+                ],
             }
 
         if "bio" in sections:
@@ -2264,6 +2331,40 @@ class KnowledgeDataset:
             "overseas_tenures", "youth_tenures", "social_profiles", "social_posts",
         ):
             setattr(view, attribute, available(getattr(self, attribute), attribute))
+        view.canonical_facts = [
+            f for f in self.canonical_facts
+            if cutoff.includes(f.get("known_time") or f.get("published_at") or f.get("effective_at"))
+        ]
+        fact_uids_at_cutoff = {
+            str(f.get("person_uid") or "") for f in view.canonical_facts if f.get("person_uid")
+        }
+        # Recompute active/cancelled status per (org, season, role, person_uid) at cutoff
+        latest_fact_by_key: Dict[tuple, Dict[str, Any]] = {}
+        for f in view.canonical_facts:
+            k = (f.get("organization_id"), f.get("season"), f.get("role"), f.get("person_uid"))
+            prev_f = latest_fact_by_key.get(k)
+            if prev_f is None or (str(f.get("effective_at") or ""), str(f.get("published_at") or "")) >= (
+                str(prev_f.get("effective_at") or ""), str(prev_f.get("published_at") or "")
+            ):
+                latest_fact_by_key[k] = f
+        cancelled_keys_at_cutoff = {
+            (k[0], k[1], k[3])
+            for k, f in latest_fact_by_key.items()
+            if str(f.get("status_code") or "").upper() in {"CANCELLED", "CANCELED", "DELETED"}
+        }
+        if cancelled_keys_at_cutoff:
+            view.master_rows = [
+                m for m in view.master_rows
+                if (m.get("organization_id"), m.get("season"), m.get("person_uid") or m.get("player_uid"))
+                not in cancelled_keys_at_cutoff
+            ]
+        avail_persons = available(self.persons, "persons")
+        avail_uids = {str(p.get("person_uid") or "") for p in avail_persons}
+        for p in self.persons:
+            puid = str(p.get("person_uid") or "")
+            if puid and puid in fact_uids_at_cutoff and puid not in avail_uids:
+                avail_persons.append(p)
+                avail_uids.add(puid)
         view.persons = [
             {**person, "role_tenures": available(
                 ({**row, "person_uid": person.get("person_uid")} for row in person.get("role_tenures") or ()
@@ -2277,7 +2378,7 @@ class KnowledgeDataset:
                               and cutoff.includes(alias.get("known_time")) else [])
                  if isinstance(name, str)
              ], "current_club": None, "primary_club": None}
-            for person in available(self.persons, "persons")
+            for person in avail_persons
         ]
         view._person_by_uid = {person["person_uid"]: person for person in view.persons if person.get("person_uid")}
         view.bio_profiles = {

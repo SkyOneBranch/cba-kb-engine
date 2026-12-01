@@ -530,18 +530,26 @@ def build_club_panorama_card(
             lines.extend(["", f"### {s} 国内球员名单"])
             if dom_rows:
                 lines.extend([
-                    "| 球员 | 合同类别 | 注册状态 |",
-                    "| --- | --- | --- |",
+                    "| 球员 | 合同类别 | 到期日 | 注册方式 | 原俱乐部 | 注册状态 | 覆盖状态 |",
+                    "| --- | --- | --- | --- | --- | --- | --- |",
                 ])
                 for r in dom_rows:
                     p_disp = str(r.get("player") or r.get("player_name") or "-").strip()
-                    cat = str(r.get("contract_category") or "未公示").strip() or "未公示"
-                    reg_st = str(r.get("registration_status") or "-").strip() or "-"
+                    cat = str(r.get("display_contract_category") or r.get("contract_category") or "未记录").strip() or "未记录"
+                    exp = str(r.get("contract_expires_on") or r.get("contract_term_raw") or "未记录").strip() or "未记录"
+                    method = str(r.get("registration_method") or "未记录").strip() or "未记录"
+                    former = str(r.get("former_club_raw") or r.get("display_former_club") or r.get("former_club") or "未记录").strip() or "未记录"
+                    reg_st = str(r.get("display_status") or r.get("registration_status_raw") or r.get("registration_status") or "未记录").strip() or "未记录"
+                    cov_st = str(r.get("display_coverage_status") or "待核实").strip() or "待核实"
                     if is_public:
                         p_disp = _sanitize_public_free_text(p_disp, fallback="-")
                         cat = _sanitize_public_free_text(cat, fallback="-")
+                        exp = _sanitize_public_free_text(exp, fallback="-")
+                        method = _sanitize_public_free_text(method, fallback="-")
+                        former = _sanitize_public_free_text(former, fallback="-")
                         reg_st = _sanitize_public_free_text(reg_st, fallback="-")
-                    lines.append(f"| {p_disp} | {cat} | {reg_st} |")
+                        cov_st = _sanitize_public_free_text(cov_st, fallback="-")
+                    lines.append(f"| {p_disp} | {cat} | {exp} | {method} | {former} | {reg_st} | {cov_st} |")
             else:
                 lines.append("- 当前快照暂无国内球员注册记录。")
 
@@ -563,14 +571,25 @@ def build_club_panorama_card(
                     lines.append(f"| {p_zh} | {p_en} | {pos} | {jersey} |")
 
         if normalized_facets:
+            from .canonical_projection import display_role_zh, normalize_coach_role_code
+
             lines.extend(["", "## 教练组与治理角色"])
             empty_label = "未见公开任命记录" if is_public else "OBSERVED_EMPTY"
+            seen_coach_keys: set[tuple[str, str, str]] = set()
             for fd in normalized_facets:
                 c_name = str(fd.get("person_name") or fd.get("person_uid") or "-")
                 c_season = str(fd.get("season") or "-")
-                l_role = str(fd.get("league_listed_role") or empty_label)
-                c_role = str(fd.get("club_appointed_role") or empty_label)
-                g_role = str(fd.get("gameday_acting_role") or empty_label)
+                raw_l = fd.get("league_listed_role")
+                raw_c = fd.get("club_appointed_role")
+                raw_g = fd.get("gameday_acting_role")
+                norm_code = normalize_coach_role_code(raw_l or raw_c or raw_g)
+                dedup_key = (c_name, c_season, norm_code)
+                if dedup_key in seen_coach_keys:
+                    continue
+                seen_coach_keys.add(dedup_key)
+                l_role = display_role_zh(raw_l) if raw_l else empty_label
+                c_role = display_role_zh(raw_c) if raw_c else empty_label
+                g_role = display_role_zh(raw_g) if raw_g else empty_label
                 lines.append(
                     f"- {c_name}（{c_season}）：联赛注册 `{l_role}`｜俱乐部任命 `{c_role}`｜临场执教 `{g_role}`"
                 )
@@ -694,8 +713,8 @@ def build_club_panorama_card(
                 ])
                 for r in dom_rows:
                     p_disp = str(r.get("player") or r.get("player_name") or "-").strip()
-                    cat = str(r.get("contract_category") or "未公示 (UNKNOWN)").strip() or "未公示 (UNKNOWN)"
-                    reg_st = str(r.get("registration_status") or "-").strip() or "-"
+                    cat = str(r.get("display_contract_category") or r.get("contract_category") or "未记录").strip() or "未记录"
+                    reg_st = str(r.get("display_status") or r.get("registration_status_raw") or r.get("registration_status") or "未记录").strip() or "未记录"
                     if is_public:
                         p_disp = _sanitize_public_free_text(p_disp, fallback="-")
                         cat = _sanitize_public_free_text(cat, fallback="-")

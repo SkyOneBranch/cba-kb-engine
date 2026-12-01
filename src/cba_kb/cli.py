@@ -599,6 +599,9 @@ def main():
     q.add_argument('--allow-synthetic-stubs',action='store_true',default=False)
     q.add_argument('--no-single-bundle',action='store_true',default=False)
     q.add_argument('--reference-year',type=int,default=2026)
+    q=sub.add_parser('assemble-history-seed')
+    q.add_argument('--source',type=Path,required=True)
+    q.add_argument('--output',type=Path,required=True)
     q=sub.add_parser('plan'); q.add_argument('--entries',type=Path,required=True); q.add_argument('--release-id',required=True)
     q.add_argument('--status-id',required=True); q.add_argument('--archive-id',required=True)
     q.add_argument('--dependencies',type=Path);q.add_argument('--environment',choices=['sandbox','production'],default='sandbox')
@@ -2581,6 +2584,9 @@ def main():
                 link_id=getattr(a, "link_id", None), reason=getattr(a, "reason", None),
                 require_pinned_acl=a.instance_root is not None,
             )
+        elif a.command == 'assemble-history-seed':
+            from .canonical_projection import assemble_history_seed
+            result = assemble_history_seed(a.source, a.output)
         elif a.command == 'refresh-instance-shards':
             from .instance_refresh import refresh_instance_shards
             result = refresh_instance_shards(

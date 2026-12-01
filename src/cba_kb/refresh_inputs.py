@@ -13,6 +13,12 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
+from .canonical_projection import (
+    normalize_coach_role_code,
+    normalize_registration_status_zh,
+    resolve_atomic_contract_rows,
+    validate_iso_date_or_none,
+)
 from .common import atomic, canonical_json_bytes
 from .file_handoff import original_digest, read_member, snapshot_paths, verified_snapshot
 from .identity_links import jsonl_bytes
@@ -326,7 +332,8 @@ def registration_rows(source, people, orgs, quarantine, *, uid_remap=None):
             quarantine["REGISTRATION_IDENTITY_OR_SCOPE"] += 1
             continue
         kind, season = row.get("registration_type"), row.get("season")
-        role = str(row.get("role") or "").upper()
+        raw_role = str(row.get("role") or "").strip()
+        role = normalize_coach_role_code(raw_role) if kind == "STAFF" else raw_role.upper()
         name = row.get("canonical_name")
         if (kind not in {"DOMESTIC", "FOREIGN", "STAFF"} or not _valid_season(season)
                 or not role or (kind == "STAFF") == (role == "PLAYER")
@@ -339,8 +346,11 @@ def registration_rows(source, people, orgs, quarantine, *, uid_remap=None):
         except ValueError:
             quarantine["REGISTRATION_TIME_INVALID"] += 1
             continue
+        raw_status_text = str(row.get("registration_status_raw") or "").strip()
         status = str(row.get("status") or "REGISTERED").upper()
-        if status not in {"ACTIVE", "REGISTERED", "CANCELLED", "CANCELED", "WAIVED", "TRANSFERRED", "DELETED"}:
+        if raw_status_text == "预注册完成" and status in {"REGISTERED", "ACTIVE", "PRE_REGISTERED", ""}:
+            status = "PRE_REGISTERED"
+        if status not in {"ACTIVE", "REGISTERED", "PRE_REGISTERED", "CANCELLED", "CANCELED", "WAIVED", "TRANSFERRED", "DELETED"}:
             quarantine["REGISTRATION_STATUS_UNKNOWN"] += 1
             continue
         url = row.get("source_url")
@@ -361,13 +371,30 @@ def registration_rows(source, people, orgs, quarantine, *, uid_remap=None):
         if valid_to and (not effective or valid_to <= effective or _same_registration_time(valid_to, effective)):
             quarantine["REGISTRATION_INVALID_INTERVAL"] += 1
             continue
-        if status not in {"REGISTERED", "ACTIVE"} and (not effective or not evidenced or not _authority(url)):
+        if status not in {"REGISTERED", "ACTIVE", "PRE_REGISTERED"} and (not effective or not evidenced or not _authority(url)):
             quarantine["REGISTRATION_OPERATION_UNVERIFIED"] += 1
             continue
+        norm_status_code, display_status = normalize_registration_status_zh(status, raw_status_text)
+        raw_prio = row.get("source_priority")
+        try:
+            source_priority = int(raw_prio) if raw_prio is not None else 100
+        except (TypeError, ValueError):
+            source_priority = 100
         output.append(dict(
             person_uid=uid, organization_id=org, season=season, role=role, registration_type=kind,
             canonical_name=name.strip(), source_url=url if _url_host(url) else None,
             effective_at=effective, published_at=published, valid_to=valid_to, status=status,
+            display_status=display_status,
+            registration_status_raw=raw_status_text or display_status,
+            registration_stage=str(row.get("registration_stage") or "").strip() or None,
+            registration_method=str(row.get("registration_method") or "").strip() or None,
+            contract_category=str(row.get("contract_category") or "").strip() or None,
+            contract_expires_on=validate_iso_date_or_none(row.get("contract_expires_on")),
+            contract_term_raw=str(row.get("contract_term_raw") or row.get("contract_term_official") or "").strip() or None,
+            former_club_raw=str(row.get("former_club_raw") or row.get("former_club") or "").strip() or None,
+            notice_deadline_raw=str(row.get("notice_deadline_raw") or row.get("notice_deadline") or "").strip() or None,
+            remarks=str(row.get("remarks") or "").strip() or None,
+            source_priority=source_priority,
             public=public, producer_player_id=str(pid) if isinstance(pid, (str, int)) and pid else None,
             evidence_sha256=row.get("raw_sha256") if evidenced else None,
             record_id=row.get("record_id") if _valid_id(row.get("record_id")) else None,
@@ -418,7 +445,18 @@ def _replayed_staff_assertions(old, incoming):
             and uids != previous[key]}
 
 
-def registration_projection(old, incoming, legacy, scopes, observed_until, quarantine, identity_links=None):
+def registration_projection(
+    old,
+    incoming,
+    legacy,
+    scopes,
+    observed_until,
+    quarantine,
+    identity_links=None,
+    *,
+    conflicts_out=None,
+    dispositions_out=None,
+):
     cutoff = _calendar_cutoff(observed_until)
     replayed = _replayed_staff_assertions(old, incoming)
     retained_staff = [row for row in old if _staff_evidence_key(row) in replayed]
@@ -461,7 +499,13 @@ def registration_projection(old, incoming, legacy, scopes, observed_until, quara
                       _registration_order(row) == _registration_order(newest)
                       or (moment and (len(moment) == 10 or len(row["effective_at"]) == 10))
                   )]
-        allowed = [row for row in latest if row["status"] in {"REGISTERED", "ACTIVE"}]
+        allowed = [row for row in latest if row["status"] in {"REGISTERED", "ACTIVE", "PRE_REGISTERED"}]
+        if dispositions_out is not None:
+            latest_ids = {id(r) for r in latest}
+            for rev in revisions:
+                if id(rev) not in latest_ids:
+                    rid = rev.get("record_id") or f"reg:{rev.get('person_uid')}:{rev.get('effective_at')}"
+                    dispositions_out.append((rid, "TEMPORAL_SUPERSEDED", rev.get("evidence_sha256") or ""))
         if any(row.get("reason") == "AUTHORITATIVE_ABSENCE" for row in latest):
             blocked[key] = "AUTHORITATIVE_ABSENCE"
             continue
@@ -480,12 +524,20 @@ def registration_projection(old, incoming, legacy, scopes, observed_until, quara
             quarantine["REGISTRATION_CONFLICT"] += 1
             blocked[key] = "REGISTRATION_CONFLICT"
             continue
-        row = max(allowed, key=canonical_json_bytes)
+        if len(allowed) > 1:
+            row, row_conflicts, row_disps = resolve_atomic_contract_rows(allowed)
+            if conflicts_out is not None and row_conflicts:
+                conflicts_out.extend(c.to_dict() for c in row_conflicts)
+            if dispositions_out is not None and row_disps:
+                for rid, disp in row_disps:
+                    dispositions_out.append((rid, disp, row.get("evidence_sha256") or ""))
+        else:
+            row = allowed[0]
         if row.get("valid_to") and row["valid_to"] <= cutoff:
             blocked[key] = "REGISTRATION_INTERVAL_ENDED"
         elif not row["public"]:
             # An untrusted revision may not erase an independently authorized assertion.
-            valid = [prior for prior in revisions if prior["public"] and prior["status"] in {"REGISTERED", "ACTIVE"}
+            valid = [prior for prior in revisions if prior["public"] and prior["status"] in {"REGISTERED", "ACTIVE", "PRE_REGISTERED"}
                      and (not prior.get("valid_to") or prior["valid_to"] > cutoff)]
             if valid:
                 current[key] = max(valid, key=_registration_order)
