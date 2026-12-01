@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -358,9 +359,11 @@ def test_b7_b8_oracle_cli_and_caddy_template_contracts() -> None:
     assert "respond /internal/* 403" in caddy
     assert caddy.index("handle /internal/*") < caddy.index("file_server")
 
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
     proc = subprocess.run(
         [sys.executable, "-m", "cba_kb.cli", "mcp-serve", "--help"],
         cwd=REPO_ROOT,
+        env=env,
         capture_output=True,
         text=True,
         timeout=10,
