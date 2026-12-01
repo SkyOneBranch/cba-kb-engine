@@ -847,7 +847,12 @@ def _run_wiki_ratchet_gates(
         if career.get("regular_season_rows") or career.get("playoffs_rows"):
             if "球员生涯数据" not in p_html or "<table" not in p_html:
                 raise ValueError(f"RATCHET_GATE3_MISSING_CAREER_STATS_TABLE:{uid}")
-            if "年轻球员" in p_html:
+            lead_text = str(pcard.get("lead_plain_text") or "")
+            if (
+                "年轻球员" in lead_text
+                or "系球队年轻球员" in p_html
+                or "系CBA注册年轻球员" in p_html
+            ):
                 raise ValueError(f"RATCHET_GATE3_VETERAN_MISLABELED:{uid}")
         recent = pcard.get("recent_games_summary") if isinstance(pcard.get("recent_games_summary"), Mapping) else {}
         if recent.get("recent_games"):

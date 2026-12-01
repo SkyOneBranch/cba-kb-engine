@@ -371,3 +371,100 @@ def test_b7_b8_oracle_cli_and_caddy_template_contracts() -> None:
     )
     assert proc.returncode == 0
     assert "--transport" in proc.stdout and "streamable-http" in proc.stdout
+
+
+def test_req257_1_gate3_allows_veteran_social_quote_mentioning_young_player(tmp_path: Path) -> None:
+    """REQ-257-1: Social/story quote containing '年轻球员' must not trigger Gate 3 when lead_plain_text is normal."""
+    from cba_kb.instance_refresh import _run_wiki_ratchet_gates
+
+    uid = "PERS-25710000000001"
+    public_site = tmp_path / "public_site"
+    persons_dir = public_site / "persons"
+    persons_dir.mkdir(parents=True, exist_ok=True)
+    (persons_dir / f"{uid.lower()}.html").write_text(
+        "<html><body><h1>老将甲</h1><p>2025-26赛季效力于广东东阳光。</p>"
+        "<h2>球员生涯数据</h2><table><tr><td>2025-26</td></tr></table>"
+        "<section><blockquote>年轻球员不怕犯错，怕的是不敢突破。</blockquote></section>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+
+    _run_wiki_ratchet_gates(
+        previous=tmp_path / "missing_prev",
+        public_site_root=public_site,
+        persons=[{"person_uid": uid, "canonical_name": "老将甲", "primary_role": "PLAYER"}],
+        club_entries=[],
+        all_person_cards=[
+            {
+                "person_uid": uid,
+                "lead_plain_text": "老将甲，司职前锋，2025-26赛季效力于广东东阳光。",
+                "career_season_stats": {"regular_season_rows": [{"season": "2025-26", "ppg": 10.2}]},
+            }
+        ],
+        public_stats=[],
+        public_games=[],
+        unmerge_rows=[],
+        revocations=[],
+        deletions=[],
+    )
+
+
+def test_req257_1_gate3_blocks_veteran_mislabeled_in_lead_or_template(tmp_path: Path) -> None:
+    """REQ-257-1: Gate 3 still blocks when lead_plain_text or lead template phrase mislabels a veteran."""
+    import pytest
+    from cba_kb.instance_refresh import _run_wiki_ratchet_gates
+
+    uid = "PERS-25710000000002"
+    public_site = tmp_path / "public_site"
+    persons_dir = public_site / "persons"
+    persons_dir.mkdir(parents=True, exist_ok=True)
+
+    # Case 1: mislabeled inside lead_plain_text
+    (persons_dir / f"{uid.lower()}.html").write_text(
+        "<html><body><h2>球员生涯数据</h2><table><tr><td>2025-26</td></tr></table></body></html>",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=f"RATCHET_GATE3_VETERAN_MISLABELED:{uid}"):
+        _run_wiki_ratchet_gates(
+            previous=tmp_path / "missing_prev",
+            public_site_root=public_site,
+            persons=[{"person_uid": uid, "canonical_name": "老将乙", "primary_role": "PLAYER"}],
+            club_entries=[],
+            all_person_cards=[
+                {
+                    "person_uid": uid,
+                    "lead_plain_text": "老将乙，2025-26赛季注册于广东东阳光一队名单，系球队年轻球员。",
+                    "career_season_stats": {"regular_season_rows": [{"season": "2025-26", "ppg": 9.1}]},
+                }
+            ],
+            public_stats=[],
+            public_games=[],
+            unmerge_rows=[],
+            revocations=[],
+            deletions=[],
+        )
+
+    # Case 2: mislabeled via HTML lead template phrase even if lead_plain_text is omitted
+    (persons_dir / f"{uid.lower()}.html").write_text(
+        "<html><body><p>系CBA注册年轻球员</p><h2>球员生涯数据</h2><table><tr><td>2025-26</td></tr></table></body></html>",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=f"RATCHET_GATE3_VETERAN_MISLABELED:{uid}"):
+        _run_wiki_ratchet_gates(
+            previous=tmp_path / "missing_prev",
+            public_site_root=public_site,
+            persons=[{"person_uid": uid, "canonical_name": "老将乙", "primary_role": "PLAYER"}],
+            club_entries=[],
+            all_person_cards=[
+                {
+                    "person_uid": uid,
+                    "lead_plain_text": "",
+                    "career_season_stats": {"regular_season_rows": [{"season": "2025-26", "ppg": 9.1}]},
+                }
+            ],
+            public_stats=[],
+            public_games=[],
+            unmerge_rows=[],
+            revocations=[],
+            deletions=[],
+        )
