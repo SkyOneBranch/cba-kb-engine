@@ -1088,3 +1088,304 @@ def build_lineage_accounting_ledger(
         input_entries=tuple(norm_inputs),
         output_entries=tuple(norm_outputs),
     )
+
+
+_CN_DATE_RE = re.compile(r"^\s*(\d{4})\s*[年/\-]\s*(\d{1,2})\s*[月/\-]\s*(\d{1,2})\s*日?\s*$")
+_PLACEHOLDER_MARKERS = frozenset({"", "/", "-", "—", "–", "none", "null", "n/a", "未记录", "source_cell_blank", "source_column_absent", "unknown"})
+
+
+def normalize_cn_date_to_iso(value: Any) -> Optional[str]:
+    """Normalize ISO / slash / Chinese dates (`2028年7月31日`) to `YYYY-MM-DD`, else None."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    iso = validate_iso_date_or_none(text)
+    if iso is not None:
+        return iso
+    m = _CN_DATE_RE.match(text)
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:
+        return None
+
+
+def _clean_display_field(value: Any) -> str:
+    text = str(value or "").strip()
+    if text.casefold() in _PLACEHOLDER_MARKERS:
+        return ""
+    return text
+
+
+_CLUB_NAME_TO_ORG_ID: Dict[str, str] = {}
+for _oid_k, _names_k in ORG_ID_TO_HISTORICAL_NAMES.items():
+    for _nm_k in _names_k:
+        _CLUB_NAME_TO_ORG_ID[_nm_k.strip().casefold()] = _oid_k
+
+
+def _normalize_org_key_for_dedup(row: Mapping[str, Any]) -> str:
+    oid = str(row.get("organization_id") or "").strip().upper()
+    if oid.startswith("ORG-CBA-"):
+        return oid
+    cid = str(row.get("club_id") or "").strip().lower()
+    if cid in LEGACY_CLUB_ID_TO_ORG_ID:
+        return LEGACY_CLUB_ID_TO_ORG_ID[cid]
+    for k in ("club_official", "organization_name", "club"):
+        raw = str(row.get(k) or "").strip().casefold()
+        if not raw:
+            continue
+        if raw in _CLUB_NAME_TO_ORG_ID:
+            return _CLUB_NAME_TO_ORG_ID[raw]
+        for known_nm, mapped_oid in _CLUB_NAME_TO_ORG_ID.items():
+            if len(known_nm) >= 2 and (known_nm in raw or raw in known_nm):
+                return mapped_oid
+    return (oid or cid or str(row.get("club_official") or row.get("club") or "").strip().casefold())
+
+
+def deduplicate_cross_source_domestic_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    fallback_sha256: str = "",
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Deduplicate cross-source same-season equivalent domestic rows while preserving distinct temporal states.
+
+    Returns `(deduped_rows, absorbed_ledger_inputs, conflicts)`.
+    - Normalizes Chinese dates (`2028年7月31日` -> `2028-07-31`) and `/` placeholders.
+    - Never merges two distinct `PERS-*` UIDs.
+    - Preserves distinct same-season temporal registration states (`PRE_REGISTERED`, `REGISTERED`, `CANCELLED`).
+    - Records genuine contract category / expiry conflicts in `conflicts`.
+    - Records absorbed duplicate source rows in `absorbed_ledger_inputs` as `ABSORBED_SAME_EVENT`.
+    """
+    # Step 1: Group by (org_key, season, normalized_player_name, status_code)
+    buckets: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+    bucket_order: List[Tuple[str, str, str, str]] = []
+    passthrough: List[Dict[str, Any]] = []
+
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            continue
+        row = dict(raw)
+        # Normalize date & placeholder fields in-place on copy
+        iso_exp = normalize_cn_date_to_iso(row.get("contract_expires_on")) or normalize_cn_date_to_iso(
+            row.get("contract_term_raw")
+        )
+        if iso_exp:
+            row["contract_expires_on"] = iso_exp
+        for fk in ("former_club_raw", "former_club", "display_former_club"):
+            if fk in row and str(row.get(fk) or "").strip() == "/":
+                row[fk] = "未记录"
+
+        org_k = _normalize_org_key_for_dedup(row)
+        season = str(row.get("season") or "").strip()
+        pname = str(row.get("player") or row.get("player_name") or "").strip().casefold()
+        if not (org_k and season and pname):
+            passthrough.append(row)
+            continue
+        st_code, st_zh = normalize_registration_status_zh(
+            row.get("status_code") or row.get("registration_status"),
+            row.get("display_status") or row.get("registration_status_raw") or row.get("registration_status"),
+        )
+        # Treat SOURCE_CELL_BLANK as compatible only with SOURCE_CELL_BLANK
+        bkey = (org_k, season, pname, st_code)
+        if bkey not in buckets:
+            buckets[bkey] = []
+            bucket_order.append(bkey)
+        buckets[bkey].append(row)
+
+    deduped: List[Dict[str, Any]] = list(passthrough)
+    absorbed_inputs: List[Dict[str, Any]] = []
+    conflicts: List[Dict[str, Any]] = []
+
+    def _completeness_score(r: Mapping[str, Any]) -> Tuple[int, int, int, int, int]:
+        uid = str(r.get("person_uid") or r.get("player_uid") or "").strip()
+        has_pers = 1 if uid.startswith("PERS-") else 0
+        has_cat = 1 if _clean_display_field(r.get("contract_category") or r.get("display_contract_category")) else 0
+        has_iso = 1 if normalize_cn_date_to_iso(r.get("contract_expires_on")) else 0
+        has_term = 1 if _clean_display_field(r.get("contract_term_raw")) else 0
+        has_extra = sum(
+            1
+            for k in ("registration_method", "former_club_raw", "former_club", "source_url")
+            if _clean_display_field(r.get(k))
+        )
+        is_coll = 1 if r.get("collector_registration") else 0
+        return (has_pers, has_cat + has_iso, has_term + has_extra, is_coll, len(str(r.get("published_at") or "")))
+
+    for bkey in bucket_order:
+        group = buckets[bkey]
+        if len(group) == 1:
+            deduped.append(group[0])
+            continue
+
+        # Partition by distinct explicit PERS-* UIDs so distinct people are NEVER merged
+        pers_uids = {
+            str(r.get("person_uid") or r.get("player_uid") or "").strip()
+            for r in group
+            if str(r.get("person_uid") or r.get("player_uid") or "").strip().startswith("PERS-")
+        }
+        if len(pers_uids) > 1:
+            # Multiple distinct verified identities with same name/club/season -> keep each UID group separate
+            subgroups: Dict[str, List[Dict[str, Any]]] = {}
+            for r in group:
+                u = str(r.get("person_uid") or r.get("player_uid") or "").strip()
+                subgroups.setdefault(u, []).append(r)
+            part_list = list(subgroups.values())
+        else:
+            part_list = [group]
+
+        for part in part_list:
+            if len(part) == 1:
+                deduped.append(part[0])
+                continue
+            ranked = sorted(part, key=_completeness_score, reverse=True)
+            winner = dict(ranked[0])
+            win_cat = _clean_display_field(winner.get("contract_category") or winner.get("display_contract_category"))
+            win_exp = normalize_cn_date_to_iso(winner.get("contract_expires_on")) or ""
+            win_refs: List[str] = []
+            for r in ranked:
+                su = _clean_display_field(r.get("source_url"))
+                if su and su not in win_refs:
+                    win_refs.append(su)
+
+            for idx_other, other in enumerate(ranked[1:], 1):
+                oth_cat = _clean_display_field(other.get("contract_category") or other.get("display_contract_category"))
+                oth_exp = normalize_cn_date_to_iso(other.get("contract_expires_on")) or ""
+                if (win_cat and oth_cat and win_cat != oth_cat) or (win_exp and oth_exp and win_exp != oth_exp):
+                    conflicts.append(
+                        {
+                            "conflict_id": f"CROSS_SOURCE_CONFLICT:{bkey[0]}:{bkey[1]}:{bkey[2]}:{idx_other}",
+                            "organization_id": bkey[0],
+                            "season": bkey[1],
+                            "player": winner.get("player") or winner.get("player_name"),
+                            "person_uid": winner.get("person_uid") or winner.get("player_uid"),
+                            "winner_contract_category": win_cat or None,
+                            "winner_contract_expires_on": win_exp or None,
+                            "challenger_contract_category": oth_cat or None,
+                            "challenger_contract_expires_on": oth_exp or None,
+                            "reason": "CROSS_SOURCE_SAME_SEASON_CONTRACT_DIFF",
+                        }
+                    )
+                # Enrich missing non-conflicting metadata from equivalent row
+                for ek in (
+                    "person_uid",
+                    "player_uid",
+                    "registration_method",
+                    "registration_stage",
+                    "former_club_raw",
+                    "former_club",
+                    "source_url",
+                    "published_at",
+                    "effective_at",
+                ):
+                    if not _clean_display_field(winner.get(ek)) and _clean_display_field(other.get(ek)):
+                        winner[ek] = other[ek]
+                if not _clean_display_field(winner.get("contract_category")) and oth_cat:
+                    winner["contract_category"] = oth_cat
+                if not normalize_cn_date_to_iso(winner.get("contract_expires_on")) and oth_exp:
+                    winner["contract_expires_on"] = oth_exp
+                # Clear UNDECIDED flag if merged with a verified PERS-* row
+                if str(winner.get("person_uid") or "").startswith("PERS-"):
+                    winner["identity_track"] = "VERIFIED"
+
+                sha = str(other.get("_source_sha256") or fallback_sha256 or "").strip()
+                rk = str(other.get("record_key") or other.get("record_id") or f"cross_source:{bkey[0]}:{bkey[1]}:{bkey[2]}:{idx_other}").strip()
+                absorbed_inputs.append(
+                    {
+                        "input_id": f"absorbed_domestic:{rk}:{idx_other}",
+                        "domain": "cross_source_domestic_dedup",
+                        "disposition": "ABSORBED_SAME_EVENT",
+                        "output_ids": [],
+                        "source_sha256": sha,
+                    }
+                )
+            if win_refs:
+                winner["merged_source_urls"] = win_refs
+            deduped.append(winner)
+
+    return deduped, absorbed_inputs, conflicts
+
+
+def deduplicate_cross_source_foreign_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    fallback_sha256: str = "",
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Deduplicate cross-source same-season foreign player rows, enriching EN name / position / jersey.
+
+    Eliminates empty `- / - / -` duplicate shells while preserving all non-empty attributes
+    and accounting absorbed rows as `ABSORBED_SAME_EVENT`.
+    """
+    buckets: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+    bucket_order: List[Tuple[str, str, str]] = []
+    passthrough: List[Dict[str, Any]] = []
+
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            continue
+        row = dict(raw)
+        org_k = _normalize_org_key_for_dedup(row)
+        season = str(row.get("season") or "").strip()
+        pzh = str(row.get("player_zh") or row.get("canonical_name") or row.get("player_name") or "").strip().casefold()
+        pen = str(row.get("player_en") or row.get("player_name_en") or row.get("player") or "").strip().casefold()
+        name_k = pzh or pen
+        if not (org_k and season and name_k):
+            passthrough.append(row)
+            continue
+        bkey = (org_k, season, name_k)
+        if bkey not in buckets:
+            buckets[bkey] = []
+            bucket_order.append(bkey)
+        buckets[bkey].append(row)
+
+    deduped: List[Dict[str, Any]] = list(passthrough)
+    absorbed_inputs: List[Dict[str, Any]] = []
+
+    def _foreign_score(r: Mapping[str, Any]) -> Tuple[int, int, int]:
+        filled = sum(
+            1
+            for k in ("player_en", "player_name_en", "position", "jersey_number", "nationality")
+            if _clean_display_field(r.get(k))
+        )
+        has_pers = 1 if str(r.get("person_uid") or r.get("player_uid") or "").startswith("PERS-") else 0
+        is_coll = 1 if r.get("collector_registration") else 0
+        return (filled, has_pers, is_coll)
+
+    for bkey in bucket_order:
+        group = buckets[bkey]
+        if len(group) == 1:
+            deduped.append(group[0])
+            continue
+        ranked = sorted(group, key=_foreign_score, reverse=True)
+        winner = dict(ranked[0])
+        for idx_other, other in enumerate(ranked[1:], 1):
+            for ek in (
+                "person_uid",
+                "player_uid",
+                "player_zh",
+                "canonical_name",
+                "player_en",
+                "player_name_en",
+                "position",
+                "jersey_number",
+                "nationality",
+                "published_at",
+                "effective_at",
+                "source_url",
+            ):
+                if not _clean_display_field(winner.get(ek)) and _clean_display_field(other.get(ek)):
+                    winner[ek] = other[ek]
+            sha = str(other.get("_source_sha256") or fallback_sha256 or "").strip()
+            absorbed_inputs.append(
+                {
+                    "input_id": f"absorbed_foreign:{bkey[0]}:{bkey[1]}:{bkey[2]}:{idx_other}",
+                    "domain": "cross_source_foreign_dedup",
+                    "disposition": "ABSORBED_SAME_EVENT",
+                    "output_ids": [],
+                    "source_sha256": sha,
+                }
+            )
+        deduped.append(winner)
+
+    return deduped, absorbed_inputs

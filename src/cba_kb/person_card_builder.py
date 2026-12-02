@@ -713,6 +713,8 @@ def _build_candidate_pool(
                     sa = str(a or "").strip()
                     if sa and sa not in existing_c["aliases"]:
                         existing_c["aliases"].append(sa)
+                if pers_uid:
+                    by_uid.setdefault(pers_uid, existing_c)
                 for lu in linked_uids:
                     by_uid.setdefault(lu, existing_c)
                 for pp in prov_ids:
@@ -746,6 +748,8 @@ def _build_candidate_pool(
                     "foreign_records": [],
                 }
                 candidates.append(new_pr_entry)
+                if pers_uid:
+                    by_uid.setdefault(pers_uid, new_pr_entry)
                 for lu in linked_uids:
                     by_uid.setdefault(lu, new_pr_entry)
                 for pp in prov_ids:
@@ -804,7 +808,7 @@ def _build_candidate_pool(
 
         target: Optional[Dict[str, Any]] = None
         # Explicit stable identifier binding takes precedence and NEVER falls back to name merge
-        row_uid = str(row.get("player_uid") or "").strip()
+        row_uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
         row_pid = str(row.get("provider_player_id") or row.get("player_id") or "").strip()
         if not row_uid:
             rk = str(row.get("record_key") or "").strip()
@@ -919,7 +923,7 @@ def _build_candidate_pool(
         pos = str(row.get("position") or "").strip() or None
 
         target = None
-        row_uid = str(row.get("player_uid") or "").strip()
+        row_uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
         row_pid = str(row.get("provider_player_id") or row.get("player_id") or "").strip()
         if row_uid:
             if row_uid in by_uid:
