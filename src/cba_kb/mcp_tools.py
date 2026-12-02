@@ -826,7 +826,7 @@ class KnowledgeDataset:
             }
         )
         self.by_org_season: Mapping[Tuple[str, str], Tuple[Dict[str, Any], ...]] = self._build_org_season_index()
-        self._demand_miss_seen: Set[Tuple[str, str]] = set()
+        self._demand_miss_counts: Dict[Tuple[str, str], int] = {}
         self.identity_links = identity_links
         self.official_events = official_events or OfficialEvents({})
         self.rulesets = rulesets
@@ -1444,10 +1444,11 @@ class KnowledgeDataset:
         if self.demand_ledger_path is None:
             return
         dedup_key = (miss_reason, str(query or "").strip().casefold())
-        # Per-session rate-limit/dedup: identical repeated misses write at most once per process
-        if dedup_key in self._demand_miss_seen or len(self._demand_miss_seen) >= 256:
+        # Bounded per-process rate-limit: cap unique keys (256) and per-key writes (16)
+        count = self._demand_miss_counts.get(dedup_key, 0)
+        if (count == 0 and len(self._demand_miss_counts) >= 256) or count >= 16:
             return
-        self._demand_miss_seen.add(dedup_key)
+        self._demand_miss_counts[dedup_key] = count + 1
         try:
             from .demand_ledger import record_demand_miss
 
@@ -1910,6 +1911,9 @@ class KnowledgeDataset:
         }
         for frow in foreign_source:
             if not record_visible_to_tier(frow, tier):
+                continue
+            # Only supplement verified foreign rows when ledger has no entries; always include UNDECIDED foreign rows
+            if ledger_entries and frow.get("identity_track") != "UNDECIDED":
                 continue
             if indexed_rows is None:
                 if not (
