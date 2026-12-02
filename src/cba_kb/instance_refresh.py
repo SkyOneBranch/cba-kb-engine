@@ -1944,7 +1944,29 @@ def _build_refresh_output(
             "historical_person_uids": sorted(historic_uids_by_org[oid] - active_uids),
         })
 
-    # REQ-261 C5: Parse runs.jsonl (v0.7.8 & v0.7.9 compatible) for freshness & stale-source honesty
+    # REQ-261-1 Cut 1b: Stage v0.7.9 pinyin_lookup.json into staging if valid UTF-8 JSON dict (graceful fallback on corrupt)
+    _pl_blob = source.files.get("pinyin_lookup.json") or source.files.get("data/pinyin_lookup.json")
+    if _pl_blob is not None:
+        try:
+            _parsed_pl = json.loads(_pl_blob.decode("utf-8"))
+            if isinstance(_parsed_pl, dict):
+                atomic(staging / "pinyin_lookup.json", _pl_blob)
+            else:
+                (staging / "pinyin_lookup.json").unlink(missing_ok=True)
+        except (ValueError, UnicodeDecodeError):
+            (staging / "pinyin_lookup.json").unlink(missing_ok=True)
+
+    # REQ-261 C5 / REQ-261-1 Cut 2: Prefer domain_coverage.json["freshness"]["sources"], fallback to runs.jsonl
+    _dc_doc: Optional[Mapping[str, Any]] = None
+    _dc_blob = source.files.get("domain_coverage.json")
+    if _dc_blob is not None:
+        try:
+            _parsed_dc = json.loads(_dc_blob.decode("utf-8"))
+            if isinstance(_parsed_dc, Mapping) and isinstance(_parsed_dc.get("freshness"), Mapping):
+                _dc_doc = _parsed_dc
+        except (ValueError, UnicodeDecodeError):
+            _dc_doc = None
+
     _runs_rows: List[Dict[str, Any]] = []
     if "runs.jsonl" in source.files:
         _runs_rows = json_objects(source.files["runs.jsonl"], "RUNS_JSONL_INVALID")
@@ -1965,8 +1987,78 @@ def _build_refresh_output(
         "downstream_status": "OK",
         "is_stale": False,
         "notice_zh": f"数据观察截止至 {observed_until}",
+        "domains": {},
     }
-    if _runs_rows:
+    if _dc_doc is not None:
+        _dc_fr = _dc_doc["freshness"]
+        _dc_sources = _dc_fr.get("sources") if isinstance(_dc_fr.get("sources"), Mapping) else {}
+        # Exact key mapping: domestic (NEVER domestic_registration placeholder!), coaches, notices, national_games, fiba_reports, club_injuries
+        _DOMAIN_KEYS = ("domestic", "coaches", "notices", "national_games", "fiba_reports", "club_injuries")
+        _domains_map: Dict[str, Dict[str, Any]] = {}
+        for _dk in _DOMAIN_KEYS:
+            _dv = _dc_sources.get(_dk)
+            if isinstance(_dv, Mapping):
+                _d_status = str(_dv.get("status") or "UNKNOWN").strip().upper()
+                _d_stale = bool(_dv.get("stale"))
+                _d_entry: Dict[str, Any] = {
+                    "status": _d_status,
+                    "stale": _d_stale,
+                    "last_success_at": _dv.get("last_success_at"),
+                }
+                if _dk == "club_injuries" and (_d_status != "SUCCEEDED" or _d_stale):
+                    _d_entry["note_zh"] = "俱乐部伤病直抓暂未启用/未更新"
+                _domains_map[_dk] = _d_entry
+        _core_3 = ("domestic", "coaches", "notices")
+        _core_all_present = all(k in _domains_map for k in _core_3)
+        _core_ok = _core_all_present and all(
+            _domains_map[k]["status"] == "SUCCEEDED" and not _domains_map[k]["stale"]
+            for k in _core_3
+        )
+        _top_stale = bool(_dc_fr.get("stale"))
+        _last_succ = str(_dc_fr.get("last_success_at") or "").strip() or None
+        _checked_at = str(_dc_fr.get("last_attempt_at") or "").strip() or _last_succ
+        _date_basis = (_last_succ or _checked_at or observed_until)[:10]
+        # Re-evaluate staleness against current evaluation date so frozen old snapshots cannot stay healthy forever
+        _elapsed_stale = False
+        if _date_basis:
+            from datetime import date as _date
+            try:
+                _d_basis = _date.fromisoformat(_date_basis[:10])
+                _crit_h = _dc_fr.get("stale_critical_hours")
+                try:
+                    _max_days = max(1, int(float(_crit_h) // 24)) if _crit_h is not None else 14
+                except (TypeError, ValueError):
+                    _max_days = 14
+                if (_date.today() - _d_basis).days > _max_days:
+                    _elapsed_stale = True
+            except ValueError:
+                pass
+        _is_stale = _top_stale or _elapsed_stale or (not _core_ok)
+        if _top_stale or _elapsed_stale:
+            _src_health = "STALE"
+        elif _core_ok:
+            _src_health = "OK"
+        elif not _core_all_present:
+            _src_health = "DEGRADED"
+        else:
+            _src_health = "DEGRADED"
+        _notice_parts = [
+            f"数据截止至 {_date_basis}（上游源暂未更新）" if _is_stale else f"数据观察截止至 {_date_basis}"
+        ]
+        if "club_injuries" in _domains_map and _domains_map["club_injuries"].get("note_zh"):
+            _notice_parts.append(_domains_map["club_injuries"]["note_zh"])
+        _freshness_summary = {
+            "as_of": _date_basis,
+            "checked_at": _checked_at,
+            "last_success_at": _last_succ,
+            "source_health": _src_health,
+            "consecutive_failures": 0 if _src_health == "OK" else 1,
+            "downstream_status": _src_health,
+            "is_stale": _is_stale,
+            "notice_zh": " · ".join(_notice_parts),
+            "domains": _domains_map,
+        }
+    elif _runs_rows:
         _last_run = _runs_rows[-1]
         _checked_at = str(_last_run.get("checked_at") or "").strip() or None
         _last_succ = str(_last_run.get("last_success_at") or "").strip() or None
@@ -2146,12 +2238,41 @@ def _build_refresh_output(
     }
     write_json(out / "published_projection_view.json", projection_view)
     write_json(staging / "published_projection_view.json", projection_view)
-    # Persist freshness metadata into staging operational_checkpoint.json for MCP shards
+    # Persist backfilled operational_checkpoint.json (release_id, code_commit, observed_until, freshness) for MCP shards
     _cp_path = staging / "operational_checkpoint.json"
-    _cp_doc = _read_json_if_exists(_cp_path, {})
-    if isinstance(_cp_doc, dict):
-        _cp_doc["freshness"] = _freshness_summary
-        write_json(_cp_path, _cp_doc)
+    _cp_doc: Dict[str, Any] = {}
+    for _cp_src in [*history, source]:
+        _raw_cp_b = _cp_src.files.get("operational_checkpoint.json")
+        if _raw_cp_b:
+            try:
+                _parsed_cp = json.loads(_raw_cp_b.decode("utf-8"))
+                if isinstance(_parsed_cp, dict):
+                    _cp_doc.update(_parsed_cp)
+            except (ValueError, UnicodeDecodeError):
+                pass
+    _existing_cp = _read_json_if_exists(_cp_path, {})
+    if isinstance(_existing_cp, dict):
+        _cp_doc.update(_existing_cp)
+    _cp_doc["release_id"] = str(_cp_doc.get("release_id") or generation_id or "v2.6.1-1")
+    _resolved_commit = str(_cp_doc.get("code_commit") or os.environ.get("CBA_KB_CODE_COMMIT") or "").strip()
+    if not _resolved_commit or _resolved_commit == "unknown":
+        try:
+            import subprocess as _sp
+            _repo_root = Path(__file__).resolve().parents[2]
+            if (_repo_root / ".git").exists():
+                _git_out = _sp.check_output(
+                    ["git", "-C", str(_repo_root), "rev-parse", "HEAD"],
+                    stderr=_sp.DEVNULL,
+                    timeout=3,
+                ).decode("utf-8").strip()
+                if re.fullmatch(r"[0-9a-f]{40}", _git_out):
+                    _resolved_commit = _git_out
+        except Exception:
+            _resolved_commit = ""
+    _cp_doc["code_commit"] = _resolved_commit or "unknown"
+    _cp_doc["observed_until"] = str(_freshness_summary.get("as_of") or _cp_doc.get("observed_until") or observed_until)
+    _cp_doc["freshness"] = _freshness_summary
+    write_json(_cp_path, _cp_doc)
 
     # Bidirectional 100% Lineage Accounting Ledger (real input hashes, fail-closed on orphans/unaccounted)
     lineage_inputs: List[Dict[str, Any]] = list(ten_year_lineage_inputs)
