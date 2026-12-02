@@ -1239,7 +1239,9 @@ def _build_refresh_output(
     ten_year_lineage_inputs: List[Dict[str, Any]] = []
     undecided_by_org: Dict[str, List[Dict[str, Any]]] = {}
     verified_ten_year_rows: List[Dict[str, Any]] = []
-    raw_domestic_csv_paths = sorted(staging.glob("*注册权威总表*.csv"))
+    raw_domestic_csv_paths = sorted(
+        {*staging.glob("*注册权威总表*.csv"), *staging.glob("*domestic*registration*.csv")}
+    )
     if raw_domestic_csv_paths:
         import csv as _csv
         import io as _io
@@ -1424,25 +1426,189 @@ def _build_refresh_output(
         conflicts_out=req260_conflicts, dispositions_out=req260_reg_dispositions,
         canonical_facts_out=req260_canonical_facts,
     )
-    if staff_snapshots or (staging / "team_staff_snapshots.jsonl").exists():
-        _apply_staff_projection(staging, clubs, staff_snapshots)
-    # REQ-260-2: Cross-source same-season domestic & foreign deduplication + ABSORBED_SAME_EVENT accounting
+    # REQ-261 A5: Ingest sibling unresolved_registrations.jsonl (UNDECIDED plain-text track, 0 guessed PERS-*)
+    from .club_registry import ClubRegistry
     from .canonical_projection import (
         deduplicate_cross_source_domestic_rows,
         deduplicate_cross_source_foreign_rows,
+        normalize_coach_role_code,
+        normalize_registration_status_zh,
     )
+    _club_reg_a5 = ClubRegistry(clubs)
+    _orgs_by_id_a5 = {
+        str(c.get("organization_id") or "").strip(): c
+        for c in clubs
+        if isinstance(c, Mapping) and c.get("organization_id")
+    }
+    _unresolved_file_rows: List[Dict[str, Any]] = []
+    for _src_item in [*history, source]:
+        if "unresolved_registrations.jsonl" in _src_item.files:
+            _unresolved_file_rows.extend(
+                json_objects(_src_item.files["unresolved_registrations.jsonl"], "UNRESOLVED_REGISTRATION_INPUT_INVALID")
+            )
+    _unresolved_lineage_by_rk: Dict[str, Dict[str, Any]] = {}
+    for _u_idx, _u_row in enumerate(_unresolved_file_rows):
+        if not isinstance(_u_row, Mapping):
+            continue
+        _u_name = str(_u_row.get("canonical_name") or _u_row.get("player") or _u_row.get("person_name") or "").strip()
+        _u_season = str(_u_row.get("season") or "").strip()
+        if not (_u_name and _u_season):
+            continue
+        _raw_oid = str(_u_row.get("organization_id") or "").strip()
+        _u_oid = _raw_oid if _raw_oid in _orgs_by_id_a5 else ""
+        if not _u_oid:
+            _res_club = _club_reg_a5.resolve_strict(
+                _raw_oid or _u_row.get("club_official") or _u_row.get("club"), season=_u_season
+            )
+            if _res_club.is_resolved and _res_club.organization_id in _orgs_by_id_a5:
+                _u_oid = _res_club.organization_id
+        _u_sha = str(
+            _u_row.get("raw_sha256")
+            or _u_row.get("identity_evidence_sha256")
+            or hashlib.sha256(json.dumps(_u_row, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        ).strip().lower()
+        if len(_u_sha) != 64:
+            _u_sha = hashlib.sha256(json.dumps(_u_row, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        _u_rk = f"unresolved_reg:{_u_oid or 'UNKNOWN'}:{_u_season}:{_u_idx}:{_u_name}"
+        if not _u_oid:
+            ten_year_lineage_inputs.append(
+                {
+                    "input_id": _u_rk,
+                    "domain": "unresolved_registrations",
+                    "disposition": "RESTRICTED",
+                    "output_ids": [],
+                    "source_sha256": _u_sha,
+                }
+            )
+            continue
+        _u_org_name = str(_orgs_by_id_a5[_u_oid].get("canonical_name") or _orgs_by_id_a5[_u_oid].get("short_name") or "")
+        _u_reg_type = str(_u_row.get("registration_type") or "").strip().upper()
+        _u_raw_role = str(_u_row.get("role") or "").strip()
+        _u_role_code = normalize_coach_role_code(_u_raw_role) if _u_raw_role else "PLAYER"
+        _u_st_raw = str(_u_row.get("registration_status_raw") or _u_row.get("registration_status") or "注册完成").strip()
+        _u_st_code, _u_st_zh = normalize_registration_status_zh(_u_row.get("status"), _u_st_raw)
+        if _u_reg_type in {"COACH", "STAFF"} or (_u_raw_role and _u_role_code != "PLAYER"):
+            staff_snapshots.append(
+                {
+                    "record_key": _u_rk,
+                    "organization_id": _u_oid,
+                    "organization_name": _u_org_name,
+                    "season": _u_season,
+                    "person_uid": None,
+                    "person_name": _u_name,
+                    "role": _u_role_code if _u_role_code != "PLAYER" else "STAFF",
+                    "identity_track": "UNDECIDED",
+                    "published_at": _u_row.get("published_at"),
+                    "source_url": _u_row.get("source_url"),
+                    "_source_sha256": _u_sha,
+                }
+            )
+            ten_year_lineage_inputs.append(
+                {
+                    "input_id": _u_rk,
+                    "domain": "unresolved_registrations",
+                    "disposition": "PROJECTED_ACTIVE",
+                    "output_ids": [f"club:{_u_oid}"],
+                    "source_sha256": _u_sha,
+                }
+            )
+        elif _u_reg_type == "FOREIGN":
+            foreign_rows.append(
+                {
+                    "record_key": _u_rk,
+                    "organization_id": _u_oid,
+                    "club_official": _u_org_name,
+                    "organization_name": _u_org_name,
+                    "season": _u_season,
+                    "player_uid": None,
+                    "person_uid": None,
+                    "player_zh": _u_name,
+                    "player_en": _u_name,
+                    "player": _u_name,
+                    "registration_type": "FOREIGN",
+                    "registration_status": _u_st_code,
+                    "registration_status_raw": _u_st_raw,
+                    "display_status": _u_st_zh,
+                    "identity_track": "UNDECIDED",
+                    "published_at": _u_row.get("published_at"),
+                    "source_url": _u_row.get("source_url"),
+                    "field_states": _u_row.get("field_states") if isinstance(_u_row.get("field_states"), Mapping) else {},
+                    "_source_sha256": _u_sha,
+                }
+            )
+            _unresolved_lineage_by_rk[_u_rk] = {
+                "input_id": _u_rk,
+                "domain": "unresolved_registrations",
+                "disposition": "PROJECTED_ACTIVE",
+                "output_ids": [f"club:{_u_oid}"],
+                "source_sha256": _u_sha,
+            }
+        else:
+            master_rows.append(
+                {
+                    "record_key": _u_rk,
+                    "organization_id": _u_oid,
+                    "club_official": _u_org_name,
+                    "organization_name": _u_org_name,
+                    "season": _u_season,
+                    "person_uid": None,
+                    "player_uid": None,
+                    "player": _u_name,
+                    "player_name": _u_name,
+                    "registration_type": "DOMESTIC",
+                    "contract_category": str(_u_row.get("contract_category") or "").strip() or None,
+                    "contract_expires_on": _u_row.get("contract_expires_on"),
+                    "contract_term_raw": str(_u_row.get("contract_term_raw") or "").strip() or None,
+                    "former_club_raw": str(_u_row.get("former_club_raw") or "").strip() or None,
+                    "registration_stage": str(_u_row.get("registration_stage") or "").strip(),
+                    "registration_method": str(_u_row.get("registration_method") or "").strip(),
+                    "registration_status": _u_st_code,
+                    "registration_status_raw": _u_st_raw,
+                    "display_status": _u_st_zh,
+                    "identity_track": "UNDECIDED",
+                    "published_at": _u_row.get("published_at"),
+                    "source_url": _u_row.get("source_url"),
+                    "field_states": _u_row.get("field_states") if isinstance(_u_row.get("field_states"), Mapping) else {},
+                    "_source_sha256": _u_sha,
+                }
+            )
+            _unresolved_lineage_by_rk[_u_rk] = {
+                "input_id": _u_rk,
+                "domain": "unresolved_registrations",
+                "disposition": "PROJECTED_ACTIVE",
+                "output_ids": [f"club:{_u_oid}"],
+                "source_sha256": _u_sha,
+            }
+
+    if staff_snapshots or (staging / "team_staff_snapshots.jsonl").exists():
+        _apply_staff_projection(staging, clubs, staff_snapshots)
+    # REQ-260-2 / REQ-261: Cross-source same-season domestic & foreign deduplication + ABSORBED_SAME_EVENT accounting
     _dedup_fallback_sha = str(source.manifest_sha or hashlib.sha256(b"cross-source-dedup").hexdigest())
+    _absorbed_rks: set[str] = set()
     if master_rows:
         master_rows, _abs_dom_inputs, _cross_dom_conflicts = deduplicate_cross_source_domestic_rows(
             master_rows, fallback_sha256=_dedup_fallback_sha
         )
         ten_year_lineage_inputs.extend(_abs_dom_inputs)
+        for _ai in _abs_dom_inputs:
+            _iid = str(_ai.get("input_id") or "")
+            for _rk_u in _unresolved_lineage_by_rk:
+                if _rk_u in _iid:
+                    _absorbed_rks.add(_rk_u)
         req260_conflicts.extend(_cross_dom_conflicts)
     if foreign_rows:
         foreign_rows, _abs_for_inputs = deduplicate_cross_source_foreign_rows(
             foreign_rows, fallback_sha256=_dedup_fallback_sha
         )
         ten_year_lineage_inputs.extend(_abs_for_inputs)
+        for _ai in _abs_for_inputs:
+            _iid = str(_ai.get("input_id") or "")
+            for _rk_u in _unresolved_lineage_by_rk:
+                if _rk_u in _iid:
+                    _absorbed_rks.add(_rk_u)
+    for _rk_u, _lin_entry in _unresolved_lineage_by_rk.items():
+        if _rk_u not in _absorbed_rks:
+            ten_year_lineage_inputs.append(_lin_entry)
     # Persist updated master_rows (containing full atomic contract fields) into staging for MCP shards
     if master_rows:
         for _mrow in master_rows:
@@ -1511,13 +1677,13 @@ def _build_refresh_output(
         if isinstance(row, Mapping) and row.get("identity_track") != "UNDECIDED":
             _add_query(row.get("player_uid") or row.get("player") or row.get("player_name"))
     for row in foreign_rows:
-        if isinstance(row, Mapping):
+        if isinstance(row, Mapping) and row.get("identity_track") != "UNDECIDED":
             _add_query(row.get("player_uid") or row.get("player_zh") or row.get("player_en"))
     for row in roster_ledger:
-        if isinstance(row, Mapping):
+        if isinstance(row, Mapping) and row.get("identity_track") != "UNDECIDED":
             _add_query(row.get("person_uid") or row.get("player_name") or row.get("canonical_name"))
     for row in staff_snapshots:
-        if isinstance(row, Mapping):
+        if isinstance(row, Mapping) and row.get("identity_track") != "UNDECIDED":
             _add_query(row.get("person_uid") or row.get("person_name") or row.get("canonical_name"))
 
     all_person_cards: List[Dict[str, Any]] = []
@@ -1609,6 +1775,32 @@ def _build_refresh_output(
 
     # Load optional institutional coach_role_facets (e.g. club_appointed_role vs league_listed_role)
     facets_by_org: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    _facet_sources: List[Mapping[str, Any]] = []
+    _staged_facets_doc = _read_json_if_exists(staging / "coach_role_facets.json", None)
+    if isinstance(_staged_facets_doc, Mapping):
+        _facet_sources.append(_staged_facets_doc)
+    for _hitem in [*history, source]:
+        _raw_cf_bytes = _hitem.files.get("coach_role_facets.json")
+        if _raw_cf_bytes:
+            try:
+                _parsed_cf = json.loads(_raw_cf_bytes.decode("utf-8"))
+                if isinstance(_parsed_cf, Mapping):
+                    _facet_sources.append(_parsed_cf)
+            except (ValueError, UnicodeDecodeError):
+                pass
+    for _fdoc in _facet_sources:
+        for _cf in _fdoc.get("facets") or ():
+            if isinstance(_cf, Mapping):
+                _coid = str(_cf.get("organization_id") or "").strip()
+                if _coid:
+                    facets_by_org[_coid].append(dict(_cf))
+        _clubs_f = _fdoc.get("clubs")
+        if isinstance(_clubs_f, Mapping):
+            for _coid_k, _cval in _clubs_f.items():
+                if isinstance(_cval, Mapping):
+                    for _cf in _cval.get("staff") or ():
+                        if isinstance(_cf, Mapping) and _cf.get("has_institutional_discrepancy"):
+                            facets_by_org[str(_cf.get("organization_id") or _coid_k)].append(dict(_cf))
     _pilot_ctx = _read_json_if_exists(staging / "shenzhen_pilot_context.json", None)
     if _pilot_ctx is None:
         for _hitem in [*history, source]:
@@ -1712,6 +1904,67 @@ def _build_refresh_output(
             "historical_person_uids": sorted(historic_uids_by_org[oid] - active_uids),
         })
 
+    # REQ-261 C5: Parse runs.jsonl (v0.7.8 & v0.7.9 compatible) for freshness & stale-source honesty
+    _runs_rows: List[Dict[str, Any]] = []
+    if "runs.jsonl" in source.files:
+        _runs_rows = json_objects(source.files["runs.jsonl"], "RUNS_JSONL_INVALID")
+    elif source.path.is_dir():
+        for _runs_cand in (source.path.parent / "runs.jsonl", source.path.parent.parent / "runs.jsonl"):
+            if _runs_cand.is_file():
+                try:
+                    _runs_rows = json_objects(_runs_cand.read_bytes(), "RUNS_JSONL_INVALID")
+                    break
+                except ValueError:
+                    _runs_rows = []
+    _freshness_summary: Dict[str, Any] = {
+        "as_of": observed_until,
+        "checked_at": None,
+        "last_success_at": None,
+        "source_health": "OK",
+        "consecutive_failures": 0,
+        "downstream_status": "OK",
+        "is_stale": False,
+        "notice_zh": f"数据观察截止至 {observed_until}",
+    }
+    if _runs_rows:
+        _last_run = _runs_rows[-1]
+        _checked_at = str(_last_run.get("checked_at") or "").strip() or None
+        _last_succ = str(_last_run.get("last_success_at") or "").strip() or None
+        _src_health = str(_last_run.get("source_health") or "").strip().upper() or "OK"
+        _down_st = str(_last_run.get("downstream_status") or "").strip().upper() or "OK"
+        try:
+            _consec_fail = int(_last_run.get("consecutive_failures") or 0)
+        except (TypeError, ValueError):
+            _consec_fail = 0
+        _date_basis = (_last_succ or _checked_at or observed_until)[:10]
+        _is_stale = (
+            _consec_fail > 0
+            or _src_health in {"STALE", "DEGRADED", "FAILED", "ERROR"}
+            or _down_st in {"STALE", "DEGRADED", "FAILED", "ERROR"}
+        )
+        if not _is_stale and _last_succ and _checked_at:
+            try:
+                _d_succ = date.fromisoformat(_last_succ[:10])
+                _d_chk = date.fromisoformat(_checked_at[:10])
+                if (_d_chk - _d_succ).days > 14:
+                    _is_stale = True
+            except ValueError:
+                pass
+        _freshness_summary = {
+            "as_of": _date_basis,
+            "checked_at": _checked_at,
+            "last_success_at": _last_succ,
+            "source_health": _src_health,
+            "consecutive_failures": _consec_fail,
+            "downstream_status": _down_st,
+            "is_stale": _is_stale,
+            "notice_zh": (
+                f"数据截止至 {_date_basis}（上游源暂未更新）"
+                if _is_stale
+                else f"数据观察截止至 {_date_basis}"
+            ),
+        }
+
     if club_entries:
         site_receipt = build_multi_club_public_site(
             club_entries=club_entries,
@@ -1720,6 +1973,7 @@ def _build_refresh_output(
             site_title="CBA-KB 公开百科门户",
             observed_until=observed_until,
             story_records=stories,
+            freshness_notice=_freshness_summary["notice_zh"],
         )
         broken_links_total += int(site_receipt.get("broken_internal_links") or 0)
     pages, actual_broken = site_pages(public_site_root)
@@ -1813,8 +2067,37 @@ def _build_refresh_output(
         temporal_facts=public_temporal_facts,
     ).to_dict()
     projection_view["winning_contracts_by_uid"] = winning_contracts_by_uid
+    projection_view["freshness"] = _freshness_summary
+    projection_view["format_anomalies"] = [
+        {
+            "record_key": m_row.get("record_key"),
+            "organization_id": m_row.get("organization_id"),
+            "season": m_row.get("season"),
+            "player": m_row.get("player") or m_row.get("player_name"),
+            "format_anomaly": m_row.get("format_anomaly"),
+            "format_anomaly_detail": m_row.get("format_anomaly_detail"),
+        }
+        for m_row in master_rows
+        if isinstance(m_row, Mapping) and m_row.get("format_anomaly")
+    ]
+    projection_view["club_cards_by_org"] = {
+        str((ce.get("club_card") or {}).get("organization_id") or ""): {
+            "organization_id": (ce.get("club_card") or {}).get("organization_id"),
+            "club": (ce.get("club_card") or {}).get("club"),
+            "markdown": (ce.get("club_card") or {}).get("markdown"),
+            "active_person_uids": ce.get("active_person_uids") or [],
+        }
+        for ce in club_entries
+        if isinstance(ce, Mapping) and (ce.get("club_card") or {}).get("organization_id")
+    }
     write_json(out / "published_projection_view.json", projection_view)
     write_json(staging / "published_projection_view.json", projection_view)
+    # Persist freshness metadata into staging operational_checkpoint.json for MCP shards
+    _cp_path = staging / "operational_checkpoint.json"
+    _cp_doc = _read_json_if_exists(_cp_path, {})
+    if isinstance(_cp_doc, dict):
+        _cp_doc["freshness"] = _freshness_summary
+        write_json(_cp_path, _cp_doc)
 
     # Bidirectional 100% Lineage Accounting Ledger (real input hashes, fail-closed on orphans/unaccounted)
     lineage_inputs: List[Dict[str, Any]] = list(ten_year_lineage_inputs)

@@ -197,7 +197,7 @@ def _is_historical(name):
         name in _HISTORY_ARRAYS or path.stem in _HISTORY_TABLES
         or path.name.startswith("season_stats") or "game_logs" in path.parts[:-1]
         or (path.parts[0] == "clubs" and path.name in {"club_pack.json", "club_context.json"})
-        or (path.suffix == ".csv" and ("注册" in name or path.stem in {"master", "foreign_rows", "master_rows"}))
+        or (path.suffix == ".csv" and ("注册" in name or "registration" in name.lower() or path.stem in {"master", "foreign_rows", "master_rows"}))
     )
 
 

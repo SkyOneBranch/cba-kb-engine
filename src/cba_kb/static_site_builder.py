@@ -460,7 +460,10 @@ def _markdown_to_html(
             if not in_list:
                 blocks.append("<ul>")
                 in_list = True
-            blocks.append(f"<li>{_fmt(stripped[2:])}</li>")
+            item_text = stripped[2:]
+            if item_text.startswith("overall_verification_status:"):
+                item_text = f"综合核验状态：{item_text.split(':', 1)[1].strip()}"
+            blocks.append(f"<li>{_fmt(item_text)}</li>")
         elif stripped.startswith("|") and stripped.endswith("|"):
             cells = [c.strip() for c in stripped.strip("|").split("|")]
             if all(set(c) <= {"-", ":", " "} and c for c in cells):
@@ -1007,12 +1010,12 @@ _REDACTED_TAG_RE = re.compile(r"(?:<redacted-[^>]*>|&lt;redacted-[^&]*&gt;)", re
 
 
 def _normalize_public_html(raw_html: str) -> str:
-    """Normalize internal engineering tokens out of PUBLIC_SAFE HTML output."""
-    text = raw_html.replace("OBSERVED_EMPTY", "未见公开任命记录")
-    text = text.replace("overall_verification_status:", "综合核验状态：")
-    text = text.replace("overall_verification_status", "综合核验状态")
-    text = text.replace("未公示 (UNKNOWN)", "未公示")
-    text = text.replace("NEEDS_SOURCE", "待补充来源")
+    """Normalize markdown link artifacts out of PUBLIC_SAFE HTML output.
+
+    REQ-261 C1: Trailing enum `.replace()` masks for internal tokens are physically removed;
+    all Chinese display labels must be generated upstream in the single PublishedProjectionView.
+    """
+    text = raw_html.replace("未公示 (UNKNOWN)", "未公示")
     text = _REDACTED_TAG_RE.sub("已脱敏", text)
     text = re.sub(r'href="\[?https?://[^"\]]+\]\((https?://[^)"\s]+)\)"', r'href="\1"', text)
     text = re.sub(r'href="[^"\s]+\]\((https?://[^)"\s]+)"', r'href="\1"', text)
@@ -1611,6 +1614,7 @@ def build_multi_club_public_site(
     observed_until: Optional[str] = None,
     base_url: Optional[str] = None,
     story_records: Optional[Sequence[Mapping[str, Any]]] = None,
+    freshness_notice: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a multi-club PUBLIC_SAFE static site with a shared lifetime `persons/pers-*.html` pool."""
     if not isinstance(club_entries, Sequence) or isinstance(club_entries, (str, bytes)) or not club_entries:
@@ -1622,6 +1626,8 @@ def build_multi_club_public_site(
         _verify_public_text_strict(str(site_title), label="site_title")
     if observed_until is not None:
         _verify_public_text_strict(str(observed_until), label="observed_until")
+    if freshness_notice is not None:
+        _verify_public_text_strict(str(freshness_notice), label="freshness_notice")
     clean_base_url: Optional[str] = None
     if base_url is not None and str(base_url).strip():
         clean_base_url = str(base_url).strip()
@@ -1629,6 +1635,13 @@ def build_multi_club_public_site(
 
     resolved_site_title = (site_title or "CBA-KB | PUBLIC_SAFE").strip()
     resolved_observed_until = str(observed_until or "").strip()
+    clean_freshness = str(freshness_notice or "").strip()
+    if clean_freshness:
+        resolved_observed_until = (
+            f"{resolved_observed_until} · {clean_freshness}"
+            if resolved_observed_until
+            else clean_freshness
+        )
 
     # 1. Validate & deduplicate all person cards globally (shared lifetime person pool)
     validated_persons: List[Dict[str, Any]] = []
