@@ -157,12 +157,13 @@ def build_coach_role_facets(
         and norm_league != norm_club
     )
     if has_discrepancy:
+        from .canonical_projection import display_role_zh
+
         discrepancy_code: Optional[str] = INSTITUTIONAL_DISCREPANCY_CODE
         discrepancy_explanation: Optional[str] = (
-            f"League registration lists role as {norm_league}, whereas club appointment "
-            f"lists role as {norm_club}; this reflects the institutional governance "
-            f"distinction between league-registered coaching qualification slots and "
-            f"club-appointed operational duties."
+            f"联赛官方注册职务为「{display_role_zh(norm_league)}」，"
+            f"俱乐部公开任命职务为「{display_role_zh(norm_club)}」"
+            f"（反映联赛注册资格槽位与俱乐部实际执教分工的制度口径差异）。"
         )
     else:
         discrepancy_code = None

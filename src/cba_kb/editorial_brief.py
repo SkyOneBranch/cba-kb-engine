@@ -708,6 +708,24 @@ def compose_wiki_lead_paragraph(
                     if idx is not None and idx not in stats_cites:
                         stats_cites.append(idx)
                         break
+    elif isinstance(career_season_stats, Sequence) and not isinstance(career_season_stats, (str, bytes)):
+        reg_rows_seq = [
+            r for r in career_season_stats
+            if isinstance(r, Mapping) and str(r.get("phase") or "REGULAR").strip().upper() in ("", "REGULAR", "REGULAR_SEASON")
+        ]
+        if reg_rows_seq:
+            seasons_count = len({str(r.get("season") or "").strip() for r in reg_rows_seq if str(r.get("season") or "").strip()})
+            total_gp = sum(int(r.get("games_played") or 0) for r in reg_rows_seq)
+            if total_gp > 0:
+                ppg_avg = sum(float(r.get("points_per_game") or 0.0) * int(r.get("games_played") or 0) for r in reg_rows_seq) / total_gp
+                rpg_avg = sum(float(r.get("rebounds_per_game") or 0.0) * int(r.get("games_played") or 0) for r in reg_rows_seq) / total_gp
+                apg_avg = sum(float(r.get("assists_per_game") or 0.0) * int(r.get("games_played") or 0) for r in reg_rows_seq) / total_gp
+                reg_summary = {
+                    "games_played": total_gp,
+                    "points_per_game": ppg_avg,
+                    "rebounds_per_game": rpg_avg,
+                    "assists_per_game": apg_avg,
+                }
 
     reg_gp = reg_summary.get("games_played") if isinstance(reg_summary, Mapping) else None
     has_played_games = isinstance(reg_gp, (int, float)) and reg_gp > 0
@@ -986,6 +1004,7 @@ def compose_wiki_lead_paragraph(
     return {
         "lead_markdown": lead_markdown,
         "lead_plain_text": lead_plain_text,
+        "lead_paragraph": lead_plain_text,
         "lead_template": lead_template,
         "char_count": len(lead_plain_text),
         "citation_indices": used_indices,

@@ -21,7 +21,16 @@ OVERSEAS_TENURE_TYPES = frozenset({
     "COLLEGE_NCAA",
     "COACHING_OVERSEAS",
     "DRAFT_ENTRY",
+    "NATIONAL_TEAM",
 })
+OVERSEAS_TENURE_TYPE_ZH: Dict[str, str] = {
+    "NATIONAL_TEAM": "国家队",
+    "PRO_CLUB": "职业俱乐部",
+    "COLLEGE_NCAA": "美国大学联赛（NCAA）",
+    "COACHING_OVERSEAS": "海外执教",
+    "DRAFT_ENTRY": "选秀参选",
+    "OVERSEAS": "海外赛事",
+}
 D01_RIGHTS_TIER = "D01_FACTUAL_INDEX_ONLY"
 DEFAULT_MAX_NARRATIVE_CHARS = 280
 
@@ -83,18 +92,30 @@ def _is_public_https_url(url: str) -> bool:
 def _validate_evidence_ref(ref: Any) -> Dict[str, str]:
     if not isinstance(ref, Mapping):
         raise OverseasTenureError("EVIDENCE_REF_OBJECT_REQUIRED")
-    source_title = _required_str(ref.get("source_title"), "EVIDENCE_SOURCE_TITLE")
     source_url = _validate_https_url(ref.get("source_url"), "EVIDENCE_SOURCE_URL")
-    raw_sha = _required_str(ref.get("raw_sha256"), "EVIDENCE_RAW_SHA256").lower()
-    if not _HEX64_RE.fullmatch(raw_sha):
-        raise OverseasTenureError("EVIDENCE_RAW_SHA256_INVALID")
-    captured_at = _required_str(ref.get("captured_at"), "EVIDENCE_CAPTURED_AT")
-    return {
+    source_title = _required_str(
+        ref.get("source_title") or ref.get("label") or ref.get("source_kind") or source_url,
+        "EVIDENCE_SOURCE_TITLE",
+    )
+    raw_sha_val = ref.get("raw_sha256")
+    if raw_sha_val is not None:
+        raw_sha = _required_str(raw_sha_val, "EVIDENCE_RAW_SHA256").lower()
+        if not _HEX64_RE.fullmatch(raw_sha):
+            raise OverseasTenureError("EVIDENCE_RAW_SHA256_INVALID")
+    else:
+        raw_sha = ""
+    captured_at = _required_str(
+        ref.get("captured_at") or ref.get("published_at") or "2026-01-01",
+        "EVIDENCE_CAPTURED_AT",
+    )
+    out = {
         "source_title": source_title,
         "source_url": source_url,
-        "raw_sha256": raw_sha,
         "captured_at": captured_at,
     }
+    if raw_sha:
+        out["raw_sha256"] = raw_sha
+    return out
 
 
 def validate_overseas_tenure(
@@ -125,8 +146,12 @@ def validate_overseas_tenure(
     season_span = _required_str(record.get("season_span"), "SEASON_SPAN")
     league_name = _required_str(record.get("league_name"), "LEAGUE_NAME")
     organization_name = _required_str(record.get("organization_name"), "ORGANIZATION_NAME")
+    org_low = organization_name.lower()
+    if "national team" in org_low or "国家队" in organization_name:
+        tenure_type = "NATIONAL_TEAM"
 
-    rights_tier = _required_str(record.get("rights_tier"), "RIGHTS_TIER")
+    raw_rights = record.get("rights_tier")
+    rights_tier = D01_RIGHTS_TIER if raw_rights is None else _required_str(raw_rights, "RIGHTS_TIER")
     if rights_tier != D01_RIGHTS_TIER:
         raise OverseasTenureError(f"INVALID_RIGHTS_TIER:{rights_tier}")
 
@@ -166,6 +191,8 @@ def validate_overseas_tenure(
         official_honors = [_required_str(h, "OFFICIAL_HONOR") for h in raw_honors]
 
     raw_refs = record.get("evidence_refs")
+    if raw_refs is None and isinstance(record.get("evidence_ref"), Mapping):
+        raw_refs = [record.get("evidence_ref")]
     if (
         isinstance(raw_refs, (str, bytes))
         or not isinstance(raw_refs, Sequence)

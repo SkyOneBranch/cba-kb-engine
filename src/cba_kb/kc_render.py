@@ -1113,6 +1113,12 @@ def _render_wiki_v241_card(
             if fd.get("has_institutional_discrepancy"):
                 d_code = str(fd.get("discrepancy_code") or "LEAGUE_VS_CLUB_ROLE_DISCREPANCY")
                 raw_expl = str(fd.get("discrepancy_explanation") or "").strip()
+                if is_public and raw_expl.startswith("League registration lists role as"):
+                    raw_expl = (
+                        f"联赛官方注册职务为「{format_role_zh(l_role)}」，"
+                        f"俱乐部公开任命职务为「{format_role_zh(c_role)}」"
+                        f"（反映联赛注册资格槽位与俱乐部实际执教分工的制度口径差异）。"
+                    )
                 expl = _sanitize_public_free_text(raw_expl, fallback="-") if is_public else raw_expl
                 if expl and expl != "-":
                     lines.append(f"  * 制度口径差异（{d_code}）：{expl}")
@@ -1141,15 +1147,27 @@ def _render_wiki_v241_card(
             for td in accepted_tenures:
                 t_role_raw = str(td.get("role") or "-")
                 t_role = format_role_zh(t_role_raw) if t_role_raw != "-" else "-"
+                t_oid = str(td.get("organization_id") or "").strip().upper()
+                t_start = str(td.get("season_start") or td.get("start_date") or "-")
+                t_end = str(td.get("season_end") or td.get("end_date") or "至今")
                 raw_t_org = str(td.get("organization_name") or td.get("club") or td.get("organization_id") or "-")
-                if raw_t_org.upper().startswith("ORG-CBA-"):
+                if t_oid.startswith("ORG-CBA-"):
+                    from .club_registry import ClubRegistry
+                    era_name = ClubRegistry.builtin().resolve_era_name(t_oid, t_start, t_end)
+                    if era_name and era_name != t_oid:
+                        raw_t_org = era_name
+                elif raw_t_org.upper().startswith("ORG-CBA-"):
                     from .canonical_projection import ORG_ID_TO_HISTORICAL_NAMES
                     raw_t_org = (ORG_ID_TO_HISTORICAL_NAMES.get(raw_t_org.upper()) or (raw_t_org,))[-1]
                 t_org = raw_t_org
-                t_start = str(td.get("season_start") or td.get("start_date") or "-")
-                t_end = str(td.get("season_end") or td.get("end_date") or "至今")
+                end_yr_match = re.match(r"^(\d{4})", t_end)
+                is_pre_2017 = bool(end_yr_match and int(end_yr_match.group(1)) < 2017)
                 ref_marks = []
                 for ev_ref in td.get("evidence_refs") or ():
+                    if is_pre_2017 and isinstance(ev_ref, Mapping):
+                        lbl_s = str(ev_ref.get("label") or ev_ref.get("source_title") or "")
+                        if "2017" in lbl_s and "注册" in lbl_s:
+                            continue
                     idx = _register_citation_obj(cit_reg, ev_ref, default_label=f"{t_org}履历来源")
                     if idx is not None:
                         mark = cit_reg.format_ref(idx)
@@ -1201,8 +1219,10 @@ def _render_wiki_v241_card(
                     mark = cit_reg.format_ref(idx)
                     if mark not in ref_marks:
                         ref_marks.append(mark)
+            from .overseas_tenure import OVERSEAS_TENURE_TYPE_ZH
+            ov_type_zh = OVERSEAS_TENURE_TYPE_ZH.get(ov_type.upper(), ov_type) if ov_type else ""
             honors_part = f"；官方荣誉：{'、'.join(ov_honors)}" if ov_honors else ""
-            type_part = f"｜{ov_type}" if ov_type else ""
+            type_part = f"｜{ov_type_zh}" if ov_type_zh else ""
             overseas_lines.append(
                 f"- {ov_span}：{ov_org}（{ov_league}{type_part}）{honors_part}{''.join(ref_marks)}"
             )

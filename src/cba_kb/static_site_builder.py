@@ -274,7 +274,7 @@ def _apply_entity_links(
 
     def _replace(match: re.Match[str]) -> str:
         esc_name = match.group(0)
-        return f'<a class="entity-link" href="{href_by_esc_name[esc_name]}">{esc_name}</a>'
+        return f'<a href="{href_by_esc_name[esc_name]}">{esc_name}</a>'
 
     # Split HTML into tags / anchor blocks vs plain text segments.
     parts = _HTML_TAG_SPLIT_RE.split(escaped_html)
@@ -500,6 +500,7 @@ def _render_footnotes_section(
         return "", ""
     inline_refs: List[str] = []
     items: List[str] = []
+    seen_fn_keys: set[tuple[str, str]] = set()
     for idx, cite in enumerate(citations, start=1):
         raw_label = str(cite.get("label") or cite.get("url") or f"Source {idx}").strip()
         publisher = str(cite.get("publisher") or "").strip()
@@ -514,6 +515,10 @@ def _render_footnotes_section(
             parts.append(f"检索于 {captured_at[:10]}")
         label = html.escape(" · ".join(parts) if parts else f"Source {idx}")
         url = str(cite.get("url") or "").strip()
+        dedup_fn_key = (url.rstrip("/").casefold(), label)
+        if dedup_fn_key in seen_fn_keys:
+            continue
+        seen_fn_keys.add(dedup_fn_key)
         inline_refs.append(
             f'<sup><a class="fn-ref" href="#fn-{idx}" id="fnref-{idx}">[{idx}]</a></sup>'
         )
@@ -785,6 +790,7 @@ def _render_wiki_infobox(person: Mapping[str, Any]) -> str:
         bio = bio.to_dict()
     bio_map = bio if isinstance(bio, Mapping) else {}
     reg_map = person.get("registration_profile") if isinstance(person.get("registration_profile"), Mapping) else {}
+    p_sub = person.get("person") if isinstance(person.get("person"), Mapping) else {}
 
     rows: List[Tuple[str, str]] = []
     name = str(bio_map.get("canonical_name") or person.get("person_name") or "").strip()
@@ -814,7 +820,19 @@ def _render_wiki_infobox(person: Mapping[str, Any]) -> str:
             rows.append(("体重", f"{w_kg} kg"))
         _add("位置", bio_map.get("position") or reg_map.get("position"))
         _add("球衣号码", bio_map.get("jersey_number") or reg_map.get("jersey_number"))
-        _add("现效力球队", bio_map.get("current_club") or reg_map.get("current_club"))
+        cur_club_val = p_sub.get("current_club")
+        if cur_club_val is None and "current_club" not in p_sub:
+            cur_club_val = reg_map.get("current_club") or bio_map.get("current_club")
+        if cur_club_val:
+            _add("现效力球队", cur_club_val)
+        else:
+            as_of_s = str(person.get("observed_until") or bio_map.get("observed_until") or "").strip()[:10]
+            as_of_part = f"（截至 {as_of_s}）" if as_of_s else ""
+            rows.append(("当季注册状态", f"2026-2027 赛季注册公示{as_of_part}未见在册"))
+            last_s = str(p_sub.get("last_registered_season") or reg_map.get("last_registered_season") or "").strip()
+            last_c = str(p_sub.get("last_registered_club") or reg_map.get("last_registered_club") or "").strip()
+            if last_s or last_c:
+                rows.append(("最近一次 CBA 注册", f"{last_s} {last_c}".strip()))
         raw_role = bio_map.get("current_role") or person.get("entity_role")
         _add("角色", format_role_zh(raw_role) if raw_role else None)
         _add("青训/选秀来源", bio_map.get("draft_or_youth_origin"))
@@ -1766,13 +1784,22 @@ def build_multi_club_public_site(
                 club_lookup_by_token[tok.casefold()] = c_info
 
     # 3. Render club pages at clubs/<org_slug>/index.html
+    from .club_registry import ClubRegistry
+    _club_reg_links = ClubRegistry.builtin()
+    _club_by_oid = {c_info["organization_id"]: c_info for c_info in validated_clubs if c_info.get("organization_id")}
+    _all_linkable_club_names = _club_reg_links.iter_linkable_names()
     club_entity_links = _build_person_entity_links(validated_persons, href_prefix="../../persons/")
     rendered_clubs: List[Tuple[Dict[str, Any], str]] = []
     for c_info in validated_clubs:
         c_seen_fnrefs: set[int] = set()
+        other_club_links = [
+            (cname, f"../../clubs/{_club_by_oid[oid]['org_slug']}/index.html")
+            for cname, oid in _all_linkable_club_names
+            if oid in _club_by_oid and oid != c_info.get("organization_id") and cname in c_info["club_md"]
+        ]
         c_body_html = _markdown_to_html(
             c_info["club_md"],
-            entity_links=[pair for pair in club_entity_links if pair[0] in c_info["club_md"]],
+            entity_links=[*[pair for pair in club_entity_links if pair[0] in c_info["club_md"]], *other_club_links],
             max_citation_index=len(c_info["club_citations"]),
             seen_fnrefs=c_seen_fnrefs,
             strip_references_section=bool(c_info["club_citations"] and c_info["club_is_wiki_v241"]),
@@ -1860,10 +1887,19 @@ def build_multi_club_public_site(
                     break
 
         co_entity_links: List[Tuple[str, str]] = []
+        _seen_link_tokens: set[str] = set()
+        for cname, oid in _all_linkable_club_names:
+            if oid in _club_by_oid and cname not in _seen_link_tokens:
+                _seen_link_tokens.add(cname)
+                co_entity_links.append((cname, f"../clubs/{_club_by_oid[oid]['org_slug']}/index.html"))
         for c_info in validated_clubs:
-            co_entity_links.append((c_info["club_name"], f"../clubs/{c_info['org_slug']}/index.html"))
-            if c_info["short_name"] != c_info["club_name"]:
+            if c_info["club_name"] not in _seen_link_tokens:
+                _seen_link_tokens.add(c_info["club_name"])
+                co_entity_links.append((c_info["club_name"], f"../clubs/{c_info['org_slug']}/index.html"))
+            if c_info["short_name"] != c_info["club_name"] and c_info["short_name"] not in _seen_link_tokens:
+                _seen_link_tokens.add(c_info["short_name"])
                 co_entity_links.append((c_info["short_name"], f"../clubs/{c_info['org_slug']}/index.html"))
+        co_entity_links.sort(key=lambda pair: len(pair[0]), reverse=True)
         body = person["markdown"]
         co_entity_links.extend(
             (name, href) for name, href in shared_person_links

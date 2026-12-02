@@ -247,6 +247,7 @@ def _run_deterministic_audits(
                     p.is_relative_to(public_site_dir / "persons")
                     and low.endswith(".html")
                     and 'class="infobox"' not in text
+                    and 'class="wiki-infobox"' not in text
                     and "<h2" not in text_low
                 ):
                     raise ValueError(f"AUDIT_MINIMAL_PERSON_STUB:{p.name}")
@@ -264,33 +265,76 @@ def _run_deterministic_audits(
     }
 
 
-def _verified_notices(staging: Path) -> tuple[IdentityLinks | None, list[dict]]:
+def _verified_notices(
+    staging: Path,
+    *,
+    source: Any = None,
+    history: Sequence[Any] = (),
+) -> tuple[IdentityLinks | None, list[dict]]:
     evidence_dir = staging / "evidence"
     inputs = {}
     if evidence_dir.is_dir():
         for relative in snapshot_paths(evidence_dir):
             inputs[f"evidence/{relative}"] = read_member(evidence_dir, relative)
     validate_originals(inputs)
-    fingerprints = []
+
+    collector_digests: set[str] = set()
+    instance_digests: set[str] = set()
+    for item in history:
+        for rel in getattr(item, "files", {}) or {}:
+            if rel.startswith("evidence/"):
+                stem = Path(rel).stem.lower()
+                if len(stem) == 64:
+                    collector_digests.add(stem)
+    if source is not None:
+        is_collector_src = getattr(source, "manifest_sha", None) is not None
+        target_set = collector_digests if is_collector_src else instance_digests
+        for rel in getattr(source, "files", {}) or {}:
+            if rel.startswith("evidence/"):
+                stem = Path(rel).stem.lower()
+                if len(stem) == 64:
+                    target_set.add(stem)
+
+    collector_raw_verified: list[str] = []
+    instance_seed_verified: list[str] = []
     for filename, field in (
-        ("official_events.jsonl", "raw_sha256"), ("identity_links.jsonl", "evidence_sha256"),
+        ("official_events.jsonl", "raw_sha256"),
+        ("identity_links.jsonl", "evidence_sha256"),
         ("ruleset_versions.jsonl", "evidence_sha256"),
     ):
         path = staging / filename
         if not path.is_file():
             continue
         inputs[filename] = path.read_bytes()
-        fingerprints.extend(
-            evidence_row_fingerprint(row) for row in jsonl_rows(inputs[filename])
-            if original_verified(inputs, row.get(field))
-        )
+        for row in jsonl_rows(inputs[filename]):
+            digest = str(row.get(field) or "").strip().lower()
+            if original_verified(inputs, row.get(field)):
+                fp = evidence_row_fingerprint(row)
+                if digest in instance_digests and digest not in collector_digests:
+                    instance_seed_verified.append(fp)
+                else:
+                    collector_raw_verified.append(fp)
+
+    collector_raw_verified = sorted(set(collector_raw_verified))
+    instance_seed_verified = sorted(set(instance_seed_verified) - set(collector_raw_verified))
+    fingerprints = sorted(set(collector_raw_verified) | set(instance_seed_verified))
+    if fingerprints:
+        atomic(staging / EVIDENCE_RECEIPT, json.dumps(fingerprints).encode("utf-8"))
+    attestation_doc = {
+        "schema": "cba-kb.trusted-seed-attestation.v1",
+        "collector_raw_verified": collector_raw_verified,
+        "instance_seed_verified": instance_seed_verified,
+        "total_verified": len(fingerprints),
+    }
+    atomic(
+        staging / "trusted_seed_attestation.json",
+        (json.dumps(attestation_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+    if evidence_dir.is_dir():
+        shutil.rmtree(evidence_dir)
     audit = staging / "identity_unmerge_ledger.jsonl"
     if audit.is_file():
         inputs[audit.name] = audit.read_bytes()
-    if fingerprints:
-        atomic(staging / EVIDENCE_RECEIPT, json.dumps(sorted(set(fingerprints))).encode())
-    if evidence_dir.is_dir():
-        shutil.rmtree(evidence_dir)
     links = IdentityLinks(inputs) if "identity_links.jsonl" in inputs or audit.name in inputs else None
     return links, OfficialEvents(inputs).select({}, "public")[0]
 
@@ -448,16 +492,105 @@ def _tenure_key(tenure):
     )
 
 
-def _normalize_role_tenures(person):
-    unique = {}
-    for row in person.get("role_tenures") or []:
-        key = _tenure_key(row)
-        if all(key[:4]):
-            row = {**row, "season_start": key[2], "season_end": key[3]}
+def _parse_season_years(val: Any) -> tuple[int, int] | None:
+    m = re.fullmatch(r"(\d{4})[-–](\d{4})", str(val or "").strip())
+    if not m:
+        return None
+    y1, y2 = int(m.group(1)), int(m.group(2))
+    return (y1, y2) if y2 >= y1 else None
+
+
+def _merge_evidence_refs(existing: Sequence[Any], incoming: Sequence[Any]) -> list[Any]:
+    merged: list[Any] = []
+    seen: set[Any] = set()
+    for ref in (*existing, *incoming):
+        if isinstance(ref, Mapping):
+            key: Any = (
+                str(ref.get("source_url") or "").strip(),
+                str(ref.get("label") or ref.get("source_title") or "").strip(),
+                str(ref.get("source_kind") or "").strip(),
+                tuple(sorted(str(x) for x in (ref.get("fields") or ()))),
+            )
         else:
-            key = evidence_row_fingerprint(row)
-        unique[key] = {**unique.get(key, {}), **row}
-    person["role_tenures"] = list(unique.values())
+            key = str(ref)
+        if key not in seen:
+            seen.add(key)
+            merged.append(ref)
+    return merged
+
+
+def _normalize_role_tenures(person):
+    raw_tenures = person.get("role_tenures") or []
+    if not raw_tenures:
+        person["role_tenures"] = []
+        return
+    from .club_registry import ClubRegistry
+    registry = ClubRegistry.builtin()
+    grouped: dict[tuple[str, str], list[tuple[int, int, dict]]] = defaultdict(list)
+    non_season: dict[Any, dict] = {}
+    for row in raw_tenures:
+        if not isinstance(row, Mapping):
+            continue
+        row_copy = dict(row)
+        oid = str(row_copy.get("organization_id") or "").strip()
+        if not oid:
+            club_tok = str(row_copy.get("organization_name") or row_copy.get("club") or "").strip()
+            if club_tok:
+                res = registry.resolve_strict(club_tok)
+                if res.status == "RESOLVED" and res.organization_id:
+                    oid = res.organization_id
+                    row_copy["organization_id"] = oid
+        role = str(row_copy.get("role") or "PLAYER").strip().upper()
+        s_start = row_copy.get("season_start") or row_copy.get("season")
+        s_end = row_copy.get("season_end") or row_copy.get("season") or s_start
+        p1 = _parse_season_years(s_start)
+        p2 = _parse_season_years(s_end)
+        if oid and p1 is not None and p2 is not None and not row_copy.get("valid_from") and not row_copy.get("valid_to"):
+            y_start = p1[0]
+            y_end = max(p1[1], p2[1])
+            grouped[(oid, role)].append((y_start, y_end, row_copy))
+        else:
+            key = _tenure_key(row_copy)
+            if not all(key[:4]):
+                key = evidence_row_fingerprint(row_copy)
+            prev = non_season.get(key)
+            if prev is None:
+                non_season[key] = row_copy
+            else:
+                merged_refs = _merge_evidence_refs(prev.get("evidence_refs") or (), row_copy.get("evidence_refs") or ())
+                combined = {**prev, **row_copy}
+                if merged_refs:
+                    combined["evidence_refs"] = merged_refs
+                non_season[key] = combined
+
+    coalesced: list[dict] = []
+    for (oid, role), items in grouped.items():
+        items.sort(key=lambda x: (x[0], x[1]))
+        cur_start, cur_end, cur_row = items[0]
+        cur_refs = list(cur_row.get("evidence_refs") or ())
+        for nxt_start, nxt_end, nxt_row in items[1:]:
+            # Coalesce overlapping or consecutive seasons (e.g. 2025-2026 + 2026-2027 -> nxt_start == cur_end)
+            if nxt_start <= cur_end:
+                cur_end = max(cur_end, nxt_end)
+                cur_refs = _merge_evidence_refs(cur_refs, nxt_row.get("evidence_refs") or ())
+                for k, v in nxt_row.items():
+                    if k not in ("season_start", "season_end", "season", "evidence_refs") and v is not None and not cur_row.get(k):
+                        cur_row[k] = v
+            else:
+                cur_row["season_start"] = f"{cur_start}-{cur_start + 1}"
+                cur_row["season_end"] = f"{cur_end - 1}-{cur_end}"
+                if cur_refs:
+                    cur_row["evidence_refs"] = cur_refs
+                coalesced.append(cur_row)
+                cur_start, cur_end, cur_row = nxt_start, nxt_end, nxt_row
+                cur_refs = list(nxt_row.get("evidence_refs") or ())
+        cur_row["season_start"] = f"{cur_start}-{cur_start + 1}"
+        cur_row["season_end"] = f"{cur_end - 1}-{cur_end}"
+        if cur_refs:
+            cur_row["evidence_refs"] = cur_refs
+        coalesced.append(cur_row)
+
+    person["role_tenures"] = [*coalesced, *non_season.values()]
 
 
 def _apply_collector_projection(
@@ -728,7 +861,14 @@ def _stats_inputs(files, *, collector=None):
         if collector is not None and career != collector:
             continue
         if len(path.parts) == 1 and (career or path.stem.startswith("season_stats")):
-            seasons.extend(_parse_json_or_jsonl_bytes(blob))
+            for item in _parse_json_or_jsonl_bytes(blob):
+                if isinstance(item, Mapping) and ("season_stats" in item or "game_logs" in item):
+                    if isinstance(item.get("season_stats"), list):
+                        seasons.extend(r for r in item["season_stats"] if isinstance(r, Mapping))
+                    if isinstance(item.get("game_logs"), list):
+                        games.extend(r for r in item["game_logs"] if isinstance(r, Mapping))
+                else:
+                    seasons.append(item)
         elif path.parent == Path("game_logs"):
             games.extend(_parse_json_or_jsonl_bytes(blob))
     return seasons, games
@@ -1102,7 +1242,7 @@ def _build_refresh_output(
         unique = {evidence_row_fingerprint(row): row for row in audits}
         atomic(audit_path, jsonl_bytes(list(unique.values())))
 
-    identity_links, notices = _verified_notices(staging)
+    identity_links, notices = _verified_notices(staging, source=source, history=history)
 
     # Story rights are applied independently to the two public surfaces.
     clustered, merges = _promote_and_cluster_stories(staging)
@@ -1337,6 +1477,14 @@ def _build_refresh_output(
     overseas_tenures: List[Dict[str, Any]] = [
         r for r in raw_person_overseas if isinstance(r, dict) and str(r.get("tenure_type") or "").strip()
     ]
+    for _ot in overseas_tenures:
+        _ot_org = str(_ot.get("organization_name") or "").lower()
+        if "national team" in _ot_org or "国家队" in _ot_org:
+            _ot["tenure_type"] = "NATIONAL_TEAM"
+    if overseas_tenures:
+        for _ot_fname in ("person_overseas_tenures.jsonl", "overseas_tenures.jsonl"):
+            if (staging / _ot_fname).is_file():
+                atomic(staging / _ot_fname, jsonl_bytes(overseas_tenures))
     overseas_profile_links_absorbed: List[Dict[str, Any]] = []
     for r in raw_overseas:
         if not isinstance(r, dict):
@@ -1428,6 +1576,139 @@ def _build_refresh_output(
         conflicts_out=req260_conflicts, dispositions_out=req260_reg_dispositions,
         canonical_facts_out=req260_canonical_facts,
     )
+    # REQ-262 Module 1: Single temporal active state machine + strip bio dynamic override + C8 bio.evidence_refs dedup
+    _active_target_by_uid: Dict[str, str] = {}
+    _last_reg_by_uid: Dict[str, tuple[str, str]] = {}
+    _player_uids_evidence: set[str] = set()
+    _org_name_map = {
+        str(c.get("organization_id") or "").strip(): str(c.get("canonical_name") or c.get("short_name") or "").strip()
+        for c in clubs
+        if isinstance(c, Mapping) and c.get("organization_id")
+    }
+
+    def _record_reg(uid_v: Any, season_v: Any, club_v: Any, oid_v: Any, active_v: bool) -> None:
+        suid = str(uid_v or "").strip()
+        sseason = str(season_v or "").strip()
+        sclub = str(club_v or _org_name_map.get(str(oid_v or "").strip()) or "").strip()
+        if not suid or not sclub:
+            return
+        if active_v and sseason == target_season:
+            _active_target_by_uid[suid] = sclub
+        if sseason:
+            prev_lr = _last_reg_by_uid.get(suid)
+            if prev_lr is None or sseason >= prev_lr[0]:
+                _last_reg_by_uid[suid] = (sseason, sclub)
+
+    for _r in roster_ledger:
+        if not isinstance(_r, Mapping):
+            continue
+        _ruid = str(_r.get("person_uid") or "").strip()
+        _rstatus = str(_r.get("status") or "ACTIVE").strip().upper()
+        _is_act = _rstatus not in ("CANCELLED", "DEPARTED", "REVOKED")
+        _record_reg(_ruid, _r.get("season"), _r.get("club") or _r.get("organization_name"), _r.get("organization_id"), _is_act)
+        if _ruid and str(_r.get("role") or "PLAYER").strip().upper() == "PLAYER":
+            _player_uids_evidence.add(_ruid)
+    for _r in master_rows:
+        if isinstance(_r, Mapping) and _r.get("identity_track") != "UNDECIDED":
+            _ruid = str(_r.get("person_uid") or _r.get("player_uid") or "").strip()
+            _record_reg(_ruid, _r.get("season"), _r.get("club_official") or _r.get("organization_name"), _r.get("organization_id"), True)
+            if _ruid:
+                _player_uids_evidence.add(_ruid)
+    for _r in foreign_rows:
+        if isinstance(_r, Mapping) and _r.get("identity_track") != "UNDECIDED":
+            _ruid = str(_r.get("person_uid") or _r.get("player_uid") or "").strip()
+            _record_reg(_ruid, _r.get("season"), _r.get("club") or _r.get("organization_name"), _r.get("organization_id"), True)
+            if _ruid:
+                _player_uids_evidence.add(_ruid)
+    for _r in norm_season:
+        if isinstance(_r, Mapping) and _r.get("person_uid"):
+            _player_uids_evidence.add(str(_r["person_uid"]).strip())
+    for _r in staff_snapshots:
+        if isinstance(_r, Mapping) and _r.get("identity_track") != "UNDECIDED":
+            _record_reg(_r.get("person_uid"), _r.get("season"), _r.get("club") or _r.get("organization_name"), _r.get("organization_id"), True)
+
+    _person_state_by_uid: Dict[str, Dict[str, Any]] = {}
+    for _p in persons:
+        if not isinstance(_p, dict) or not _p.get("person_uid"):
+            continue
+        _puid = str(_p["person_uid"]).strip()
+        if _puid in managed_registrations:
+            _eff_club = _p.get("current_club")
+        else:
+            _eff_club = _active_target_by_uid.get(_puid)
+            _p["current_club"] = _eff_club
+        if not _eff_club:
+            _orig_club = str(_p.get("current_club") or "").strip()
+            _p["current_club"] = None
+            _lr = _last_reg_by_uid.get(_puid)
+            if _lr is None:
+                for _t in _p.get("role_tenures") or ():
+                    if isinstance(_t, Mapping):
+                        _ts = str(_t.get("season_end") or _t.get("season_start") or "").strip()
+                        _tc = str(_t.get("organization_name") or _org_name_map.get(str(_t.get("organization_id") or "").strip()) or "").strip()
+                        if _ts and _tc and (_lr is None or _ts >= _lr[0]):
+                            _lr = (_ts, _tc)
+            if _lr is not None:
+                _p["last_registered_season"] = _lr[0]
+                _p["last_registered_club"] = _lr[1]
+            elif _orig_club and not _p.get("last_registered_club"):
+                _p["last_registered_club"] = _orig_club
+        _eff_role = _p.get("primary_role") or ((_p.get("roles") or [None])[0]) or _p.get("entity_role")
+        if not _eff_role and _puid in _player_uids_evidence:
+            _eff_role = "PLAYER"
+        if _eff_role and not _p.get("primary_role"):
+            _p["primary_role"] = _eff_role
+        if _eff_role and not _p.get("roles"):
+            _p["roles"] = [_eff_role]
+        _person_state_by_uid[_puid] = _p
+
+    write_json(
+        staging / "person_registry.json",
+        {
+            **(reg_doc if isinstance(reg_doc, dict) and reg_doc.get("schema") else {"schema": "cba-kb.person-registry.v1"}),
+            "persons": persons,
+        },
+    )
+
+    _bio_reported_clubs: Dict[str, Dict[str, Any]] = {}
+    if isinstance(bio_profiles, dict):
+        _bio_items: list[dict] = []
+        if isinstance(bio_profiles.get("profiles"), list):
+            _bio_items = [b for b in bio_profiles["profiles"] if isinstance(b, dict)]
+        elif isinstance(bio_profiles.get("profiles"), Mapping):
+            _bio_items = [b for b in bio_profiles["profiles"].values() if isinstance(b, dict)]
+        else:
+            _bio_items = [b for b in bio_profiles.values() if isinstance(b, dict)]
+        for _b in _bio_items:
+            _buid = str(_b.get("person_uid") or "").strip()
+            if not _buid:
+                continue
+            _raw_bio_club = _b.get("api_reported_club") or _b.get("current_club")
+            if _raw_bio_club:
+                _bio_reported_clubs[_buid] = {
+                    "person_uid": _buid,
+                    "bio_reported_club": str(_raw_bio_club).strip(),
+                    "registered_season": _b.get("registered_season"),
+                }
+            if _buid in _person_state_by_uid:
+                _b["current_club"] = _person_state_by_uid[_buid].get("current_club")
+            if isinstance(_b.get("evidence_refs"), list):
+                _dedup_bio_refs: list[Any] = []
+                _seen_bio_keys: set[Any] = set()
+                for _ref in _b["evidence_refs"]:
+                    if isinstance(_ref, Mapping):
+                        _bk: Any = (
+                            str(_ref.get("source_url") or "").strip(),
+                            str(_ref.get("source_kind") or "").strip(),
+                            tuple(sorted(str(x) for x in (_ref.get("fields") or ()))),
+                        )
+                    else:
+                        _bk = str(_ref)
+                    if _bk not in _seen_bio_keys:
+                        _seen_bio_keys.add(_bk)
+                        _dedup_bio_refs.append(_ref)
+                _b["evidence_refs"] = _dedup_bio_refs
+        write_json(staging / "person_bio_profiles.json", bio_profiles)
     # REQ-261 A5: Ingest sibling unresolved_registrations.jsonl (UNDECIDED plain-text track, 0 guessed PERS-*)
     from .club_registry import ClubRegistry
     from .canonical_projection import (
@@ -1784,7 +2065,7 @@ def _build_refresh_output(
             social_posts=social_posts or None,
             roster_ledger=local_roster or None,
             resolved_candidate=resolved,
-            managed_current_club=(registry_by_uid.get(q) or {}).get("current_club") if q in managed_registrations else "",
+            managed_current_club=(registry_by_uid.get(q) or {}).get("current_club") if q in registry_by_uid else "",
             visibility="public_safe",
             card_style="wiki_v241",
             output_dir=cards_dir / "persons",
@@ -2196,7 +2477,12 @@ def _build_refresh_output(
             "person_uid": str(p.get("person_uid") or ""),
             "display_name": str(p.get("canonical_name") or ""),
             "current_club": p.get("current_club"),
-            "display_role": display_role_zh(p.get("primary_role")),
+            "display_role": display_role_zh(
+                p.get("primary_role")
+                or ((p.get("roles") or [None])[0])
+                or p.get("entity_role")
+                or ("PLAYER" if str(p.get("person_uid") or "") in _player_uids_evidence else None)
+            ),
             "roles": list(p.get("roles") or ()),
             "winning_contract": winning_contracts_by_uid.get(str(p.get("person_uid") or "")),
         }
@@ -2479,6 +2765,40 @@ def _build_refresh_output(
         reject_synthetic_stubs=reject_synthetic_stubs,
     )
 
+    # 7b. REQ-262: Three-party reconcile signals summary + INV-01..10 Semantic Invariant Gate (fail-closed)
+    upstream_reconcile = None
+    for _item in [*history, source]:
+        raw_rec = getattr(_item, "files", {}).get("active_status_reconcile_signals.json")
+        if raw_rec:
+            try:
+                upstream_reconcile = json.loads(raw_rec.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                pass
+    reconcile_mismatches: List[Dict[str, Any]] = []
+    for _buid, _binfo in sorted(_bio_reported_clubs.items()):
+        _reg_c = (_person_state_by_uid.get(_buid) or {}).get("current_club")
+        _bio_c = _binfo.get("bio_reported_club")
+        if (_bio_c or "") != (_reg_c or ""):
+            reconcile_mismatches.append({
+                "person_uid": _buid,
+                "bio_or_api_reported_club": _bio_c,
+                "authoritative_2026_2027_club": _reg_c,
+                "registered_season": _binfo.get("registered_season"),
+            })
+    write_json(
+        out / "reconcile_signals_summary.json",
+        {
+            "schema": "cba-kb.reconcile-signals-summary.v1",
+            "target_season": target_season,
+            "upstream_signals_present": upstream_reconcile is not None,
+            "upstream_signal_count": len(upstream_reconcile.get("signals", [])) if isinstance(upstream_reconcile, Mapping) else 0,
+            "local_reconcile_mismatch_count": len(reconcile_mismatches),
+            "mismatches": reconcile_mismatches,
+        },
+    )
+    from .semantic_invariants import run_semantic_invariants
+    invariant_report = run_semantic_invariants(out, fail_closed=True, attestation_key=attestation_key)
+
     # 8. Redacted refresh receipt
     receipt = {
         "release_id": str(checkpoint.get("release_id") or "unknown"),
@@ -2492,6 +2812,8 @@ def _build_refresh_output(
         "single_bundle_sha256": single_sha,
         "audit_passed": True,
         "audits": audit_summary,
+        "semantic_invariants_passed": bool(invariant_report.get("passed")),
+        "semantic_invariant_violations": int(invariant_report.get("total_violations") or 0),
         "unresolved_person_queries": unresolved_person_queries,
         "reference_year": reference_year,
     }

@@ -1485,7 +1485,27 @@ class KnowledgeDataset:
                 person_pinyin_matched = bool(matches)
 
         if club_hint and len(matches) > 1:
-            narrowed = [m for m in matches if self._club_matches(m.get("club"), club_hint)]
+            def _match_club_hint(m: Mapping[str, Any]) -> bool:
+                if self._club_matches(m.get("club"), club_hint):
+                    return True
+                eid = str(m.get("entity_id") or "").strip()
+                p_obj = self._person_by_uid.get(eid) if eid else None
+                if isinstance(p_obj, Mapping):
+                    for c_val in (
+                        p_obj.get("last_registered_club"),
+                        p_obj.get("primary_club"),
+                        p_obj.get("current_organization_id"),
+                    ):
+                        if c_val and self._club_matches(c_val, club_hint):
+                            return True
+                    for t_row in p_obj.get("role_tenures") or ():
+                        if isinstance(t_row, Mapping):
+                            for tk in (t_row.get("organization_name"), t_row.get("club"), t_row.get("organization_id")):
+                                if tk and self._club_matches(tk, club_hint):
+                                    return True
+                return False
+
+            narrowed = [m for m in matches if _match_club_hint(m)]
             if narrowed:
                 matches = narrowed
 
@@ -1652,10 +1672,10 @@ class KnowledgeDataset:
         if not tier_allows_internal(tier):
             bio = project_public_bio(bio)
         stats_rows = [s for s in self.season_stats
-                      if str(s.get("person_uid") or "") == uid and record_visible_to_tier(s, tier)]
+                      if str(s.get("person_uid") or "") == uid and stat_visible_to_tier(s, tier)]
         game_rows = sorted(
             [g for g in self.game_logs
-             if str(g.get("person_uid") or "") == uid and record_visible_to_tier(g, tier)],
+             if str(g.get("person_uid") or "") == uid and stat_visible_to_tier(g, tier)],
             key=lambda g: str(g.get("game_date") or ""),
             reverse=True,
         )
@@ -1818,7 +1838,14 @@ class KnowledgeDataset:
             }
 
         if "bio" in sections:
-            result["bio"] = copy.deepcopy(bio)
+            bio_out = copy.deepcopy(bio)
+            if isinstance(bio_out, dict) and bio_out:
+                bio_out["current_club"] = person.get("current_club")
+                if "last_registered_season" in person and not bio_out.get("last_registered_season"):
+                    bio_out["last_registered_season"] = person.get("last_registered_season")
+                if "last_registered_club" in person and not bio_out.get("last_registered_club"):
+                    bio_out["last_registered_club"] = person.get("last_registered_club")
+            result["bio"] = bio_out
 
         if "career_stats" in sections:
             modes = {str(s.get("career_coverage_mode") or "") for s in stats_rows if s.get("career_coverage_mode")}
@@ -1827,9 +1854,11 @@ class KnowledgeDataset:
                 if modes == {"FULL_CBA_CAREER"}
                 else ("PARTIAL_SEASONS_OBSERVED" if stats_rows else "NO_STATS_OBSERVED")
             )
+            seasons_copy = copy.deepcopy(stats_rows)
             result["career_stats"] = {
                 "career_coverage_mode": coverage_mode,
-                "seasons": copy.deepcopy(stats_rows),
+                "seasons": seasons_copy,
+                "season_stats": seasons_copy,
             }
 
         if "recent_games" in sections:

@@ -1494,7 +1494,7 @@ def build_career_season_stats_tables(
         else:
             resolved_team_name = "-"
 
-        mt_raw = str(rec.get("match_type") or "").strip()
+        mt_raw = str(rec.get("match_type") or rec.get("phase") or "").strip()
         mt_norm = mt_raw.upper()
         if mt_norm in ("PLAYOFFS", "PLAYOFF", "2", "季后赛"):
             bucket = playoffs_rows
@@ -1539,12 +1539,17 @@ def build_career_season_stats_tables(
     elif captured_dates:
         effective_as_of = max(captured_dates)
 
+    reg_seasons_seen = {
+        str(r.get("season") or "").strip()
+        for r in regular_rows
+        if isinstance(r, Mapping) and str(r.get("season") or "").strip()
+    }
     return {
         "regular_season_rows": regular_rows,
         "playoffs_rows": playoffs_rows,
         "regular_career_summary": _compute_career_summary(regular_rows),
         "playoffs_career_summary": _compute_career_summary(playoffs_rows),
-        "seasons_count": len(seasons_seen),
+        "seasons_count": len(reg_seasons_seen),
         "season_span": _compute_season_span(seasons_seen),
         "career_coverage_mode": effective_mode,
         "career_stats_completeness": effective_mode,
@@ -2094,6 +2099,23 @@ def build_person_card(
         player_name=player_name,
         is_public=(vis == "public_safe"),
     )
+    _reg_p_match = None
+    if isinstance(person_registry, Mapping) and isinstance(person_registry.get("persons"), Sequence):
+        _puid_cur = str(person.get("person_uid") or "").strip()
+        for _rp in person_registry["persons"]:
+            if isinstance(_rp, Mapping) and str(_rp.get("person_uid") or "").strip() == _puid_cur:
+                _reg_p_match = _rp
+                break
+    explicit_non_active = (
+        _reg_p_match is not None
+        and "current_club" in _reg_p_match
+        and _reg_p_match.get("current_club") is None
+    )
+    if _reg_p_match is not None:
+        if _reg_p_match.get("last_registered_season") and not person.get("last_registered_season"):
+            person["last_registered_season"] = _reg_p_match.get("last_registered_season")
+        if _reg_p_match.get("last_registered_club") and not person.get("last_registered_club"):
+            person["last_registered_club"] = _reg_p_match.get("last_registered_club")
     effective_club = resolve_authoritative_current_club(
         target_season=season,
         domestic_records=person.get("domestic_records") or (),
@@ -2110,6 +2132,8 @@ def build_person_card(
     )
     if managed_current_club != "":
         effective_club = managed_current_club
+    elif explicit_non_active and not domestic_current:
+        effective_club = None
     person["current_club"] = effective_club
 
     prior_season_baseline: Optional[Dict[str, Any]] = None

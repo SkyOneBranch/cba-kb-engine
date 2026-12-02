@@ -1,0 +1,355 @@
+"""REQ-262 (v2.6.2) Full-Corpus Semantic Invariant Gate & Anti-Goodhart Counter-Metrics (`INV-01`..`INV-10`).
+
+Scans 100% of:
+- `published_projection_view.json`
+- `public_site/` HTML DOM (`persons/*.html`, `clubs/*/index.html`)
+- `shards/` via `KnowledgeDataset.from_sharded_dir`
+
+Fail-Closed: any `INV-01..10` violation > 0 or any Anti-Goodhart counter-metric dropping
+below its baseline raises `ValueError("SEMANTIC_INVARIANT_GATE_FAILED:...")`.
+"""
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from .club_registry import ClubRegistry
+from .mcp_auth import AuthContext
+from .mcp_tools import KnowledgeDataset
+
+INVARIANT_REPORT_SCHEMA = "cba-kb.semantic-invariant-report.v1"
+
+_BARE_ENUM_RE = re.compile(
+    r"\b(?:PRO_CLUB|COLLEGE_NCAA|COACHING_OVERSEAS|DRAFT_ENTRY|NATIONAL_TEAM|ASSISTANT_COACH|HEAD_COACH|ACTING_HEAD_COACH)\b"
+)
+_PREDECESSOR_LINK_TARGETS = (
+    "东莞马可波罗",
+    "东莞新世纪",
+    "东莞烈豹",
+    "八一双鹿",
+    "八一富邦",
+    "佛山龙狮",
+    "北京金隅",
+)
+
+
+class _DOMInspector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_a = 0
+        self.text_outside_a: List[str] = []
+        self.all_text: List[str] = []
+        self.links: List[Tuple[str, str]] = []
+        self._cur_href: Optional[str] = None
+        self._cur_a_text: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if tag == "a":
+            self.in_a += 1
+            self._cur_href = dict(attrs).get("href") or ""
+            self._cur_a_text = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self.in_a > 0:
+            self.in_a -= 1
+            if self.in_a == 0 and self._cur_href is not None:
+                self.links.append((self._cur_href, "".join(self._cur_a_text).strip()))
+                self._cur_href = None
+                self._cur_a_text = []
+
+    def handle_data(self, data: str) -> None:
+        self.all_text.append(data)
+        if self.in_a == 0:
+            self.text_outside_a.append(data)
+        else:
+            self._cur_a_text.append(data)
+
+
+def _season_years(val: Any) -> Optional[Tuple[int, int]]:
+    m = re.fullmatch(r"(\d{4})[-–](\d{4})", str(val or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def run_semantic_invariants(
+    output_dir: Path | str,
+    *,
+    counter_baselines: Optional[Mapping[str, int]] = None,
+    fail_closed: bool = True,
+    attestation_key: Optional[bytes] = None,
+) -> Dict[str, Any]:
+    """Run INV-01..INV-10 full-corpus checks and Anti-Goodhart counter-metric locks."""
+    root = Path(output_dir)
+    ppv_path = root / "published_projection_view.json"
+    site_dir = root / "public_site"
+    shards_dir = root / "shards"
+
+    if not ppv_path.is_file():
+        raise ValueError(f"SEMANTIC_INVARIANT_MISSING_PPV:{ppv_path}")
+    if not site_dir.is_dir():
+        raise ValueError(f"SEMANTIC_INVARIANT_MISSING_SITE:{site_dir}")
+
+    ppv = json.loads(ppv_path.read_text(encoding="utf-8"))
+    if attestation_key is not None:
+        from .club_sharding import _is_attested, _load_manifest_members, _local_manifest, _parse_manifest
+
+        manifest = _parse_manifest(_local_manifest(shards_dir))
+        if not _is_attested(manifest, attestation_key):
+            raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
+        files = _load_manifest_members(shards_dir, manifest, None)
+        ds = KnowledgeDataset._from_file_map(files, audited_shards=True)
+    else:
+        ds = KnowledgeDataset.from_sharded_dir(shards_dir)
+    auth = AuthContext("public", "semantic-invariant-gate", "gate:public", True)
+    registry = ClubRegistry.builtin()
+
+    invariants: Dict[str, Dict[str, Any]] = {
+        f"INV-{i:02d}": {"violations": 0, "samples": []}
+        for i in range(1, 11)
+    }
+
+    def _add_violation(inv_id: str, detail: str) -> None:
+        bucket = invariants[inv_id]
+        bucket["violations"] += 1
+        if len(bucket["samples"]) < 10:
+            bucket["samples"].append(detail)
+
+    # Counter-metrics
+    valid_triples: set[Tuple[str, str, str]] = set()
+    veteran_tenure_span_years = 0
+    total_club_hyperlinks = 0
+    pages_with_lead_stats_summary = 0
+    html_career_stats_persons = 0
+    mcp_sharded_career_stats_persons = 0
+    unique_evidence_urls: set[str] = set()
+
+    # Active 2026-2027 roster from PPV club_cards_by_org
+    active_by_uid_from_clubs: Dict[str, str] = {}
+    club_cards_by_org = ppv.get("club_cards_by_org") or {}
+    club_name_by_oid: Dict[str, str] = {}
+    for c in ppv.get("clubs") or ():
+        if isinstance(c, Mapping) and c.get("organization_id"):
+            club_name_by_oid[str(c["organization_id"])] = str(c.get("display_club_name") or "")
+    for oid, cc in club_cards_by_org.items():
+        if isinstance(cc, Mapping):
+            cname = str(cc.get("club") or club_name_by_oid.get(oid) or "").strip()
+            for uid in cc.get("active_person_uids") or ():
+                if uid and cname:
+                    active_by_uid_from_clubs[str(uid)] = cname
+
+    ppv_by_uid: Dict[str, Mapping[str, Any]] = {
+        str(p.get("person_uid")): p
+        for p in (ppv.get("persons") or ())
+        if isinstance(p, Mapping) and p.get("person_uid")
+    }
+
+    # Check persons via KnowledgeDataset (shards) & PPV
+    for p in ds.persons:
+        uid = str(p.get("person_uid") or "").strip()
+        if not uid:
+            continue
+
+        # INV-01: overlapping or adjacent uncoalesced tenures
+        by_org_role: Dict[Tuple[str, str], List[Tuple[int, int]]] = defaultdict(list)
+        for t in p.get("role_tenures") or ():
+            if not isinstance(t, Mapping):
+                continue
+            oid = str(t.get("organization_id") or "").strip()
+            role = str(t.get("role") or "PLAYER").strip().upper()
+            p1 = _season_years(t.get("season_start") or t.get("season"))
+            p2 = _season_years(t.get("season_end") or t.get("season") or t.get("season_start"))
+            if oid and p1 is not None and p2 is not None and not t.get("valid_from") and not t.get("valid_to"):
+                s_yr, e_yr = p1[0], max(p1[1], p2[1])
+                for yr in range(s_yr, e_yr):
+                    valid_triples.add((uid, oid, f"{yr}-{yr+1}"))
+                veteran_tenure_span_years += max(1, e_yr - s_yr)
+                by_org_role[(oid, role)].append((s_yr, e_yr))
+                # INV-02: pre-2015 Shenzhen relocation check
+                t_name = str(t.get("organization_name") or "")
+                if oid == "ORG-CBA-SHENZHEN" and e_yr <= 2015 and "深圳新世纪" in t_name and "东莞" not in t_name:
+                    _add_violation("INV-02", f"{uid}:pre2015_shenzhen_name:{t_name}")
+        for (oid, role), spans in by_org_role.items():
+            if len(spans) <= 1:
+                continue
+            spans.sort()
+            for i in range(1, len(spans)):
+                if spans[i][0] <= spans[i - 1][1]:
+                    _add_violation("INV-01", f"{uid}:{oid}:{role}:{spans[i-1]}~{spans[i]}")
+
+        # INV-07: MCP dossier summary == bio & PPV consistency
+        dossier = ds.tool_get_person_dossier({"person_uid": uid}, auth)
+        summary = dossier.get("summary") or {}
+        bio = dossier.get("bio") or {}
+        if isinstance(summary, Mapping) and isinstance(bio, Mapping) and bio:
+            if summary.get("current_club") != bio.get("current_club"):
+                _add_violation("INV-07", f"{uid}:summary_vs_bio_current_club")
+        ppv_p = ppv_by_uid.get(uid)
+        if ppv_p is not None and summary.get("current_club") != ppv_p.get("current_club"):
+            _add_violation("INV-07", f"{uid}:mcp_vs_ppv_current_club")
+        cs_seasons = (dossier.get("career_stats") or {}).get("seasons") or []
+        if cs_seasons:
+            mcp_sharded_career_stats_persons += 1
+        elif any(str(s.get("person_uid") or "").strip() == uid for s in ds.season_stats):
+            _add_violation("INV-07", f"{uid}:sharded_dossier_dropped_existing_season_stats")
+
+        # INV-03: active symmetry (when PPV club_cards_by_org tracks active_person_uids)
+        if active_by_uid_from_clubs:
+            claimed = summary.get("current_club")
+            in_club = active_by_uid_from_clubs.get(uid)
+            if claimed and in_club:
+                r1 = registry.resolve_strict(claimed).organization_id
+                r2 = registry.resolve_strict(in_club).organization_id
+                if r1 and r2 and r1 != r2:
+                    _add_violation("INV-03", f"{uid}:claimed={claimed}:club_roster={in_club}")
+
+        # INV-09: bio.evidence_refs dedup
+        if isinstance(bio, Mapping) and isinstance(bio.get("evidence_refs"), list):
+            seen_b: set[Any] = set()
+            for ref in bio["evidence_refs"]:
+                if isinstance(ref, Mapping):
+                    bk = (
+                        str(ref.get("source_url") or ""),
+                        str(ref.get("source_kind") or ""),
+                        tuple(sorted(str(x) for x in (ref.get("fields") or ()))),
+                    )
+                    if bk in seen_b:
+                        _add_violation("INV-09", f"{uid}:dup_bio_ref:{bk[0]}")
+                    seen_b.add(bk)
+
+    # INV-08: overseas tenures check
+    for ot in ds.overseas_tenures:
+        if not isinstance(ot, Mapping):
+            continue
+        org_n = str(ot.get("organization_name") or "").lower()
+        tt = str(ot.get("tenure_type") or "").upper()
+        if ("national team" in org_n or "国家队" in org_n) and tt == "PRO_CLUB":
+            _add_violation("INV-08", f"{ot.get('person_uid')}:national_team_as_PRO_CLUB")
+
+    # Scan HTML DOM (persons/*.html + clubs/*/index.html)
+    person_htmls = sorted((site_dir / "persons").glob("*.html")) if (site_dir / "persons").is_dir() else []
+    club_htmls = sorted((site_dir / "clubs").glob("*/index.html")) if (site_dir / "clubs").is_dir() else []
+
+    for html_path in [*person_htmls, *club_htmls]:
+        raw_html = html_path.read_text(encoding="utf-8")
+        inspector = _DOMInspector()
+        inspector.feed(raw_html)
+        outside_text = "\n".join(inspector.text_outside_a)
+        all_text = "\n".join(inspector.all_text)
+        is_person_page = html_path.parent.name == "persons"
+
+        for href, _ in inspector.links:
+            if "clubs/" in href and href.endswith("index.html"):
+                total_club_hyperlinks += 1
+
+        # INV-04: unlinked predecessor names on person pages
+        if is_person_page:
+            for pred in _PREDECESSOR_LINK_TARGETS:
+                if pred in outside_text:
+                    _add_violation("INV-04", f"{html_path.name}:unlinked:{pred}")
+
+        # INV-05: English coach long sentences or bare UPPER_SNAKE_CASE enums in public prose
+        if "League registration lists role as" in all_text:
+            _add_violation("INV-05", f"{html_path.name}:english_coach_explanation")
+        for m_enum in _BARE_ENUM_RE.finditer(all_text):
+            _add_violation("INV-05", f"{html_path.name}:bare_enum:{m_enum.group(0)}")
+
+        # INV-09: duplicate footnotes on same page
+        fn_sec = re.search(r'<section[^>]*class="[^"]*footnotes[^"]*"[^>]*>(.*?)</section>', raw_html, re.S)
+        if fn_sec:
+            fn_links = re.findall(r'<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', fn_sec.group(1), re.S)
+            seen_fn: set[Tuple[str, str]] = set()
+            for href, lbl in fn_links:
+                clean_lbl = re.sub(r"<[^>]+>", "", lbl).strip()
+                if href.startswith("http"):
+                    unique_evidence_urls.add(href)
+                if (href, clean_lbl) in seen_fn:
+                    _add_violation("INV-09", f"{html_path.name}:dup_footnote:{href}")
+                seen_fn.add((href, clean_lbl))
+
+        if is_person_page:
+            if "CBA常规赛累计出战" in raw_html:
+                pages_with_lead_stats_summary += 1
+            m_lead = re.search(r"CBA常规赛累计出战\d+场（(\d+)个赛季）", raw_html)
+            if m_lead:
+                lead_n = int(m_lead.group(1))
+                reg_sec = re.search(r"<h3>常规赛</h3>.*?<tbody>(.*?)</tbody>", raw_html, re.S)
+                if reg_sec:
+                    reg_seasons = {
+                        f"{y1}-{y2}"
+                        for y1, y2 in re.findall(r"(20\d{2})[-–](20\d{2})", reg_sec.group(1))
+                        if int(y2) == int(y1) + 1
+                    }
+                    if reg_seasons and lead_n != len(reg_seasons):
+                        _add_violation("INV-06", f"{html_path.name}:lead={lead_n}:table={len(reg_seasons)}")
+            m_stats_tbl = re.search(r"<h3>(?:常规赛|季后赛)</h3>\s*<table[^>]*>(.*?)</table>", raw_html, re.S)
+            if m_stats_tbl and re.search(r"20\d{2}[-–]\d{4}", m_stats_tbl.group(1)):
+                html_career_stats_persons += 1
+
+    # Also include any public-visible season_stats person_uid not in ds.persons (e.g. foreign_rows-only players)
+    seen_ds_uids = {str(p.get("person_uid") or "").strip() for p in ds.persons if p.get("person_uid")}
+    extra_stat_uids = {
+        str(s.get("person_uid") or "").strip()
+        for s in ds.season_stats
+        if str(s.get("person_uid") or "").strip()
+        and str(s.get("person_uid") or "").strip() not in seen_ds_uids
+    }
+    mcp_sharded_career_stats_persons += len(extra_stat_uids)
+
+    # INV-07 counter equality check: MCP sharded career_stats must never be 0 when HTML has career stats
+    if html_career_stats_persons > 0 and mcp_sharded_career_stats_persons == 0:
+        _add_violation(
+            "INV-07",
+            f"mcp_sharded_career_stats_persons({mcp_sharded_career_stats_persons})<html({html_career_stats_persons})",
+        )
+
+    coach_discrepancy_count = sum(
+        1 for f in ds.coach_role_facets if isinstance(f, Mapping) and f.get("has_institutional_discrepancy")
+    )
+    overseas_tenures_count = len(ds.overseas_tenures)
+    counter_metrics: Dict[str, int] = {
+        "valid_person_org_season_triples": len(valid_triples),
+        "veteran_tenure_span_years": veteran_tenure_span_years,
+        "active_20_clubs_registered_total": len(active_by_uid_from_clubs),
+        "total_club_hyperlinks": total_club_hyperlinks,
+        "coach_discrepancy_count": coach_discrepancy_count,
+        "overseas_tenures_count": overseas_tenures_count,
+        "coach_discrepancy_and_overseas_total": coach_discrepancy_count + overseas_tenures_count,
+        "pages_with_lead_stats_summary": pages_with_lead_stats_summary,
+        "html_career_stats_persons": html_career_stats_persons,
+        "mcp_sharded_career_stats_persons": mcp_sharded_career_stats_persons,
+        "unique_evidence_urls_total": len(unique_evidence_urls),
+        "enabled_invariants": len(invariants),
+    }
+
+    counter_lock_failures: List[str] = []
+    if counter_baselines:
+        for k, min_val in counter_baselines.items():
+            if not isinstance(min_val, int):
+                continue
+            actual = counter_metrics.get(k, 0)
+            if actual < min_val:
+                counter_lock_failures.append(f"{k}:{actual}<{min_val}")
+
+    total_violations = sum(b["violations"] for b in invariants.values())
+    passed = total_violations == 0 and not counter_lock_failures
+    report: Dict[str, Any] = {
+        "schema": INVARIANT_REPORT_SCHEMA,
+        "passed": passed,
+        "total_violations": total_violations,
+        "invariants": invariants,
+        "counter_metrics": counter_metrics,
+        "counter_lock_failures": counter_lock_failures,
+    }
+    report_path = root / "semantic_invariant_report.json"
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if fail_closed and not passed:
+        raise ValueError(
+            f"SEMANTIC_INVARIANT_GATE_FAILED:violations={total_violations}:counter_failures={counter_lock_failures}"
+        )
+    return report
