@@ -137,6 +137,7 @@ _COACH_CODE_TO_ZH: MappingProxyType[str, str] = MappingProxyType(
 )
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_CBA_OFFICIAL_ID_RE = re.compile(r"^CBA_OFFICIAL_(\d+)$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -776,17 +777,20 @@ def ingest_ten_year_domestic_corpus(
             if val:
                 blocked_official_ids.add(val)
 
-    # Index identity_registry.json: ONLY verified official CBA_OFFICIAL_<id> players & links
+    # Index identity_registry.json: ONLY verified official CBA_OFFICIAL_<digits> players & links
     record_key_to_official: Dict[str, Tuple[str, str, str]] = {}
-    official_players_by_uid: Dict[str, Mapping[str, Any]] = {}
+    official_players_by_uid: Dict[str, Tuple[str, Mapping[str, Any]]] = {}
     if isinstance(identity_registry, Mapping):
         for pl in identity_registry.get("players") or ():
             if not isinstance(pl, Mapping):
                 continue
             puid = str(pl.get("player_uid") or "").strip()
-            cid = str(pl.get("cba_player_id") or "").strip()
-            if puid.startswith("CBA_OFFICIAL_") and cid and puid not in blocked_official_ids and cid not in blocked_official_ids:
-                official_players_by_uid[puid] = pl
+            m_off = _CBA_OFFICIAL_ID_RE.fullmatch(puid)
+            if not m_off:
+                continue
+            cid = str(pl.get("cba_player_id") or "").strip() or m_off.group(1)
+            if cid and puid not in blocked_official_ids and cid not in blocked_official_ids:
+                official_players_by_uid[puid] = (cid, pl)
         for link in identity_registry.get("record_links") or ():
             if not isinstance(link, Mapping):
                 continue
@@ -797,8 +801,7 @@ def ingest_ten_year_domestic_corpus(
             puid = str(link.get("player_uid") or "").strip()
             if not rk or rk in blocked_record_keys or puid not in official_players_by_uid:
                 continue
-            pl = official_players_by_uid[puid]
-            cid = str(pl.get("cba_player_id") or "").strip()
+            cid, pl = official_players_by_uid[puid]
             if not cid or cid in blocked_official_ids:
                 continue
             cname = str(pl.get("canonical_name") or "").strip()

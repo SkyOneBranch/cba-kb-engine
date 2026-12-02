@@ -15,6 +15,7 @@ from __future__ import annotations
 import html
 import json
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -226,64 +227,63 @@ def _build_person_entity_links(
     return deduped
 
 
-def _apply_entity_links(
-    escaped_html: str, entity_links: Sequence[Tuple[str, str]]
-) -> str:
-    """Link plain-text entity names in escaped HTML without touching existing tags or splitting · compound names."""
-    if not entity_links:
-        return escaped_html
-    # Sort longer names first to avoid partial shadowing.
+_HTML_TAG_SPLIT_RE = re.compile(r"(<a\b[^>]*>.*?</a>|<[^>]+>)")
+
+
+@lru_cache(maxsize=64)
+def _compile_entity_link_matcher(
+    entity_links: Tuple[Tuple[str, str], ...],
+) -> Tuple[Optional[re.Pattern[str]], Dict[str, str]]:
     ordered = sorted(
         [(name, href) for name, href in entity_links if name],
         key=lambda pair: len(pair[0]),
         reverse=True,
     )
     if not ordered:
+        return None, {}
+    href_by_esc_name: Dict[str, str] = {}
+    patterns: List[str] = []
+    for name, href in ordered:
+        esc_name = html.escape(name)
+        if esc_name in href_by_esc_name:
+            continue
+        href_by_esc_name[esc_name] = html.escape(href, quote=True)
+        has_dot = ("·" in esc_name) or ("•" in esc_name)
+        if has_dot:
+            patterns.append(re.escape(esc_name))
+        else:
+            patterns.append(
+                r"(?<![\u4e00-\u9fff][·•])(?<![·•])"
+                + re.escape(esc_name)
+                + r"(?![·•][\u4e00-\u9fff])(?![·•])"
+            )
+    if not patterns:
+        return None, {}
+    return re.compile("|".join(patterns)), href_by_esc_name
+
+
+def _apply_entity_links(
+    escaped_html: str, entity_links: Sequence[Tuple[str, str]]
+) -> str:
+    """Link plain-text entity names in escaped HTML without touching existing tags or splitting · compound names."""
+    if not entity_links or not escaped_html:
+        return escaped_html
+    pat, href_by_esc_name = _compile_entity_link_matcher(tuple(entity_links))
+    if pat is None:
         return escaped_html
 
+    def _replace(match: re.Match[str]) -> str:
+        esc_name = match.group(0)
+        return f'<a class="entity-link" href="{href_by_esc_name[esc_name]}">{esc_name}</a>'
+
     # Split HTML into tags / anchor blocks vs plain text segments.
-    parts = re.split(r"(<a\b[^>]*>.*?</a>|<[^>]+>)", escaped_html)
+    parts = _HTML_TAG_SPLIT_RE.split(escaped_html)
     out_parts: List[str] = []
     for part in parts:
         if not part or part.startswith("<"):
             out_parts.append(part)
-            continue
-        linked = part
-        for name, href in ordered:
-            esc_name = html.escape(name)
-            esc_href = html.escape(href, quote=True)
-            has_dot = ("·" in esc_name) or ("•" in esc_name)
-            pat = (
-                None
-                if has_dot
-                else re.compile(
-                    r"(?<![\u4e00-\u9fff][·•])(?<![·•])"
-                    + re.escape(esc_name)
-                    + r"(?![·•][\u4e00-\u9fff])(?![·•])"
-                )
-            )
-            # Replace only outside tags we may have just inserted by splitting again.
-            sub_parts = re.split(r"(<a\b[^>]*>.*?</a>)", linked)
-            rebuilt: List[str] = []
-            for sub in sub_parts:
-                if sub.startswith("<a"):
-                    rebuilt.append(sub)
-                elif pat is not None:
-                    rebuilt.append(
-                        pat.sub(
-                            f'<a class="entity-link" href="{esc_href}">{esc_name}</a>',
-                            sub,
-                        )
-                    )
-                else:
-                    rebuilt.append(
-                        sub.replace(
-                            esc_name,
-                            f'<a class="entity-link" href="{esc_href}">{esc_name}</a>',
-                        )
-                    )
-            linked = "".join(rebuilt)
-        out_parts.append(linked)
+        else:
+            out_parts.append(pat.sub(_replace, part))
     return "".join(out_parts)
 
 

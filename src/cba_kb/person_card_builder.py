@@ -162,6 +162,7 @@ def _build_foreign_registration_block(
     *,
     person: Dict[str, Any],
     player_name: str,
+    is_public: bool = False,
 ) -> Optional[Dict[str, str]]:
     """Build structured foreign registration block from the latest snapshot record."""
     valid = [r for r in (foreign_records or ()) if isinstance(r, dict)]
@@ -171,7 +172,7 @@ def _build_foreign_registration_block(
         enumerate(valid),
         key=lambda pair: (str(pair[1].get("published_at") or ""), pair[0]),
     )[1]
-    return {
+    block: Dict[str, str] = {
         "club": str(latest.get("club") or person.get("current_club") or "").strip(),
         "player_en": str(latest.get("player_en") or person.get("player_name_en") or "").strip(),
         "player_zh": str(latest.get("player_zh") or player_name or "").strip(),
@@ -179,9 +180,11 @@ def _build_foreign_registration_block(
         "position": str(latest.get("position") or person.get("position") or "").strip(),
         "jersey_number": str(latest.get("jersey_number") or person.get("jersey_number") or "").strip(),
         "published_at": str(latest.get("published_at") or "").strip(),
-        "doc_id": str(latest.get("doc_id") or "").strip(),
-        "raw_sha256": str(latest.get("raw_sha256") or "").strip(),
     }
+    if not is_public:
+        block["doc_id"] = str(latest.get("doc_id") or "").strip()
+        block["raw_sha256"] = str(latest.get("raw_sha256") or "").strip()
+    return block
 
 
 def _read_csv_rows(path: Path) -> List[Dict[str, Any]]:
@@ -1045,6 +1048,7 @@ def resolve_person_query(
     negative_receipts: Optional[Sequence[Dict[str, Any]]] = None,
     data_cutoff: Optional[str] = None,
     now_utc: Optional[datetime] = None,
+    precomputed_pool: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Resolve a person query across domestic MASTER, foreign registration CSV, and identity registry.
 
@@ -1068,13 +1072,17 @@ def resolve_person_query(
 
     q_clean = query.strip()
     q_norm = _norm_key(q_clean)
-    pool = _build_candidate_pool(
-        master_rows=m_rows,
-        foreign_rows=f_rows,
-        identity_registry=id_reg,
-        person_registry=person_registry,
-        season=season,
-        roster_ledger=roster_ledger,
+    pool = (
+        list(precomputed_pool)
+        if precomputed_pool is not None
+        else _build_candidate_pool(
+            master_rows=m_rows,
+            foreign_rows=f_rows,
+            identity_registry=id_reg,
+            person_registry=person_registry,
+            season=season,
+            roster_ledger=roster_ledger,
+        )
     )
 
     # 1. Exact ID match (person_uid, player_uid, official player_id, or provider_player_ids)
@@ -1893,6 +1901,7 @@ def build_person_card(
     roster_ledger: Optional[Sequence[Mapping[str, Any]]] = None,
     resolved_candidate: Optional[Mapping[str, Any]] = None,
     managed_current_club: str | None = "",
+    precomputed_pool: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Assemble and render an on-demand research card for any player in local KB.
 
@@ -1952,6 +1961,7 @@ def build_person_card(
             roster_ledger=roster_ledger,
             negative_receipts=neg_recs,
             data_cutoff=discovered.get("data_cutoff"),
+            precomputed_pool=precomputed_pool,
         )
 
     if resolution["status"] == "NOT_FOUND_IN_LOCAL_KB" and isinstance(person_registry, Mapping):
@@ -2047,13 +2057,17 @@ def build_person_card(
         else None
     )
     roster_pool = (
-        _build_candidate_pool(
-            master_rows=m_rows,
-            foreign_rows=f_rows,
-            identity_registry=id_reg,
+        list(precomputed_pool)
+        if doc_bundles and precomputed_pool is not None
+        else (
+            _build_candidate_pool(
+                master_rows=m_rows,
+                foreign_rows=f_rows,
+                identity_registry=id_reg,
+            )
+            if doc_bundles
+            else None
         )
-        if doc_bundles
-        else None
     )
     citations = _match_document_bundles(
         person, doc_bundles, roster_candidates=roster_pool, visibility=vis
@@ -2074,6 +2088,7 @@ def build_person_card(
         person.get("foreign_records") or (),
         person=person,
         player_name=player_name,
+        is_public=(vis == "public_safe"),
     )
     effective_club = resolve_authoritative_current_club(
         target_season=season,

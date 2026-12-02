@@ -824,3 +824,243 @@ def test_b3_r3_multi_csv_preserves_distinct_per_file_sha256() -> None:
     by_id = {e["input_id"]: e["source_sha256"] for e in lin_inputs}
     assert by_id["2018-2019|guangdong_hongyuan|01|分表甲"] == sha_1
     assert by_id["2019-2020|guangdong_hongyuan|02|分表乙"] == sha_2
+
+
+# ---------------------------------------------------------------------------
+# v2.6.0-1 Real-Corpus Hotfix Regression & Performance Tests (Strictly Synthetic)
+# ---------------------------------------------------------------------------
+
+
+def test_v2601_identity_registry_cba_official_suffix_bridge_and_reject_undecided() -> None:
+    """CBA_OFFICIAL_<digits> without explicit cba_player_id bridges to PERS-*; UNDECIDED_* is rejected."""
+    from cba_kb.canonical_projection import deterministic_official_pers_uid
+
+    sha = hashlib.sha256(b"v2601-id-reg").hexdigest()
+    id_reg = {
+        "players": [
+            {"player_uid": "CBA_OFFICIAL_900123", "canonical_name": "合成老将甲", "status": "active"},
+            {"player_uid": "UNDECIDED_0001", "canonical_name": "合成未决乙", "status": "undecided"},
+        ],
+        "record_links": [
+            {"record_key": "2018-2019|guangdong_hongyuan|01|合成老将甲", "player_uid": "CBA_OFFICIAL_900123", "link_status": "same"},
+            {"record_key": "2018-2019|guangdong_hongyuan|02|合成未决乙", "player_uid": "UNDECIDED_0001", "link_status": "same"},
+        ],
+    }
+    persons: list[dict] = []
+    orgs = [{"organization_id": GD_ORG, "canonical_name": "广东宏远", "short_name": "广东", "aliases": []}]
+    verified, undecided_by_org, _ = ingest_ten_year_domestic_corpus(
+        [
+            {
+                "record_key": "2018-2019|guangdong_hongyuan|01|合成老将甲",
+                "season": "2018-2019",
+                "club_id": "guangdong_hongyuan",
+                "club_official": "广东宏远",
+                "player": "合成老将甲",
+            },
+            {
+                "record_key": "2018-2019|guangdong_hongyuan|02|合成未决乙",
+                "season": "2018-2019",
+                "club_id": "guangdong_hongyuan",
+                "club_official": "广东宏远",
+                "player": "合成未决乙",
+            },
+        ],
+        id_reg,
+        persons,
+        orgs,
+        source_sha256=sha,
+    )
+    assert len(verified) == 1
+    assert verified[0]["person_uid"] == deterministic_official_pers_uid("900123")
+    assert len(persons) == 1
+    assert len(undecided_by_org.get(GD_ORG, [])) == 1
+    assert undecided_by_org[GD_ORG][0]["player"] == "合成未决乙"
+
+
+def test_v2601_overseas_profile_links_youth_placeholders_and_unknown_span_projection(tmp_path: Path) -> None:
+    """Real-corpus overseas profile links, UNKNOWN season spans, youth placeholders, Bayi pavilion & redacted source_url."""
+    from cba_kb.canonical_projection import deterministic_official_pers_uid
+
+    inst = tmp_path / "inst"
+    inst.mkdir()
+    uid = deterministic_official_pers_uid("880001")
+    sha64 = hashlib.sha256(b"synth-evidence").hexdigest()
+
+    # Active clubs/ subdirectory exists (mirrors production) -> Bayi must still be provisioned & discovered
+    (inst / "clubs" / GD_ORG).mkdir(parents=True)
+    (inst / "clubs" / GD_ORG / "club_pack.json").write_text(
+        json.dumps({"organization_id": GD_ORG, "canonical_name": "广东宏远", "short_name": "广东"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (inst / "organization_profiles.json").write_text(
+        json.dumps(
+            {
+                "schema": "cba-kb.organization-profiles.v1",
+                "organizations": [
+                    {"organization_id": GD_ORG, "canonical_name": "广东宏远", "short_name": "广东", "aliases": ["广东队"]},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (inst / "person_registry.json").write_text(
+        json.dumps(
+            {
+                "schema": "cba-kb.person-registry.v1",
+                "persons": [
+                    {
+                        "person_uid": uid,
+                        "canonical_name": "合成旅外球员",
+                        "roles": ["PLAYER"],
+                        "provider_player_ids": ["880001"],
+                        "record_links": [{"record_key": "cba_player_id:880001", "link_status": "same"}],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    # 10-year CSV with Bayi row + pre-redacted source_url + PascalCase college name
+    csv_lines = [
+        "record_key,season,club_id,club_official,player,former_club,source_url",
+        f"2018-2019|bayi|01|合成八一队员,2018-2019,bayi,八一富邦,合成八一队员,CaliforniaStateUniversity,<redacted-drive-url>",
+        f"2026-2027|guangdong_hongyuan|02|合成旅外球员,2026-2027,guangdong_hongyuan,广东宏远,合成旅外球员,CaliforniaStateUniversity,<redacted-drive-url>",
+    ]
+    (inst / "CBA_国内球员注册权威总表_2017-2027_CURRENT.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+
+    # Foreign CSV carrying raw_sha256 & doc_id (must be stripped in public_safe)
+    for_lines = [
+        "club,player_en,player_zh,nationality,position,jersey_number,published_at,doc_id,raw_sha256",
+        f"广东宏远,Synth Foreign,合成外援,USA,G,7,2026-03-01,doc_abcdef0123456789,{sha64}",
+    ]
+    (inst / "CBA_外籍球员注册官方快照_CURRENT.csv").write_text("\n".join(for_lines) + "\n", encoding="utf-8")
+
+    # Real overseas tenure with half-open UNKNOWN span + external profile-link file
+    (inst / "person_overseas_tenures.jsonl").write_text(
+        json.dumps(
+            {
+                "schema": "cba-kb.person-overseas-tenure.v1",
+                "person_uid": uid,
+                "tenure_type": "PRO_CLUB",
+                "season_span": "2019-UNKNOWN",
+                "league_name": "OVERSEAS",
+                "organization_name": "Synth Overseas Club",
+                "rights_tier": "D01_FACTUAL_INDEX_ONLY",
+                "evidence_refs": [
+                    {
+                        "source_title": "Synthetic Official Profile",
+                        "source_url": "https://example.invalid/profile/synth",
+                        "raw_sha256": sha64,
+                        "captured_at": "2026-04-01T00:00:00Z",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (inst / "overseas_tenures.jsonl").write_text(
+        json.dumps(
+            {
+                "person_uid": uid,
+                "canonical_name": "合成旅外球员",
+                "provider": "synthetic_ref",
+                "profile_url": "https://example.invalid/ext/1",
+                "license_tier": "L-LINK",
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Youth national tenure with 1 legacy invalid placeholder row (must be isolated as RESTRICTED)
+    (inst / "youth_national_tenures.jsonl").write_text(
+        json.dumps(
+            {
+                "schema": "cba-kb.youth-national-tenure.v1",
+                "person_uid": uid,
+                "stage": "U19",
+                "tournament_name": "待定",
+                "season_or_year": "2020",
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out = tmp_path / "out"
+    res = refresh_instance_shards(inst, out, build_single_bundle=False, reject_synthetic_stubs=False)
+    assert res["audit_passed"] is True
+    assert (out / "public_site" / "clubs" / "org-cba-bayi.html").is_file()
+    assert (out / "public_site" / "clubs" / "org-cba-guangdong.html").is_file()
+
+    # Verify half-open UNKNOWN span projected to 2019-待核实 with 0 raw UNKNOWN leak
+    p_html = (out / "public_site" / "persons" / f"{uid.lower()}.html").read_text(encoding="utf-8")
+    assert "2019-待核实" in p_html
+    validate_public_html_visible_text(p_html, label=f"{uid.lower()}.html")
+
+    # Verify lineage accounting ledger accounts for all inputs with 0 unaccounted / 0 orphans
+    ledger = json.loads((out / "lineage_accounting_ledger.json").read_text(encoding="utf-8"))
+    assert ledger["summary"]["unaccounted_inputs"] == 0
+    assert ledger["summary"]["orphan_outputs"] == 0
+    assert ledger["summary"]["disposition_counts"]["ABSORBED_SAME_EVENT"] >= 1
+    assert ledger["summary"]["disposition_counts"]["RESTRICTED"] >= 1
+
+
+def test_v2601_public_safe_pascal_case_vs_drive_token() -> None:
+    """PascalCase English proper nouns pass public-safe check while alternating Drive-like tokens still fail closed."""
+    from cba_kb.kc_visibility import verify_public_safe_card_text
+
+    verify_public_safe_card_text("# 俱乐部\n\n- 培养单位：CaliforniaStateUniversity\n")
+    with pytest.raises(ValueError, match="PUBLIC_SAFE_REDACTION_VIOLATION:raw_drive_id"):
+        verify_public_safe_card_text("# 俱乐部\n\n- Ref: AbCdEfGhIjKlMnOpQrStUvWxYzA\n")
+
+
+def test_v2601_synthetic_3500_row_scale_build_under_5s(tmp_path: Path) -> None:
+    """3,500-row synthetic 10-year corpus ingestion + person/club projection must finish in < 5s."""
+    import time
+
+    sha = hashlib.sha256(b"synth-3500").hexdigest()
+    orgs = [
+        {"organization_id": GD_ORG, "canonical_name": "广东宏远", "short_name": "广东", "aliases": ["广东队"]},
+        {"organization_id": "ORG-CBA-SHENZHEN", "canonical_name": "深圳新世纪", "short_name": "深圳", "aliases": ["深圳队"]},
+    ]
+    players = [
+        {"player_uid": f"CBA_OFFICIAL_{700000 + i}", "canonical_name": f"合成球员{i:03d}", "status": "active"}
+        for i in range(350)
+    ]
+    rows: list[dict] = []
+    links: list[dict] = []
+    seasons = [f"{y}-{y + 1}" for y in range(2017, 2027)]
+    for s_idx, season in enumerate(seasons):
+        for i in range(350):
+            club_id = "guangdong_hongyuan" if i % 2 == 0 else "shenzhen_xinshiji"
+            club_zh = "广东宏远" if i % 2 == 0 else "深圳新世纪"
+            rk = f"{season}|{club_id}|{i:03d}|合成球员{i:03d}"
+            rows.append(
+                {
+                    "record_key": rk,
+                    "season": season,
+                    "club_id": club_id,
+                    "club_official": club_zh,
+                    "player": f"合成球员{i:03d}",
+                }
+            )
+            if s_idx >= 7:
+                links.append({"record_key": rk, "player_uid": f"CBA_OFFICIAL_{700000 + i}", "link_status": "same"})
+
+    persons: list[dict] = []
+    t0 = time.monotonic()
+    verified, undecided, lin_inputs = ingest_ten_year_domestic_corpus(
+        rows, {"players": players, "record_links": links}, persons, orgs, source_sha256=sha
+    )
+    elapsed = time.monotonic() - t0
+    assert len(rows) == 3500
+    assert len(verified) == 1050
+    assert sum(len(v) for v in undecided.values()) == 2450
+    assert len(lin_inputs) == 3500
+    assert elapsed < 5.0, f"3500-row corpus ingestion took {elapsed:.2f}s (budget < 5.0s)"

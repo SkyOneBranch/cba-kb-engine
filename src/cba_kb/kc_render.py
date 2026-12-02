@@ -1174,9 +1174,12 @@ def _render_wiki_v241_card(
                 if str(h).strip()
             ]
             if is_public:
-                ov_span = _sanitize_public_free_text(ov_span, fallback="-")
-                ov_org = _sanitize_public_free_text(ov_org, fallback="-")
-                ov_league = _sanitize_public_free_text(ov_league, fallback="-")
+                from .canonical_projection import null_state_display
+
+                _unk_zh = null_state_display("UNKNOWN")
+                ov_span = re.sub(r"\bUNKNOWN\b", _unk_zh, _sanitize_public_free_text(ov_span, fallback="-"), flags=re.IGNORECASE)
+                ov_org = re.sub(r"\bUNKNOWN\b", _unk_zh, _sanitize_public_free_text(ov_org, fallback="-"), flags=re.IGNORECASE)
+                ov_league = re.sub(r"\bUNKNOWN\b", _unk_zh, _sanitize_public_free_text(ov_league, fallback="-"), flags=re.IGNORECASE)
                 ov_honors = [
                     h for h in (_sanitize_public_free_text(x, fallback="") for x in ov_honors) if h
                 ]
