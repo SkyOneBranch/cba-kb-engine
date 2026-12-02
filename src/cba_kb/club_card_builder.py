@@ -574,11 +574,14 @@ def build_club_panorama_card(
                     f"- {c_name}（{c_season}）：联赛注册 `{l_role}`｜俱乐部任命 `{c_role}`｜临场执教 `{g_role}`"
                 )
                 if fd.get("has_institutional_discrepancy"):
+                    from .canonical_projection import display_discrepancy_zh
+
                     d_code = str(fd.get("discrepancy_code") or "LEAGUE_VS_CLUB_ROLE_DISCREPANCY")
+                    d_label = display_discrepancy_zh(d_code) if is_public else d_code
                     raw_expl = str(fd.get("discrepancy_explanation") or "").strip()
                     expl = _sanitize_public_free_text(raw_expl, fallback="-") if is_public else raw_expl
                     if expl and expl != "-":
-                        lines.append(f"  * 制度口径差异（{d_code}）：{expl}")
+                        lines.append(f"  * 制度口径差异（{d_label}）：{expl}")
 
         # Deduplicate staff facets strictly by (org_id, season, person_name, normalized_role_code)
         # while never merging two distinct explicit PERS-* UIDs.

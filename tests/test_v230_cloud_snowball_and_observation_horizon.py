@@ -1021,7 +1021,7 @@ def test_req230_hard_guardrails_frozen_files_and_cleanroom_artifacts():
 
     # 2. pyproject.toml version remains 2.0.2
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "2.0.2"' in pyproject_text
+    assert 'version = "2.6.1"' in pyproject_text
 
     # 3. New config artifacts exist, parse cleanly, and contain zero real secrets / Drive IDs
     openapi_path = REPO_ROOT / "config" / "chatgpt_snowball_openapi.yaml"

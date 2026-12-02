@@ -197,7 +197,7 @@ def _is_historical(name):
         name in _HISTORY_ARRAYS or path.stem in _HISTORY_TABLES
         or path.name.startswith("season_stats") or "game_logs" in path.parts[:-1]
         or (path.parts[0] == "clubs" and path.name in {"club_pack.json", "club_context.json"})
-        or (path.suffix == ".csv" and ("注册" in name or path.stem in {"master", "foreign_rows", "master_rows"}))
+        or (path.suffix == ".csv" and ("注册" in name or "registration" in name.lower() or path.stem in {"master", "foreign_rows", "master_rows"}))
     )
 
 
@@ -395,6 +395,7 @@ def registration_rows(source, people, orgs, quarantine, *, uid_remap=None):
             notice_deadline_raw=str(row.get("notice_deadline_raw") or row.get("notice_deadline") or "").strip() or None,
             remarks=str(row.get("remarks") or "").strip() or None,
             source_priority=source_priority,
+            field_states=dict(row.get("field_states")) if isinstance(row.get("field_states"), dict) else {},
             public=public, producer_player_id=str(pid) if isinstance(pid, (str, int)) and pid else None,
             evidence_sha256=row.get("raw_sha256") if evidenced else None,
             record_id=row.get("record_id") if _valid_id(row.get("record_id")) else None,

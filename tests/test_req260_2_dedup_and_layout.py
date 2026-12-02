@@ -265,7 +265,8 @@ def test_req260_2_club_layout_current_top_historical_reverse_and_adjacent_offsea
     assert md.count("教练乙（2026-2027）") == 1
     assert md.count("教练丙（2026-2027）") == 1
     assert "俱乐部任命 `总教练`" in md
-    assert "LEAGUE_VS_CLUB_ROLE_DISCREPANCY" in md
+    assert "联赛注册与俱乐部任命口径差异" in md
+    assert "LEAGUE_VS_CLUB_ROLE_DISCREPANCY" not in md
     assert "OBSERVED_EMPTY" not in md
     assert "### 2025-2026 历史教练组与治理角色" in md
     assert "教练甲（2025-2026）" in md

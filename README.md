@@ -4,7 +4,7 @@
 
 **CBA-KB is an open-source research and document engine for Chinese Basketball Association (CBA) basketball.** It helps researchers and AI tools organize player records, league notices, interviews, and media reports without confusing an unverified statement with a confirmed fact.
 
-**Latest official Engine release: [v2.2.0](https://github.com/SkyOneBranch/cba-kb-engine/releases/tag/v2.2.0) ([all GitHub Releases](https://github.com/SkyOneBranch/cba-kb-engine/releases/latest)).**
+**Latest official Engine release: [v2.6.1](https://github.com/SkyOneBranch/cba-kb-engine/releases/tag/v2.6.1) ([all GitHub Releases](https://github.com/SkyOneBranch/cba-kb-engine/releases/latest)).**
 
 ## Why CBA-KB?
 
@@ -69,7 +69,18 @@ cba-kb --help
 # Run a clean-room example with fictional records.
 unset CBA_KB_INSTANCE_ROOT CBA_KB_SOURCE_POLICY_JSON CBA_STATS_AES_KEY GOOGLE_APPLICATION_CREDENTIALS
 python scripts/run_cleanroom_smoke.py --output .cleanroom/ci-smoke
+
+# Refresh sharded local projection + static portal (reads registration_roster.jsonl & unresolved_registrations.jsonl)
+cba-kb refresh-instance-shards --instance-dir <SNAPSHOT_DIR> --output-dir <OUT_DIR> --history-dir <SEED_DIR>
+
+# Serve read-only tiered MCP tools with ClubRegistry, pre-built indexes, runs.jsonl freshness & demand ledger
+CBA_KB_DEMAND_LEDGER_PATH=<LEDGER_PATH> cba-kb mcp-serve --shards-dir <OUT_DIR>/shards
 ```
+
+### Unified `ClubRegistry` & Three-Edition Release Gate (`v2.6.1`)
+
+- **`ClubRegistry` (`cba_kb.club_registry`)**: Single authoritative 21-club resolver (including historical Bayi `ORG-CBA-BAYI`) separating strict ingestion (`resolve_strict`, zero substring/typo guessing) from user/MCP search (`resolve_search`, explicit typo & static pinyin correction notices) with hard `AMBIGUOUS` refusal for cross-club terms such as bare `北京`.
+- **Three-Edition Release Gate**: Local Mac refresh, Oracle online cutover (`Oracle GO`), and Google Drive incremental publish (`Drive GO`) are physically and procedurally decoupled so local verification never mutates cloud or Drive production targets without explicit operator approval.
 
 This example does not move or publish real files. See the [Operations guide](docs/operations/OPERATIONS.md) for local Inbox, `cba-kb ops-sync`, indexing, and authorized Drive workflows. Code in [`main`](https://github.com/SkyOneBranch/cba-kb-engine) may be ahead of the published tag.
 

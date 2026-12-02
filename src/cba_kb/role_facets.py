@@ -19,6 +19,13 @@ OBSERVED_EMPTY = "OBSERVED_EMPTY"
 INSTITUTIONAL_DISCREPANCY_CODE = "LEAGUE_VS_CLUB_ROLE_DISCREPANCY"
 
 
+def display_discrepancy_zh(code: Optional[str]) -> str:
+    """Return the canonical Chinese label for an institutional discrepancy code."""
+    from .canonical_projection import display_discrepancy_zh as _disp_zh
+
+    return _disp_zh(code)
+
+
 def _normalize_role(value: Optional[str]) -> str:
     if value is None:
         return OBSERVED_EMPTY

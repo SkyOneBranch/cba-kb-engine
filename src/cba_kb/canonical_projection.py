@@ -94,10 +94,28 @@ PRE_SALARY_CAP_SEASONS = frozenset({"2017-2018", "2018-2019", "2019-2020"})
 
 NULL_STATE_DISPLAY_ZH: MappingProxyType[str, str] = MappingProxyType(
     {
-        "SOURCE_COLUMN_ABSENT": "当季制度未设",
+        "SOURCE_COLUMN_ABSENT": "来源未提供此列",
         "SOURCE_CELL_BLANK": "未记录",
         "OBSERVED_EMPTY": "未见公开任命记录",
         "UNKNOWN": "待核实",
+        "FORMAT_ANOMALY_PENDING_CHECK": "原表格式异常待核",
+    }
+)
+
+# Explicit League Institutional Era Table: only these (season, field_name) pairs have
+# documented league institutional basis for displaying "当季制度未设" when column is absent.
+INSTITUTIONAL_ERA_ABSENT_LABELS: MappingProxyType[Tuple[str, str], str] = MappingProxyType(
+    {
+        (season, "contract_category"): "当季制度未设"
+        for season in PRE_SALARY_CAP_SEASONS
+    }
+)
+
+DISCREPANCY_CODE_TO_ZH: MappingProxyType[str, str] = MappingProxyType(
+    {
+        "LEAGUE_VS_CLUB_ROLE_DISCREPANCY": "联赛注册与俱乐部任命口径差异",
+        "CROSS_SOURCE_SAME_SEASON_CONTRACT_DIFF": "跨来源同赛季合同信息差异",
+        "FORMAT_ANOMALY_PENDING_CHECK": "原表格式异常待核",
     }
 )
 
@@ -120,6 +138,19 @@ _COACH_ROLE_TO_CANONICAL_CODE: MappingProxyType[str, str] = MappingProxyType(
         "队医": "TEAM_DOCTOR",
         "TRANSLATOR": "TRANSLATOR",
         "翻译": "TRANSLATOR",
+        "CHRONICLER": "CHRONICLER",
+        "编年史官": "CHRONICLER",
+        "SCOUT": "SCOUT",
+        "球探": "SCOUT",
+        "MANAGER": "MANAGER",
+        "经理": "MANAGER",
+        "球队经理": "MANAGER",
+        "VIDEO_COACH": "VIDEO_COACH",
+        "录像分析师": "VIDEO_COACH",
+        "ATHLETIC_TRAINER": "ATHLETIC_TRAINER",
+        "运动防护师": "ATHLETIC_TRAINER",
+        "STAFF": "STAFF",
+        "工作人员": "STAFF",
     }
 )
 
@@ -132,6 +163,12 @@ _COACH_CODE_TO_ZH: MappingProxyType[str, str] = MappingProxyType(
         "STRENGTH_COACH": "体能教练",
         "TEAM_DOCTOR": "队医",
         "TRANSLATOR": "翻译",
+        "CHRONICLER": "编年史官",
+        "SCOUT": "球探",
+        "MANAGER": "球队经理",
+        "VIDEO_COACH": "录像分析师",
+        "ATHLETIC_TRAINER": "运动防护师",
+        "STAFF": "工作人员",
         "PLAYER": "球员",
     }
 )
@@ -168,7 +205,24 @@ def normalize_coach_role_code(role: Optional[str]) -> str:
 
 def display_role_zh(role: Optional[str]) -> str:
     code = normalize_coach_role_code(role)
-    return _COACH_CODE_TO_ZH.get(code, str(role or "未记录").strip() or "未记录")
+    if code in _COACH_CODE_TO_ZH:
+        return _COACH_CODE_TO_ZH[code]
+    raw = str(role or "").strip()
+    if not raw or raw.isascii():
+        return "工作人员"
+    return raw
+
+
+def display_discrepancy_zh(code: Optional[str]) -> str:
+    """Translate internal institutional/conflict discrepancy enum codes into Chinese labels."""
+    norm = str(code or "").strip().upper()
+    if not norm:
+        return "多源口径差异"
+    if norm in DISCREPANCY_CODE_TO_ZH:
+        return DISCREPANCY_CODE_TO_ZH[norm]
+    if not norm.isascii():
+        return str(code).strip()
+    return "多源口径差异"
 
 
 def normalize_registration_status_zh(status: Optional[str], raw_status: Optional[str] = None) -> Tuple[str, str]:
@@ -204,10 +258,96 @@ def validate_iso_date_or_none(value: Any) -> Optional[str]:
         return None
 
 
-def null_state_display(state_code: str) -> str:
+def null_state_display(
+    state_code: str,
+    *,
+    season: Optional[str] = None,
+    field_name: Optional[str] = None,
+) -> str:
     if state_code == "PARSE_ERROR":
         raise ValueError("CANONICAL_PARSE_ERROR")
+    if state_code == "SOURCE_COLUMN_ABSENT":
+        if season and field_name:
+            era_label = INSTITUTIONAL_ERA_ABSENT_LABELS.get((str(season).strip(), str(field_name).strip()))
+            if era_label:
+                return era_label
+            return "来源未提供此列"
+        if season and str(season).strip() in PRE_SALARY_CAP_SEASONS:
+            return "当季制度未设"
+        return "来源未提供此列"
     return NULL_STATE_DISPLAY_ZH.get(state_code, NULL_STATE_DISPLAY_ZH["UNKNOWN"])
+
+
+def null_state_display_for_field(
+    state_code: str,
+    *,
+    season: Optional[str] = None,
+    field_name: Optional[str] = None,
+) -> str:
+    return null_state_display(state_code, season=season, field_name=field_name)
+
+
+_CLUB_BLEED_SUFFIXES: Tuple[str, ...] = tuple(
+    sorted(
+        {
+            name
+            for names in ORG_ID_TO_HISTORICAL_NAMES.values()
+            for name in names
+            if len(name) >= 3
+        }
+        | {
+            "广东宏远",
+            "广东东阳光",
+            "深圳新世纪",
+            "深圳马可波罗",
+            "浙江广厦",
+            "浙江稠州",
+            "辽宁本钢",
+            "新疆广汇",
+            "北京首钢",
+            "北京北汽",
+            "北京控股",
+            "上海久事",
+            "山东高速",
+            "山西汾酒",
+            "青岛国信",
+            "广州龙狮",
+            "南京同曦",
+            "江苏肯帝亚",
+            "吉林东北虎",
+            "福建浔兴",
+            "天津荣钢",
+            "四川金强",
+            "四川锦城",
+            "宁波富邦",
+            "八一富邦",
+        },
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def detect_csv_contract_term_bleed(
+    contract_term_raw: Optional[str],
+    former_club_raw: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Detect CSV column bleed such as a club name glued onto the end of `contract_term_official`."""
+    term = str(contract_term_raw or "").strip()
+    if not term:
+        return None
+    former = str(former_club_raw or "").strip()
+    for club_tok in _CLUB_BLEED_SUFFIXES:
+        if term.endswith(club_tok) and len(term) > len(club_tok):
+            return {
+                "anomaly_code": "FORMAT_ANOMALY_PENDING_CHECK",
+                "display_label": NULL_STATE_DISPLAY_ZH["FORMAT_ANOMALY_PENDING_CHECK"],
+                "field": "contract_term_official",
+                "matched_club_suffix": club_tok,
+                "former_club_empty": not bool(former),
+                "raw_value": term,
+            }
+    return None
 
 
 def validate_display_slot_value(value: Any, *, slot_name: str) -> None:
@@ -858,13 +998,16 @@ def ingest_ten_year_domestic_corpus(
         player_name = str(raw.get("player") or "").strip()
         record_key = str(raw.get("record_key") or f"{season}|{club_id}|{idx}|{player_name}").strip()
 
-        # 4-class null/unknown state evaluation
+        # 4-class null/unknown state evaluation (distinguish absent column vs blank cell)
+        cat_col_present = "contract_category" in raw
         raw_cat = str(raw.get("contract_category") or "").strip()
         if raw_cat:
             contract_cat_display = raw_cat
             cat_state = "VERIFIED_VALUE"
-        elif season in PRE_SALARY_CAP_SEASONS:
-            contract_cat_display = NULL_STATE_DISPLAY_ZH["SOURCE_COLUMN_ABSENT"]
+        elif (not cat_col_present) or (season in PRE_SALARY_CAP_SEASONS):
+            contract_cat_display = null_state_display(
+                "SOURCE_COLUMN_ABSENT", season=season, field_name="contract_category"
+            )
             cat_state = "SOURCE_COLUMN_ABSENT"
         else:
             contract_cat_display = NULL_STATE_DISPLAY_ZH["SOURCE_CELL_BLANK"]
@@ -872,6 +1015,15 @@ def ingest_ten_year_domestic_corpus(
 
         raw_former = str(raw.get("former_club") or "").strip()
         former_display = raw_former if raw_former else NULL_STATE_DISPLAY_ZH["SOURCE_CELL_BLANK"]
+
+        raw_term_official = str(raw.get("contract_term_official") or "").strip()
+        bleed_anomaly = detect_csv_contract_term_bleed(raw_term_official, raw_former)
+        if bleed_anomaly is not None:
+            resolved_expires_on = None
+            resolved_term_raw: Optional[str] = NULL_STATE_DISPLAY_ZH["FORMAT_ANOMALY_PENDING_CHECK"]
+        else:
+            resolved_expires_on = validate_iso_date_or_none(raw_term_official)
+            resolved_term_raw = raw_term_official or None
 
         raw_status = str(raw.get("registration_status") or "").strip()
         status_code, status_display = normalize_registration_status_zh(None, raw_status)
@@ -893,8 +1045,8 @@ def ingest_ten_year_domestic_corpus(
             "contract_category": raw_cat or None,
             "display_contract_category": contract_cat_display,
             "contract_category_null_state": cat_state,
-            "contract_expires_on": validate_iso_date_or_none(raw.get("contract_term_official")),
-            "contract_term_raw": str(raw.get("contract_term_official") or "").strip() or None,
+            "contract_expires_on": resolved_expires_on,
+            "contract_term_raw": resolved_term_raw,
             "former_club_raw": raw_former or None,
             "display_former_club": former_display,
             "notice_deadline_raw": str(raw.get("notice_deadline") or "").strip() or None,
@@ -908,6 +1060,10 @@ def ingest_ten_year_domestic_corpus(
             "role": "PLAYER",
             "registration_type": "DOMESTIC",
         }
+        if bleed_anomaly is not None:
+            row_base["format_anomaly"] = "FORMAT_ANOMALY_PENDING_CHECK"
+            row_base["format_anomaly_detail"] = bleed_anomaly
+            row_base["contract_term_original_raw"] = raw_term_official
 
         official_match = record_key_to_official.get(record_key)
         if official_match is not None:
@@ -1127,22 +1283,60 @@ for _oid_k, _names_k in ORG_ID_TO_HISTORICAL_NAMES.items():
 
 
 def _normalize_org_key_for_dedup(row: Mapping[str, Any]) -> str:
+    """Resolve organization_id strictly via unified ClubRegistry (zero bidirectional substring matching)."""
+    from .club_registry import get_default_club_registry
+
     oid = str(row.get("organization_id") or "").strip().upper()
     if oid.startswith("ORG-CBA-"):
         return oid
     cid = str(row.get("club_id") or "").strip().lower()
     if cid in LEGACY_CLUB_ID_TO_ORG_ID:
         return LEGACY_CLUB_ID_TO_ORG_ID[cid]
+    reg = get_default_club_registry()
+    season = str(row.get("season") or "").strip() or None
     for k in ("club_official", "organization_name", "club"):
-        raw = str(row.get(k) or "").strip().casefold()
+        raw = str(row.get(k) or "").strip()
         if not raw:
             continue
-        if raw in _CLUB_NAME_TO_ORG_ID:
-            return _CLUB_NAME_TO_ORG_ID[raw]
-        for known_nm, mapped_oid in _CLUB_NAME_TO_ORG_ID.items():
-            if len(known_nm) >= 2 and (known_nm in raw or raw in known_nm):
-                return mapped_oid
+        res = reg.resolve_strict(raw, season=season)
+        if res.is_resolved and res.organization_id:
+            return res.organization_id
     return (oid or cid or str(row.get("club_official") or row.get("club") or "").strip().casefold())
+
+
+_FLEX_DATE_RE = re.compile(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})")
+
+
+def _parse_published_date(value: Any) -> Optional[date]:
+    """Parse standard ISO YYYY-MM-DD or legacy YYYY-M-D date strings into a real `date`."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    iso = _parse_observed_date(text)
+    if iso is not None:
+        return iso
+    m = _FLEX_DATE_RE.search(text)
+    if not m:
+        return None
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _row_field_state(row: Mapping[str, Any], field_name: str) -> str:
+    states = row.get("field_states")
+    if isinstance(states, Mapping):
+        st = str(states.get(field_name) or "").strip().upper()
+        if st:
+            return st
+    if field_name == "contract_category":
+        st = str(row.get("contract_category_null_state") or "").strip().upper()
+        if st:
+            return st
+    return ""
 
 
 def deduplicate_cross_source_domestic_rows(
@@ -1150,16 +1344,18 @@ def deduplicate_cross_source_domestic_rows(
     *,
     fallback_sha256: str = "",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Deduplicate cross-source same-season equivalent domestic rows while preserving distinct temporal states.
+    """Deduplicate cross-source same-event domestic rows while preserving temporal timelines.
 
     Returns `(deduped_rows, absorbed_ledger_inputs, conflicts)`.
     - Normalizes Chinese dates (`2028年7月31日` -> `2028-07-31`) and `/` placeholders.
     - Never merges two distinct `PERS-*` UIDs.
-    - Preserves distinct same-season temporal registration states (`PRE_REGISTERED`, `REGISTERED`, `CANCELLED`).
-    - Records genuine contract category / expiry conflicts in `conflicts`.
-    - Records absorbed duplicate source rows in `absorbed_ledger_inputs` as `ABSORBED_SAME_EVENT`.
+    - Preserves distinct same-season temporal registration events (e.g. Aug REGISTERED ->
+      Sep CANCELLED -> Oct REGISTERED) instead of collapsing by status alone.
+    - Ranks candidates by explicit ISO date + source authority (never `len(published_at)`).
+    - NEVER splices contract fields across disagreeing or OBSERVED_EMPTY sources; only
+      backfills when winner field state is explicitly `SOURCE_COLUMN_ABSENT` on the same event.
+    - Records disagreements in both `conflicts` and `winner["field_conflicts"]`.
     """
-    # Step 1: Group by (org_key, season, normalized_player_name, status_code)
     buckets: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
     bucket_order: List[Tuple[str, str, str, str]] = []
     passthrough: List[Dict[str, Any]] = []
@@ -1168,7 +1364,6 @@ def deduplicate_cross_source_domestic_rows(
         if not isinstance(raw, Mapping):
             continue
         row = dict(raw)
-        # Normalize date & placeholder fields in-place on copy
         iso_exp = normalize_cn_date_to_iso(row.get("contract_expires_on")) or normalize_cn_date_to_iso(
             row.get("contract_term_raw")
         )
@@ -1184,11 +1379,10 @@ def deduplicate_cross_source_domestic_rows(
         if not (org_k and season and pname):
             passthrough.append(row)
             continue
-        st_code, st_zh = normalize_registration_status_zh(
+        st_code, _st_zh = normalize_registration_status_zh(
             row.get("status_code") or row.get("registration_status"),
             row.get("display_status") or row.get("registration_status_raw") or row.get("registration_status"),
         )
-        # Treat SOURCE_CELL_BLANK as compatible only with SOURCE_CELL_BLANK
         bkey = (org_k, season, pname, st_code)
         if bkey not in buckets:
             buckets[bkey] = []
@@ -1199,9 +1393,18 @@ def deduplicate_cross_source_domestic_rows(
     absorbed_inputs: List[Dict[str, Any]] = []
     conflicts: List[Dict[str, Any]] = []
 
-    def _completeness_score(r: Mapping[str, Any]) -> Tuple[int, int, int, int, int]:
+    def _completeness_score(r: Mapping[str, Any]) -> Tuple[int, int, int, int, int, int, int]:
         uid = str(r.get("person_uid") or r.get("player_uid") or "").strip()
         has_pers = 1 if uid.startswith("PERS-") else 0
+        parsed_dt = _parse_published_date(r.get("published_at") or r.get("effective_at"))
+        has_date = 1 if parsed_dt is not None else 0
+        date_ord = parsed_dt.toordinal() if parsed_dt is not None else 0
+        raw_prio = r.get("source_priority")
+        try:
+            neg_prio = -int(raw_prio) if raw_prio is not None else -100
+        except (TypeError, ValueError):
+            neg_prio = -100
+        is_coll = 1 if r.get("collector_registration") else 0
         has_cat = 1 if _clean_display_field(r.get("contract_category") or r.get("display_contract_category")) else 0
         has_iso = 1 if normalize_cn_date_to_iso(r.get("contract_expires_on")) else 0
         has_term = 1 if _clean_display_field(r.get("contract_term_raw")) else 0
@@ -1210,8 +1413,35 @@ def deduplicate_cross_source_domestic_rows(
             for k in ("registration_method", "former_club_raw", "former_club", "source_url")
             if _clean_display_field(r.get(k))
         )
-        is_coll = 1 if r.get("collector_registration") else 0
-        return (has_pers, has_cat + has_iso, has_term + has_extra, is_coll, len(str(r.get("published_at") or "")))
+        return (has_pers, has_date, date_ord, neg_prio, is_coll, has_cat + has_iso, has_term + has_extra)
+
+    def _partition_temporal_events(part: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+        """Split a same-status bucket into distinct temporal registration events.
+
+        Each group tracks all known parsed dates (`group_dates`). Two rows with distinct
+        valid `published_at`/`effective_at` dates are NEVER merged into one event, even
+        when a dateless row appears first in the input stream.
+        """
+        event_groups: List[List[Dict[str, Any]]] = []
+        group_dates_list: List[set[date]] = []
+        for r in part:
+            r_dt = _parse_published_date(r.get("published_at") or r.get("effective_at"))
+            placed = False
+            for grp, g_dates in zip(event_groups, group_dates_list):
+                if r_dt is None:
+                    # A dateless row may attach to the first existing group without bridging distinct dates
+                    grp.append(r)
+                    placed = True
+                    break
+                if not g_dates or g_dates == {r_dt}:
+                    grp.append(r)
+                    g_dates.add(r_dt)
+                    placed = True
+                    break
+            if not placed:
+                event_groups.append([r])
+                group_dates_list.append({r_dt} if r_dt is not None else set())
+        return event_groups
 
     for bkey in bucket_order:
         group = buckets[bkey]
@@ -1219,42 +1449,62 @@ def deduplicate_cross_source_domestic_rows(
             deduped.append(group[0])
             continue
 
-        # Partition by distinct explicit PERS-* UIDs so distinct people are NEVER merged
         pers_uids = {
             str(r.get("person_uid") or r.get("player_uid") or "").strip()
             for r in group
             if str(r.get("person_uid") or r.get("player_uid") or "").strip().startswith("PERS-")
         }
         if len(pers_uids) > 1:
-            # Multiple distinct verified identities with same name/club/season -> keep each UID group separate
             subgroups: Dict[str, List[Dict[str, Any]]] = {}
             for r in group:
                 u = str(r.get("person_uid") or r.get("player_uid") or "").strip()
                 subgroups.setdefault(u, []).append(r)
-            part_list = list(subgroups.values())
+            uid_parts = list(subgroups.values())
         else:
-            part_list = [group]
+            uid_parts = [group]
 
-        for part in part_list:
-            if len(part) == 1:
-                deduped.append(part[0])
-                continue
-            ranked = sorted(part, key=_completeness_score, reverse=True)
-            winner = dict(ranked[0])
-            win_cat = _clean_display_field(winner.get("contract_category") or winner.get("display_contract_category"))
-            win_exp = normalize_cn_date_to_iso(winner.get("contract_expires_on")) or ""
-            win_refs: List[str] = []
-            for r in ranked:
-                su = _clean_display_field(r.get("source_url"))
-                if su and su not in win_refs:
-                    win_refs.append(su)
+        for uid_part in uid_parts:
+            event_parts = _partition_temporal_events(uid_part)
+            is_multi_event = len(event_parts) > 1
+            event_parts.sort(
+                key=lambda grp: max((_completeness_score(r)[2] for r in grp), default=0),
+                reverse=True,
+            )
+            for ev_idx, part in enumerate(event_parts):
+                if len(part) == 1:
+                    single = dict(part[0])
+                    if is_multi_event:
+                        single["temporal_retention"] = "TEMPORAL_TIMELINE_RETAINED"
+                        single["is_current_active"] = (ev_idx == 0)
+                    deduped.append(single)
+                    continue
+                ranked = sorted(part, key=_completeness_score, reverse=True)
+                winner = dict(ranked[0])
+                win_cat = _clean_display_field(winner.get("contract_category") or winner.get("display_contract_category"))
+                win_exp = normalize_cn_date_to_iso(winner.get("contract_expires_on")) or ""
+                win_cat_state = _row_field_state(winner, "contract_category")
+                win_exp_state = _row_field_state(winner, "contract_expires_on")
+                win_refs: List[str] = []
+                winner_conflicts: List[Dict[str, Any]] = list(winner.get("field_conflicts") or [])
+                for r in ranked:
+                    su = _clean_display_field(r.get("source_url"))
+                    if su and su not in win_refs:
+                        win_refs.append(su)
 
-            for idx_other, other in enumerate(ranked[1:], 1):
-                oth_cat = _clean_display_field(other.get("contract_category") or other.get("display_contract_category"))
-                oth_exp = normalize_cn_date_to_iso(other.get("contract_expires_on")) or ""
-                if (win_cat and oth_cat and win_cat != oth_cat) or (win_exp and oth_exp and win_exp != oth_exp):
-                    conflicts.append(
-                        {
+                for idx_other, other in enumerate(ranked[1:], 1):
+                    oth_cat = _clean_display_field(other.get("contract_category") or other.get("display_contract_category"))
+                    oth_exp = normalize_cn_date_to_iso(other.get("contract_expires_on")) or ""
+                    exp_conflicts = bool(win_exp and oth_exp and win_exp != oth_exp)
+                    cat_conflicts = bool(win_cat and oth_cat and win_cat != oth_cat)
+                    cat_obs_empty_vs_val = bool(
+                        not win_cat and oth_cat and win_cat_state in {"OBSERVED_EMPTY", "SOURCE_CELL_BLANK"}
+                    )
+                    exp_obs_empty_vs_val = bool(
+                        not win_exp and oth_exp and win_exp_state in {"OBSERVED_EMPTY", "SOURCE_CELL_BLANK"}
+                    )
+
+                    if exp_conflicts or cat_conflicts or cat_obs_empty_vs_val or exp_obs_empty_vs_val:
+                        conflict_rec = {
                             "conflict_id": f"CROSS_SOURCE_CONFLICT:{bkey[0]}:{bkey[1]}:{bkey[2]}:{idx_other}",
                             "organization_id": bkey[0],
                             "season": bkey[1],
@@ -1266,43 +1516,52 @@ def deduplicate_cross_source_domestic_rows(
                             "challenger_contract_expires_on": oth_exp or None,
                             "reason": "CROSS_SOURCE_SAME_SEASON_CONTRACT_DIFF",
                         }
-                    )
-                # Enrich missing non-conflicting metadata from equivalent row
-                for ek in (
-                    "person_uid",
-                    "player_uid",
-                    "registration_method",
-                    "registration_stage",
-                    "former_club_raw",
-                    "former_club",
-                    "source_url",
-                    "published_at",
-                    "effective_at",
-                ):
-                    if not _clean_display_field(winner.get(ek)) and _clean_display_field(other.get(ek)):
-                        winner[ek] = other[ek]
-                if not _clean_display_field(winner.get("contract_category")) and oth_cat:
-                    winner["contract_category"] = oth_cat
-                if not normalize_cn_date_to_iso(winner.get("contract_expires_on")) and oth_exp:
-                    winner["contract_expires_on"] = oth_exp
-                # Clear UNDECIDED flag if merged with a verified PERS-* row
-                if str(winner.get("person_uid") or "").startswith("PERS-"):
-                    winner["identity_track"] = "VERIFIED"
+                        conflicts.append(conflict_rec)
+                        winner_conflicts.append(conflict_rec)
 
-                sha = str(other.get("_source_sha256") or fallback_sha256 or "").strip()
-                rk = str(other.get("record_key") or other.get("record_id") or f"cross_source:{bkey[0]}:{bkey[1]}:{bkey[2]}:{idx_other}").strip()
-                absorbed_inputs.append(
-                    {
-                        "input_id": f"absorbed_domestic:{rk}:{idx_other}",
-                        "domain": "cross_source_domestic_dedup",
-                        "disposition": "ABSORBED_SAME_EVENT",
-                        "output_ids": [],
-                        "source_sha256": sha,
-                    }
-                )
-            if win_refs:
-                winner["merged_source_urls"] = win_refs
-            deduped.append(winner)
+                    for ek in (
+                        "person_uid",
+                        "player_uid",
+                        "registration_method",
+                        "registration_stage",
+                        "former_club_raw",
+                        "former_club",
+                        "source_url",
+                        "published_at",
+                        "effective_at",
+                    ):
+                        if not _clean_display_field(winner.get(ek)) and _clean_display_field(other.get(ek)):
+                            winner[ek] = other[ek]
+
+                    if not win_cat and oth_cat and not exp_conflicts and win_cat_state == "SOURCE_COLUMN_ABSENT":
+                        winner["contract_category"] = oth_cat
+                        win_cat = oth_cat
+                    if not win_exp and oth_exp and not cat_conflicts and win_exp_state == "SOURCE_COLUMN_ABSENT":
+                        winner["contract_expires_on"] = oth_exp
+                        win_exp = oth_exp
+
+                    if str(winner.get("person_uid") or "").startswith("PERS-"):
+                        winner["identity_track"] = "VERIFIED"
+
+                    sha = str(other.get("_source_sha256") or fallback_sha256 or "").strip()
+                    rk = str(other.get("record_key") or other.get("record_id") or f"cross_source:{bkey[0]}:{bkey[1]}:{bkey[2]}:{idx_other}").strip()
+                    absorbed_inputs.append(
+                        {
+                            "input_id": f"absorbed_domestic:{rk}:{idx_other}",
+                            "domain": "cross_source_domestic_dedup",
+                            "disposition": "ABSORBED_SAME_EVENT",
+                            "output_ids": [],
+                            "source_sha256": sha,
+                        }
+                    )
+                if win_refs:
+                    winner["merged_source_urls"] = win_refs
+                if winner_conflicts:
+                    winner["field_conflicts"] = winner_conflicts
+                if is_multi_event:
+                    winner["temporal_retention"] = "TEMPORAL_TIMELINE_RETAINED"
+                    winner["is_current_active"] = (ev_idx == 0)
+                deduped.append(winner)
 
     return deduped, absorbed_inputs, conflicts
 

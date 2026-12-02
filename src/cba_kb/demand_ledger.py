@@ -19,7 +19,12 @@ from typing import Any, Dict, List, Mapping, Optional
 from .common import atomic
 
 DEMAND_LEDGER_SCHEMA = "cba-kb.demand-ledger.v1"
-_SECRET_LIKE_RE = re.compile(r"(?:synth-|ghp_|sk-|dt-uid-|JOB-|[A-Za-z0-9_./+~=-]{32,})")
+_SECRET_LIKE_RE = re.compile(
+    r"(?:synth-|ghp_|sk-|dt-uid-|JOB-|[A-Za-z0-9_./+~=-]{32,}|"
+    r"(?:password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie)\s*[:=]\s*\S+|"
+    r"\bbearer\s+\S+)",
+    re.IGNORECASE,
+)
 
 
 def normalize_and_redact_query_key(raw_query: str) -> str:
@@ -156,13 +161,19 @@ def _export_demands(ledger: Path, rows: list[dict]) -> None:
         handle.seek(0)
         contents = handle.read()
         complete_end = contents.rfind(b"\n") + 1
+        # Hard 1 MiB cap checked per encoded record (`current_bytes + len(chunk) <= 1_048_576`)
         seen = {(row["demand_id"], row["hit_count"]) for row in jsonl_rows(contents[:complete_end])}
         if complete_end != len(contents):
             handle.truncate(complete_end)
+        current_bytes = complete_end
         for row in candidates:
             key = row["demand_id"], row["hit_count"]
             if key not in seen:
-                handle.write(jsonl_bytes([row]))
+                chunk = jsonl_bytes([row])
+                if current_bytes + len(chunk) > 1_048_576:
+                    break
+                handle.write(chunk)
+                current_bytes += len(chunk)
                 seen.add(key)
         handle.flush()
         os.fsync(descriptor)
