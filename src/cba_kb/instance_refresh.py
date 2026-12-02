@@ -601,6 +601,8 @@ def _apply_collector_projection(
                 "former_club_raw": row.get("former_club_raw"),
                 "notice_deadline_raw": row.get("notice_deadline_raw"),
                 "remarks": row.get("remarks"),
+                "field_states": dict(row.get("field_states")) if isinstance(row.get("field_states"), Mapping) else {},
+                "source_priority": row.get("source_priority", 100),
                 "collector_registration": True,
             }
             ledger.append(dict(
@@ -1434,20 +1436,22 @@ def _build_refresh_output(
         normalize_coach_role_code,
         normalize_registration_status_zh,
     )
+    from .refresh_inputs import verified_evidence as _verified_evidence
     _club_reg_a5 = ClubRegistry(clubs)
     _orgs_by_id_a5 = {
         str(c.get("organization_id") or "").strip(): c
         for c in clubs
         if isinstance(c, Mapping) and c.get("organization_id")
     }
-    _unresolved_file_rows: List[Dict[str, Any]] = []
+    _unresolved_file_items: List[tuple[Any, Dict[str, Any]]] = []
     for _src_item in [*history, source]:
         if "unresolved_registrations.jsonl" in _src_item.files:
-            _unresolved_file_rows.extend(
-                json_objects(_src_item.files["unresolved_registrations.jsonl"], "UNRESOLVED_REGISTRATION_INPUT_INVALID")
-            )
+            for _parsed_u in json_objects(
+                _src_item.files["unresolved_registrations.jsonl"], "UNRESOLVED_REGISTRATION_INPUT_INVALID"
+            ):
+                _unresolved_file_items.append((_src_item, _parsed_u))
     _unresolved_lineage_by_rk: Dict[str, Dict[str, Any]] = {}
-    for _u_idx, _u_row in enumerate(_unresolved_file_rows):
+    for _u_idx, (_u_src_item, _u_row) in enumerate(_unresolved_file_items):
         if not isinstance(_u_row, Mapping):
             continue
         _u_name = str(_u_row.get("canonical_name") or _u_row.get("player") or _u_row.get("person_name") or "").strip()
@@ -1470,7 +1474,26 @@ def _build_refresh_output(
         if len(_u_sha) != 64:
             _u_sha = hashlib.sha256(json.dumps(_u_row, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         _u_rk = f"unresolved_reg:{_u_oid or 'UNKNOWN'}:{_u_season}:{_u_idx}:{_u_name}"
-        if not _u_oid:
+        # Strict public export, evidence, revocation & deletion guard (mirrors formal registration_roster)
+        _u_evidenced = _verified_evidence(_u_src_item, _u_row.get("raw_sha256"))
+        _u_rights = _u_row.get("rights")
+        _u_vis = _u_row.get("visibility")
+        _u_rights_ok = (
+            (isinstance(_u_rights, Mapping) and _u_rights.get("public_export_allowed") is True and str(_u_vis or "").strip() == "public_safe")
+            or ("rights" not in _u_row and "visibility" not in _u_row)
+        )
+        _u_revoked_or_deleted = any(
+            applies(op, "registration", _u_row.get("record_id") or _u_rk, (_u_oid, _u_row.get("person_uid")))
+            for op in [*revocations, *deletions]
+        )
+        _u_public_allowed = bool(
+            _u_oid
+            and _u_evidenced
+            and _u_src_item.manifest_sha is not None
+            and _u_rights_ok
+            and not _u_revoked_or_deleted
+        )
+        if not _u_public_allowed:
             ten_year_lineage_inputs.append(
                 {
                     "input_id": _u_rk,
@@ -1617,6 +1640,13 @@ def _build_refresh_output(
                 if _surl.lower().startswith("<redacted-") and _surl.endswith(">"):
                     _mrow["source_url"] = ""
         atomic(staging / "master_rows.jsonl", jsonl_bytes(master_rows))
+    if foreign_rows:
+        for _frow in foreign_rows:
+            if isinstance(_frow, dict):
+                _surl = str(_frow.get("source_url") or "").strip()
+                if _surl.lower().startswith("<redacted-") and _surl.endswith(">"):
+                    _frow["source_url"] = ""
+        atomic(staging / "foreign_rows.jsonl", jsonl_bytes(foreign_rows))
 
     cards_dir = out / "cards"
     public_site_root = out / "public_site"
@@ -1930,8 +1960,10 @@ def _build_refresh_output(
         _last_run = _runs_rows[-1]
         _checked_at = str(_last_run.get("checked_at") or "").strip() or None
         _last_succ = str(_last_run.get("last_success_at") or "").strip() or None
-        _src_health = str(_last_run.get("source_health") or "").strip().upper() or "OK"
-        _down_st = str(_last_run.get("downstream_status") or "").strip().upper() or "OK"
+        _raw_health = str(_last_run.get("source_health") or "").strip().upper()
+        _src_health = _raw_health if _raw_health else "UNKNOWN"
+        _raw_down = str(_last_run.get("downstream_status") or "").strip().upper()
+        _down_st = _raw_down if _raw_down else "UNKNOWN"
         try:
             _consec_fail = int(_last_run.get("consecutive_failures") or 0)
         except (TypeError, ValueError):
@@ -1942,11 +1974,23 @@ def _build_refresh_output(
             or _src_health in {"STALE", "DEGRADED", "FAILED", "ERROR"}
             or _down_st in {"STALE", "DEGRADED", "FAILED", "ERROR"}
         )
-        if not _is_stale and _last_succ and _checked_at:
+        if not _is_stale and _date_basis:
+            from datetime import date as _date
             try:
-                _d_succ = date.fromisoformat(_last_succ[:10])
-                _d_chk = date.fromisoformat(_checked_at[:10])
-                if (_d_chk - _d_succ).days > 14:
+                _d_basis = _date.fromisoformat(_date_basis[:10])
+                _eval_candidates = [_date.today()]
+                if _checked_at:
+                    try:
+                        _eval_candidates.append(_date.fromisoformat(_checked_at[:10]))
+                    except ValueError:
+                        pass
+                if observed_until:
+                    try:
+                        _eval_candidates.append(_date.fromisoformat(str(observed_until)[:10]))
+                    except ValueError:
+                        pass
+                _eval_date = max(_eval_candidates)
+                if (_eval_date - _d_basis).days > 14:
                     _is_stale = True
             except ValueError:
                 pass

@@ -30,7 +30,7 @@ from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .canonical_projection import display_discrepancy_zh
+from .canonical_projection import display_discrepancy_zh, display_role_zh
 from .club_registry import ClubRegistry
 from .demand_ledger import DEMAND_LEDGER_SCHEMA, load_demand_ledger, normalize_demand_receipts, record_supply_stage
 from .kc_visibility import project_bio_without_evidence_digests, project_public_bio
@@ -756,6 +756,7 @@ class KnowledgeDataset:
         supports_official_events: bool = False,
         published_projection_view: Optional[Dict[str, Any]] = None,
         canonical_facts: Optional[List[Dict[str, Any]]] = None,
+        foreign_rows: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -786,6 +787,7 @@ class KnowledgeDataset:
         self.bio_profiles = bio_profiles
         self.organizations = organizations
         self.master_rows = master_rows
+        self.foreign_rows = list(foreign_rows or [])
         self.published_projection_view = copy.deepcopy(published_projection_view) if isinstance(published_projection_view, Mapping) else {}
         self.canonical_facts = [copy.deepcopy(dict(f)) for f in (canonical_facts or ()) if isinstance(f, Mapping)]
         norm_season, norm_games = _normalize_and_bridge_stats_records(
@@ -823,21 +825,7 @@ class KnowledgeDataset:
                 if isinstance(o, Mapping) and o.get("organization_id")
             }
         )
-        _org_season_acc: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-        for _row in (*self.roster_ledger, *self.master_rows):
-            if not isinstance(_row, Mapping):
-                continue
-            _oid_k = str(_row.get("organization_id") or "").strip()
-            if not _oid_k:
-                _res_o = self.club_registry.resolve_strict(_row.get("club") or _row.get("club_official"))
-                if _res_o.is_resolved and _res_o.organization_id:
-                    _oid_k = _res_o.organization_id
-            _seas_k = str(_row.get("season") or "").strip()
-            if _oid_k and _seas_k:
-                _org_season_acc.setdefault((_oid_k, _seas_k), []).append(_row)
-        self.by_org_season: Mapping[Tuple[str, str], Tuple[Dict[str, Any], ...]] = MappingProxyType(
-            {k: tuple(v) for k, v in _org_season_acc.items()}
-        )
+        self.by_org_season: Mapping[Tuple[str, str], Tuple[Dict[str, Any], ...]] = self._build_org_season_index()
         self._demand_miss_seen: Set[Tuple[str, str]] = set()
         self.identity_links = identity_links
         self.official_events = official_events or OfficialEvents({})
@@ -850,6 +838,29 @@ class KnowledgeDataset:
         self._cutoff: HistoricalCutoff | None = None
         self._raw_season_stats = season_stats
         self._raw_game_logs = game_logs
+
+    def _build_org_season_index(self) -> Mapping[Tuple[str, str], Tuple[Dict[str, Any], ...]]:
+        """Build read-only `(organization_id, season)` index across roster_ledger, master_rows, and foreign_rows."""
+        acc: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for source_tag, collection in (
+            ("roster_ledger", self.roster_ledger),
+            ("master_rows", self.master_rows),
+            ("foreign_rows", self.foreign_rows),
+        ):
+            for row in collection:
+                if not isinstance(row, Mapping):
+                    continue
+                oid_k = str(row.get("organization_id") or "").strip()
+                if not oid_k:
+                    res_o = self.club_registry.resolve_strict(row.get("club") or row.get("club_official"))
+                    if res_o.is_resolved and res_o.organization_id:
+                        oid_k = res_o.organization_id
+                seas_k = str(row.get("season") or "").strip()
+                if oid_k and seas_k:
+                    acc.setdefault((oid_k, seas_k), []).append(
+                        {"_index_source": source_tag, **row}
+                    )
+        return MappingProxyType({k: tuple(v) for k, v in acc.items()})
 
     @property
     def release_id(self) -> str:
@@ -883,6 +894,7 @@ class KnowledgeDataset:
         bio_profiles: Dict[str, Dict[str, Any]] = {}
         organizations: List[Dict[str, Any]] = []
         master_rows: List[Dict[str, Any]] = []
+        foreign_rows: List[Dict[str, Any]] = []
         season_stats: List[Dict[str, Any]] = []
         game_logs: List[Dict[str, Any]] = []
         stories: List[Dict[str, Any]] = []
@@ -978,6 +990,8 @@ class KnowledgeDataset:
                     social_profiles.extend(p for p in parsed if isinstance(p, dict))
             elif fname_low in ("social_posts.jsonl", "social_posts.json"):
                 social_posts.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low in ("foreign_rows.jsonl", "foreign_rows.json"):
+                foreign_rows.extend(_parse_json_or_jsonl_bytes(data))
 
         verified = frozenset()
         if audited_shards and EVIDENCE_RECEIPT in files:
@@ -990,6 +1004,7 @@ class KnowledgeDataset:
             bio_profiles=bio_profiles,
             organizations=organizations,
             master_rows=master_rows,
+            foreign_rows=foreign_rows,
             season_stats=season_stats,
             game_logs=game_logs,
             stories=stories,
@@ -1332,10 +1347,23 @@ class KnowledgeDataset:
             reg_res = self.club_registry.resolve_search(query)
             if reg_res.status == "AMBIGUOUS":
                 for cand in reg_res.candidates:
+                    if cand.organization_id in seen_ids:
+                        continue
+                    seen_ids.add(cand.organization_id)
                     org = self.by_org_id.get(cand.organization_id)
-                    if org is not None and cand.organization_id not in seen_ids:
-                        seen_ids.add(cand.organization_id)
+                    if org is not None:
                         exact_name_matches.append(self._org_match_dict(org))
+                    else:
+                        exact_name_matches.append(
+                            {
+                                "entity_id": cand.organization_id,
+                                "entity_kind": "organization",
+                                "canonical_name": cand.canonical_name,
+                                "short_name": cand.short_name,
+                                "club": cand.canonical_name,
+                                "aliases": [],
+                            }
+                        )
             elif reg_res.is_resolved and reg_res.organization_id:
                 org = self.by_org_id.get(reg_res.organization_id)
                 if org is not None and reg_res.organization_id not in seen_ids:
@@ -1416,7 +1444,8 @@ class KnowledgeDataset:
         if self.demand_ledger_path is None:
             return
         dedup_key = (miss_reason, str(query or "").strip().casefold())
-        if len(self._demand_miss_seen) >= 256 and dedup_key not in self._demand_miss_seen:
+        # Per-session rate-limit/dedup: identical repeated misses write at most once per process
+        if dedup_key in self._demand_miss_seen or len(self._demand_miss_seen) >= 256:
             return
         self._demand_miss_seen.add(dedup_key)
         try:
@@ -1429,8 +1458,8 @@ class KnowledgeDataset:
                 query_type=query_type,
                 club_hint=club_hint or None,
             )
-        except OSError:
-            # Graceful read-only fallback
+        except (OSError, ValueError):
+            # Graceful read-only or corrupt-file fallback
             pass
 
     def _resolve_response(self, matches: list[dict], query: str, club_hint: str) -> dict:
@@ -1813,15 +1842,35 @@ class KnowledgeDataset:
 
         club_display, org_id, _ = self._resolve_club_info(club_query)
 
+        # Use pre-built O(1) by_org_season index when (org_id, season) are known
+        indexed_rows = self.by_org_season.get((org_id, season), ()) if (org_id and season) else None
+        ledger_source = (
+            [r for r in indexed_rows if r.get("_index_source") == "roster_ledger"]
+            if indexed_rows is not None
+            else self.roster_ledger
+        )
+        master_source = (
+            [r for r in indexed_rows if r.get("_index_source") == "master_rows"]
+            if indexed_rows is not None
+            else self.master_rows
+        )
+        foreign_source = (
+            [r for r in indexed_rows if r.get("_index_source") == "foreign_rows"]
+            if indexed_rows is not None
+            else self.foreign_rows
+        )
+
         ledger_entries: List[Dict[str, Any]] = []
-        for entry in self.roster_ledger:
+        for entry in ledger_source:
             if not record_visible_to_tier(entry, tier):
                 continue
-            if not self._club_matches(entry.get("club"), club_query):
-                continue
-            if season and str(entry.get("season") or "").strip() != season:
-                continue
-            ledger_entries.append(copy.deepcopy(entry))
+            if indexed_rows is None:
+                if not self._club_matches(entry.get("club") or entry.get("organization_id"), club_query):
+                    continue
+                if season and str(entry.get("season") or "").strip() != season:
+                    continue
+            clean_entry = {k: v for k, v in entry.items() if k != "_index_source"}
+            ledger_entries.append(copy.deepcopy(clean_entry))
 
         movement_ledger: Dict[str, List[Dict[str, Any]]] = {}
         contract_dist: Dict[str, int] = {}
@@ -1839,19 +1888,44 @@ class KnowledgeDataset:
                 else:
                     active_domestic.append(entry)
 
-        # Fallback / supplement from MASTER.csv if ledger had no active domestic
+        # Supplement from master_rows / foreign_rows (using pre-built index when available)
         if not active_domestic:
-            for row in self.master_rows:
+            for row in master_source:
                 if not record_visible_to_tier(row, tier):
                     continue
+                if indexed_rows is None:
+                    if not (
+                        self._club_matches(row.get("organization_id"), club_query)
+                        or self._club_matches(row.get("club") or row.get("club_official"), club_query)
+                    ):
+                        continue
+                    if season and str(row.get("season") or "").strip() != season:
+                        continue
+                clean_row = {k: v for k, v in row.items() if k != "_index_source"}
+                active_domestic.append(copy.deepcopy(clean_row))
+
+        existing_foreign_names = {
+            str(r.get("player_zh") or r.get("player_name") or r.get("canonical_name") or "").strip().casefold()
+            for r in active_foreign
+        }
+        for frow in foreign_source:
+            if not record_visible_to_tier(frow, tier):
+                continue
+            if indexed_rows is None:
                 if not (
-                    self._club_matches(row.get("organization_id"), club_query)
-                    or self._club_matches(row.get("club"), club_query)
+                    self._club_matches(frow.get("organization_id"), club_query)
+                    or self._club_matches(frow.get("club") or frow.get("club_official"), club_query)
                 ):
                     continue
-                if season and str(row.get("season") or "").strip() != season:
+                if season and str(frow.get("season") or "").strip() != season:
                     continue
-                active_domestic.append(copy.deepcopy(row))
+            fname_k = str(frow.get("player_zh") or frow.get("player_en") or frow.get("player") or "").strip().casefold()
+            if fname_k and fname_k in existing_foreign_names:
+                continue
+            if fname_k:
+                existing_foreign_names.add(fname_k)
+            clean_frow = {k: v for k, v in frow.items() if k != "_index_source"}
+            active_foreign.append(copy.deepcopy(clean_frow))
 
         # 3-facet coaching staff view
         coaching_staff: Optional[Dict[str, Any]] = None
@@ -1867,11 +1941,22 @@ class KnowledgeDataset:
                                                            if row.get("season") in (None, "", season)]
                             break
 
-        # Translate discrepancy_code to Chinese label for public tier
+        # Translate raw English role & discrepancy enums to canonical Chinese for public tier
         if tier == "public" and isinstance(coaching_staff, dict) and isinstance(coaching_staff.get("staff"), list):
             for _st in coaching_staff["staff"]:
-                if isinstance(_st, dict) and _st.get("discrepancy_code"):
-                    _st["discrepancy_label_zh"] = display_discrepancy_zh(_st.get("discrepancy_code"))
+                if not isinstance(_st, dict):
+                    continue
+                for _rk in ("role", "league_listed_role", "club_appointed_role", "gameday_acting_role"):
+                    if _rk in _st and _st[_rk] is not None:
+                        _rv = str(_st[_rk]).strip()
+                        if _rv.upper() == "OBSERVED_EMPTY":
+                            _st[_rk] = "未见公开任命记录"
+                        elif _rv:
+                            _st[_rk] = display_role_zh(_rv)
+                if _st.get("discrepancy_code"):
+                    _zh_disc = display_discrepancy_zh(_st.get("discrepancy_code"))
+                    _st["discrepancy_label_zh"] = _zh_disc
+                    _st["discrepancy_code"] = _zh_disc
 
         freshness = (
             self.published_projection_view.get("freshness")
@@ -1884,7 +1969,7 @@ class KnowledgeDataset:
         )
         proj_clubs = self.published_projection_view.get("club_cards_by_org")
         proj_club_md: Optional[str] = None
-        if tier == "public" and org_id and isinstance(proj_clubs, Mapping):
+        if tier == "public" and self._cutoff is None and org_id and isinstance(proj_clubs, Mapping):
             entry_proj = proj_clubs.get(org_id)
             if isinstance(entry_proj, Mapping) and isinstance(entry_proj.get("markdown"), str):
                 proj_club_md = entry_proj["markdown"]
@@ -2437,6 +2522,7 @@ class KnowledgeDataset:
         view = copy.copy(self)
         view._cutoff = cutoff
         view.demand_ledger_path = None
+        view.published_projection_view = {}
         gaps = 0
 
         person_uid = args.get("person_uid") or args.get("person_hint")
@@ -2668,6 +2754,9 @@ class KnowledgeDataset:
             available(self._raw_season_stats, "season_stats"), available(self._raw_game_logs, "game_logs"), view.persons,
             view.organizations, self.identity_links, cutoff,
         )
+        view.foreign_rows = available(self.foreign_rows, "foreign_rows")
+        view.by_person_uid = MappingProxyType(view._person_by_uid)
+        view.by_org_season = view._build_org_season_index()
         return view, gaps
 
     def _ruleset_version(self, season: str) -> str:

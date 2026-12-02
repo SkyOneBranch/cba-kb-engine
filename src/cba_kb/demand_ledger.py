@@ -19,7 +19,12 @@ from typing import Any, Dict, List, Mapping, Optional
 from .common import atomic
 
 DEMAND_LEDGER_SCHEMA = "cba-kb.demand-ledger.v1"
-_SECRET_LIKE_RE = re.compile(r"(?:synth-|ghp_|sk-|dt-uid-|JOB-|[A-Za-z0-9_./+~=-]{32,})")
+_SECRET_LIKE_RE = re.compile(
+    r"(?:synth-|ghp_|sk-|dt-uid-|JOB-|[A-Za-z0-9_./+~=-]{32,}|"
+    r"(?:password|passwd|pwd|secret|token|api[_-]?key|authorization|cookie)\s*[:=]\s*\S+|"
+    r"\bbearer\s+\S+)",
+    re.IGNORECASE,
+)
 
 
 def normalize_and_redact_query_key(raw_query: str) -> str:

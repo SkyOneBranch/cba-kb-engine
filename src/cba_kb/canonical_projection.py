@@ -998,12 +998,13 @@ def ingest_ten_year_domestic_corpus(
         player_name = str(raw.get("player") or "").strip()
         record_key = str(raw.get("record_key") or f"{season}|{club_id}|{idx}|{player_name}").strip()
 
-        # 4-class null/unknown state evaluation
+        # 4-class null/unknown state evaluation (distinguish absent column vs blank cell)
+        cat_col_present = "contract_category" in raw
         raw_cat = str(raw.get("contract_category") or "").strip()
         if raw_cat:
             contract_cat_display = raw_cat
             cat_state = "VERIFIED_VALUE"
-        elif season in PRE_SALARY_CAP_SEASONS:
+        elif (not cat_col_present) or (season in PRE_SALARY_CAP_SEASONS):
             contract_cat_display = null_state_display(
                 "SOURCE_COLUMN_ABSENT", season=season, field_name="contract_category"
             )
@@ -1398,6 +1399,11 @@ def deduplicate_cross_source_domestic_rows(
         parsed_dt = _parse_published_date(r.get("published_at") or r.get("effective_at"))
         has_date = 1 if parsed_dt is not None else 0
         date_ord = parsed_dt.toordinal() if parsed_dt is not None else 0
+        raw_prio = r.get("source_priority")
+        try:
+            neg_prio = -int(raw_prio) if raw_prio is not None else -100
+        except (TypeError, ValueError):
+            neg_prio = -100
         is_coll = 1 if r.get("collector_registration") else 0
         has_cat = 1 if _clean_display_field(r.get("contract_category") or r.get("display_contract_category")) else 0
         has_iso = 1 if normalize_cn_date_to_iso(r.get("contract_expires_on")) else 0
@@ -1407,24 +1413,25 @@ def deduplicate_cross_source_domestic_rows(
             for k in ("registration_method", "former_club_raw", "former_club", "source_url")
             if _clean_display_field(r.get(k))
         )
-        return (has_pers, has_date, date_ord, is_coll, has_cat + has_iso, has_term + has_extra, 0)
+        return (has_pers, has_date, date_ord, neg_prio, is_coll, has_cat + has_iso, has_term + has_extra)
 
     def _partition_temporal_events(part: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+        """Split a same-status bucket into distinct temporal registration events.
+
+        Two rows with two distinct valid `published_at`/`effective_at` dates are NEVER
+        merged into one event (even if their contract fields are identical). Merging only
+        happens when both share the same date or at least one lacks a valid date.
+        """
         event_groups: List[List[Dict[str, Any]]] = []
         for r in part:
             r_dt = _parse_published_date(r.get("published_at") or r.get("effective_at"))
-            r_cat = _clean_display_field(r.get("contract_category") or r.get("display_contract_category"))
-            r_exp = normalize_cn_date_to_iso(r.get("contract_expires_on")) or ""
             placed = False
             for grp in event_groups:
                 rep = grp[0]
                 g_dt = _parse_published_date(rep.get("published_at") or rep.get("effective_at"))
-                g_cat = _clean_display_field(rep.get("contract_category") or rep.get("display_contract_category"))
-                g_exp = normalize_cn_date_to_iso(rep.get("contract_expires_on")) or ""
                 same_date = (r_dt is not None and g_dt is not None and r_dt == g_dt)
                 missing_date = (r_dt is None or g_dt is None)
-                same_atom = bool(r_cat == g_cat and r_exp == g_exp)
-                if same_date or missing_date or same_atom:
+                if same_date or missing_date:
                     grp.append(r)
                     placed = True
                     break

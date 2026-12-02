@@ -559,6 +559,7 @@ class ClubRegistry:
                     self._search_pinyin[nk] = spec.organization_id
 
         # Index any extra/override organization profiles provided by dataset
+        # NEVER allow external aliases to bypass typo isolation, ambiguity refusal, or sponsor season windows
         if organizations:
             for org in organizations:
                 if not isinstance(org, Mapping):
@@ -575,7 +576,13 @@ class ClubRegistry:
                     )
                 for raw_key in (oid, cname, sname, *(org.get("aliases") or ())):
                     nk = _norm(raw_key)
-                    if nk and nk not in self._ambiguous and nk not in self._strict_exact:
+                    if (
+                        nk
+                        and nk not in self._ambiguous
+                        and nk not in self._search_typos
+                        and nk not in self._strict_sponsors
+                        and nk not in self._strict_exact
+                    ):
                         self._strict_exact[nk] = oid
 
         # Optional COL v0.7.9 static pinyin hints file (graceful fallback if absent)
@@ -647,27 +654,29 @@ class ClubRegistry:
         if nk in self._ambiguous:
             return self._ambiguous_res(self._ambiguous[nk])
 
-        # 1. Exact authoritative match
+        # 1. Season-scoped sponsor check FIRST when season is explicitly provided
+        #    so bounded names (e.g. 广东东阳光 2024-2030, 八一南昌 2018-2020) respect their era window
+        sponsor_hits = self._strict_sponsors.get(nk)
+        year = _season_start_year(season)
+        if sponsor_hits and year is not None:
+            valid = [
+                oid
+                for oid, s_y, e_y in sponsor_hits
+                if (s_y is None or year >= s_y) and (e_y is None or year <= e_y)
+            ]
+            unique_valid = list(dict.fromkeys(valid))
+            if len(unique_valid) == 1:
+                return self._resolved(unique_valid[0], match_kind="sponsor")
+            if len(unique_valid) > 1:
+                return self._ambiguous_res(unique_valid)
+            return ClubResolution(status="UNRESOLVED")
+
+        # 2. Exact authoritative match (timeless legal/city/mascot/predecessor names)
         if nk in self._strict_exact:
             return self._resolved(self._strict_exact[nk], match_kind="exact")
 
-        # 2. Season-scoped sponsor match
-        sponsor_hits = self._strict_sponsors.get(nk)
+        # 3. Unscoped sponsor match (when season is omitted)
         if sponsor_hits:
-            year = _season_start_year(season)
-            if year is not None:
-                valid = [
-                    oid
-                    for oid, s_y, e_y in sponsor_hits
-                    if (s_y is None or year >= s_y) and (e_y is None or year <= e_y)
-                ]
-                unique_valid = list(dict.fromkeys(valid))
-                if len(unique_valid) == 1:
-                    return self._resolved(unique_valid[0], match_kind="sponsor")
-                if len(unique_valid) > 1:
-                    return self._ambiguous_res(unique_valid)
-                # Outside configured window: do NOT guess in strict mode
-                return ClubResolution(status="UNRESOLVED")
             unique_all = list(dict.fromkeys(oid for oid, _, _ in sponsor_hits))
             if len(unique_all) == 1:
                 return self._resolved(unique_all[0], match_kind="sponsor")
