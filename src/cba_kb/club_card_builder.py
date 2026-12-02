@@ -398,7 +398,7 @@ def build_club_panorama_card(
                     all_members_set.add(cname)
                     break
 
-    from_season = season_list[0]
+    from_season = season_list[-2] if len(season_list) >= 2 else season_list[0]
     to_season = season_list[-1]
     prev_players = season_player_sets.get(from_season, set())
     curr_players = season_player_sets.get(to_season, set())
@@ -509,25 +509,10 @@ def build_club_panorama_card(
         if org.get("city"):
             lines.append(f"- 所在城市：{org['city']}")
 
-        lines.extend([
-            "",
-            "## 休赛期阵容变动",
-            f"- 对比周期：{from_season} -> {to_season}",
-            f"- 留队球员（含留用外援）（{len(retained_players)}）：{'、'.join(retained_players) if retained_players else '无'}",
-            f"- 新援与青训上调（{len(joined_players)}）：{'、'.join(joined_players) if joined_players else '无'}",
-            f"- 退役转任本队教练（{len(retired_to_coach_players)}）：{'、'.join(retired_to_coach_players) if retired_to_coach_players else '无'}",
-            f"- 离队/转会球员（{len(departed_players)}）：{'、'.join(departed_players) if departed_players else '无'}",
-            f"- 25-26 阶段性注册/出场外援（{len(staged_foreign_players)}）：{'、'.join(staged_foreign_players) if staged_foreign_players else '无'}",
-        ])
-
-        lines.extend([
-            "",
-            f"## 跨赛季阵容名单（{'、'.join(season_list)}）",
-        ])
-        for s in season_list:
-            dom_rows = roster_by_season[s]["domestic"]
-            for_rows = roster_by_season[s]["foreign"]
-            lines.extend(["", f"### {s} 国内球员名单"])
+        def _append_season_roster_tables(s_label: str) -> None:
+            dom_rows = roster_by_season[s_label]["domestic"]
+            for_rows = roster_by_season[s_label]["foreign"]
+            lines.extend(["", f"### {s_label} 国内球员名单"])
             if dom_rows:
                 lines.extend([
                     "| 球员 | 合同类别 | 到期日 | 注册方式 | 原俱乐部 | 注册状态 | 覆盖状态 |",
@@ -539,6 +524,8 @@ def build_club_panorama_card(
                     exp = str(r.get("contract_expires_on") or r.get("contract_term_raw") or "未记录").strip() or "未记录"
                     method = str(r.get("registration_method") or "未记录").strip() or "未记录"
                     former = str(r.get("former_club_raw") or r.get("display_former_club") or r.get("former_club") or "未记录").strip() or "未记录"
+                    if former == "/":
+                        former = "未记录"
                     reg_st = str(r.get("display_status") or r.get("registration_status_raw") or r.get("registration_status") or "未记录").strip() or "未记录"
                     cov_st = str(r.get("display_coverage_status") or "待核实").strip() or "待核实"
                     if is_public:
@@ -556,7 +543,7 @@ def build_club_panorama_card(
             if for_rows:
                 lines.extend([
                     "",
-                    f"### {s} 外籍球员名单",
+                    f"### {s_label} 外籍球员名单",
                     "| 中文名 | 英文名 | 位置 | 球衣号码 |",
                     "| --- | --- | --- | --- |",
                 ])
@@ -570,26 +557,19 @@ def build_club_panorama_card(
                         p_en = _sanitize_public_free_text(p_en, fallback="-")
                     lines.append(f"| {p_zh} | {p_en} | {pos} | {jersey} |")
 
-        if normalized_facets:
-            from .canonical_projection import display_role_zh, normalize_coach_role_code
+        def _render_staff_facet_lines(facets: Sequence[Mapping[str, Any]]) -> None:
+            from .canonical_projection import display_role_zh
 
-            lines.extend(["", "## 教练组与治理角色"])
             empty_label = "未见公开任命记录" if is_public else "OBSERVED_EMPTY"
-            seen_coach_keys: set[tuple[str, str, str]] = set()
-            for fd in normalized_facets:
+            for fd in facets:
                 c_name = str(fd.get("person_name") or fd.get("person_uid") or "-")
                 c_season = str(fd.get("season") or "-")
                 raw_l = fd.get("league_listed_role")
                 raw_c = fd.get("club_appointed_role")
                 raw_g = fd.get("gameday_acting_role")
-                norm_code = normalize_coach_role_code(raw_l or raw_c or raw_g)
-                dedup_key = (c_name, c_season, norm_code)
-                if dedup_key in seen_coach_keys:
-                    continue
-                seen_coach_keys.add(dedup_key)
-                l_role = display_role_zh(raw_l) if raw_l else empty_label
-                c_role = display_role_zh(raw_c) if raw_c else empty_label
-                g_role = display_role_zh(raw_g) if raw_g else empty_label
+                l_role = display_role_zh(raw_l) if raw_l and str(raw_l).strip().upper() != "OBSERVED_EMPTY" else empty_label
+                c_role = display_role_zh(raw_c) if raw_c and str(raw_c).strip().upper() != "OBSERVED_EMPTY" else empty_label
+                g_role = display_role_zh(raw_g) if raw_g and str(raw_g).strip().upper() != "OBSERVED_EMPTY" else empty_label
                 lines.append(
                     f"- {c_name}（{c_season}）：联赛注册 `{l_role}`｜俱乐部任命 `{c_role}`｜临场执教 `{g_role}`"
                 )
@@ -599,6 +579,99 @@ def build_club_panorama_card(
                     expl = _sanitize_public_free_text(raw_expl, fallback="-") if is_public else raw_expl
                     if expl and expl != "-":
                         lines.append(f"  * 制度口径差异（{d_code}）：{expl}")
+
+        # Deduplicate staff facets strictly by (org_id, season, person_name, normalized_role_code)
+        # while never merging two distinct explicit PERS-* UIDs.
+        deduped_facets: List[Dict[str, Any]] = []
+        if normalized_facets:
+            from .canonical_projection import normalize_coach_role_code
+
+            def _non_empty_facet_val(v: Any) -> bool:
+                s = str(v or "").strip()
+                return bool(s) and s.upper() != "OBSERVED_EMPTY"
+
+            staff_buckets: Dict[tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+            staff_order: List[tuple[str, str, str, str]] = []
+            for fd in normalized_facets:
+                c_name_key = str(fd.get("person_name") or fd.get("person_uid") or "-").strip().casefold()
+                c_season = str(fd.get("season") or "").strip()
+                norm_code = normalize_coach_role_code(
+                    fd.get("league_listed_role") or fd.get("club_appointed_role") or fd.get("gameday_acting_role")
+                )
+                bkey = (organization_id, c_season, c_name_key, norm_code)
+                if bkey not in staff_buckets:
+                    staff_buckets[bkey] = []
+                    staff_order.append(bkey)
+                staff_buckets[bkey].append(fd)
+
+            def _facet_rank(item: Mapping[str, Any]) -> tuple[int, int, int]:
+                has_disc = 1 if item.get("has_institutional_discrepancy") else 0
+                has_uid = 1 if str(item.get("person_uid") or "").strip().startswith("PERS-") else 0
+                filled = sum(
+                    1
+                    for k in ("league_listed_role", "club_appointed_role", "gameday_acting_role", "discrepancy_explanation")
+                    if _non_empty_facet_val(item.get(k))
+                )
+                return (has_disc, filled, has_uid)
+
+            for bkey in staff_order:
+                grp = staff_buckets[bkey]
+                distinct_uids = {
+                    str(x.get("person_uid") or "").strip()
+                    for x in grp
+                    if str(x.get("person_uid") or "").strip().startswith("PERS-")
+                }
+                if len(distinct_uids) > 1:
+                    by_u: Dict[str, List[Dict[str, Any]]] = {}
+                    for x in grp:
+                        by_u.setdefault(str(x.get("person_uid") or "").strip(), []).append(x)
+                    for sub in by_u.values():
+                        deduped_facets.append(sorted(sub, key=_facet_rank, reverse=True)[0])
+                else:
+                    ranked_grp = sorted(grp, key=_facet_rank, reverse=True)
+                    winner = dict(ranked_grp[0])
+                    for other in ranked_grp[1:]:
+                        for rk in ("person_uid", "league_listed_role", "club_appointed_role", "gameday_acting_role", "discrepancy_code", "discrepancy_explanation"):
+                            if not _non_empty_facet_val(winner.get(rk)) and _non_empty_facet_val(other.get(rk)):
+                                winner[rk] = other[rk]
+                        if other.get("has_institutional_discrepancy"):
+                            winner["has_institutional_discrepancy"] = True
+                    deduped_facets.append(winner)
+
+        staff_seasons_present = sorted(
+            {str(fd.get("season") or "").strip() for fd in deduped_facets if str(fd.get("season") or "").strip()}
+        )
+        active_staff_season = to_season if to_season in staff_seasons_present else (
+            staff_seasons_present[-1] if staff_seasons_present else to_season
+        )
+        current_staff_facets = [
+            fd for fd in deduped_facets
+            if str(fd.get("season") or "").strip() in ("", active_staff_season)
+        ]
+        historical_staff_by_season: Dict[str, List[Dict[str, Any]]] = {}
+        for fd in deduped_facets:
+            cs = str(fd.get("season") or "").strip()
+            if cs and cs != active_staff_season:
+                historical_staff_by_season.setdefault(cs, []).append(fd)
+
+        # --- Top Core Area: Latest Season Roster + Current Staff + Offseason Diff + Stories + Social ---
+        lines.extend(["", f"## {to_season} 最新阵容"])
+        _append_season_roster_tables(to_season)
+
+        if current_staff_facets:
+            lines.extend(["", "## 教练组与治理角色"])
+            _render_staff_facet_lines(current_staff_facets)
+
+        lines.extend([
+            "",
+            "## 休赛期阵容变动",
+            f"- 对比周期：{from_season} -> {to_season}",
+            f"- 留队球员（含留用外援）（{len(retained_players)}）：{'、'.join(retained_players) if retained_players else '无'}",
+            f"- 新援与青训上调（{len(joined_players)}）：{'、'.join(joined_players) if joined_players else '无'}",
+            f"- 退役转任本队教练（{len(retired_to_coach_players)}）：{'、'.join(retired_to_coach_players) if retired_to_coach_players else '无'}",
+            f"- 离队/转会球员（{len(departed_players)}）：{'、'.join(departed_players) if departed_players else '无'}",
+            f"- 25-26 阶段性注册/出场外援（{len(staged_foreign_players)}）：{'、'.join(staged_foreign_players) if staged_foreign_players else '无'}",
+        ])
 
         if projected_stories:
             lines.extend(["", "## 球队故事与关键事件"])
@@ -656,6 +729,23 @@ def build_club_panorama_card(
                 ep_tag = str(post.get("epistemic_tag") or "[俱乐部官方蓝V · CLUB_OFFICIAL]")
                 link_part = f"（[原动态]({p_url})）" if p_url else ""
                 lines.append(f"- [{p_date}] {ep_tag} {p_sum}{link_part}")
+
+        # --- Bottom Historical Reference Area: Reverse Chronological Order ---
+        historical_seasons = list(reversed(season_list[:-1]))
+        extra_hist_staff_seasons = sorted(
+            [s for s in historical_staff_by_season if s not in historical_seasons],
+            reverse=True,
+        )
+        if historical_seasons or extra_hist_staff_seasons:
+            lines.extend(["", "## 跨赛季阵容名单（历史赛季档案 · 倒序）"])
+            for s in historical_seasons:
+                _append_season_roster_tables(s)
+                if historical_staff_by_season.get(s):
+                    lines.extend(["", f"### {s} 历史教练组与治理角色"])
+                    _render_staff_facet_lines(historical_staff_by_season[s])
+            for s in extra_hist_staff_seasons:
+                lines.extend(["", f"### {s} 历史教练组与治理角色"])
+                _render_staff_facet_lines(historical_staff_by_season[s])
 
         ref_md = cit_reg.render_markdown_references(heading="## 参考资料")
         if ref_md:

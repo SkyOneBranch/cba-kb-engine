@@ -1426,6 +1426,23 @@ def _build_refresh_output(
     )
     if staff_snapshots or (staging / "team_staff_snapshots.jsonl").exists():
         _apply_staff_projection(staging, clubs, staff_snapshots)
+    # REQ-260-2: Cross-source same-season domestic & foreign deduplication + ABSORBED_SAME_EVENT accounting
+    from .canonical_projection import (
+        deduplicate_cross_source_domestic_rows,
+        deduplicate_cross_source_foreign_rows,
+    )
+    _dedup_fallback_sha = str(source.manifest_sha or hashlib.sha256(b"cross-source-dedup").hexdigest())
+    if master_rows:
+        master_rows, _abs_dom_inputs, _cross_dom_conflicts = deduplicate_cross_source_domestic_rows(
+            master_rows, fallback_sha256=_dedup_fallback_sha
+        )
+        ten_year_lineage_inputs.extend(_abs_dom_inputs)
+        req260_conflicts.extend(_cross_dom_conflicts)
+    if foreign_rows:
+        foreign_rows, _abs_for_inputs = deduplicate_cross_source_foreign_rows(
+            foreign_rows, fallback_sha256=_dedup_fallback_sha
+        )
+        ten_year_lineage_inputs.extend(_abs_for_inputs)
     # Persist updated master_rows (containing full atomic contract fields) into staging for MCP shards
     if master_rows:
         for _mrow in master_rows:
@@ -1590,6 +1607,22 @@ def _build_refresh_output(
             if m_oid and m_s:
                 master_seasons_by_org[m_oid].add(m_s)
 
+    # Load optional institutional coach_role_facets (e.g. club_appointed_role vs league_listed_role)
+    facets_by_org: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    _pilot_ctx = _read_json_if_exists(staging / "shenzhen_pilot_context.json", None)
+    if _pilot_ctx is None:
+        for _hitem in [*history, source]:
+            _raw_pc = _hitem.files.get("shenzhen_pilot_context.json")
+            if _raw_pc:
+                _pilot_ctx = json.loads(_raw_pc.decode("utf-8"))
+                break
+    if isinstance(_pilot_ctx, Mapping):
+        for _cf in _pilot_ctx.get("coach_role_facets") or ():
+            if isinstance(_cf, Mapping):
+                _coid = str(_cf.get("organization_id") or _pilot_ctx.get("organization_id") or "").strip()
+                if _coid:
+                    facets_by_org[_coid].append(dict(_cf))
+
     club_entries: List[Dict[str, Any]] = []
     for org in clubs:
         oid = str(org.get("organization_id") or "").strip()
@@ -1601,6 +1634,12 @@ def _build_refresh_output(
             club_seasons = sorted(master_seasons_by_org.get(oid) or set(org.get("seasons") or ("2017-2018", "2018-2019", "2019-2020")))
         else:
             club_seasons = sorted({previous_season, target_season, *master_seasons_by_org.get(oid, ())})
+        _club_ctx_f = _read_json_if_exists(staging / "clubs" / oid / "club_context.json", {})
+        club_coach_facets = list(facets_by_org.get(oid) or ())
+        if isinstance(_club_ctx_f, Mapping):
+            for _cf in _club_ctx_f.get("coach_role_facets") or ():
+                if isinstance(_cf, Mapping):
+                    club_coach_facets.append(dict(_cf))
         club_card = build_club_panorama_card(
             cname,
             seasons=club_seasons,
@@ -1608,6 +1647,7 @@ def _build_refresh_output(
             master_rows=master_rows,
             foreign_rows=foreign_rows,
             staff_snapshots=staff_snapshots,
+            coach_role_facets=club_coach_facets or None,
             story_records=stories,
             roster_ledger=roster_ledger,
             visibility="public_safe",
