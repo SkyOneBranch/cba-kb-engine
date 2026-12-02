@@ -300,8 +300,10 @@ class TestP01FourEntityCoreModel:
         assert facets.has_institutional_discrepancy is True
         assert facets.discrepancy_code == INSTITUTIONAL_DISCREPANCY_CODE
         assert facets.discrepancy_explanation
-        assert "ASSISTANT_COACH" in facets.discrepancy_explanation
-        assert "HEAD_COACH" in facets.discrepancy_explanation
+        assert "助理教练" in facets.discrepancy_explanation
+        assert "主教练" in facets.discrepancy_explanation
+        assert "ASSISTANT_COACH" not in facets.discrepancy_explanation
+        assert "HEAD_COACH" not in facets.discrepancy_explanation
 
         # Aligned roles -> no discrepancy
         aligned = build_coach_role_facets(
