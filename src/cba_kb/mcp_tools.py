@@ -1506,9 +1506,28 @@ class KnowledgeDataset:
                     return True
                 return f.get("public_export_allowed") is True and f.get("visibility") == "public_safe"
 
+            proj_cutoff = self._cutoff
+            if proj_cutoff is None:
+                proj_as_of_raw = (
+                    (self.published_projection_view.get("as_of") if isinstance(self.published_projection_view, Mapping) else None)
+                    or (self.operational_checkpoint.get("observed_until") if isinstance(self.operational_checkpoint, Mapping) else None)
+                )
+                if isinstance(proj_as_of_raw, str) and proj_as_of_raw.strip():
+                    try:
+                        proj_cutoff = parse_as_of(proj_as_of_raw.strip())
+                    except ValueError:
+                        proj_cutoff = None
+
+            def _fact_in_cutoff(f: Mapping[str, Any]) -> bool:
+                if proj_cutoff is None:
+                    return True
+                kt = f.get("known_time") or f.get("published_at")
+                et = f.get("effective_at") or f.get("published_at")
+                return proj_cutoff.includes(kt) and proj_cutoff.includes(et)
+
             person_facts = [
                 f for f in self.canonical_facts
-                if str(f.get("person_uid") or "") == uid and _fact_visible(f)
+                if str(f.get("person_uid") or "") == uid and _fact_visible(f) and _fact_in_cutoff(f)
             ]
             winning_by_uid = (
                 self.published_projection_view.get("winning_contracts_by_uid")

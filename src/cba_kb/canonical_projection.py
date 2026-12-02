@@ -9,6 +9,7 @@ import csv
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 import hashlib
+import html
 import io
 import json
 from pathlib import Path
@@ -225,39 +226,44 @@ def validate_display_slots(mapping: Mapping[str, Any], slot_names: Iterable[str]
 
 
 def validate_public_html_visible_text(html_text: str, *, label: str) -> None:
-    """Fail closed if visible text in rendered PUBLIC_SAFE HTML contains internal IDs or raw enums.
+    """Fail closed if ANY visible text in rendered PUBLIC_SAFE HTML contains internal IDs or raw enums.
 
-    Strips `<script>`, `<style>`, `<details class="audit-drawer">...`? No — checks ALL visible
-    article/body text (only stripping `<script>`, `<style>`, and HTML tag attributes such as href URLs).
+    Strips `<script>`, `<style>`, and HTML tag markup (e.g. href attributes), decodes HTML entities
+    (blocking entity-encoded bypasses like `org&#45;cba&#45;secret`), and scans ALL visible text
+    including expandable `<details>` / `<summary>` blocks with zero exemptions.
     """
     stripped = _SCRIPT_STYLE_RE.sub(" ", html_text)
-    visible_text = _HTML_TAG_RE.sub(" ", stripped)
-    # Exclude explicit audit-drawer UID/club-code metadata lines where legacy v2.5.7 tests inspect them,
-    # while checking ALL visible Chinese display content outside `<details class="audit-drawer">`.
-    body_without_audit = re.sub(
-        r'<details\s+class="audit-drawer"[^>]*>.*?</details>',
-        " ",
-        stripped,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    visible_main = _HTML_TAG_RE.sub(" ", body_without_audit)
+    visible_text = html.unescape(_HTML_TAG_RE.sub(" ", stripped))
     for pat_label, pattern in _DISPLAY_SLOT_FORBIDDEN_PATTERNS:
-        match = pattern.search(visible_main)
+        match = pattern.search(visible_text)
         if match is not None:
             raise ValueError(f"DISPLAY_SLOT_VISIBLE_HTML_LEAK:{label}:{pat_label}:{match.group(0)}")
 
 
-def _parse_exact_date(value: Any) -> Optional[date]:
+def _parse_observed_date(value: Any) -> Optional[date]:
     if not isinstance(value, str):
         return None
     text = value.strip()
     if not text:
         return None
-    m = re.match(r"^(\d{4}-\d{2}-\d{2})", text)
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})(?:$|[T\s])", text)
     if not m:
         return None
     try:
         return date.fromisoformat(m.group(1))
+    except ValueError:
+        return None
+
+
+def _parse_birth_date(value: Any) -> Optional[date]:
+    """Strictly parse birth_date as exact YYYY-MM-DD (rejecting malformed suffixes like 1990-01-01INVALID)."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not _ISO_DATE_RE.fullmatch(text):
+        return None
+    try:
+        return date.fromisoformat(text)
     except ValueError:
         return None
 
@@ -269,9 +275,9 @@ def classify_person_age_status(
     reference_year: int = 2026,
 ) -> str:
     """Classify age at exact `observed_until` date: 'ADULT' | 'MINOR' | 'UNKNOWN_AGE' (fail-closed)."""
-    ref_date = _parse_exact_date(observed_until) or date(int(reference_year), 11, 28)
+    ref_date = _parse_observed_date(observed_until) or date(int(reference_year), 11, 28)
     birth_raw = person.get("birth_date") or person.get("dob")
-    birth_dt = _parse_exact_date(birth_raw)
+    birth_dt = _parse_birth_date(birth_raw)
     if birth_dt is None:
         return "UNKNOWN_AGE"
     if birth_dt > ref_date:
@@ -508,11 +514,12 @@ def resolve_atomic_contract_rows(
         `ABSORBED_SAME_EVENT` or `ISOLATED_CONFLICT`.
     """
     assert rows, "resolve_atomic_contract_rows requires at least 1 row"
-    scored: List[Tuple[Tuple[int, int, str], int, Mapping[str, Any], AtomicContractGroup]] = []
+    scored: List[Tuple[Tuple[int, int, int, str], int, Mapping[str, Any], AtomicContractGroup]] = []
     for idx, row in enumerate(rows):
         grp = extract_atomic_contract_group(row)
-        # Prefer explicit higher priority (lower int), then higher completeness, then deterministic key
-        sort_key = (grp.source_priority, -grp.completeness_score(), str(grp.record_id or idx))
+        # Prefer sources with actual contract fields over coarse missing-column rows, then declared priority
+        has_content_rank = 0 if grp.completeness_score() > 0 else 1
+        sort_key = (has_content_rank, grp.source_priority, -grp.completeness_score(), str(grp.record_id or idx))
         scored.append((sort_key, idx, row, grp))
 
     scored.sort(key=lambda item: item[0])
@@ -526,10 +533,18 @@ def resolve_atomic_contract_rows(
         }
     )
 
+    # Pairwise conflict detection across ALL sources (a coarse row can never mask conflicts between complete sources)
+    all_groups = [g for _, _, _, g in scored]
+    pairwise_conflicting_indices: set[int] = set()
+    for i in range(len(all_groups)):
+        for j in range(i + 1, len(all_groups)):
+            if all_groups[i].conflicts_with(all_groups[j]):
+                pairwise_conflicting_indices.add(i)
+                pairwise_conflicting_indices.add(j)
+
     conflicts: List[FieldConflictRecord] = []
     dispositions: List[Tuple[str, str]] = []
-    conflicting_groups = [g for _, _, _, g in scored[1:] if winner_grp.conflicts_with(g)]
-    has_conflict = bool(conflicting_groups)
+    has_conflict = bool(pairwise_conflicting_indices)
 
     if has_conflict:
         person_uid = str(winner_row.get("person_uid") or "")
@@ -539,6 +554,9 @@ def resolve_atomic_contract_rows(
         cid = "CONF-" + hashlib.sha256(
             f"{entity_key}|{winner_grp.record_id}|{len(scored)}".encode("utf-8")
         ).hexdigest()[:12]
+        conflicting_non_winners = tuple(
+            asdict(all_groups[i]) for i in sorted(pairwise_conflicting_indices) if i != 0
+        )
         conflicts.append(
             FieldConflictRecord(
                 conflict_id=cid,
@@ -549,13 +567,13 @@ def resolve_atomic_contract_rows(
                 field_group="contract_atomic_group",
                 resolution_rule="declared_source_priority_atomic_group",
                 winning_source=asdict(winner_grp),
-                conflicting_sources=tuple(asdict(g) for g in conflicting_groups),
+                conflicting_sources=conflicting_non_winners,
             )
         )
 
-    for _, idx, _row, grp in scored[1:]:
+    for pos, (_, idx, _row, grp) in enumerate(scored[1:], start=1):
         rid = grp.record_id or f"row-{idx}"
-        if winner_grp.conflicts_with(grp):
+        if pos in pairwise_conflicting_indices:
             dispositions.append((rid, "ISOLATED_CONFLICT"))
         else:
             dispositions.append((rid, "ABSORBED_SAME_EVENT"))
@@ -791,6 +809,20 @@ def ingest_ten_year_domestic_corpus(
             if raw_org.startswith("ORG-CBA-"):
                 org_id = raw_org
         if not org_id:
+            # Never silently drop unmapped clubs; record as UNMAPPED_CLUB so lineage gate fails closed
+            unmapped_key = str(
+                raw.get("record_key")
+                or f"{raw.get('season', '')}|{club_id}|{idx}|{raw.get('player', '')}"
+            ).strip()
+            lineage_inputs.append(
+                {
+                    "input_id": unmapped_key,
+                    "domain": "domestic_registration_csv",
+                    "disposition": "UNMAPPED_CLUB",
+                    "output_ids": [],
+                    "source_sha256": source_sha256 or hashlib.sha256(unmapped_key.encode("utf-8")).hexdigest(),
+                }
+            )
             continue
 
         # Provision ORG-CBA-BAYI historical dissolved pavilion if referenced
@@ -950,16 +982,35 @@ def build_lineage_accounting_ledger(
     input_entries: Sequence[Mapping[str, Any]],
     output_entries: Sequence[Mapping[str, Any]],
 ) -> LineageAccountingLedger:
-    """Build strictly verified 100% bidirectional lineage ledger (zero fake traced counts)."""
+    """Build strictly verified 100% bidirectional lineage ledger (both input->output and output->input)."""
     disp_counts: Counter[str] = Counter({d: 0 for d in VALID_DISPOSITIONS})
+    output_id_set: set[str] = set()
+    for out in output_entries:
+        oid = str(out.get("output_id") or "").strip()
+        if oid:
+            output_id_set.add(oid)
+
     norm_inputs: List[Dict[str, Any]] = []
     input_sha_by_id: Dict[str, str] = {}
+    seen_input_ids: set[str] = set()
     accounted = 0
     for item in input_entries:
         in_id = str(item.get("input_id") or "").strip()
         disp = str(item.get("disposition") or "").strip()
         src_sha = str(item.get("source_sha256") or "").strip().lower()
-        valid_input = bool(in_id and disp in VALID_DISPOSITIONS and _SHA256_RE.fullmatch(src_sha))
+        out_ids = [str(x).strip() for x in (item.get("output_ids") or ()) if str(x).strip()]
+        is_unique = bool(in_id) and in_id not in seen_input_ids
+        if in_id:
+            seen_input_ids.add(in_id)
+        forward_ok = True
+        if disp == "PROJECTED_ACTIVE":
+            forward_ok = bool(out_ids) and all(oid in output_id_set for oid in out_ids)
+        valid_input = bool(
+            is_unique
+            and disp in VALID_DISPOSITIONS
+            and _SHA256_RE.fullmatch(src_sha)
+            and forward_ok
+        )
         if valid_input:
             disp_counts[disp] += 1
             accounted += 1
@@ -969,19 +1020,26 @@ def build_lineage_accounting_ledger(
                 "input_id": in_id,
                 "domain": str(item.get("domain") or ""),
                 "disposition": disp,
-                "output_ids": list(item.get("output_ids") or ()),
+                "output_ids": out_ids,
                 "source_sha256": src_sha,
+                "accounted": valid_input,
             }
         )
 
     norm_outputs: List[Dict[str, Any]] = []
+    seen_output_ids: set[str] = set()
     traced = 0
     for out in output_entries:
+        out_id = str(out.get("output_id") or "").strip()
+        is_unique_out = bool(out_id) and out_id not in seen_output_ids
+        if out_id:
+            seen_output_ids.add(out_id)
         src_ids = [str(x).strip() for x in (out.get("source_input_ids") or ()) if str(x).strip()]
         src_shas = [str(x).strip().lower() for x in (out.get("source_sha256s") or ()) if str(x).strip()]
         sha_set = set(src_shas)
         is_traced = bool(
-            src_ids
+            is_unique_out
+            and src_ids
             and src_shas
             and all(
                 sid in input_sha_by_id
@@ -994,7 +1052,7 @@ def build_lineage_accounting_ledger(
             traced += 1
         norm_outputs.append(
             {
-                "output_id": str(out.get("output_id") or ""),
+                "output_id": out_id,
                 "domain": str(out.get("domain") or ""),
                 "source_input_ids": src_ids,
                 "source_sha256s": src_shas,

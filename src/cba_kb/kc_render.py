@@ -1515,7 +1515,7 @@ def _render_wiki_v241_card(
     if is_public:
         audit_lines.append("- Visibility: PUBLIC_SAFE")
     p_uid_audit = str(unified_prof.get("person_uid") or bio_profile.get("person_uid") or "").strip()
-    if p_uid_audit:
+    if p_uid_audit and not is_public:
         audit_lines.append(f"- Person UID: {p_uid_audit}")
     if has_obs_horizon:
         obs_until = _pub_unk(obs_horizon.get("observed_until"))

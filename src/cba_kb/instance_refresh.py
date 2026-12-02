@@ -1767,24 +1767,38 @@ def _build_refresh_output(
                 "source_sha256": p_sha,
             })
 
-    for fact in req260_canonical_facts:
+    seen_reg_input_ids: set[str] = {str(e.get("input_id") or "") for e in lineage_inputs}
+    valid_person_uids = {p["person_uid"] for p in projected_persons}
+    valid_club_oids = {c["organization_id"] for c in projected_clubs}
+    for idx_f, fact in enumerate(req260_canonical_facts):
         ev_refs = [r for r in (fact.get("evidence_refs") or ()) if isinstance(r, str) and len(r) == 64]
         src_sha = ev_refs[0].lower() if ev_refs else default_sha
-        fid = str(fact.get("fact_id") or "")
+        fid = str(fact.get("fact_id") or f"FACT-{idx_f}")
+        if fid in seen_reg_input_ids:
+            fid = f"{fid}#{idx_f}"
+        seen_reg_input_ids.add(fid)
         uid_f = str(fact.get("person_uid") or "")
         oid_f = str(fact.get("organization_id") or "")
         is_pub = fact.get("public_export_allowed") is True and fact.get("visibility") == "public_safe"
+        out_targets = [
+            *(["person:" + uid_f] if uid_f in valid_person_uids else []),
+            *(["club:" + oid_f] if oid_f in valid_club_oids else []),
+        ]
         lineage_inputs.append({
             "input_id": fid,
             "domain": "registration_roster",
-            "disposition": "PROJECTED_ACTIVE" if is_pub else "RESTRICTED",
-            "output_ids": [f"person:{uid_f}", f"club:{oid_f}"] if is_pub else [],
+            "disposition": "PROJECTED_ACTIVE" if (is_pub and out_targets) else "RESTRICTED",
+            "output_ids": out_targets if is_pub else [],
             "source_sha256": src_sha,
         })
-    for rid, disp, r_sha in req260_reg_dispositions:
+    for idx_d, (rid, disp, r_sha) in enumerate(req260_reg_dispositions):
         valid_r_sha = str(r_sha).lower() if isinstance(r_sha, str) and len(r_sha) == 64 else default_sha
+        disp_id = str(rid)
+        if disp_id in seen_reg_input_ids:
+            disp_id = f"{disp_id}#disp-{idx_d}"
+        seen_reg_input_ids.add(disp_id)
         lineage_inputs.append({
-            "input_id": str(rid),
+            "input_id": disp_id,
             "domain": "registration_roster",
             "disposition": str(disp),
             "output_ids": [],
@@ -1851,6 +1865,18 @@ def _build_refresh_output(
             "source_input_ids": [f"person:{uid_p}"],
             "source_sha256s": [person_input_sha[uid_p]],
         })
+    # Register UNDECIDED historical club roster plain-text outputs so forward & reverse lineage match 100%
+    for oid_u, u_rows in undecided_by_org.items():
+        for u_row in u_rows:
+            rk = str(u_row.get("record_key") or "").strip()
+            r_sha = str(u_row.get("raw_sha256") or default_sha).lower()
+            if rk:
+                lineage_outputs.append({
+                    "output_id": f"club_historical_roster:{oid_u}:{rk}",
+                    "domain": "club_historical_roster",
+                    "source_input_ids": [rk],
+                    "source_sha256s": [r_sha],
+                })
     lineage_ledger = build_lineage_accounting_ledger(lineage_inputs, lineage_outputs).to_dict()
     if lineage_ledger["summary"]["unaccounted_inputs"] != 0 or lineage_ledger["summary"]["orphan_outputs"] != 0:
         raise ValueError(

@@ -483,3 +483,202 @@ def test_b8_minor_age_exact_birthday_and_unknown_age_fail_closed() -> None:
     assert is_minor_person({}, observed_until="2026-11-28") is True
     assert classify_person_age_status({"birth_date": "invalid-date"}, observed_until="2026-11-28") == "UNKNOWN_AGE"
     assert is_minor_person({"birth_date": "invalid-date"}, observed_until="2026-11-28") is True
+
+
+def test_b2_r2_current_query_never_falls_back_to_future_effective_contract(tmp_path: Path) -> None:
+    inst = tmp_path / "inst_b2_r2"
+    uid = "PERS-a260b2r20001"
+    batch = _make_batch(
+        inst,
+        "batch-b2-r2",
+        [
+            {
+                "person_uid": uid,
+                "canonical_name": "宋泽宇",
+                "aliases": [],
+                "status": "ACTIVE",
+                "primary_role": "PLAYER",
+                "roles": ["PLAYER"],
+                "role_tenures": [
+                    {
+                        "organization_id": GD_ORG,
+                        "organization_name": "广东东阳光",
+                        "season_start": SEASON_2526,
+                        "season_end": SEASON_2526,
+                        "role": "PLAYER",
+                    }
+                ],
+            }
+        ],
+    )
+    ev = _wev(batch, "Future effective contract")
+    _wjsonl(
+        batch / "registration_roster.jsonl",
+        [
+            {
+                "record_id": "REG-B2-FUTURE",
+                "person_uid": uid,
+                "organization_id": GD_ORG,
+                "canonical_name": "宋泽宇",
+                "season": SEASON_2627,
+                "role": "PLAYER",
+                "registration_type": "DOMESTIC",
+                "status": "REGISTERED",
+                "contract_category": "C",
+                "contract_expires_on": "2028-07-31",
+                "published_at": "2026-11-20T00:00:00Z",
+                "effective_at": "2027-01-01T00:00:00Z",
+                "source_url": SRC_PRIMARY,
+                "raw_sha256": ev,
+                "visibility": "public_safe",
+                "rights": PUBLIC_RIGHTS,
+            }
+        ],
+    )
+    _wmanifest(batch)
+    out = tmp_path / "out_b2_r2"
+    refresh_instance_shards(inst, out)
+    dossier = _mcp_public(out, "get_person_dossier", {"person_uid": uid})
+    assert dossier["summary"]["contract_summary"] is None
+
+
+def test_b3_r2_unmapped_club_and_dangling_forward_output_ids_fail_closed() -> None:
+    sha = hashlib.sha256(b"real-input").hexdigest()
+    ledger = build_lineage_accounting_ledger(
+        input_entries=[
+            {
+                "input_id": "IN-1",
+                "domain": "registration_roster",
+                "disposition": "PROJECTED_ACTIVE",
+                "output_ids": ["MISSING"],
+                "source_sha256": sha,
+            }
+        ],
+        output_entries=[],
+    ).to_dict()
+    assert ledger["summary"]["unaccounted_inputs"] == 1
+
+    persons: list[dict] = []
+    orgs = [{"organization_id": GD_ORG, "canonical_name": "广东宏远", "short_name": "广东", "aliases": []}]
+    _, _, lin_inputs = ingest_ten_year_domestic_corpus(
+        [
+            {
+                "record_key": "2018-2019|unmapped_club|01|未知队球员",
+                "season": "2018-2019",
+                "club_id": "unmapped_club",
+                "club_official": "未知俱乐部",
+                "player": "未知队球员",
+            }
+        ],
+        None,
+        persons,
+        orgs,
+        source_sha256=sha,
+    )
+    ledger2 = build_lineage_accounting_ledger(lin_inputs, []).to_dict()
+    assert ledger2["summary"]["unaccounted_inputs"] >= 1
+
+
+def test_b5_r2_audit_drawer_and_html_entity_bypass_blocked() -> None:
+    with pytest.raises(ValueError):
+        validate_public_html_visible_text(
+            '<details class="audit-drawer"><summary>状态 UNKNOWN</summary></details>',
+            label="audit.html",
+        )
+    with pytest.raises(ValueError):
+        validate_public_html_visible_text(
+            "<article><p>org&#45;cba&#45;secret</p></article>",
+            label="entity.html",
+        )
+
+
+def test_b7_r2_high_priority_coarse_row_never_masks_a1_vs_b_conflict() -> None:
+    winner, conflicts, disps = resolve_atomic_contract_rows(
+        [
+            {
+                "record_id": "R-COARSE",
+                "person_uid": "PERS-1",
+                "organization_id": GD_ORG,
+                "season": SEASON_2627,
+                "source_priority": 1,
+            },
+            {
+                "record_id": "R-A1",
+                "person_uid": "PERS-1",
+                "organization_id": GD_ORG,
+                "season": SEASON_2627,
+                "contract_category": "A1",
+                "contract_expires_on": "2027-07-31",
+                "source_priority": 2,
+            },
+            {
+                "record_id": "R-B",
+                "person_uid": "PERS-1",
+                "organization_id": GD_ORG,
+                "season": SEASON_2627,
+                "contract_category": "B",
+                "contract_expires_on": "2028-07-31",
+                "source_priority": 3,
+            },
+        ]
+    )
+    assert winner["contract_category"] == "A1"
+    assert winner["contract_expires_on"] == "2027-07-31"
+    assert len(conflicts) == 1
+    assert dict(disps)["R-B"] == "ISOLATED_CONFLICT"
+    assert dict(disps)["R-COARSE"] == "ABSORBED_SAME_EVENT"
+
+
+def test_b8_r2_malformed_birth_date_suffix_blocks_public_social_export(tmp_path: Path) -> None:
+    assert classify_person_age_status({"birth_date": "1990-01-01INVALID"}, observed_until="2026-11-28") == "UNKNOWN_AGE"
+    assert is_minor_person({"birth_date": "1990-01-01INVALID"}, observed_until="2026-11-28") is True
+
+    inst = tmp_path / "inst_b8_r2"
+    uid = "PERS-a260b8r20001"
+    batch = _make_batch(
+        inst,
+        "batch-b8-r2",
+        [
+            {
+                "person_uid": uid,
+                "canonical_name": "许嘉明",
+                "aliases": [],
+                "status": "ACTIVE",
+                "primary_role": "PLAYER",
+                "roles": ["PLAYER"],
+                "birth_date": "1990-01-01INVALID",
+                "role_tenures": [
+                    {
+                        "organization_id": GD_ORG,
+                        "organization_name": "广东东阳光",
+                        "season_start": SEASON_2627,
+                        "season_end": SEASON_2627,
+                        "role": "PLAYER",
+                    }
+                ],
+            }
+        ],
+    )
+    _wjsonl(
+        batch / "social_posts.jsonl",
+        [
+            {
+                "schema": "cba-kb.social-post.v1",
+                "post_id": "POST-B8-R2",
+                "organization_id": GD_ORG,
+                "person_uid": uid,
+                "platform": "WEIBO",
+                "clean_post_url": "https://weibo.com/synthetic/b8r2",
+                "epistemic_source_kind": "SELF_STATEMENT",
+                "topic_category": "TRAINING_MATCH",
+                "summary_or_quote": "SYNTHETIC_AGE_GUARD_PROBE",
+                "visibility": "public_safe",
+                "rights": PUBLIC_RIGHTS,
+            }
+        ],
+    )
+    _wmanifest(batch)
+    out = tmp_path / "out_b8_r2"
+    refresh_instance_shards(inst, out)
+    dossier = _mcp_public(out, "get_person_dossier", {"person_uid": uid, "sections": ["social"]})
+    assert "SYNTHETIC_AGE_GUARD_PROBE" not in json.dumps(dossier, ensure_ascii=False)
