@@ -525,6 +525,7 @@ def _apply_collector_projection(
                 display_status=disp_st,
                 published_at=f_row.get("published_at"),
                 effective_at=f_row.get("effective_at"),
+                valid_to=f_row.get("valid_to"),
                 known_time=f_row.get("published_at") or f_row.get("effective_at"),
                 contract=grp,
                 visibility="public_safe" if is_public_fact else "internal_full",
@@ -1249,7 +1250,9 @@ def _build_refresh_output(
         for csv_p in raw_domestic_csv_paths:
             raw_bytes = csv_p.read_bytes()
             csv_sha = hashlib.sha256(raw_bytes).hexdigest()
-            all_csv_rows.extend(list(_csv.DictReader(_io.StringIO(raw_bytes.decode("utf-8-sig")))))
+            for parsed_row in _csv.DictReader(_io.StringIO(raw_bytes.decode("utf-8-sig"))):
+                parsed_row["_source_sha256"] = csv_sha
+                all_csv_rows.append(parsed_row)
         if all_csv_rows:
             verified_ten_year_rows, undecided_by_org, ten_year_lineage_inputs = ingest_ten_year_domestic_corpus(
                 all_csv_rows, id_reg_doc, persons, organizations, source_sha256=csv_sha,

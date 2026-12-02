@@ -1523,6 +1523,9 @@ class KnowledgeDataset:
                     return True
                 kt = f.get("known_time") or f.get("published_at")
                 et = f.get("effective_at") or f.get("published_at")
+                vt = f.get("valid_to")
+                if vt and proj_cutoff.includes(vt):
+                    return False
                 return proj_cutoff.includes(kt) and proj_cutoff.includes(et)
 
             person_facts = [
@@ -2461,8 +2464,10 @@ class KnowledgeDataset:
             else:
                 winner_f = latest_list[0]
             st_code = str(winner_f.get("status_code") or "").upper()
+            vt_k = winner_f.get("valid_to")
+            is_expired_at_cutoff = bool(vt_k and cutoff.includes(vt_k))
             oid_k, season_k, role_k, kind_k, uid_k = k
-            if st_code in {"CANCELLED", "CANCELED", "DELETED"}:
+            if st_code in {"CANCELLED", "CANCELED", "DELETED"} or is_expired_at_cutoff:
                 cancelled_keys_at_cutoff.add((oid_k, season_k, uid_k))
             elif st_code in {"REGISTERED", "ACTIVE", "PRE_REGISTERED"} and kind_k == "DOMESTIC":
                 c_map = winner_f.get("contract") if isinstance(winner_f.get("contract"), Mapping) else {}

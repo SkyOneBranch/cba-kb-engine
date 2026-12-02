@@ -327,6 +327,13 @@ class AtomicContractGroup:
     evidence_sha256: Optional[str] = None
     record_id: Optional[str] = None
 
+    def has_contract_fields(self) -> bool:
+        """True iff at least one substantive contract field (category/expiry/term) is populated."""
+        return any(
+            isinstance(f, str) and f.strip()
+            for f in (self.contract_category, self.contract_expires_on, self.contract_term_raw)
+        )
+
     def completeness_score(self) -> int:
         fields = (
             self.contract_category,
@@ -401,6 +408,7 @@ class CanonicalRegistrationFact:
     effective_at: Optional[str]
     known_time: Optional[str]
     contract: AtomicContractGroup
+    valid_to: Optional[str] = None
     visibility: str = "public_safe"
     public_export_allowed: bool = True
     null_states: Dict[str, str] = field(default_factory=dict)
@@ -419,6 +427,7 @@ class CanonicalRegistrationFact:
             "display_status": self.display_status,
             "published_at": self.published_at,
             "effective_at": self.effective_at,
+            "valid_to": self.valid_to,
             "known_time": self.known_time,
             "visibility": self.visibility,
             "public_export_allowed": self.public_export_allowed,
@@ -517,8 +526,8 @@ def resolve_atomic_contract_rows(
     scored: List[Tuple[Tuple[int, int, int, str], int, Mapping[str, Any], AtomicContractGroup]] = []
     for idx, row in enumerate(rows):
         grp = extract_atomic_contract_group(row)
-        # Prefer sources with actual contract fields over coarse missing-column rows, then declared priority
-        has_content_rank = 0 if grp.completeness_score() > 0 else 1
+        # Prefer sources with substantive contract fields over coarse missing-column rows, then declared priority
+        has_content_rank = 0 if grp.has_contract_fields() else 1
         sort_key = (has_content_rank, grp.source_priority, -grp.completeness_score(), str(grp.record_id or idx))
         scored.append((sort_key, idx, row, grp))
 
@@ -814,13 +823,14 @@ def ingest_ten_year_domestic_corpus(
                 raw.get("record_key")
                 or f"{raw.get('season', '')}|{club_id}|{idx}|{raw.get('player', '')}"
             ).strip()
+            row_src_sha = str(raw.get("_source_sha256") or source_sha256 or hashlib.sha256(unmapped_key.encode("utf-8")).hexdigest())
             lineage_inputs.append(
                 {
                     "input_id": unmapped_key,
                     "domain": "domestic_registration_csv",
                     "disposition": "UNMAPPED_CLUB",
                     "output_ids": [],
-                    "source_sha256": source_sha256 or hashlib.sha256(unmapped_key.encode("utf-8")).hexdigest(),
+                    "source_sha256": row_src_sha,
                 }
             )
             continue
@@ -891,7 +901,7 @@ def ingest_ten_year_domestic_corpus(
             "display_coverage_status": coverage_display,
             "remarks": str(raw.get("remarks") or "").strip(),
             "source_url": str(raw.get("source_url") or "").strip() or None,
-            "raw_sha256": source_sha256 or hashlib.sha256(record_key.encode("utf-8")).hexdigest(),
+            "raw_sha256": str(raw.get("_source_sha256") or source_sha256 or hashlib.sha256(record_key.encode("utf-8")).hexdigest()),
             "role": "PLAYER",
             "registration_type": "DOMESTIC",
         }

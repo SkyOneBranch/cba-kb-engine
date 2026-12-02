@@ -682,3 +682,145 @@ def test_b8_r2_malformed_birth_date_suffix_blocks_public_social_export(tmp_path:
     refresh_instance_shards(inst, out)
     dossier = _mcp_public(out, "get_person_dossier", {"person_uid": uid, "sections": ["social"]})
     assert "SYNTHETIC_AGE_GUARD_PROBE" not in json.dumps(dossier, ensure_ascii=False)
+
+
+def test_b2_r3_valid_to_expired_registration_never_reactivates(tmp_path: Path) -> None:
+    inst = tmp_path / "inst_b2_r3"
+    uid = "PERS-a260b2r30001"
+    batch = _make_batch(
+        inst,
+        "batch-b2-r3",
+        [
+            {
+                "person_uid": uid,
+                "canonical_name": "韩子轩",
+                "aliases": [],
+                "status": "ACTIVE",
+                "primary_role": "PLAYER",
+                "roles": ["PLAYER"],
+                "role_tenures": [
+                    {
+                        "organization_id": GD_ORG,
+                        "organization_name": "广东东阳光",
+                        "season_start": SEASON_2526,
+                        "season_end": SEASON_2526,
+                        "role": "PLAYER",
+                    }
+                ],
+            }
+        ],
+    )
+    ev = _wev(batch, "Registration with valid_to expiry")
+    _wjsonl(
+        batch / "registration_roster.jsonl",
+        [
+            {
+                "record_id": "REG-B2-VALID-TO",
+                "person_uid": uid,
+                "organization_id": GD_ORG,
+                "canonical_name": "韩子轩",
+                "season": SEASON_2627,
+                "role": "PLAYER",
+                "registration_type": "DOMESTIC",
+                "status": "REGISTERED",
+                "contract_category": "C",
+                "contract_expires_on": "2027-07-31",
+                "published_at": "2026-09-01T00:00:00Z",
+                "effective_at": "2026-09-01T00:00:00Z",
+                "valid_to": "2026-10-01T00:00:00Z",
+                "source_url": SRC_PRIMARY,
+                "raw_sha256": ev,
+                "visibility": "public_safe",
+                "rights": PUBLIC_RIGHTS,
+            }
+        ],
+    )
+    _wmanifest(batch)
+    out = tmp_path / "out_b2_r3"
+    refresh_instance_shards(inst, out)
+
+    # Current query (observed_until=2026-11-28 >= valid_to=2026-10-01) must NOT reactivate expired contract
+    cur_dossier = _mcp_public(out, "get_person_dossier", {"person_uid": uid})
+    assert cur_dossier["summary"]["contract_summary"] is None
+
+    # Explicit as_of=2026-11-28 roster must also exclude expired player
+    r_after = _mcp_public(out, "get_club_roster", {"club": GD_ORG, "season": SEASON_2627, "as_of": "2026-11-28T00:00:00Z"})
+    assert [x for x in r_after["active_roster"]["domestic"] if x.get("person_uid") == uid] == []
+
+    # Explicit as_of=2026-09-15 (within valid interval) MUST still include player
+    r_during = _mcp_public(out, "get_club_roster", {"club": GD_ORG, "season": SEASON_2627, "as_of": "2026-09-15T00:00:00Z"})
+    assert len([x for x in r_during["active_roster"]["domestic"] if x.get("person_uid") == uid]) == 1
+
+
+def test_b7_r3_coarse_row_with_registration_stage_never_overrides_full_contract() -> None:
+    winner, conflicts, disps = resolve_atomic_contract_rows(
+        [
+            {
+                "record_id": "R-STAGE-ONLY",
+                "person_uid": "PERS-1",
+                "organization_id": GD_ORG,
+                "season": SEASON_2627,
+                "registration_stage": "常规注册",
+                "source_priority": 1,
+            },
+            {
+                "record_id": "R-A1",
+                "person_uid": "PERS-1",
+                "organization_id": GD_ORG,
+                "season": SEASON_2627,
+                "registration_stage": "常规注册",
+                "contract_category": "A1",
+                "contract_expires_on": "2027-07-31",
+                "source_priority": 2,
+            },
+            {
+                "record_id": "R-B",
+                "person_uid": "PERS-1",
+                "organization_id": GD_ORG,
+                "season": SEASON_2627,
+                "registration_stage": "常规注册",
+                "contract_category": "B",
+                "contract_expires_on": "2028-07-31",
+                "source_priority": 3,
+            },
+        ]
+    )
+    assert winner["contract_category"] == "A1"
+    assert winner["contract_expires_on"] == "2027-07-31"
+    assert len(conflicts) == 1
+    assert dict(disps)["R-B"] == "ISOLATED_CONFLICT"
+    assert dict(disps)["R-STAGE-ONLY"] == "ABSORBED_SAME_EVENT"
+
+
+def test_b3_r3_multi_csv_preserves_distinct_per_file_sha256() -> None:
+    sha_1 = hashlib.sha256(b"csv-part-1").hexdigest()
+    sha_2 = hashlib.sha256(b"csv-part-2").hexdigest()
+    persons: list[dict] = []
+    orgs = [{"organization_id": GD_ORG, "canonical_name": "广东宏远", "short_name": "广东", "aliases": []}]
+    _, _, lin_inputs = ingest_ten_year_domestic_corpus(
+        [
+            {
+                "record_key": "2018-2019|guangdong_hongyuan|01|分表甲",
+                "season": "2018-2019",
+                "club_id": "guangdong_hongyuan",
+                "club_official": "广东宏远",
+                "player": "分表甲",
+                "_source_sha256": sha_1,
+            },
+            {
+                "record_key": "2019-2020|guangdong_hongyuan|02|分表乙",
+                "season": "2019-2020",
+                "club_id": "guangdong_hongyuan",
+                "club_official": "广东宏远",
+                "player": "分表乙",
+                "_source_sha256": sha_2,
+            },
+        ],
+        None,
+        persons,
+        orgs,
+        source_sha256=sha_2,
+    )
+    by_id = {e["input_id"]: e["source_sha256"] for e in lin_inputs}
+    assert by_id["2018-2019|guangdong_hongyuan|01|分表甲"] == sha_1
+    assert by_id["2019-2020|guangdong_hongyuan|02|分表乙"] == sha_2
