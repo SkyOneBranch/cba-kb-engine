@@ -1033,9 +1033,12 @@ class KnowledgeDataset:
             elif fname_low in ("foreign_rows.jsonl", "foreign_rows.json"):
                 foreign_rows.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low == "pinyin_lookup.json":
-                parsed = _parse_json_bytes(data)
-                if isinstance(parsed, dict):
-                    pinyin_lookup = parsed
+                try:
+                    parsed = _parse_json_bytes(data)
+                    if isinstance(parsed, dict):
+                        pinyin_lookup = parsed
+                except (ValueError, UnicodeDecodeError):
+                    pinyin_lookup = {}
 
         verified = frozenset()
         if audited_shards and EVIDENCE_RECEIPT in files:

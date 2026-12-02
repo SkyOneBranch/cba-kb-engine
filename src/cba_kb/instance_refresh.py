@@ -1944,10 +1944,17 @@ def _build_refresh_output(
             "historical_person_uids": sorted(historic_uids_by_org[oid] - active_uids),
         })
 
-    # REQ-261-1 Cut 1b: Stage v0.7.9 pinyin_lookup.json into staging so shared_core.tar.gz ships it to MCP
+    # REQ-261-1 Cut 1b: Stage v0.7.9 pinyin_lookup.json into staging if valid UTF-8 JSON dict (graceful fallback on corrupt)
     _pl_blob = source.files.get("pinyin_lookup.json") or source.files.get("data/pinyin_lookup.json")
     if _pl_blob is not None:
-        atomic(staging / "pinyin_lookup.json", _pl_blob)
+        try:
+            _parsed_pl = json.loads(_pl_blob.decode("utf-8"))
+            if isinstance(_parsed_pl, dict):
+                atomic(staging / "pinyin_lookup.json", _pl_blob)
+            else:
+                (staging / "pinyin_lookup.json").unlink(missing_ok=True)
+        except (ValueError, UnicodeDecodeError):
+            (staging / "pinyin_lookup.json").unlink(missing_ok=True)
 
     # REQ-261 C5 / REQ-261-1 Cut 2: Prefer domain_coverage.json["freshness"]["sources"], fallback to runs.jsonl
     _dc_doc: Optional[Mapping[str, Any]] = None
@@ -2002,17 +2009,39 @@ def _build_refresh_output(
                     _d_entry["note_zh"] = "俱乐部伤病直抓暂未启用/未更新"
                 _domains_map[_dk] = _d_entry
         _core_3 = ("domestic", "coaches", "notices")
-        _core_present = [k for k in _core_3 if k in _domains_map]
-        _core_ok = bool(_core_present) and all(
+        _core_all_present = all(k in _domains_map for k in _core_3)
+        _core_ok = _core_all_present and all(
             _domains_map[k]["status"] == "SUCCEEDED" and not _domains_map[k]["stale"]
-            for k in _core_present
+            for k in _core_3
         )
         _top_stale = bool(_dc_fr.get("stale"))
         _last_succ = str(_dc_fr.get("last_success_at") or "").strip() or None
         _checked_at = str(_dc_fr.get("last_attempt_at") or "").strip() or _last_succ
         _date_basis = (_last_succ or _checked_at or observed_until)[:10]
-        _is_stale = _top_stale or (not _core_ok)
-        _src_health = "OK" if (_core_ok and not _top_stale) else ("STALE" if _top_stale else "DEGRADED")
+        # Re-evaluate staleness against current evaluation date so frozen old snapshots cannot stay healthy forever
+        _elapsed_stale = False
+        if _date_basis:
+            from datetime import date as _date
+            try:
+                _d_basis = _date.fromisoformat(_date_basis[:10])
+                _crit_h = _dc_fr.get("stale_critical_hours")
+                try:
+                    _max_days = max(1, int(float(_crit_h) // 24)) if _crit_h is not None else 14
+                except (TypeError, ValueError):
+                    _max_days = 14
+                if (_date.today() - _d_basis).days > _max_days:
+                    _elapsed_stale = True
+            except ValueError:
+                pass
+        _is_stale = _top_stale or _elapsed_stale or (not _core_ok)
+        if _top_stale or _elapsed_stale:
+            _src_health = "STALE"
+        elif _core_ok:
+            _src_health = "OK"
+        elif not _core_all_present:
+            _src_health = "DEGRADED"
+        else:
+            _src_health = "DEGRADED"
         _notice_parts = [
             f"数据截止至 {_date_basis}（上游源暂未更新）" if _is_stale else f"数据观察截止至 {_date_basis}"
         ]
@@ -2225,11 +2254,22 @@ def _build_refresh_output(
     if isinstance(_existing_cp, dict):
         _cp_doc.update(_existing_cp)
     _cp_doc["release_id"] = str(_cp_doc.get("release_id") or generation_id or "v2.6.1-1")
-    _cp_doc["code_commit"] = str(
-        _cp_doc.get("code_commit")
-        or (source.manifest_sha[:12] if isinstance(source.manifest_sha, str) and source.manifest_sha else "")
-        or "v2.6.1-1"
-    )
+    _resolved_commit = str(_cp_doc.get("code_commit") or os.environ.get("CBA_KB_CODE_COMMIT") or "").strip()
+    if not _resolved_commit or _resolved_commit == "unknown":
+        try:
+            import subprocess as _sp
+            _repo_root = Path(__file__).resolve().parents[2]
+            if (_repo_root / ".git").exists():
+                _git_out = _sp.check_output(
+                    ["git", "-C", str(_repo_root), "rev-parse", "HEAD"],
+                    stderr=_sp.DEVNULL,
+                    timeout=3,
+                ).decode("utf-8").strip()
+                if re.fullmatch(r"[0-9a-f]{40}", _git_out):
+                    _resolved_commit = _git_out
+        except Exception:
+            _resolved_commit = ""
+    _cp_doc["code_commit"] = _resolved_commit or "unknown"
     _cp_doc["observed_until"] = str(_freshness_summary.get("as_of") or _cp_doc.get("observed_until") or observed_until)
     _cp_doc["freshness"] = _freshness_summary
     write_json(_cp_path, _cp_doc)
