@@ -1141,7 +1141,11 @@ def _render_wiki_v241_card(
             for td in accepted_tenures:
                 t_role_raw = str(td.get("role") or "-")
                 t_role = format_role_zh(t_role_raw) if t_role_raw != "-" else "-"
-                t_org = str(td.get("organization_name") or td.get("organization_id") or "-")
+                raw_t_org = str(td.get("organization_name") or td.get("club") or td.get("organization_id") or "-")
+                if raw_t_org.upper().startswith("ORG-CBA-"):
+                    from .canonical_projection import ORG_ID_TO_HISTORICAL_NAMES
+                    raw_t_org = (ORG_ID_TO_HISTORICAL_NAMES.get(raw_t_org.upper()) or (raw_t_org,))[-1]
+                t_org = raw_t_org
                 t_start = str(td.get("season_start") or td.get("start_date") or "-")
                 t_end = str(td.get("season_end") or td.get("end_date") or "至今")
                 ref_marks = []
@@ -1492,22 +1496,30 @@ def _render_wiki_v241_card(
         overall_status = computed_status
     else:
         overall_status = caller_status or computed_status
+    def _pub_unk(val: Any) -> str:
+        s = str(val or "").strip()
+        if is_public and (not s or s.upper() == "UNKNOWN"):
+            return "待核实"
+        return s or "UNKNOWN"
+
+    disp_overall = _pub_unk(overall_status)
+    disp_posture = _pub_unk(posture)
     audit_lines: List[str] = [
         "",
         '<details class="audit-drawer">',
-        f"<summary>数据审计与观测边界（状态：{overall_status}）</summary>",
+        f"<summary>数据审计与观测边界（状态：{disp_overall}）</summary>",
         "",
-        f"- overall_verification_status: {overall_status}",
-        f"- Posture: {posture}",
+        f"- overall_verification_status: {disp_overall}",
+        f"- 证据姿态：{disp_posture}" if is_public else f"- Posture: {posture}",
     ]
     if is_public:
         audit_lines.append("- Visibility: PUBLIC_SAFE")
     p_uid_audit = str(unified_prof.get("person_uid") or bio_profile.get("person_uid") or "").strip()
-    if p_uid_audit:
+    if p_uid_audit and not is_public:
         audit_lines.append(f"- Person UID: {p_uid_audit}")
     if has_obs_horizon:
-        obs_until = obs_horizon.get("observed_until") or "UNKNOWN"
-        cov_status = obs_horizon.get("overall_status") or obs_horizon.get("coverage_status") or "UNKNOWN"
+        obs_until = _pub_unk(obs_horizon.get("observed_until"))
+        cov_status = _pub_unk(obs_horizon.get("overall_status") or obs_horizon.get("coverage_status"))
         audit_lines.append(f"- observed_until: {obs_until}")
         audit_lines.append(f"- coverage_status: {cov_status}")
     if has_domain_horizons:
@@ -1518,7 +1530,7 @@ def _render_wiki_v241_card(
             if not isinstance(dom_val, dict):
                 continue
             d_status = dom_val.get("status") or "SOURCE_GAP_UNKNOWN"
-            d_obs = dom_val.get("observed_until") or "UNKNOWN"
+            d_obs = _pub_unk(dom_val.get("observed_until"))
             audit_lines.append(f"- domain[{dom_key}]: status={d_status}, observed_until={d_obs}")
     locator = scope_meta.get("locator") or (doc_layer.get("locator") if isinstance(doc_layer, dict) else None)
     if locator and not (is_public and _is_internal_locator(locator)):
@@ -2218,7 +2230,11 @@ def render_research_card(
                         lines.append("- Career Transition: PLAYER -> COACH (unified lifetime profile)")
                 for td in accepted_tenures:
                     t_role = str(td.get("role") or "-")
-                    t_org = str(td.get("organization_name") or td.get("organization_id") or "-")
+                    raw_t_org = str(td.get("organization_name") or td.get("club") or td.get("organization_id") or "-")
+                    if raw_t_org.upper().startswith("ORG-CBA-"):
+                        from .canonical_projection import ORG_ID_TO_HISTORICAL_NAMES
+                        raw_t_org = (ORG_ID_TO_HISTORICAL_NAMES.get(raw_t_org.upper()) or (raw_t_org,))[-1]
+                    t_org = raw_t_org
                     t_start = str(td.get("season_start") or td.get("start_date") or "-")
                     t_end = str(td.get("season_end") or td.get("end_date") or "PRESENT")
                     t_scope = str(td.get("authority_scope") or "").strip().upper()

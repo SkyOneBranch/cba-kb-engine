@@ -1023,8 +1023,6 @@ def _normalize_public_html(raw_html: str) -> str:
     text = re.sub(r"\[?(<a\b[^>]*>.*?</a>)\]\(https?://[^)\s\"'<>]+\)", r"\1", text)
     text = re.sub(r"\]\(https?://[^)\s\"'<>]+\)", "", text)
     text = re.sub(r"\]\(https?://[^)\s\"'<>]+(?=</a>)", "", text)
-    text = re.sub(r"\bUNKNOWN\b", "暂无记录", text)
-    text = _UPPER_ORG_ID_RE.sub(lambda m: m.group(0).lower(), text)
     return text
 
 
@@ -1805,7 +1803,7 @@ def build_multi_club_public_site(
             "name": c_info["club_name"],
         }
         if c_info["organization_id"]:
-            c_json_ld["identifier"] = c_info["organization_id"].lower()
+            c_json_ld["identifier"] = f"clubs/{c_info['org_slug']}/index.html"
         if c_info["observed_until"]:
             c_json_ld["dateModified"] = c_info["observed_until"]
         breadcrumb_html = '<nav class="breadcrumb"><a href="../../index.html">&larr; 返回总览</a></nav>'
@@ -2081,6 +2079,8 @@ def build_multi_club_public_site(
         c_dir = out_root / "clubs" / c_info["org_slug"]
         c_dir.mkdir(parents=True, exist_ok=True)
         (c_dir / "index.html").write_text(c_html, encoding="utf-8")
+        flat_club_html = c_html.replace('href="../../', 'href="../')
+        (out_root / "clubs" / f"{c_info['org_slug']}.html").write_text(flat_club_html, encoding="utf-8")
 
     person_pages: List[Dict[str, str]] = []
     for person, person_html in rendered_persons:

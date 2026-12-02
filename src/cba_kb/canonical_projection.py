@@ -1,0 +1,1087 @@
+"""REQ-260 (v2.6.0) Canonical Temporal Facts, Published Projection View, Atomic Contracts & Lineage Ledger.
+
+Pure Python standard library (`dataclass(frozen=True)`); zero new third-party dependencies.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import csv
+from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timezone
+import hashlib
+import html
+import io
+import json
+from pathlib import Path
+import re
+import shutil
+from types import MappingProxyType
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+# ---------------------------------------------------------------------------
+# 1. 21-Club Legacy Pinyin Mapping & 26 Historical Official Names
+# ---------------------------------------------------------------------------
+
+LEGACY_CLUB_ID_TO_ORG_ID: MappingProxyType[str, str] = MappingProxyType(
+    {
+        "bayi": "ORG-CBA-BAYI",
+        "beijing_konggu": "ORG-CBA-BEIKONG",
+        "beijing_shougang": "ORG-CBA-BEIJING",
+        "fujian_xunxing": "ORG-CBA-FUJIAN",
+        "guangdong_hongyuan": "ORG-CBA-GUANGDONG",
+        "guangzhou_longshi": "ORG-CBA-GUANGZHOU",
+        "jiangsu_kendiya": "ORG-CBA-JIANGSU",
+        "jilin_jiutai": "ORG-CBA-JILIN",
+        "liaoning_shenyang_sansheng": "ORG-CBA-LIAONING",
+        "nanjing_tongxi": "ORG-CBA-NANJING",
+        "ningbo_fubang": "ORG-CBA-NINGBO",
+        "qingdao_guoxin_haitian": "ORG-CBA-QINGDAO",
+        "shandong_gaosu": "ORG-CBA-SHANDONG",
+        "shanghai_jiushi": "ORG-CBA-SHANGHAI",
+        "shanxi_fenjiu": "ORG-CBA-SHANXI",
+        "shenzhen_xinshiji": "ORG-CBA-SHENZHEN",
+        "sichuan_jincheng": "ORG-CBA-SICHUAN",
+        "tianjin_ronggang": "ORG-CBA-TIANJIN",
+        "xinjiang_guanghui": "ORG-CBA-XINJIANG",
+        "zhejiang_chouzhou": "ORG-CBA-ZHEJIANG",
+        "zhejiang_guangsha": "ORG-CBA-GUANGSHA",
+    }
+)
+
+ORG_ID_TO_HISTORICAL_NAMES: MappingProxyType[str, Tuple[str, ...]] = MappingProxyType(
+    {
+        "ORG-CBA-BAYI": ("八一富邦",),
+        "ORG-CBA-BEIKONG": ("北京控股",),
+        "ORG-CBA-BEIJING": ("北京首钢", "北京北汽"),
+        "ORG-CBA-FUJIAN": ("福建浔兴",),
+        "ORG-CBA-GUANGDONG": ("广东宏远", "广东东阳光"),
+        "ORG-CBA-GUANGZHOU": ("广州龙狮", "龙狮"),
+        "ORG-CBA-JIANGSU": ("江苏肯帝亚",),
+        "ORG-CBA-JILIN": ("吉林东北虎", "吉林九台农商行"),
+        "ORG-CBA-LIAONING": ("辽宁沈阳三生", "辽宁本钢"),
+        "ORG-CBA-NANJING": ("南京同曦",),
+        "ORG-CBA-NINGBO": ("宁波富邦",),
+        "ORG-CBA-QINGDAO": ("青岛国信海天",),
+        "ORG-CBA-SHANDONG": ("山东山高", "山东高速"),
+        "ORG-CBA-SHANGHAI": ("上海久事",),
+        "ORG-CBA-SHANXI": ("山西汾酒",),
+        "ORG-CBA-SHENZHEN": ("深圳新世纪", "深圳马可波罗"),
+        "ORG-CBA-SICHUAN": ("四川", "四川金强", "四川锦城"),
+        "ORG-CBA-TIANJIN": ("天津荣钢",),
+        "ORG-CBA-XINJIANG": ("新疆广汇",),
+        "ORG-CBA-ZHEJIANG": ("浙江稠州",),
+        "ORG-CBA-GUANGSHA": ("浙江广厦",),
+    }
+)
+
+BAYI_HISTORICAL_ORG_PROFILE: MappingProxyType[str, Any] = MappingProxyType(
+    {
+        "organization_id": "ORG-CBA-BAYI",
+        "canonical_name": "八一富邦",
+        "short_name": "八一富邦",
+        "aliases": ["八一富邦", "八一南昌", "八一双鹿电池", "八一"],
+        "status": "HISTORICAL_DISSOLVED",
+        "seasons": ["2017-2018", "2018-2019", "2019-2020"],
+        "notes": "历史归档俱乐部（2020年退出CBA联赛，不计入当季现役20队编制）",
+    }
+)
+
+PRE_SALARY_CAP_SEASONS = frozenset({"2017-2018", "2018-2019", "2019-2020"})
+
+# ---------------------------------------------------------------------------
+# 2. Controlled 4-Class Null/Unknown & Status Vocabulary + Coach Normalization
+# ---------------------------------------------------------------------------
+
+NULL_STATE_DISPLAY_ZH: MappingProxyType[str, str] = MappingProxyType(
+    {
+        "SOURCE_COLUMN_ABSENT": "当季制度未设",
+        "SOURCE_CELL_BLANK": "未记录",
+        "OBSERVED_EMPTY": "未见公开任命记录",
+        "UNKNOWN": "待核实",
+    }
+)
+
+_COACH_ROLE_TO_CANONICAL_CODE: MappingProxyType[str, str] = MappingProxyType(
+    {
+        "HEAD_COACH": "HEAD_COACH",
+        "主教练": "HEAD_COACH",
+        "执行主教练": "HEAD_COACH",
+        "代理主教练": "HEAD_COACH",
+        "ASSISTANT_COACH": "ASSISTANT_COACH",
+        "助理教练": "ASSISTANT_COACH",
+        "助教": "ASSISTANT_COACH",
+        "GENERAL_MANAGER": "GENERAL_MANAGER",
+        "总经理": "GENERAL_MANAGER",
+        "TEAM_LEADER": "TEAM_LEADER",
+        "领队": "TEAM_LEADER",
+        "STRENGTH_COACH": "STRENGTH_COACH",
+        "体能教练": "STRENGTH_COACH",
+        "TEAM_DOCTOR": "TEAM_DOCTOR",
+        "队医": "TEAM_DOCTOR",
+        "TRANSLATOR": "TRANSLATOR",
+        "翻译": "TRANSLATOR",
+    }
+)
+
+_COACH_CODE_TO_ZH: MappingProxyType[str, str] = MappingProxyType(
+    {
+        "HEAD_COACH": "主教练",
+        "ASSISTANT_COACH": "助理教练",
+        "GENERAL_MANAGER": "总经理",
+        "TEAM_LEADER": "领队",
+        "STRENGTH_COACH": "体能教练",
+        "TEAM_DOCTOR": "队医",
+        "TRANSLATOR": "翻译",
+        "PLAYER": "球员",
+    }
+)
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+_DISPLAY_SLOT_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("ORG_ID_TOKEN", re.compile(r"org-cba-[a-z0-9_-]+", re.IGNORECASE)),
+    ("PERS_ID_TOKEN", re.compile(r"\bpers-[a-z0-9_-]+", re.IGNORECASE)),
+    ("CBA_OFFICIAL_TOKEN", re.compile(r"\bcba_official_[a-z0-9_-]+", re.IGNORECASE)),
+    ("RAW_OBSERVED_EMPTY", re.compile(r"\bOBSERVED_EMPTY\b", re.IGNORECASE)),
+    ("RAW_UNKNOWN", re.compile(r"\bUNKNOWN\b", re.IGNORECASE)),
+    ("RAW_NEEDS_SOURCE", re.compile(r"\bNEEDS_SOURCE\b", re.IGNORECASE)),
+    ("RAW_VERIFICATION_KEY", re.compile(r"\boverall_verification_status\b", re.IGNORECASE)),
+    ("RAW_REDACTED_TAG", re.compile(r"<redacted-", re.IGNORECASE)),
+)
+
+
+def normalize_coach_role_code(role: Optional[str]) -> str:
+    raw = str(role or "").strip()
+    if not raw:
+        return "STAFF"
+    upper = raw.upper()
+    if upper in _COACH_ROLE_TO_CANONICAL_CODE:
+        return _COACH_ROLE_TO_CANONICAL_CODE[upper]
+    if raw in _COACH_ROLE_TO_CANONICAL_CODE:
+        return _COACH_ROLE_TO_CANONICAL_CODE[raw]
+    return upper
+
+
+def display_role_zh(role: Optional[str]) -> str:
+    code = normalize_coach_role_code(role)
+    return _COACH_CODE_TO_ZH.get(code, str(role or "未记录").strip() or "未记录")
+
+
+def normalize_registration_status_zh(status: Optional[str], raw_status: Optional[str] = None) -> Tuple[str, str]:
+    """Return `(canonical_status_code, controlled_display_zh)` without conflating 取消注册 with 离队."""
+    raw = str(raw_status or "").strip()
+    code = str(status or "").strip().upper()
+    if raw == "预注册完成" or code == "PRE_REGISTERED":
+        return "PRE_REGISTERED", "预注册完成"
+    if raw in {"取消注册", "撤销注册"} or code in {"CANCELLED", "CANCELED"}:
+        return "CANCELLED", "取消注册"
+    if raw in {"公示", "公示中", "完成注册/公示"} or code == "NOTICE":
+        return "NOTICE", "公示中"
+    if raw in {"注册完成", "完成注册", "完成注册并官宣"} or code in {"REGISTERED", "ACTIVE"}:
+        return "REGISTERED", "注册完成"
+    if raw == "" and not code:
+        return "SOURCE_CELL_BLANK", NULL_STATE_DISPLAY_ZH["SOURCE_CELL_BLANK"]
+    if raw.upper() == "UNKNOWN" or code == "UNKNOWN":
+        return "UNKNOWN", NULL_STATE_DISPLAY_ZH["UNKNOWN"]
+    if code in {"WAIVED", "TRANSFERRED", "DELETED"}:
+        return code, "取消注册" if code == "DELETED" else raw or "未记录"
+    return code or "REGISTERED", raw or "注册完成"
+
+
+def validate_iso_date_or_none(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not _ISO_DATE_RE.fullmatch(text):
+        return None
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
+def null_state_display(state_code: str) -> str:
+    if state_code == "PARSE_ERROR":
+        raise ValueError("CANONICAL_PARSE_ERROR")
+    return NULL_STATE_DISPLAY_ZH.get(state_code, NULL_STATE_DISPLAY_ZH["UNKNOWN"])
+
+
+def validate_display_slot_value(value: Any, *, slot_name: str) -> None:
+    """Fail closed if a Chinese display slot contains internal IDs or raw engineering enums."""
+    if not isinstance(value, str) or not value.strip():
+        return
+    for label, pattern in _DISPLAY_SLOT_FORBIDDEN_PATTERNS:
+        match = pattern.search(value)
+        if match is not None:
+            raise ValueError(f"DISPLAY_SLOT_GUARD_VIOLATION:{slot_name}:{label}:{match.group(0)}")
+
+
+def validate_display_slots(mapping: Mapping[str, Any], slot_names: Iterable[str]) -> None:
+    for slot in slot_names:
+        if slot in mapping:
+            validate_display_slot_value(mapping.get(slot), slot_name=slot)
+
+
+def validate_public_html_visible_text(html_text: str, *, label: str) -> None:
+    """Fail closed if ANY visible text in rendered PUBLIC_SAFE HTML contains internal IDs or raw enums.
+
+    Strips `<script>`, `<style>`, and HTML tag markup (e.g. href attributes), decodes HTML entities
+    (blocking entity-encoded bypasses like `org&#45;cba&#45;secret`), and scans ALL visible text
+    including expandable `<details>` / `<summary>` blocks with zero exemptions.
+    """
+    stripped = _SCRIPT_STYLE_RE.sub(" ", html_text)
+    visible_text = html.unescape(_HTML_TAG_RE.sub(" ", stripped))
+    for pat_label, pattern in _DISPLAY_SLOT_FORBIDDEN_PATTERNS:
+        match = pattern.search(visible_text)
+        if match is not None:
+            raise ValueError(f"DISPLAY_SLOT_VISIBLE_HTML_LEAK:{label}:{pat_label}:{match.group(0)}")
+
+
+def _parse_observed_date(value: Any) -> Optional[date]:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})(?:$|[T\s])", text)
+    if not m:
+        return None
+    try:
+        return date.fromisoformat(m.group(1))
+    except ValueError:
+        return None
+
+
+def _parse_birth_date(value: Any) -> Optional[date]:
+    """Strictly parse birth_date as exact YYYY-MM-DD (rejecting malformed suffixes like 1990-01-01INVALID)."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not _ISO_DATE_RE.fullmatch(text):
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def classify_person_age_status(
+    person: Mapping[str, Any],
+    *,
+    observed_until: Optional[str] = None,
+    reference_year: int = 2026,
+) -> str:
+    """Classify age at exact `observed_until` date: 'ADULT' | 'MINOR' | 'UNKNOWN_AGE' (fail-closed)."""
+    ref_date = _parse_observed_date(observed_until) or date(int(reference_year), 11, 28)
+    birth_raw = person.get("birth_date") or person.get("dob")
+    birth_dt = _parse_birth_date(birth_raw)
+    if birth_dt is None:
+        return "UNKNOWN_AGE"
+    if birth_dt > ref_date:
+        return "UNKNOWN_AGE"
+    age = ref_date.year - birth_dt.year - ((ref_date.month, ref_date.day) < (birth_dt.month, birth_dt.day))
+    return "MINOR" if age < 18 else "ADULT"
+
+
+def is_minor_person(
+    person: Mapping[str, Any],
+    *,
+    reference_year: int = 2026,
+    observed_until: Optional[str] = None,
+    fail_closed_unknown: bool = True,
+) -> bool:
+    """Return True if person is < 18 at `observed_until` (or unknown/invalid birth_date when fail-closed)."""
+    status = classify_person_age_status(person, observed_until=observed_until, reference_year=reference_year)
+    if status == "MINOR":
+        return True
+    if status == "UNKNOWN_AGE":
+        return bool(fail_closed_unknown)
+    return False
+
+
+def deterministic_official_pers_uid(cba_player_id: str) -> str:
+    digest = hashlib.sha256(f"CBA_OFFICIAL_{cba_player_id}".encode("utf-8")).hexdigest()[:12]
+    return f"PERS-off{digest}"
+
+
+# ---------------------------------------------------------------------------
+# 3. Typed Frozen Dataclasses (Canonical Fact Layer + Published Projection)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AtomicContractGroup:
+    contract_category: Optional[str] = None
+    contract_expires_on: Optional[str] = None
+    contract_term_raw: Optional[str] = None
+    registration_stage: Optional[str] = None
+    registration_method: Optional[str] = None
+    former_club_raw: Optional[str] = None
+    notice_deadline_raw: Optional[str] = None
+    remarks: Optional[str] = None
+    source_url: Optional[str] = None
+    source_priority: int = 100
+    evidence_sha256: Optional[str] = None
+    record_id: Optional[str] = None
+
+    def has_contract_fields(self) -> bool:
+        """True iff at least one substantive contract field (category/expiry/term) is populated."""
+        return any(
+            isinstance(f, str) and f.strip()
+            for f in (self.contract_category, self.contract_expires_on, self.contract_term_raw)
+        )
+
+    def completeness_score(self) -> int:
+        fields = (
+            self.contract_category,
+            self.contract_expires_on,
+            self.contract_term_raw,
+            self.registration_stage,
+            self.registration_method,
+            self.former_club_raw,
+            self.notice_deadline_raw,
+        )
+        return sum(1 for f in fields if isinstance(f, str) and f.strip())
+
+    def atomic_field_map(self) -> Dict[str, str]:
+        return {
+            "contract_category": str(self.contract_category or "").strip().upper(),
+            "contract_expires_on": str(self.contract_expires_on or "").strip(),
+            "contract_term_raw": str(self.contract_term_raw or "").strip(),
+            "registration_stage": str(self.registration_stage or "").strip(),
+            "registration_method": str(self.registration_method or "").strip(),
+            "former_club_raw": str(self.former_club_raw or "").strip(),
+        }
+
+    def conflicts_with(self, other: "AtomicContractGroup") -> bool:
+        """True iff ANY field in the atomic contract group is non-empty on both sides and disagrees."""
+        left = self.atomic_field_map()
+        right = other.atomic_field_map()
+        for field_name, lval in left.items():
+            rval = right[field_name]
+            if lval and rval and lval != rval:
+                return True
+        return False
+
+
+@dataclass(frozen=True)
+class FieldConflictRecord:
+    conflict_id: str
+    entity_key: str
+    person_uid: str
+    organization_id: str
+    season: str
+    field_group: str
+    resolution_rule: str
+    winning_source: Dict[str, Any]
+    conflicting_sources: Tuple[Dict[str, Any], ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "conflict_id": self.conflict_id,
+            "entity_key": self.entity_key,
+            "person_uid": self.person_uid,
+            "organization_id": self.organization_id,
+            "season": self.season,
+            "field_group": self.field_group,
+            "resolution_rule": self.resolution_rule,
+            "winning_source": dict(self.winning_source),
+            "conflicting_sources": [dict(x) for x in self.conflicting_sources],
+        }
+
+
+@dataclass(frozen=True)
+class CanonicalRegistrationFact:
+    fact_id: str
+    person_uid: str
+    canonical_name: str
+    organization_id: str
+    season: str
+    role: str
+    registration_type: str
+    status_code: str
+    display_status: str
+    published_at: Optional[str]
+    effective_at: Optional[str]
+    known_time: Optional[str]
+    contract: AtomicContractGroup
+    valid_to: Optional[str] = None
+    visibility: str = "public_safe"
+    public_export_allowed: bool = True
+    null_states: Dict[str, str] = field(default_factory=dict)
+    evidence_refs: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "fact_id": self.fact_id,
+            "person_uid": self.person_uid,
+            "canonical_name": self.canonical_name,
+            "organization_id": self.organization_id,
+            "season": self.season,
+            "role": self.role,
+            "registration_type": self.registration_type,
+            "status_code": self.status_code,
+            "display_status": self.display_status,
+            "published_at": self.published_at,
+            "effective_at": self.effective_at,
+            "valid_to": self.valid_to,
+            "known_time": self.known_time,
+            "visibility": self.visibility,
+            "public_export_allowed": self.public_export_allowed,
+            "contract": asdict(self.contract),
+            "null_states": dict(self.null_states),
+            "evidence_refs": list(self.evidence_refs),
+        }
+
+
+@dataclass(frozen=True)
+class PublishedProjectionView:
+    schema: str
+    generation_id: str
+    as_of: str
+    visibility: str
+    clubs: Tuple[Dict[str, Any], ...]
+    persons: Tuple[Dict[str, Any], ...]
+    temporal_facts: Tuple[Dict[str, Any], ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "generation_id": self.generation_id,
+            "as_of": self.as_of,
+            "visibility": self.visibility,
+            "club_count": len(self.clubs),
+            "active_club_count": sum(1 for c in self.clubs if c.get("status", "ACTIVE") != "HISTORICAL_DISSOLVED"),
+            "person_count": len(self.persons),
+            "clubs": list(self.clubs),
+            "persons": list(self.persons),
+            "temporal_facts": list(self.temporal_facts),
+        }
+
+
+@dataclass(frozen=True)
+class LineageAccountingLedger:
+    schema: str
+    summary: Dict[str, Any]
+    input_entries: Tuple[Dict[str, Any], ...]
+    output_entries: Tuple[Dict[str, Any], ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "summary": dict(self.summary),
+            "input_entries": list(self.input_entries),
+            "output_entries": list(self.output_entries),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 4. Atomic Contract Group Resolution (Dedup + Conflict Isolation)
+# ---------------------------------------------------------------------------
+
+
+def extract_atomic_contract_group(row: Mapping[str, Any]) -> AtomicContractGroup:
+    raw_cat = str(row.get("contract_category") or "").strip() or None
+    raw_exp = row.get("contract_expires_on")
+    iso_exp = validate_iso_date_or_none(raw_exp)
+    raw_term = str(row.get("contract_term_raw") or row.get("contract_term_official") or "").strip() or None
+    if iso_exp is None and raw_term:
+        iso_exp = validate_iso_date_or_none(raw_term)
+    raw_prio = row.get("source_priority")
+    try:
+        prio = int(raw_prio) if raw_prio is not None else 100
+    except (TypeError, ValueError):
+        prio = 100
+    return AtomicContractGroup(
+        contract_category=raw_cat,
+        contract_expires_on=iso_exp,
+        contract_term_raw=raw_term,
+        registration_stage=str(row.get("registration_stage") or "").strip() or None,
+        registration_method=str(row.get("registration_method") or "").strip() or None,
+        former_club_raw=str(row.get("former_club_raw") or row.get("former_club") or "").strip() or None,
+        notice_deadline_raw=str(row.get("notice_deadline_raw") or row.get("notice_deadline") or "").strip() or None,
+        remarks=str(row.get("remarks") or "").strip() or None,
+        source_url=str(row.get("source_url") or "").strip() or None,
+        source_priority=prio,
+        evidence_sha256=str(row.get("evidence_sha256") or row.get("raw_sha256") or "").strip() or None,
+        record_id=str(row.get("record_id") or row.get("record_key") or "").strip() or None,
+    )
+
+
+def resolve_atomic_contract_rows(
+    rows: Sequence[Mapping[str, Any]],
+) -> Tuple[Dict[str, Any], List[FieldConflictRecord], List[Tuple[str, str]]]:
+    """Select one winning atomic contract row without ever splicing fields across sources.
+
+    Returns:
+      - winning_row (copy enriched with merged `evidence_refs` and atomic contract fields)
+      - conflicts (list of FieldConflictRecord if conflicting authoritative contract values exist)
+      - non_winner_dispositions: list of `(record_id, disposition)` where disposition is
+        `ABSORBED_SAME_EVENT` or `ISOLATED_CONFLICT`.
+    """
+    assert rows, "resolve_atomic_contract_rows requires at least 1 row"
+    scored: List[Tuple[Tuple[int, int, int, str], int, Mapping[str, Any], AtomicContractGroup]] = []
+    for idx, row in enumerate(rows):
+        grp = extract_atomic_contract_group(row)
+        # Prefer sources with substantive contract fields over coarse missing-column rows, then declared priority
+        has_content_rank = 0 if grp.has_contract_fields() else 1
+        sort_key = (has_content_rank, grp.source_priority, -grp.completeness_score(), str(grp.record_id or idx))
+        scored.append((sort_key, idx, row, grp))
+
+    scored.sort(key=lambda item: item[0])
+    _, _, winner_row, winner_grp = scored[0]
+    evidence_refs = sorted(
+        {
+            ref
+            for _, _, _, g in scored
+            for ref in (g.evidence_sha256, g.source_url)
+            if ref
+        }
+    )
+
+    # Pairwise conflict detection across ALL sources (a coarse row can never mask conflicts between complete sources)
+    all_groups = [g for _, _, _, g in scored]
+    pairwise_conflicting_indices: set[int] = set()
+    for i in range(len(all_groups)):
+        for j in range(i + 1, len(all_groups)):
+            if all_groups[i].conflicts_with(all_groups[j]):
+                pairwise_conflicting_indices.add(i)
+                pairwise_conflicting_indices.add(j)
+
+    conflicts: List[FieldConflictRecord] = []
+    dispositions: List[Tuple[str, str]] = []
+    has_conflict = bool(pairwise_conflicting_indices)
+
+    if has_conflict:
+        person_uid = str(winner_row.get("person_uid") or "")
+        org_id = str(winner_row.get("organization_id") or "")
+        season = str(winner_row.get("season") or "")
+        entity_key = f"{org_id}|{season}|{person_uid}"
+        cid = "CONF-" + hashlib.sha256(
+            f"{entity_key}|{winner_grp.record_id}|{len(scored)}".encode("utf-8")
+        ).hexdigest()[:12]
+        conflicting_non_winners = tuple(
+            asdict(all_groups[i]) for i in sorted(pairwise_conflicting_indices) if i != 0
+        )
+        conflicts.append(
+            FieldConflictRecord(
+                conflict_id=cid,
+                entity_key=entity_key,
+                person_uid=person_uid,
+                organization_id=org_id,
+                season=season,
+                field_group="contract_atomic_group",
+                resolution_rule="declared_source_priority_atomic_group",
+                winning_source=asdict(winner_grp),
+                conflicting_sources=conflicting_non_winners,
+            )
+        )
+
+    for pos, (_, idx, _row, grp) in enumerate(scored[1:], start=1):
+        rid = grp.record_id or f"row-{idx}"
+        if pos in pairwise_conflicting_indices:
+            dispositions.append((rid, "ISOLATED_CONFLICT"))
+        else:
+            dispositions.append((rid, "ABSORBED_SAME_EVENT"))
+
+    merged = dict(winner_row)
+    merged["contract_category"] = winner_grp.contract_category
+    merged["contract_expires_on"] = winner_grp.contract_expires_on
+    merged["contract_term_raw"] = winner_grp.contract_term_raw
+    merged["registration_stage"] = winner_grp.registration_stage
+    merged["registration_method"] = winner_grp.registration_method
+    merged["former_club_raw"] = winner_grp.former_club_raw
+    merged["notice_deadline_raw"] = winner_grp.notice_deadline_raw
+    merged["remarks"] = winner_grp.remarks
+    merged["evidence_refs"] = evidence_refs
+    return merged, conflicts, dispositions
+
+
+# ---------------------------------------------------------------------------
+# 5. Whitelist History Seed Assembler (Ignores *_freeze Archive Directories)
+# ---------------------------------------------------------------------------
+
+WHITELIST_SEED_FILES: Tuple[str, ...] = (
+    "CBA_国内球员注册权威总表_2017-2027_CURRENT.csv",
+    "CBA_外籍球员注册官方快照_CURRENT.csv",
+    "overseas_tenures.jsonl",
+    "person_overseas_tenures.jsonl",
+    "youth_competition_records.jsonl",
+    "youth_national_tenures.jsonl",
+    "season_stats.jsonl",
+    "story_records.jsonl",
+    "story_candidates.jsonl",
+    "team_staff_snapshots.jsonl",
+    "social_accounts.jsonl",
+    "social_posts.jsonl",
+    "negative_receipts.jsonl",
+    "organization_profiles.json",
+    "person_registry.json",
+    "person_bio_profiles.json",
+    "source_rights_registry.json",
+    "club_season_roster_ledger.jsonl",
+    "registration_time_slices.jsonl",
+    "player_identity/identity_registry.json",
+)
+
+
+def _count_records(path: Path) -> int:
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        with path.open("r", encoding="utf-8-sig", newline="") as fh:
+            return sum(1 for _ in csv.DictReader(fh))
+    if suffix == ".jsonl":
+        return sum(1 for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip())
+    if suffix == ".json":
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(obj, list):
+            return len(obj)
+        if isinstance(obj, dict):
+            for key in ("players", "persons", "organizations", "profiles", "sources", "records"):
+                if isinstance(obj.get(key), list):
+                    return len(obj[key])
+            return len(obj)
+    return 0
+
+
+def assemble_history_seed(source_root: Path | str, target_dir: Path | str) -> Dict[str, Any]:
+    """Deterministically assemble whitelisted 10-year corpus files, strictly ignoring *_freeze dirs."""
+    src = Path(source_root)
+    dst = Path(target_dir)
+    if not src.is_dir():
+        raise ValueError(f"HISTORY_SEED_SOURCE_NOT_FOUND:{src}")
+    dst.mkdir(parents=True, exist_ok=True)
+
+    entries: List[Dict[str, Any]] = []
+    for rel in WHITELIST_SEED_FILES:
+        if "freeze" in rel.lower():
+            continue
+        candidate = src / rel
+        if not candidate.is_file():
+            continue
+        out_path = dst / rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(candidate, out_path)
+        raw = out_path.read_bytes()
+        entries.append(
+            {
+                "path": rel,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "bytes": len(raw),
+                "record_count": _count_records(out_path),
+            }
+        )
+
+    # Whitelisted game_logs/*.jsonl (strictly flat under game_logs/, ignoring any *_freeze)
+    gl_src = src / "game_logs"
+    if gl_src.is_dir():
+        for gl_file in sorted(gl_src.iterdir()):
+            if not gl_file.is_file() or gl_file.suffix.lower() != ".jsonl":
+                continue
+            if "freeze" in gl_file.name.lower():
+                continue
+            rel = f"game_logs/{gl_file.name}"
+            out_path = dst / rel
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(gl_file, out_path)
+            raw = out_path.read_bytes()
+            entries.append(
+                {
+                    "path": rel,
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                    "record_count": _count_records(out_path),
+                }
+            )
+
+    manifest = {
+        "schema": "cba-kb.history-seed-manifest.v1",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "file_count": len(entries),
+        "files": entries,
+    }
+    (dst / "seed_manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return manifest
+
+
+# ---------------------------------------------------------------------------
+# 6. 10-Year Dual-Track Domestic Corpus Ingestion (O(1) Pre-Indexed)
+# ---------------------------------------------------------------------------
+
+
+def ingest_ten_year_domestic_corpus(
+    domestic_csv_rows: Sequence[Mapping[str, Any]],
+    identity_registry: Optional[Mapping[str, Any]],
+    persons: List[Dict[str, Any]],
+    organizations: List[Dict[str, Any]],
+    *,
+    source_sha256: str = "",
+    unmerge_rows: Sequence[Mapping[str, Any]] = (),
+    revocations: Sequence[Mapping[str, Any]] = (),
+) -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
+    """Ingest 10-year domestic CSV with dual-track verified PERS-* / UNDECIDED separation.
+
+    Strict B4 rules:
+      - Only `link_status in {"same", "verified", "confirmed"}` pointing to a registered
+        `CBA_OFFICIAL_<id>` player with a valid `cba_player_id` may bridge to `PERS-*`.
+      - Unmerged/revoked links or `undecided` links stay strictly in `UNDECIDED` plain-text track.
+      - O(1) pre-indexed tenure deduplication (zero linear scans over `tenures`).
+    """
+    # O(1) pre-indexes
+    orgs_by_id: Dict[str, Dict[str, Any]] = {
+        str(o["organization_id"]): o for o in organizations if isinstance(o, dict) and o.get("organization_id")
+    }
+    people_by_uid: Dict[str, Dict[str, Any]] = {
+        str(p["person_uid"]): p for p in persons if isinstance(p, dict) and p.get("person_uid")
+    }
+    tenure_keys_by_uid: Dict[str, set[Tuple[str, str, str]]] = {}
+    uid_by_cba_player_id: Dict[str, str] = {}
+    for p in persons:
+        if not isinstance(p, dict) or not p.get("person_uid"):
+            continue
+        uid = str(p["person_uid"])
+        tenure_keys_by_uid[uid] = {
+            (
+                str(t.get("organization_id") or ""),
+                str(t.get("season_start") or t.get("season") or ""),
+                str(t.get("role") or ""),
+            )
+            for t in (p.get("role_tenures") or ())
+            if isinstance(t, Mapping)
+        }
+        for link in p.get("record_links") or ():
+            if isinstance(link, Mapping) and str(link.get("link_status") or "").lower() in {"same", "verified", "confirmed"}:
+                rk = str(link.get("record_key") or "")
+                if rk.startswith("cba_player_id:"):
+                    uid_by_cba_player_id[rk.partition(":")[2].strip()] = uid
+
+    # Collect unmerged / revoked record_keys and official player IDs (fail-closed supremacy)
+    blocked_record_keys: set[str] = set()
+    blocked_official_ids: set[str] = set()
+    for row in (*unmerge_rows, *revocations):
+        if not isinstance(row, Mapping):
+            continue
+        for k in ("record_key", "record_id", "link_id"):
+            val = str(row.get(k) or "").strip()
+            if val:
+                blocked_record_keys.add(val)
+        for k in ("player_uid", "cba_player_id", "external_id", "target_id"):
+            val = str(row.get(k) or "").strip()
+            if val:
+                blocked_official_ids.add(val)
+
+    # Index identity_registry.json: ONLY verified official CBA_OFFICIAL_<id> players & links
+    record_key_to_official: Dict[str, Tuple[str, str, str]] = {}
+    official_players_by_uid: Dict[str, Mapping[str, Any]] = {}
+    if isinstance(identity_registry, Mapping):
+        for pl in identity_registry.get("players") or ():
+            if not isinstance(pl, Mapping):
+                continue
+            puid = str(pl.get("player_uid") or "").strip()
+            cid = str(pl.get("cba_player_id") or "").strip()
+            if puid.startswith("CBA_OFFICIAL_") and cid and puid not in blocked_official_ids and cid not in blocked_official_ids:
+                official_players_by_uid[puid] = pl
+        for link in identity_registry.get("record_links") or ():
+            if not isinstance(link, Mapping):
+                continue
+            lstatus = str(link.get("link_status") or "").strip().lower()
+            if lstatus not in {"same", "verified", "confirmed"}:
+                continue
+            rk = str(link.get("record_key") or "").strip()
+            puid = str(link.get("player_uid") or "").strip()
+            if not rk or rk in blocked_record_keys or puid not in official_players_by_uid:
+                continue
+            pl = official_players_by_uid[puid]
+            cid = str(pl.get("cba_player_id") or "").strip()
+            if not cid or cid in blocked_official_ids:
+                continue
+            cname = str(pl.get("canonical_name") or "").strip()
+            record_key_to_official[rk] = (cid, puid, cname)
+
+    verified_rows: List[Dict[str, Any]] = []
+    undecided_by_org: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    lineage_inputs: List[Dict[str, Any]] = []
+
+    for idx, raw in enumerate(domestic_csv_rows):
+        if not isinstance(raw, Mapping):
+            continue
+        club_id = str(raw.get("club_id") or "").strip().lower()
+        org_id = LEGACY_CLUB_ID_TO_ORG_ID.get(club_id)
+        if not org_id:
+            raw_org = str(raw.get("organization_id") or "").strip()
+            if raw_org.startswith("ORG-CBA-"):
+                org_id = raw_org
+        if not org_id:
+            # Never silently drop unmapped clubs; record as UNMAPPED_CLUB so lineage gate fails closed
+            unmapped_key = str(
+                raw.get("record_key")
+                or f"{raw.get('season', '')}|{club_id}|{idx}|{raw.get('player', '')}"
+            ).strip()
+            row_src_sha = str(raw.get("_source_sha256") or source_sha256 or hashlib.sha256(unmapped_key.encode("utf-8")).hexdigest())
+            lineage_inputs.append(
+                {
+                    "input_id": unmapped_key,
+                    "domain": "domestic_registration_csv",
+                    "disposition": "UNMAPPED_CLUB",
+                    "output_ids": [],
+                    "source_sha256": row_src_sha,
+                }
+            )
+            continue
+
+        # Provision ORG-CBA-BAYI historical dissolved pavilion if referenced
+        if org_id == "ORG-CBA-BAYI" and org_id not in orgs_by_id:
+            bayi = dict(BAYI_HISTORICAL_ORG_PROFILE)
+            bayi["aliases"] = list(bayi["aliases"])
+            bayi["seasons"] = list(bayi["seasons"])
+            organizations.append(bayi)
+            orgs_by_id[org_id] = bayi
+
+        # Record historical official club name as alias on organization
+        club_official = str(raw.get("club_official") or "").strip()
+        org_rec = orgs_by_id.get(org_id)
+        if org_rec is not None and club_official:
+            aliases = org_rec.setdefault("aliases", [])
+            if isinstance(aliases, list) and club_official not in aliases and club_official != org_rec.get("canonical_name"):
+                aliases.append(club_official)
+
+        season = str(raw.get("season") or "").strip()
+        player_name = str(raw.get("player") or "").strip()
+        record_key = str(raw.get("record_key") or f"{season}|{club_id}|{idx}|{player_name}").strip()
+
+        # 4-class null/unknown state evaluation
+        raw_cat = str(raw.get("contract_category") or "").strip()
+        if raw_cat:
+            contract_cat_display = raw_cat
+            cat_state = "VERIFIED_VALUE"
+        elif season in PRE_SALARY_CAP_SEASONS:
+            contract_cat_display = NULL_STATE_DISPLAY_ZH["SOURCE_COLUMN_ABSENT"]
+            cat_state = "SOURCE_COLUMN_ABSENT"
+        else:
+            contract_cat_display = NULL_STATE_DISPLAY_ZH["SOURCE_CELL_BLANK"]
+            cat_state = "SOURCE_CELL_BLANK"
+
+        raw_former = str(raw.get("former_club") or "").strip()
+        former_display = raw_former if raw_former else NULL_STATE_DISPLAY_ZH["SOURCE_CELL_BLANK"]
+
+        raw_status = str(raw.get("registration_status") or "").strip()
+        status_code, status_display = normalize_registration_status_zh(None, raw_status)
+
+        raw_cov = str(raw.get("coverage_status") or "").strip().upper()
+        coverage_display = NULL_STATE_DISPLAY_ZH["UNKNOWN"] if raw_cov == "UNKNOWN" else (raw_cov or NULL_STATE_DISPLAY_ZH["SOURCE_CELL_BLANK"])
+
+        row_base = {
+            "record_key": record_key,
+            "season": season,
+            "club_id": club_id,
+            "organization_id": org_id,
+            "club_official": club_official or (org_rec.get("canonical_name") if org_rec else ""),
+            "organization_name": club_official or (org_rec.get("canonical_name") if org_rec else ""),
+            "player": player_name,
+            "player_name": player_name,
+            "registration_stage": str(raw.get("registration_stage") or "").strip(),
+            "registration_method": str(raw.get("registration_method") or "").strip(),
+            "contract_category": raw_cat or None,
+            "display_contract_category": contract_cat_display,
+            "contract_category_null_state": cat_state,
+            "contract_expires_on": validate_iso_date_or_none(raw.get("contract_term_official")),
+            "contract_term_raw": str(raw.get("contract_term_official") or "").strip() or None,
+            "former_club_raw": raw_former or None,
+            "display_former_club": former_display,
+            "notice_deadline_raw": str(raw.get("notice_deadline") or "").strip() or None,
+            "registration_status": status_code,
+            "registration_status_raw": raw_status,
+            "display_status": status_display,
+            "display_coverage_status": coverage_display,
+            "remarks": str(raw.get("remarks") or "").strip(),
+            "source_url": str(raw.get("source_url") or "").strip() or None,
+            "raw_sha256": str(raw.get("_source_sha256") or source_sha256 or hashlib.sha256(record_key.encode("utf-8")).hexdigest()),
+            "role": "PLAYER",
+            "registration_type": "DOMESTIC",
+        }
+
+        official_match = record_key_to_official.get(record_key)
+        if official_match is not None:
+            cba_pid, _official_uid, official_name = official_match
+            pers_uid = uid_by_cba_player_id.get(cba_pid)
+            if not pers_uid:
+                pers_uid = deterministic_official_pers_uid(cba_pid)
+                uid_by_cba_player_id[cba_pid] = pers_uid
+            person = people_by_uid.get(pers_uid)
+            if person is None:
+                person = {
+                    "person_uid": pers_uid,
+                    "canonical_name": official_name or player_name,
+                    "aliases": [],
+                    "status": "ACTIVE",
+                    "primary_role": "PLAYER",
+                    "roles": ["PLAYER"],
+                    "record_links": [{"record_key": f"cba_player_id:{cba_pid}", "link_status": "same"}],
+                    "role_tenures": [],
+                }
+                persons.append(person)
+                people_by_uid[pers_uid] = person
+            tenures = person.setdefault("role_tenures", [])
+            t_key = (org_id, season, "PLAYER")
+            seen_t = tenure_keys_by_uid.setdefault(pers_uid, set())
+            if t_key not in seen_t:
+                seen_t.add(t_key)
+                tenures.append(
+                    {
+                        "organization_id": org_id,
+                        "organization_name": club_official or (org_rec.get("canonical_name") if org_rec else ""),
+                        "club": club_official or (org_rec.get("canonical_name") if org_rec else ""),
+                        "season_start": season,
+                        "season_end": season,
+                        "role": "PLAYER",
+                        "display_status": status_display,
+                        "contract_category": raw_cat or None,
+                        "display_contract_category": contract_cat_display,
+                    }
+                )
+            verified_row = dict(row_base, person_uid=pers_uid, player_uid=pers_uid, identity_track="VERIFIED_PERS")
+            verified_rows.append(verified_row)
+            lineage_inputs.append(
+                {
+                    "input_id": record_key,
+                    "domain": "domestic_registration_csv",
+                    "disposition": "PROJECTED_ACTIVE",
+                    "output_ids": [f"person:{pers_uid}", f"club:{org_id}"],
+                    "source_sha256": row_base["raw_sha256"],
+                }
+            )
+        else:
+            # UNDECIDED track: plain-text in club historical roster, 0 guessed person cards
+            undecided_row = dict(row_base, identity_track="UNDECIDED")
+            undecided_by_org[org_id].append(undecided_row)
+            lineage_inputs.append(
+                {
+                    "input_id": record_key,
+                    "domain": "domestic_registration_csv",
+                    "disposition": "PROJECTED_ACTIVE",
+                    "output_ids": [f"club_historical_roster:{org_id}:{record_key}"],
+                    "source_sha256": row_base["raw_sha256"],
+                }
+            )
+
+    return verified_rows, dict(undecided_by_org), lineage_inputs
+
+
+# ---------------------------------------------------------------------------
+# 7. Bidirectional 100% Lineage Accounting Ledger Builder
+# ---------------------------------------------------------------------------
+
+VALID_DISPOSITIONS = (
+    "PROJECTED_ACTIVE",
+    "TEMPORAL_SUPERSEDED",
+    "ABSORBED_SAME_EVENT",
+    "ISOLATED_CONFLICT",
+    "CANDIDATE_HELD",
+    "EXPIRED_TTL",
+    "RESTRICTED",
+)
+
+
+def build_lineage_accounting_ledger(
+    input_entries: Sequence[Mapping[str, Any]],
+    output_entries: Sequence[Mapping[str, Any]],
+) -> LineageAccountingLedger:
+    """Build strictly verified 100% bidirectional lineage ledger (both input->output and output->input)."""
+    disp_counts: Counter[str] = Counter({d: 0 for d in VALID_DISPOSITIONS})
+    output_id_set: set[str] = set()
+    for out in output_entries:
+        oid = str(out.get("output_id") or "").strip()
+        if oid:
+            output_id_set.add(oid)
+
+    norm_inputs: List[Dict[str, Any]] = []
+    input_sha_by_id: Dict[str, str] = {}
+    seen_input_ids: set[str] = set()
+    accounted = 0
+    for item in input_entries:
+        in_id = str(item.get("input_id") or "").strip()
+        disp = str(item.get("disposition") or "").strip()
+        src_sha = str(item.get("source_sha256") or "").strip().lower()
+        out_ids = [str(x).strip() for x in (item.get("output_ids") or ()) if str(x).strip()]
+        is_unique = bool(in_id) and in_id not in seen_input_ids
+        if in_id:
+            seen_input_ids.add(in_id)
+        forward_ok = True
+        if disp == "PROJECTED_ACTIVE":
+            forward_ok = bool(out_ids) and all(oid in output_id_set for oid in out_ids)
+        valid_input = bool(
+            is_unique
+            and disp in VALID_DISPOSITIONS
+            and _SHA256_RE.fullmatch(src_sha)
+            and forward_ok
+        )
+        if valid_input:
+            disp_counts[disp] += 1
+            accounted += 1
+            input_sha_by_id[in_id] = src_sha
+        norm_inputs.append(
+            {
+                "input_id": in_id,
+                "domain": str(item.get("domain") or ""),
+                "disposition": disp,
+                "output_ids": out_ids,
+                "source_sha256": src_sha,
+                "accounted": valid_input,
+            }
+        )
+
+    norm_outputs: List[Dict[str, Any]] = []
+    seen_output_ids: set[str] = set()
+    traced = 0
+    for out in output_entries:
+        out_id = str(out.get("output_id") or "").strip()
+        is_unique_out = bool(out_id) and out_id not in seen_output_ids
+        if out_id:
+            seen_output_ids.add(out_id)
+        src_ids = [str(x).strip() for x in (out.get("source_input_ids") or ()) if str(x).strip()]
+        src_shas = [str(x).strip().lower() for x in (out.get("source_sha256s") or ()) if str(x).strip()]
+        sha_set = set(src_shas)
+        is_traced = bool(
+            is_unique_out
+            and src_ids
+            and src_shas
+            and all(
+                sid in input_sha_by_id
+                and _SHA256_RE.fullmatch(input_sha_by_id[sid])
+                and input_sha_by_id[sid] in sha_set
+                for sid in src_ids
+            )
+        )
+        if is_traced:
+            traced += 1
+        norm_outputs.append(
+            {
+                "output_id": out_id,
+                "domain": str(out.get("domain") or ""),
+                "source_input_ids": src_ids,
+                "source_sha256s": src_shas,
+                "traced": is_traced,
+            }
+        )
+
+    summary = {
+        "total_inputs": len(norm_inputs),
+        "accounted_inputs": accounted,
+        "unaccounted_inputs": len(norm_inputs) - accounted,
+        "total_outputs": len(norm_outputs),
+        "traced_outputs": traced,
+        "orphan_outputs": len(norm_outputs) - traced,
+        "disposition_counts": dict(disp_counts),
+    }
+    return LineageAccountingLedger(
+        schema="cba-kb.lineage-accounting-ledger.v1",
+        summary=summary,
+        input_entries=tuple(norm_inputs),
+        output_entries=tuple(norm_outputs),
+    )

@@ -25,6 +25,21 @@ from collections import Counter, defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from .canonical_projection import (
+    AtomicContractGroup,
+    CanonicalRegistrationFact,
+    PublishedProjectionView,
+    build_lineage_accounting_ledger,
+    classify_person_age_status,
+    display_role_zh,
+    extract_atomic_contract_group,
+    ingest_ten_year_domestic_corpus,
+    is_minor_person,
+    normalize_coach_role_code,
+    normalize_registration_status_zh,
+    validate_display_slot_value,
+    validate_public_html_visible_text,
+)
 from .club_card_builder import build_club_panorama_card
 from .club_sharding import (
     build_sharded_bundle, local_public_rights_generation, refresh_attestation_key, refresh_rights_path,
@@ -439,6 +454,8 @@ def _apply_collector_projection(
     source, history, out, previous, staging, observed_until, target_season, persons, clubs, ledger,
     master, foreign, staff, accounts, identity_links, quarantine, revocations, deletions,
     *, uid_remap: Mapping[str, str] = (), isolated_uids: set[str] = frozenset(),
+    conflicts_out: list | None = None, dispositions_out: list | None = None,
+    canonical_facts_out: list | None = None,
 ):
     people = {row["person_uid"]: row for row in persons if isinstance(row, dict) and row.get("person_uid")}
     orgs = {row["organization_id"]: row for row in clubs if row.get("organization_id")}
@@ -454,15 +471,76 @@ def _apply_collector_projection(
         for row in registration_rows(source, people, orgs, quarantine, uid_remap=uid_remap)
         if row["person_uid"] not in isolated_uids
     ]
+    for reg_r in (*historical_rows, *incoming):
+        for slot_key in (
+            "canonical_name",
+            "registration_stage",
+            "registration_method",
+            "contract_category",
+            "contract_term_raw",
+            "former_club_raw",
+            "notice_deadline_raw",
+            "registration_status_raw",
+            "remarks",
+        ):
+            validate_display_slot_value(reg_r.get(slot_key), slot_name=f"registration.{slot_key}")
     coverage = trusted_controls(source, "coverage_scope.json")
     if "coverage_scope.json" in source.files and not coverage:
         quarantine["COVERAGE_PROOF_UNVERIFIED"] += 1
+    reg_conflicts: list = conflicts_out if conflicts_out is not None else []
+    reg_dispositions: list = dispositions_out if dispositions_out is not None else []
     if prior or historical_rows or incoming or coverage:
         legacy = [_legacy_registration(row) for row in ledger if not row.get("collector_registration")]
         facts, effective, inactive = registration_projection(
             prior + historical_rows, incoming, legacy, coverage, observed_until, quarantine, identity_links,
+            conflicts_out=reg_conflicts, dispositions_out=reg_dispositions,
         )
         write_json(out / REGISTRATIONS, facts)
+        # Build Canonical Fact Layer temporal facts (strictly preserving public visibility & revocation boundary)
+        c_facts: list[dict] = []
+        for idx_f, f_row in enumerate(facts):
+            st_code, disp_st = normalize_registration_status_zh(
+                f_row.get("status"), f_row.get("registration_status_raw"),
+            )
+            f_org = str(f_row.get("organization_id") or "")
+            f_season = str(f_row.get("season") or "")
+            f_kind = str(f_row.get("registration_type") or "DOMESTIC")
+            f_uid = str(f_row.get("person_uid") or "")
+            f_rec_id = f_row.get("record_id") or registration_record_id(f_org, f_season, f_kind, f_uid)
+            is_revoked_or_deleted = any(
+                applies(op, "registration", f_rec_id, (f_org,))
+                for op in [*revocations, *deletions]
+            )
+            is_public_fact = bool(f_row.get("public")) and not is_revoked_or_deleted
+            grp = extract_atomic_contract_group(f_row)
+            cf = CanonicalRegistrationFact(
+                fact_id=str(f_row.get("record_id") or f"FACT-{idx_f}-{f_uid}"),
+                person_uid=f_uid,
+                canonical_name=str(f_row.get("canonical_name") or ""),
+                organization_id=f_org,
+                season=f_season,
+                role=str(f_row.get("role") or "PLAYER"),
+                registration_type=f_kind,
+                status_code=st_code,
+                display_status=disp_st,
+                published_at=f_row.get("published_at"),
+                effective_at=f_row.get("effective_at"),
+                valid_to=f_row.get("valid_to"),
+                known_time=f_row.get("published_at") or f_row.get("effective_at"),
+                contract=grp,
+                visibility="public_safe" if is_public_fact else "internal_full",
+                public_export_allowed=is_public_fact,
+                evidence_refs=tuple(f_row.get("evidence_refs") or ([f_row["evidence_sha256"]] if f_row.get("evidence_sha256") else [])),
+            )
+            c_facts.append(cf.to_dict())
+        if canonical_facts_out is not None:
+            canonical_facts_out.extend(c_facts)
+        write_json(out / "canonical_facts.json", {"schema": "cba-kb.canonical-facts.v1", "facts": c_facts})
+        write_json(staging / "canonical_facts.json", {"schema": "cba-kb.canonical-facts.v1", "facts": c_facts})
+        if reg_conflicts:
+            conflict_doc = {"schema": "cba-kb.field-conflicts.v1", "conflicts": reg_conflicts}
+            write_json(out / "field_conflicts.json", conflict_doc)
+            write_json(staging / "field_conflicts.json", conflict_doc)
         for (org, season, _role, kind, uid), reason in inactive.items():
             if reason not in {"REGISTRATION_CONFLICT", "REGISTRATION_RIGHTS_UNVERIFIED"}:
                 transitions.append(dict(domain="registration", record_id=registration_record_id(org, season, kind, uid),
@@ -490,14 +568,29 @@ def _apply_collector_projection(
             org_id, kind, role, season = (
                 row["organization_id"], row["registration_type"], row["role"], row["season"],
             )
-            label = org.get("short_name") or org.get("canonical_name") or org_id
+            canonical_club_label = org.get("canonical_name") or org.get("short_name") or org_id
+            label = org.get("short_name") or canonical_club_label
+            st_code, display_status = normalize_registration_status_zh(
+                row.get("status"), row.get("registration_status_raw"),
+            )
             data = {
-                "person_uid": uid, "player_uid": uid, "organization_id": org_id, "club": org_id,
-                "club_id": org_id, "club_official": label, "organization_name": label,
+                "person_uid": uid, "player_uid": uid, "organization_id": org_id, "club": canonical_club_label,
+                "club_id": org_id, "club_official": canonical_club_label, "organization_name": canonical_club_label,
                 "season": season, "role": role, "registration_type": kind,
                 "source_url": row["source_url"], "published_at": row["published_at"],
                 "effective_at": row["effective_at"], "known_time": row["published_at"],
-                "registration_status": "REGISTERED",
+                "registration_status": display_status,
+                "registration_status_raw": row.get("registration_status_raw") or display_status,
+                "display_status": display_status,
+                "status_code": st_code,
+                "registration_stage": row.get("registration_stage"),
+                "registration_method": row.get("registration_method"),
+                "contract_category": row.get("contract_category"),
+                "contract_expires_on": row.get("contract_expires_on"),
+                "contract_term_raw": row.get("contract_term_raw"),
+                "former_club_raw": row.get("former_club_raw"),
+                "notice_deadline_raw": row.get("notice_deadline_raw"),
+                "remarks": row.get("remarks"),
                 "collector_registration": True,
             }
             ledger.append(dict(
@@ -505,23 +598,36 @@ def _apply_collector_projection(
                 movement_category="FOREIGN_REGISTERED" if kind == "FOREIGN" else "REGISTERED",
             ))
             if kind == "STAFF":
-                staff.append(dict(data, person_name=row["canonical_name"], listed_role_raw=role))
+                role_zh = display_role_zh(role)
+                staff.append(dict(data, person_name=row["canonical_name"], role=role, listed_role_raw=role_zh))
             elif kind == "FOREIGN":
                 foreign.append(dict(data, player_zh=row["canonical_name"]))
             else:
                 master.append(dict(data, player=row["canonical_name"]))
             if season == target_season:
-                latest[uid] = label
+                latest[uid] = canonical_club_label
             tenures = person.setdefault("role_tenures", [])
-            tenure = {"organization_id": org_id, "organization_name": label, "role": role,
-                      "season_start": season, "season_end": season}
+            tenure = {
+                "organization_id": org_id, "organization_name": canonical_club_label, "role": role,
+                "season_start": season, "season_end": season,
+                "display_status": display_status,
+                "contract_category": row.get("contract_category"),
+                "contract_expires_on": row.get("contract_expires_on"),
+            }
             tenure_key = _tenure_key(tenure)
             if not any(_tenure_key(existing) == tenure_key for existing in tenures):
                 tenures.append(tenure)
         for row in legacy:
             key = registration_key(row)
             if key in inactive:
-                ledger.append(dict(row, status="DEPARTED", movement_category="DEPARTED_OR_TRANSFERRED"))
+                reason = inactive[key]
+                if reason == "REGISTRATION_CANCELLED":
+                    ledger.append(dict(
+                        row, status="CANCELLED", display_status="取消注册",
+                        registration_status="取消注册", movement_category="REGISTRATION_CANCELLED",
+                    ))
+                else:
+                    ledger.append(dict(row, status="DEPARTED", movement_category="DEPARTED_OR_TRANSFERRED"))
         managed = {row["person_uid"] for row in facts}
         for uid in managed & people.keys():
             person = people[uid]
@@ -573,9 +679,11 @@ def _apply_staff_projection(staging, clubs, snapshots):
             role = member.get("listed_role_raw") or member.get("role")
             if not name or not role:
                 continue
-            key = (org, row["season"], member.get("person_uid") or name, role)
+            role_code = normalize_coach_role_code(role)
+            role_zh = display_role_zh(role_code)
+            key = (org, row["season"], member.get("person_uid") or name, role_code)
             normalized[key] = dict(member, person_name=name, organization_id=org, season=row["season"],
-                                   listed_role_raw=role, league_listed_role=role,
+                                   role=role_code, listed_role_raw=role_zh, league_listed_role=role_zh,
                                    source_url=member.get("source_url") or row.get("source_url"))
     snapshots[:] = list(normalized.values())
     facets = _read_json_if_exists(staging / "coach_role_facets.json", {})
@@ -587,8 +695,11 @@ def _apply_staff_projection(staging, clubs, snapshots):
         staff = {}
         for row in club.get("staff") or ():
             if isinstance(row, dict):
+                r_code = normalize_coach_role_code(
+                    row.get("listed_role_raw") or row.get("league_listed_role") or row.get("role")
+                )
                 key = (org_id, row.get("season"), row.get("person_uid") or row.get("person_name") or row.get("name"),
-                       row.get("listed_role_raw") or row.get("league_listed_role") or row.get("role"))
+                       r_code)
                 staff[key] = row
         staff.update({key: row for key, row in normalized.items() if key[0] == org_id})
         club["staff"] = list(staff.values())
@@ -895,10 +1006,11 @@ def _run_wiki_ratchet_gates(
         if missing_stat_uids:
             raise ValueError(f"RATCHET_GATE3_STATS_REGRESSION:{sorted(missing_stat_uids)[0]}")
 
-    # Gate 4: Zero banned engineering tokens across all public HTML
+    # Gate 4: Zero banned engineering tokens across all public HTML (including case-insensitive display slots)
     if public_site_root.is_dir():
         for html_file in sorted(public_site_root.rglob("*.html")):
             content = html_file.read_text(encoding="utf-8")
+            validate_public_html_visible_text(content, label=html_file.name)
             for label, pattern in _RATCHET_BANNED_HTML_PATTERNS:
                 if pattern.search(content):
                     raise ValueError(f"RATCHET_GATE4_BANNED_HTML_TOKEN:{label}:{html_file.name}")
@@ -1051,6 +1163,13 @@ def _build_refresh_output(
     }
     for p in persons:
         if isinstance(p, dict):
+            validate_display_slot_value(p.get("canonical_name"), slot_name="person.canonical_name")
+            validate_display_slot_value(p.get("current_club"), slot_name="person.current_club")
+            validate_display_slot_value(p.get("primary_club"), slot_name="person.primary_club")
+            for t in p.get("role_tenures") or ():
+                if isinstance(t, Mapping):
+                    validate_display_slot_value(t.get("organization_name"), slot_name="tenure.organization_name")
+                    validate_display_slot_value(t.get("club"), slot_name="tenure.club")
             _normalize_role_tenures(p)
     write_json(
         staging / "person_registry.json",
@@ -1106,14 +1225,75 @@ def _build_refresh_output(
         )
 
     # 5. Rebuild club panorama cards + full person cards + shared PUBLIC_SAFE static site
+    # REQ-260 Stage 2: Ingest 10-year domestic CSV + identity_registry.json (21 clubs incl. ORG-CBA-BAYI)
+    ten_year_lineage_inputs: List[Dict[str, Any]] = []
+    undecided_by_org: Dict[str, List[Dict[str, Any]]] = {}
+    verified_ten_year_rows: List[Dict[str, Any]] = []
+    raw_domestic_csv_paths = sorted(staging.glob("*注册权威总表*.csv"))
+    if raw_domestic_csv_paths:
+        import csv as _csv
+        import io as _io
+        id_reg_doc = (
+            _read_json_if_exists(staging / "player_identity" / "identity_registry.json", None)
+            or _read_json_if_exists(staging / "identity_registry.json", None)
+        )
+        if id_reg_doc is None:
+            for item in [*history, source]:
+                for k_reg in ("player_identity/identity_registry.json", "identity_registry.json"):
+                    if k_reg in item.files:
+                        id_reg_doc = json.loads(item.files[k_reg].decode("utf-8"))
+                        break
+                if id_reg_doc is not None:
+                    break
+        all_csv_rows: List[Dict[str, Any]] = []
+        csv_sha = ""
+        for csv_p in raw_domestic_csv_paths:
+            raw_bytes = csv_p.read_bytes()
+            csv_sha = hashlib.sha256(raw_bytes).hexdigest()
+            for parsed_row in _csv.DictReader(_io.StringIO(raw_bytes.decode("utf-8-sig"))):
+                parsed_row["_source_sha256"] = csv_sha
+                all_csv_rows.append(parsed_row)
+        if all_csv_rows:
+            verified_ten_year_rows, undecided_by_org, ten_year_lineage_inputs = ingest_ten_year_domestic_corpus(
+                all_csv_rows, id_reg_doc, persons, organizations, source_sha256=csv_sha,
+                unmerge_rows=unmerge_rows, revocations=revocations,
+            )
+            write_json(
+                staging / "organization_profiles.json",
+                {
+                    **(org_doc if isinstance(org_doc, dict) and org_doc.get("schema") else {"schema": "cba-kb.organization-profiles.v1"}),
+                    "organizations": organizations,
+                },
+            )
+            write_json(
+                out / "organization_profiles.json",
+                {
+                    **(org_doc if isinstance(org_doc, dict) and org_doc.get("schema") else {"schema": "cba-kb.organization-profiles.v1"}),
+                    "organizations": organizations,
+                },
+            )
+            write_json(
+                staging / "person_registry.json",
+                {
+                    **(reg_doc if isinstance(reg_doc, dict) and reg_doc.get("schema") else {"schema": "cba-kb.person-registry.v1"}),
+                    "persons": persons,
+                },
+            )
+
     clubs = _discover_configured_clubs(staging, organizations)
     checkpoint = _read_json_if_exists(staging / "operational_checkpoint.json", {})
     observed_until = str(checkpoint.get("observed_until") or "2026-11-28")
     target_season = str(checkpoint.get("target_season") or "2026-2027")
     roster_ledger = _parse_json_or_jsonl_bytes((staging / "club_season_roster_ledger.jsonl").read_bytes()) if (staging / "club_season_roster_ledger.jsonl").is_file() else []
-    master_rows = [row for row in _load_table_rows(
-        staging, ("master_rows.json", "master_rows.jsonl"), ("*注册权威总表*.csv", "master_rows.csv")
-    ) if record_visible_to_tier(row, "public")]
+    if verified_ten_year_rows or undecided_by_org:
+        master_rows = [
+            *verified_ten_year_rows,
+            *(row for rows_list in undecided_by_org.values() for row in rows_list),
+        ]
+    else:
+        master_rows = [row for row in _load_table_rows(
+            staging, ("master_rows.json", "master_rows.jsonl"), ("*注册权威总表*.csv", "master_rows.csv")
+        ) if record_visible_to_tier(row, "public")]
     foreign_rows = [row for row in _load_table_rows(
         staging, ("foreign_rows.json", "foreign_rows.jsonl"), ("*外籍球员注册*.csv", "foreign_rows.csv")
     ) if record_visible_to_tier(row, "public")]
@@ -1143,10 +1323,48 @@ def _build_refresh_output(
     staff_snapshots = _load_table_rows(staging, ("staff_snapshots.json", "staff_snapshots.jsonl"), ())
     social_profiles_doc = _read_json_if_exists(staging / "social_profiles.json", {})
     social_posts = _load_table_rows(staging, ("social_posts.jsonl", "social_posts.json"), ())
-    filtered_posts = [row for row in social_posts if not any(
-        applies(op, "social_post", row.get("post_id"), (row.get("organization_id"), row.get("person_uid")))
-        for op in [*revocations, *deletions]
-    )]
+    confirmed_minor_uids = {
+        str(p.get("person_uid") or "")
+        for p in persons
+        if isinstance(p, Mapping)
+        and p.get("person_uid")
+        and classify_person_age_status(p, reference_year=reference_year, observed_until=observed_until) == "MINOR"
+    }
+    unknown_age_uids = {
+        str(p.get("person_uid") or "")
+        for p in persons
+        if isinstance(p, Mapping)
+        and p.get("person_uid")
+        and classify_person_age_status(p, reference_year=reference_year, observed_until=observed_until) == "UNKNOWN_AGE"
+    }
+    minor_blocked_posts: List[Dict[str, Any]] = []
+    filtered_posts: List[Dict[str, Any]] = []
+    for row in social_posts:
+        p_uid = str(row.get("person_uid") or "")
+        if p_uid and p_uid in confirmed_minor_uids:
+            minor_blocked_posts.append(row)
+            continue
+        if any(
+            applies(op, "social_post", row.get("post_id"), (row.get("organization_id"), row.get("person_uid")))
+            for op in [*revocations, *deletions]
+        ):
+            continue
+        if p_uid and p_uid in unknown_age_uids:
+            # Fail-closed on public export for unknown age while preserving authorized internal tiers
+            downgraded = dict(row)
+            if downgraded.get("visibility") in (None, "", "public_safe"):
+                downgraded["visibility"] = "club_media"
+            if isinstance(downgraded.get("rights"), Mapping):
+                downgraded["rights"] = {**downgraded["rights"], "public_export_allowed": False}
+            filtered_posts.append(downgraded)
+            continue
+        filtered_posts.append(row)
+    if confirmed_minor_uids and isinstance(social_profiles_doc, dict) and isinstance(social_profiles_doc.get("profiles"), list):
+        social_profiles_doc["profiles"] = [
+            prof for prof in social_profiles_doc["profiles"]
+            if str(prof.get("person_uid") or "") not in confirmed_minor_uids
+        ]
+        write_json(staging / "social_profiles.json", social_profiles_doc)
     if filtered_posts != social_posts or uid_remap:
         staged_posts = staging / "social_posts.json"
         staged_posts.unlink(missing_ok=True)
@@ -1160,13 +1378,21 @@ def _build_refresh_output(
     master_rows = rewrite_rows_uid(master_rows, uid_remap)
     foreign_rows = rewrite_rows_uid(foreign_rows, uid_remap)
     source_quarantine = Counter()
+    req260_conflicts: List[Dict[str, Any]] = []
+    req260_reg_dispositions: List[tuple[str, str, str]] = []
+    req260_canonical_facts: List[Dict[str, Any]] = []
     managed_registrations, registration_transitions = _apply_collector_projection(
         source, history, out, previous, staging, observed_until, target_season, persons, clubs, roster_ledger,
         master_rows, foreign_rows, staff_snapshots, social_profiles_doc, identity_links, source_quarantine,
         revocations, deletions, uid_remap=uid_remap, isolated_uids=isolated_uids,
+        conflicts_out=req260_conflicts, dispositions_out=req260_reg_dispositions,
+        canonical_facts_out=req260_canonical_facts,
     )
     if staff_snapshots or (staging / "team_staff_snapshots.jsonl").exists():
         _apply_staff_projection(staging, clubs, staff_snapshots)
+    # Persist updated master_rows (containing full atomic contract fields) into staging for MCP shards
+    if master_rows:
+        atomic(staging / "master_rows.jsonl", jsonl_bytes(master_rows))
 
     cards_dir = out / "cards"
     public_site_root = out / "public_site"
@@ -1224,7 +1450,7 @@ def _build_refresh_output(
         if isinstance(p, Mapping):
             _add_query(p.get("person_uid") or p.get("canonical_name"))
     for row in master_rows:
-        if isinstance(row, Mapping):
+        if isinstance(row, Mapping) and row.get("identity_track") != "UNDECIDED":
             _add_query(row.get("player_uid") or row.get("player") or row.get("player_name"))
     for row in foreign_rows:
         if isinstance(row, Mapping):
@@ -1312,6 +1538,14 @@ def _build_refresh_output(
         _append_notices(pcard, notices_by_person.get(pcard.get("person_uid"), []))
         all_person_cards.append(pcard)
 
+    master_seasons_by_org: Dict[str, set[str]] = defaultdict(set)
+    for m_row in master_rows:
+        if isinstance(m_row, Mapping):
+            m_oid = str(m_row.get("organization_id") or "").strip()
+            m_s = str(m_row.get("season") or "").strip()
+            if m_oid and m_s:
+                master_seasons_by_org[m_oid].add(m_s)
+
     club_entries: List[Dict[str, Any]] = []
     for org in clubs:
         oid = str(org.get("organization_id") or "").strip()
@@ -1319,8 +1553,13 @@ def _build_refresh_output(
         if not oid:
             continue
         club_ids.append(oid)
+        if str(org.get("status") or "").upper() == "HISTORICAL_DISSOLVED":
+            club_seasons = sorted(master_seasons_by_org.get(oid) or set(org.get("seasons") or ("2017-2018", "2018-2019", "2019-2020")))
+        else:
+            club_seasons = sorted({previous_season, target_season, *master_seasons_by_org.get(oid, ())})
         club_card = build_club_panorama_card(
             cname,
+            seasons=club_seasons,
             organization_profile=org,
             master_rows=master_rows,
             foreign_rows=foreign_rows,
@@ -1373,7 +1612,13 @@ def _build_refresh_output(
             reg_p = pcard.get("registration_profile") if isinstance(pcard.get("registration_profile"), Mapping) else {}
             p_sub = pcard.get("person") if isinstance(pcard.get("person"), Mapping) else {}
             cur_club = str(reg_p.get("current_club") or p_sub.get("current_club") or "").strip().casefold()
-            if cur_club in org_tokens:
+            has_tenure_in_org = any(
+                isinstance(t, Mapping)
+                and str(t.get("organization_id") or "").strip() == oid
+                and str(t.get("season_end") or t.get("season") or "").strip() in ("", target_season, previous_season)
+                for t in (p_sub.get("role_tenures") or ())
+            )
+            if cur_club in org_tokens or has_tenure_in_org:
                 active_uids.add(puid)
 
         club_entries.append({
@@ -1424,6 +1669,226 @@ def _build_refresh_output(
             projected = project_bio_without_evidence_digests(bio)
             if projected != bio:
                 atomic(path, json.dumps(projected, ensure_ascii=False).encode("utf-8"))
+
+    # REQ-260: Emit Published Projection View + Bidirectional 100% Lineage Accounting Ledger
+    generation_id = str(checkpoint.get("release_id") or source_manifest or f"gen-{observed_until}")
+    public_temporal_facts = tuple(
+        f for f in req260_canonical_facts
+        if f.get("public_export_allowed") is True and f.get("visibility") == "public_safe"
+    )
+    winning_contracts_by_uid: Dict[str, Dict[str, Any]] = {}
+    for m_row in master_rows:
+        if not isinstance(m_row, Mapping) or m_row.get("identity_track") == "UNDECIDED":
+            continue
+        m_uid = str(m_row.get("person_uid") or m_row.get("player_uid") or "").strip()
+        if not m_uid:
+            continue
+        winning_contracts_by_uid[m_uid] = {
+            "season": m_row.get("season"),
+            "organization_id": m_row.get("organization_id"),
+            "club_official": m_row.get("club_official") or m_row.get("organization_name"),
+            "status_code": m_row.get("status_code") or "REGISTERED",
+            "display_status": m_row.get("display_status") or m_row.get("registration_status"),
+            "contract_category": m_row.get("contract_category"),
+            "contract_expires_on": m_row.get("contract_expires_on"),
+            "contract_term_raw": m_row.get("contract_term_raw"),
+            "registration_stage": m_row.get("registration_stage"),
+            "registration_method": m_row.get("registration_method"),
+            "former_club_raw": m_row.get("former_club_raw"),
+        }
+    projected_clubs = tuple(
+        {
+            "organization_id": str(c.get("organization_id") or ""),
+            "display_club_name": str(c.get("canonical_name") or c.get("short_name") or ""),
+            "short_name": str(c.get("short_name") or ""),
+            "status": str(c.get("status") or "ACTIVE"),
+            "aliases": list(c.get("aliases") or ()),
+        }
+        for c in organizations
+        if isinstance(c, Mapping) and c.get("organization_id")
+    )
+    projected_persons = tuple(
+        {
+            "person_uid": str(p.get("person_uid") or ""),
+            "display_name": str(p.get("canonical_name") or ""),
+            "current_club": p.get("current_club"),
+            "display_role": display_role_zh(p.get("primary_role")),
+            "roles": list(p.get("roles") or ()),
+            "winning_contract": winning_contracts_by_uid.get(str(p.get("person_uid") or "")),
+        }
+        for p in persons
+        if isinstance(p, Mapping) and p.get("person_uid")
+    )
+    projection_view = PublishedProjectionView(
+        schema="cba-kb.published-projection-view.v1",
+        generation_id=generation_id,
+        as_of=observed_until,
+        visibility="public",
+        clubs=projected_clubs,
+        persons=projected_persons,
+        temporal_facts=public_temporal_facts,
+    ).to_dict()
+    projection_view["winning_contracts_by_uid"] = winning_contracts_by_uid
+    write_json(out / "published_projection_view.json", projection_view)
+    write_json(staging / "published_projection_view.json", projection_view)
+
+    # Bidirectional 100% Lineage Accounting Ledger (real input hashes, fail-closed on orphans/unaccounted)
+    lineage_inputs: List[Dict[str, Any]] = list(ten_year_lineage_inputs)
+    lineage_outputs: List[Dict[str, Any]] = []
+    default_sha = (
+        str(source_manifest).lower()
+        if isinstance(source_manifest, str) and len(source_manifest) == 64
+        else hashlib.sha256(generation_id.encode("utf-8")).hexdigest()
+    )
+
+    # Register real organization & person registry source inputs with exact record SHA-256
+    org_input_sha: Dict[str, str] = {}
+    for c in organizations:
+        if isinstance(c, Mapping) and c.get("organization_id"):
+            oid_c = str(c["organization_id"])
+            c_sha = hashlib.sha256(json.dumps(c, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            org_input_sha[oid_c] = c_sha
+            lineage_inputs.append({
+                "input_id": f"organization:{oid_c}",
+                "domain": "organization_profiles",
+                "disposition": "PROJECTED_ACTIVE",
+                "output_ids": [f"club:{oid_c}"],
+                "source_sha256": c_sha,
+            })
+
+    person_input_sha: Dict[str, str] = {}
+    for p in persons:
+        if isinstance(p, Mapping) and p.get("person_uid"):
+            uid_p = str(p["person_uid"])
+            p_sha = hashlib.sha256(json.dumps(p, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            person_input_sha[uid_p] = p_sha
+            lineage_inputs.append({
+                "input_id": f"person:{uid_p}",
+                "domain": "person_registry",
+                "disposition": "PROJECTED_ACTIVE",
+                "output_ids": [f"person:{uid_p}"],
+                "source_sha256": p_sha,
+            })
+
+    seen_reg_input_ids: set[str] = {str(e.get("input_id") or "") for e in lineage_inputs}
+    valid_person_uids = {p["person_uid"] for p in projected_persons}
+    valid_club_oids = {c["organization_id"] for c in projected_clubs}
+    for idx_f, fact in enumerate(req260_canonical_facts):
+        ev_refs = [r for r in (fact.get("evidence_refs") or ()) if isinstance(r, str) and len(r) == 64]
+        src_sha = ev_refs[0].lower() if ev_refs else default_sha
+        fid = str(fact.get("fact_id") or f"FACT-{idx_f}")
+        if fid in seen_reg_input_ids:
+            fid = f"{fid}#{idx_f}"
+        seen_reg_input_ids.add(fid)
+        uid_f = str(fact.get("person_uid") or "")
+        oid_f = str(fact.get("organization_id") or "")
+        is_pub = fact.get("public_export_allowed") is True and fact.get("visibility") == "public_safe"
+        out_targets = [
+            *(["person:" + uid_f] if uid_f in valid_person_uids else []),
+            *(["club:" + oid_f] if oid_f in valid_club_oids else []),
+        ]
+        lineage_inputs.append({
+            "input_id": fid,
+            "domain": "registration_roster",
+            "disposition": "PROJECTED_ACTIVE" if (is_pub and out_targets) else "RESTRICTED",
+            "output_ids": out_targets if is_pub else [],
+            "source_sha256": src_sha,
+        })
+    for idx_d, (rid, disp, r_sha) in enumerate(req260_reg_dispositions):
+        valid_r_sha = str(r_sha).lower() if isinstance(r_sha, str) and len(r_sha) == 64 else default_sha
+        disp_id = str(rid)
+        if disp_id in seen_reg_input_ids:
+            disp_id = f"{disp_id}#disp-{idx_d}"
+        seen_reg_input_ids.add(disp_id)
+        lineage_inputs.append({
+            "input_id": disp_id,
+            "domain": "registration_roster",
+            "disposition": str(disp),
+            "output_ids": [],
+            "source_sha256": valid_r_sha,
+        })
+
+    # story_candidates.jsonl -> CANDIDATE_HELD (never publicly promoted)
+    story_cand_rows: List[Dict[str, Any]] = []
+    for item in [*history, source]:
+        if "story_candidates.jsonl" in item.files:
+            story_cand_rows.extend(json_objects(item.files["story_candidates.jsonl"], "STORY_CANDIDATES_INVALID"))
+    for idx_sc, sc in enumerate(story_cand_rows):
+        sc_id = str(sc.get("candidate_id") or f"CAND-{idx_sc}")
+        lineage_inputs.append({
+            "input_id": sc_id,
+            "domain": "story_candidates",
+            "disposition": "CANDIDATE_HELD",
+            "output_ids": [],
+            "source_sha256": hashlib.sha256(json.dumps(sc, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(),
+        })
+    (staging / "story_candidates.jsonl").unlink(missing_ok=True)
+
+    # negative_receipts.jsonl -> EXPIRED_TTL vs RESTRICTED
+    neg_rows: List[Dict[str, Any]] = []
+    for item in [*history, source]:
+        if "negative_receipts.jsonl" in item.files:
+            neg_rows.extend(json_objects(item.files["negative_receipts.jsonl"], "NEGATIVE_RECEIPTS_INVALID"))
+    for idx_nr, nr in enumerate(neg_rows):
+        nr_id = str(nr.get("receipt_id") or f"NEG-{idx_nr}")
+        exp_str = str(nr.get("expires_at") or "").strip()
+        is_expired = bool(exp_str and exp_str[:10] <= observed_until[:10])
+        lineage_inputs.append({
+            "input_id": nr_id,
+            "domain": "negative_receipts",
+            "disposition": "EXPIRED_TTL" if is_expired else "RESTRICTED",
+            "output_ids": [],
+            "source_sha256": hashlib.sha256(json.dumps(nr, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(),
+        })
+
+    # Blocked minor athlete social posts -> RESTRICTED
+    for idx_mp, mp in enumerate(minor_blocked_posts):
+        mp_id = str(mp.get("post_id") or f"MINOR-POST-{idx_mp}")
+        lineage_inputs.append({
+            "input_id": mp_id,
+            "domain": "social_posts_minor_guard",
+            "disposition": "RESTRICTED",
+            "output_ids": [],
+            "source_sha256": hashlib.sha256(json.dumps(mp, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(),
+        })
+
+    for c in projected_clubs:
+        oid_c = c["organization_id"]
+        lineage_outputs.append({
+            "output_id": f"club:{oid_c}",
+            "domain": "club_projection",
+            "source_input_ids": [f"organization:{oid_c}"],
+            "source_sha256s": [org_input_sha[oid_c]],
+        })
+    for p in projected_persons:
+        uid_p = p["person_uid"]
+        lineage_outputs.append({
+            "output_id": f"person:{uid_p}",
+            "domain": "person_projection",
+            "source_input_ids": [f"person:{uid_p}"],
+            "source_sha256s": [person_input_sha[uid_p]],
+        })
+    # Register UNDECIDED historical club roster plain-text outputs so forward & reverse lineage match 100%
+    for oid_u, u_rows in undecided_by_org.items():
+        for u_row in u_rows:
+            rk = str(u_row.get("record_key") or "").strip()
+            r_sha = str(u_row.get("raw_sha256") or default_sha).lower()
+            if rk:
+                lineage_outputs.append({
+                    "output_id": f"club_historical_roster:{oid_u}:{rk}",
+                    "domain": "club_historical_roster",
+                    "source_input_ids": [rk],
+                    "source_sha256s": [r_sha],
+                })
+    lineage_ledger = build_lineage_accounting_ledger(lineage_inputs, lineage_outputs).to_dict()
+    if lineage_ledger["summary"]["unaccounted_inputs"] != 0 or lineage_ledger["summary"]["orphan_outputs"] != 0:
+        raise ValueError(
+            f"LINEAGE_LEDGER_INTEGRITY_FAILED:"
+            f"unaccounted={lineage_ledger['summary']['unaccounted_inputs']}:"
+            f"orphans={lineage_ledger['summary']['orphan_outputs']}"
+        )
+    write_json(out / "lineage_accounting_ledger.json", lineage_ledger)
+    write_json(staging / "lineage_accounting_ledger.json", lineage_ledger)
 
     # 6. Build sharded bundle + optional single tarball
     shards_dir = out / "shards"
