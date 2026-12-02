@@ -165,12 +165,15 @@ _PUBLIC_SAFE_TEAM_STAFF_SNAPSHOTS_RE = re.compile(r"\bteam_staff_snapshots\b", r
 _PUBLIC_SAFE_CLUB_ANNOUNCEMENT_KEY_RE = re.compile(r"\bclub_announcement:", re.IGNORECASE)
 _PUBLIC_SAFE_HTTP_URL_RE = re.compile(r"https?://[^\s)\]<>\"']+", re.IGNORECASE)
 _PUBLIC_SAFE_DRIVE_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{25,}(?![A-Za-z0-9_-])")
+_PASCAL_CASE_WORDS_RE = re.compile(r"^(?:[A-Z][a-z]{2,})+$")
 _HISTORICAL_ARCHIVE_BANNER_PREFIX = "> [HISTORICAL_SEASON_ARCHIVE] "
 
 
 def _is_public_safe_drive_like_token(token: str, is_raw_drive_token_fn: Any) -> bool:
     if is_raw_drive_token_fn(token):
         return True
+    if _PASCAL_CASE_WORDS_RE.match(token):
+        return False
     if len(token) >= 25 and token.count("_") <= 2 and token.count("-") <= 2:
         upper_count = sum(1 for c in token if c.isupper())
         lower_count = sum(1 for c in token if c.islower())

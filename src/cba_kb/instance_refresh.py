@@ -133,10 +133,12 @@ def _discover_configured_clubs(staging: Path, organizations: Sequence[Mapping[st
     discovered: List[Dict[str, Any]] = []
     clubs_dir = staging / "clubs"
     if clubs_dir.is_dir():
+        seen_oids: set[str] = set()
         for sub in sorted(clubs_dir.iterdir()):
             if not sub.is_dir():
                 continue
             oid = sub.name
+            seen_oids.add(oid)
             pack_path = sub / "club_pack.json"
             ctx_path = sub / "club_context.json"
             prof = dict(orgs_by_id.get(oid) or {})
@@ -157,6 +159,14 @@ def _discover_configured_clubs(staging: Path, organizations: Sequence[Mapping[st
                 prof.setdefault("canonical_name", oid)
                 prof.setdefault("short_name", oid)
             discovered.append(prof)
+        # Also include provisioned historical dissolved clubs (e.g. ORG-CBA-BAYI)
+        # that do not have an active clubs/<oid>/ directory.
+        for oid in sorted(orgs_by_id):
+            if oid in seen_oids:
+                continue
+            org = orgs_by_id[oid]
+            if str(org.get("status") or "").upper() == "HISTORICAL_DISSOLVED":
+                discovered.append(org)
     elif orgs_by_id:
         for oid in sorted(orgs_by_id):
             discovered.append(orgs_by_id[oid])
@@ -1318,8 +1328,34 @@ def _build_refresh_output(
         else:
             bio_profiles = {uid_remap.get(k, k): v for k, v in bio_profiles.items()}
         write_json(staging / "person_bio_profiles.json", bio_profiles)
-    overseas_tenures = _load_table_rows(staging, ("overseas_tenures.json", "overseas_tenures.jsonl"), ())
-    youth_tenures = _load_table_rows(staging, ("youth_national_tenures.json", "youth_national_tenures.jsonl"), ())
+    raw_person_overseas = _load_table_rows(staging, ("person_overseas_tenures.json", "person_overseas_tenures.jsonl"), ())
+    raw_overseas = _load_table_rows(staging, ("overseas_tenures.json", "overseas_tenures.jsonl"), ())
+    overseas_tenures: List[Dict[str, Any]] = [
+        r for r in raw_person_overseas if isinstance(r, dict) and str(r.get("tenure_type") or "").strip()
+    ]
+    overseas_profile_links_absorbed: List[Dict[str, Any]] = []
+    for r in raw_overseas:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("tenure_type") or "").strip():
+            if not raw_person_overseas:
+                overseas_tenures.append(r)
+        else:
+            overseas_profile_links_absorbed.append(r)
+
+    from .youth_tenure import YouthTenureError, validate_youth_national_tenure
+
+    raw_youth = _load_table_rows(staging, ("youth_national_tenures.json", "youth_national_tenures.jsonl"), ())
+    youth_tenures: List[Dict[str, Any]] = []
+    youth_placeholders_isolated: List[Dict[str, Any]] = []
+    for r in raw_youth:
+        if not isinstance(r, dict):
+            continue
+        try:
+            validate_youth_national_tenure(r)
+            youth_tenures.append(r)
+        except YouthTenureError:
+            youth_placeholders_isolated.append(r)
     staff_snapshots = _load_table_rows(staging, ("staff_snapshots.json", "staff_snapshots.jsonl"), ())
     social_profiles_doc = _read_json_if_exists(staging / "social_profiles.json", {})
     social_posts = _load_table_rows(staging, ("social_posts.jsonl", "social_posts.json"), ())
@@ -1392,6 +1428,11 @@ def _build_refresh_output(
         _apply_staff_projection(staging, clubs, staff_snapshots)
     # Persist updated master_rows (containing full atomic contract fields) into staging for MCP shards
     if master_rows:
+        for _mrow in master_rows:
+            if isinstance(_mrow, dict):
+                _surl = str(_mrow.get("source_url") or "").strip()
+                if _surl.lower().startswith("<redacted-") and _surl.endswith(">"):
+                    _mrow["source_url"] = ""
         atomic(staging / "master_rows.jsonl", jsonl_bytes(master_rows))
 
     cards_dir = out / "cards"
@@ -1474,11 +1515,13 @@ def _build_refresh_output(
         **(dict(reg_doc) if isinstance(reg_doc, Mapping) and reg_doc.get("schema") else {"schema": "cba-kb.person-registry.v1"}),
         "persons": persons,
     }
-    exact_candidates = defaultdict(list)
-    for candidate in _build_candidate_pool(
-        master_rows=master_rows, foreign_rows=foreign_rows, identity_registry=identity_registry,
+    verified_master_for_pool = [r for r in master_rows if not isinstance(r, Mapping) or r.get("identity_track") != "UNDECIDED"]
+    shared_candidate_pool = _build_candidate_pool(
+        master_rows=verified_master_for_pool, foreign_rows=foreign_rows, identity_registry=identity_registry,
         person_registry=person_registry_arg, season=target_season, roster_ledger=roster_ledger,
-    ):
+    )
+    exact_candidates = defaultdict(list)
+    for candidate in shared_candidate_pool:
         uid = candidate.get("person_uid")
         if uid:
             exact_candidates[uid].append(candidate)
@@ -1522,6 +1565,7 @@ def _build_refresh_output(
             visibility="public_safe",
             card_style="wiki_v241",
             output_dir=cards_dir / "persons",
+            precomputed_pool=shared_candidate_pool,
         )
         if pcard.get("status") != "BUILT":
             status_val = str(pcard.get("status") or "UNKNOWN")
@@ -1850,6 +1894,34 @@ def _build_refresh_output(
             "disposition": "RESTRICTED",
             "output_ids": [],
             "source_sha256": hashlib.sha256(json.dumps(mp, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(),
+        })
+
+    # External overseas profile-link rows (non-tenure index) -> ABSORBED_SAME_EVENT
+    for idx_ov, ov in enumerate(overseas_profile_links_absorbed):
+        ov_id = str(ov.get("record_id") or f"OVERSEAS-LINK-{idx_ov}")
+        if ov_id in seen_reg_input_ids:
+            ov_id = f"{ov_id}#ov-{idx_ov}"
+        seen_reg_input_ids.add(ov_id)
+        lineage_inputs.append({
+            "input_id": ov_id,
+            "domain": "overseas_profile_links",
+            "disposition": "ABSORBED_SAME_EVENT",
+            "output_ids": [],
+            "source_sha256": hashlib.sha256(json.dumps(ov, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(),
+        })
+
+    # Legacy youth placeholder rows isolated -> RESTRICTED
+    for idx_yp, yp in enumerate(youth_placeholders_isolated):
+        yp_id = str(yp.get("record_id") or f"YOUTH-PLACEHOLDER-{idx_yp}")
+        if yp_id in seen_reg_input_ids:
+            yp_id = f"{yp_id}#yp-{idx_yp}"
+        seen_reg_input_ids.add(yp_id)
+        lineage_inputs.append({
+            "input_id": yp_id,
+            "domain": "youth_national_tenures_isolated",
+            "disposition": "RESTRICTED",
+            "output_ids": [],
+            "source_sha256": hashlib.sha256(json.dumps(yp, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(),
         })
 
     for c in projected_clubs:
