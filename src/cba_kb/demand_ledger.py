@@ -161,14 +161,17 @@ def _export_demands(ledger: Path, rows: list[dict]) -> None:
         handle.seek(0)
         contents = handle.read()
         complete_end = contents.rfind(b"\n") + 1
-        seen_ids = {row["demand_id"] for row in jsonl_rows(contents[:complete_end]) if row.get("demand_id")}
+        # Bounded append-only handoff (max 1 MiB) preserving REQ-254 (demand_id, hit_count) monotonicity
+        if len(contents) >= 1_048_576:
+            return
+        seen = {(row["demand_id"], row["hit_count"]) for row in jsonl_rows(contents[:complete_end])}
         if complete_end != len(contents):
             handle.truncate(complete_end)
         for row in candidates:
-            did = row["demand_id"]
-            if did not in seen_ids:
+            key = row["demand_id"], row["hit_count"]
+            if key not in seen:
                 handle.write(jsonl_bytes([row]))
-                seen_ids.add(did)
+                seen.add(key)
         handle.flush()
         os.fsync(descriptor)
 
