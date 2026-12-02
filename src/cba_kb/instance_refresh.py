@@ -1510,6 +1510,11 @@ def _build_refresh_output(
         _u_role_code = normalize_coach_role_code(_u_raw_role) if _u_raw_role else "PLAYER"
         _u_st_raw = str(_u_row.get("registration_status_raw") or _u_row.get("registration_status") or "注册完成").strip()
         _u_st_code, _u_st_zh = normalize_registration_status_zh(_u_row.get("status"), _u_st_raw)
+        _u_raw_prio = _u_row.get("source_priority")
+        try:
+            _u_prio = int(_u_raw_prio) if _u_raw_prio is not None else 100
+        except (TypeError, ValueError):
+            _u_prio = 100
         if _u_reg_type in {"COACH", "STAFF"} or (_u_raw_role and _u_role_code != "PLAYER"):
             staff_snapshots.append(
                 {
@@ -1523,6 +1528,7 @@ def _build_refresh_output(
                     "identity_track": "UNDECIDED",
                     "published_at": _u_row.get("published_at"),
                     "source_url": _u_row.get("source_url"),
+                    "source_priority": _u_prio,
                     "_source_sha256": _u_sha,
                 }
             )
@@ -1549,12 +1555,14 @@ def _build_refresh_output(
                     "player_en": _u_name,
                     "player": _u_name,
                     "registration_type": "FOREIGN",
+                    "status_code": _u_st_code,
                     "registration_status": _u_st_code,
                     "registration_status_raw": _u_st_raw,
                     "display_status": _u_st_zh,
                     "identity_track": "UNDECIDED",
                     "published_at": _u_row.get("published_at"),
                     "source_url": _u_row.get("source_url"),
+                    "source_priority": _u_prio,
                     "field_states": _u_row.get("field_states") if isinstance(_u_row.get("field_states"), Mapping) else {},
                     "_source_sha256": _u_sha,
                 }
@@ -1585,12 +1593,14 @@ def _build_refresh_output(
                     "former_club_raw": str(_u_row.get("former_club_raw") or "").strip() or None,
                     "registration_stage": str(_u_row.get("registration_stage") or "").strip(),
                     "registration_method": str(_u_row.get("registration_method") or "").strip(),
+                    "status_code": _u_st_code,
                     "registration_status": _u_st_code,
                     "registration_status_raw": _u_st_raw,
                     "display_status": _u_st_zh,
                     "identity_track": "UNDECIDED",
                     "published_at": _u_row.get("published_at"),
                     "source_url": _u_row.get("source_url"),
+                    "source_priority": _u_prio,
                     "field_states": _u_row.get("field_states") if isinstance(_u_row.get("field_states"), Mapping) else {},
                     "_source_sha256": _u_sha,
                 }

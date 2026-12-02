@@ -1418,25 +1418,29 @@ def deduplicate_cross_source_domestic_rows(
     def _partition_temporal_events(part: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
         """Split a same-status bucket into distinct temporal registration events.
 
-        Two rows with two distinct valid `published_at`/`effective_at` dates are NEVER
-        merged into one event (even if their contract fields are identical). Merging only
-        happens when both share the same date or at least one lacks a valid date.
+        Each group tracks all known parsed dates (`group_dates`). Two rows with distinct
+        valid `published_at`/`effective_at` dates are NEVER merged into one event, even
+        when a dateless row appears first in the input stream.
         """
         event_groups: List[List[Dict[str, Any]]] = []
+        group_dates_list: List[set[date]] = []
         for r in part:
             r_dt = _parse_published_date(r.get("published_at") or r.get("effective_at"))
             placed = False
-            for grp in event_groups:
-                rep = grp[0]
-                g_dt = _parse_published_date(rep.get("published_at") or rep.get("effective_at"))
-                same_date = (r_dt is not None and g_dt is not None and r_dt == g_dt)
-                missing_date = (r_dt is None or g_dt is None)
-                if same_date or missing_date:
+            for grp, g_dates in zip(event_groups, group_dates_list):
+                if r_dt is None:
+                    # A dateless row may attach to the first existing group without bridging distinct dates
                     grp.append(r)
+                    placed = True
+                    break
+                if not g_dates or g_dates == {r_dt}:
+                    grp.append(r)
+                    g_dates.add(r_dt)
                     placed = True
                     break
             if not placed:
                 event_groups.append([r])
+                group_dates_list.append({r_dt} if r_dt is not None else set())
         return event_groups
 
     for bkey in bucket_order:

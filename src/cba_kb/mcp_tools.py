@@ -1909,11 +1909,20 @@ class KnowledgeDataset:
             str(r.get("player_zh") or r.get("player_name") or r.get("canonical_name") or "").strip().casefold()
             for r in active_foreign
         }
+        _INACTIVE_FOREIGN_STATUSES = {
+            "CANCELLED", "CANCELED", "DELETED", "WAIVED", "TRANSFERRED", "取消注册", "撤销注册",
+        }
         for frow in foreign_source:
             if not record_visible_to_tier(frow, tier):
                 continue
-            # Only supplement verified foreign rows when ledger has no entries; always include UNDECIDED foreign rows
+            # Only supplement verified foreign rows when ledger has no entries; always include active UNDECIDED foreign rows
             if ledger_entries and frow.get("identity_track") != "UNDECIDED":
+                continue
+            f_st_vals = {
+                str(frow.get(k) or "").strip().upper()
+                for k in ("status_code", "status", "registration_status", "registration_status_raw", "display_status")
+            }
+            if f_st_vals & _INACTIVE_FOREIGN_STATUSES:
                 continue
             if indexed_rows is None:
                 if not (
