@@ -1944,7 +1944,22 @@ def _build_refresh_output(
             "historical_person_uids": sorted(historic_uids_by_org[oid] - active_uids),
         })
 
-    # REQ-261 C5: Parse runs.jsonl (v0.7.8 & v0.7.9 compatible) for freshness & stale-source honesty
+    # REQ-261-1 Cut 1b: Stage v0.7.9 pinyin_lookup.json into staging so shared_core.tar.gz ships it to MCP
+    _pl_blob = source.files.get("pinyin_lookup.json") or source.files.get("data/pinyin_lookup.json")
+    if _pl_blob is not None:
+        atomic(staging / "pinyin_lookup.json", _pl_blob)
+
+    # REQ-261 C5 / REQ-261-1 Cut 2: Prefer domain_coverage.json["freshness"]["sources"], fallback to runs.jsonl
+    _dc_doc: Optional[Mapping[str, Any]] = None
+    _dc_blob = source.files.get("domain_coverage.json")
+    if _dc_blob is not None:
+        try:
+            _parsed_dc = json.loads(_dc_blob.decode("utf-8"))
+            if isinstance(_parsed_dc, Mapping) and isinstance(_parsed_dc.get("freshness"), Mapping):
+                _dc_doc = _parsed_dc
+        except (ValueError, UnicodeDecodeError):
+            _dc_doc = None
+
     _runs_rows: List[Dict[str, Any]] = []
     if "runs.jsonl" in source.files:
         _runs_rows = json_objects(source.files["runs.jsonl"], "RUNS_JSONL_INVALID")
@@ -1965,8 +1980,56 @@ def _build_refresh_output(
         "downstream_status": "OK",
         "is_stale": False,
         "notice_zh": f"数据观察截止至 {observed_until}",
+        "domains": {},
     }
-    if _runs_rows:
+    if _dc_doc is not None:
+        _dc_fr = _dc_doc["freshness"]
+        _dc_sources = _dc_fr.get("sources") if isinstance(_dc_fr.get("sources"), Mapping) else {}
+        # Exact key mapping: domestic (NEVER domestic_registration placeholder!), coaches, notices, national_games, fiba_reports, club_injuries
+        _DOMAIN_KEYS = ("domestic", "coaches", "notices", "national_games", "fiba_reports", "club_injuries")
+        _domains_map: Dict[str, Dict[str, Any]] = {}
+        for _dk in _DOMAIN_KEYS:
+            _dv = _dc_sources.get(_dk)
+            if isinstance(_dv, Mapping):
+                _d_status = str(_dv.get("status") or "UNKNOWN").strip().upper()
+                _d_stale = bool(_dv.get("stale"))
+                _d_entry: Dict[str, Any] = {
+                    "status": _d_status,
+                    "stale": _d_stale,
+                    "last_success_at": _dv.get("last_success_at"),
+                }
+                if _dk == "club_injuries" and (_d_status != "SUCCEEDED" or _d_stale):
+                    _d_entry["note_zh"] = "俱乐部伤病直抓暂未启用/未更新"
+                _domains_map[_dk] = _d_entry
+        _core_3 = ("domestic", "coaches", "notices")
+        _core_present = [k for k in _core_3 if k in _domains_map]
+        _core_ok = bool(_core_present) and all(
+            _domains_map[k]["status"] == "SUCCEEDED" and not _domains_map[k]["stale"]
+            for k in _core_present
+        )
+        _top_stale = bool(_dc_fr.get("stale"))
+        _last_succ = str(_dc_fr.get("last_success_at") or "").strip() or None
+        _checked_at = str(_dc_fr.get("last_attempt_at") or "").strip() or _last_succ
+        _date_basis = (_last_succ or _checked_at or observed_until)[:10]
+        _is_stale = _top_stale or (not _core_ok)
+        _src_health = "OK" if (_core_ok and not _top_stale) else ("STALE" if _top_stale else "DEGRADED")
+        _notice_parts = [
+            f"数据截止至 {_date_basis}（上游源暂未更新）" if _is_stale else f"数据观察截止至 {_date_basis}"
+        ]
+        if "club_injuries" in _domains_map and _domains_map["club_injuries"].get("note_zh"):
+            _notice_parts.append(_domains_map["club_injuries"]["note_zh"])
+        _freshness_summary = {
+            "as_of": _date_basis,
+            "checked_at": _checked_at,
+            "last_success_at": _last_succ,
+            "source_health": _src_health,
+            "consecutive_failures": 0 if _src_health == "OK" else 1,
+            "downstream_status": _src_health,
+            "is_stale": _is_stale,
+            "notice_zh": " · ".join(_notice_parts),
+            "domains": _domains_map,
+        }
+    elif _runs_rows:
         _last_run = _runs_rows[-1]
         _checked_at = str(_last_run.get("checked_at") or "").strip() or None
         _last_succ = str(_last_run.get("last_success_at") or "").strip() or None
@@ -2146,12 +2209,30 @@ def _build_refresh_output(
     }
     write_json(out / "published_projection_view.json", projection_view)
     write_json(staging / "published_projection_view.json", projection_view)
-    # Persist freshness metadata into staging operational_checkpoint.json for MCP shards
+    # Persist backfilled operational_checkpoint.json (release_id, code_commit, observed_until, freshness) for MCP shards
     _cp_path = staging / "operational_checkpoint.json"
-    _cp_doc = _read_json_if_exists(_cp_path, {})
-    if isinstance(_cp_doc, dict):
-        _cp_doc["freshness"] = _freshness_summary
-        write_json(_cp_path, _cp_doc)
+    _cp_doc: Dict[str, Any] = {}
+    for _cp_src in [*history, source]:
+        _raw_cp_b = _cp_src.files.get("operational_checkpoint.json")
+        if _raw_cp_b:
+            try:
+                _parsed_cp = json.loads(_raw_cp_b.decode("utf-8"))
+                if isinstance(_parsed_cp, dict):
+                    _cp_doc.update(_parsed_cp)
+            except (ValueError, UnicodeDecodeError):
+                pass
+    _existing_cp = _read_json_if_exists(_cp_path, {})
+    if isinstance(_existing_cp, dict):
+        _cp_doc.update(_existing_cp)
+    _cp_doc["release_id"] = str(_cp_doc.get("release_id") or generation_id or "v2.6.1-1")
+    _cp_doc["code_commit"] = str(
+        _cp_doc.get("code_commit")
+        or (source.manifest_sha[:12] if isinstance(source.manifest_sha, str) and source.manifest_sha else "")
+        or "v2.6.1-1"
+    )
+    _cp_doc["observed_until"] = str(_freshness_summary.get("as_of") or _cp_doc.get("observed_until") or observed_until)
+    _cp_doc["freshness"] = _freshness_summary
+    write_json(_cp_path, _cp_doc)
 
     # Bidirectional 100% Lineage Accounting Ledger (real input hashes, fail-closed on orphans/unaccounted)
     lineage_inputs: List[Dict[str, Any]] = list(ten_year_lineage_inputs)

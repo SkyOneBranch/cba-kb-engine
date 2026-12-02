@@ -757,6 +757,7 @@ class KnowledgeDataset:
         published_projection_view: Optional[Dict[str, Any]] = None,
         canonical_facts: Optional[List[Dict[str, Any]]] = None,
         foreign_rows: Optional[List[Dict[str, Any]]] = None,
+        pinyin_lookup: Optional[Mapping[str, Any]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -816,7 +817,11 @@ class KnowledgeDataset:
             self.demand_ledger_path = Path(env_ledger) if env_ledger else None
 
         self._person_by_uid = person_by_uid
-        self.club_registry = ClubRegistry(self.organizations)
+        self.pinyin_lookup: Dict[str, Any] = copy.deepcopy(dict(pinyin_lookup)) if isinstance(pinyin_lookup, Mapping) else {}
+        self.club_registry = ClubRegistry(self.organizations, pinyin_lookup=self.pinyin_lookup or None)
+        self._person_by_pinyin: Dict[str, List[str]] = {}
+        self._person_by_initials: Dict[str, List[str]] = {}
+        self._build_person_pinyin_indexes()
         self.by_person_uid: Mapping[str, Dict[str, Any]] = MappingProxyType(person_by_uid)
         self.by_org_id: Mapping[str, Dict[str, Any]] = MappingProxyType(
             {
@@ -838,6 +843,40 @@ class KnowledgeDataset:
         self._cutoff: HistoricalCutoff | None = None
         self._raw_season_stats = season_stats
         self._raw_game_logs = game_logs
+
+    def _build_person_pinyin_indexes(self) -> None:
+        """Cross-index v0.7.9 `pinyin_lookup.json['persons']` against registered PERS-* identities."""
+        persons_pl = self.pinyin_lookup.get("persons") if isinstance(self.pinyin_lookup, Mapping) else None
+        if not isinstance(persons_pl, Mapping):
+            return
+        uids_by_name: Dict[str, List[str]] = {}
+        for p in self.persons:
+            uid = str(p.get("person_uid") or "").strip()
+            if not uid:
+                continue
+            for nm in (p.get("canonical_name"), *(p.get("aliases") or ())):
+                norm_nm = _normalize_text(nm)
+                if norm_nm:
+                    uids_by_name.setdefault(norm_nm, [])
+                    if uid not in uids_by_name[norm_nm]:
+                        uids_by_name[norm_nm].append(uid)
+        for p_name, entry in persons_pl.items():
+            if not isinstance(p_name, str) or not isinstance(entry, Mapping):
+                continue
+            matched_uids = uids_by_name.get(_normalize_text(p_name), [])
+            if not matched_uids:
+                continue
+            fp = _normalize_text(entry.get("full_pinyin"))
+            ini = _normalize_text(entry.get("initials"))
+            for uid in matched_uids:
+                if fp and len(fp) >= 2:
+                    lst = self._person_by_pinyin.setdefault(fp, [])
+                    if uid not in lst:
+                        lst.append(uid)
+                if ini and len(ini) >= 2:
+                    lst = self._person_by_initials.setdefault(ini, [])
+                    if uid not in lst:
+                        lst.append(uid)
 
     def _build_org_season_index(self) -> Mapping[Tuple[str, str], Tuple[Dict[str, Any], ...]]:
         """Build read-only `(organization_id, season)` index across roster_ledger, master_rows, and foreign_rows."""
@@ -909,6 +948,7 @@ class KnowledgeDataset:
         club_contexts: Dict[str, Dict[str, Any]] = {}
         social_profiles: List[Dict[str, Any]] = []
         social_posts: List[Dict[str, Any]] = []
+        pinyin_lookup: Dict[str, Any] = {}
 
         for rel_path in sorted(files.keys()):
             data = files[rel_path]
@@ -992,6 +1032,10 @@ class KnowledgeDataset:
                 social_posts.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("foreign_rows.jsonl", "foreign_rows.json"):
                 foreign_rows.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low == "pinyin_lookup.json":
+                parsed = _parse_json_bytes(data)
+                if isinstance(parsed, dict):
+                    pinyin_lookup = parsed
 
         verified = frozenset()
         if audited_shards and EVIDENCE_RECEIPT in files:
@@ -1005,6 +1049,7 @@ class KnowledgeDataset:
             organizations=organizations,
             master_rows=master_rows,
             foreign_rows=foreign_rows,
+            pinyin_lookup=pinyin_lookup or None,
             season_stats=season_stats,
             game_logs=game_logs,
             stories=stories,
@@ -1269,10 +1314,22 @@ class KnowledgeDataset:
                 and s["visibility_policy"].get("public_export_allowed") is True
             )
 
+        freshness = (
+            self.published_projection_view.get("freshness")
+            or self.operational_checkpoint.get("freshness")
+            or {
+                "as_of": self.observed_until,
+                "source_health": "UNKNOWN",
+                "is_stale": False,
+                "notice_zh": f"数据观察截止至 {self.observed_until}",
+                "domains": {},
+            }
+        )
         return {
             "release_id": self.release_id,
             "code_commit": self.code_commit,
             "observed_until": self.observed_until,
+            "freshness": freshness,
             "entity_counts": {
                 "persons": len(self.persons),
                 "organizations": len(self.organizations),
@@ -1403,12 +1460,36 @@ class KnowledgeDataset:
         else:
             matches = alias_or_partial_matches
 
+        # REQ-261-1 Cut 1c: Person pinyin / initials / homophone fallback (only when standard search finds nothing)
+        person_pinyin_matched = False
+        if not matches and entity_kind in ("any", "person") and q_cf:
+            cand_uids: List[str] = []
+            if len(q_cf) >= 2 and q_cf.isascii():
+                for u in (*self._person_by_pinyin.get(q_cf, ()), *self._person_by_initials.get(q_cf, ())):
+                    if u not in cand_uids:
+                        cand_uids.append(u)
+            elif len(q_cf) >= 2 and not q_cf.isascii():
+                for py_cand in self.club_registry.derive_pinyin_candidates(query):
+                    for u in self._person_by_pinyin.get(py_cand, ()):
+                        if u not in cand_uids:
+                            cand_uids.append(u)
+            if cand_uids:
+                matches = [
+                    self._person_match_dict(self._person_by_uid[u])
+                    for u in cand_uids
+                    if u in self._person_by_uid
+                ]
+                person_pinyin_matched = bool(matches)
+
         if club_hint and len(matches) > 1:
             narrowed = [m for m in matches if self._club_matches(m.get("club"), club_hint)]
             if narrowed:
                 matches = narrowed
 
         resp = self._resolve_response(matches, query, club_hint)
+        if person_pinyin_matched and resp.get("status") == "RESOLVED" and matches:
+            target_nm = matches[0].get("canonical_name") or matches[0].get("entity_id")
+            correction_notice = f"已为您按拼音/同音匹配「{target_nm}」（输入词「{query}」）"
         if correction_notice and resp.get("status") == "RESOLVED":
             resp["correction_notice"] = correction_notice
         return resp
@@ -1524,7 +1605,8 @@ class KnowledgeDataset:
             )
             if res["status"] == "RESOLVED":
                 uid = res["matches"][0]["entity_id"]
-                return self._person_by_uid.get(uid), None
+                notice = res.get("correction_notice")
+                return self._person_by_uid.get(uid), ({"correction_notice": notice} if notice else None)
             return None, res
 
         raise ValueError("Either person_uid or name is required")
@@ -1535,16 +1617,16 @@ class KnowledgeDataset:
         auth_context: AuthContext,
     ) -> Dict[str, Any]:
         tier = auth_context.effective_tier
-        person, err = self._resolve_single_person(
+        person, meta_or_err = self._resolve_single_person(
             person_uid=arguments.get("person_uid"),
             name=arguments.get("name"),
             club_hint=arguments.get("club_hint"),
         )
         if person is None:
             return {
-                "status": (err or {}).get("status", "NOT_FOUND"),
+                "status": (meta_or_err or {}).get("status", "NOT_FOUND"),
                 "effective_tier": tier,
-                "resolution": err,
+                "resolution": meta_or_err,
             }
 
         uid = str(person["person_uid"])
@@ -1560,6 +1642,8 @@ class KnowledgeDataset:
             "canonical_name": person.get("canonical_name"),
             "effective_tier": tier,
         }
+        if isinstance(meta_or_err, Mapping) and meta_or_err.get("correction_notice"):
+            result["correction_notice"] = meta_or_err["correction_notice"]
 
         bio = self.bio_profiles.get(uid, {})
         if not tier_allows_internal(tier):

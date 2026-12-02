@@ -515,14 +515,18 @@ class ClubRegistry:
         organizations: Optional[Sequence[Mapping[str, Any]]] = None,
         *,
         pinyin_hints_path: Optional[Path | str] = None,
+        pinyin_lookup: Optional[Mapping[str, Any]] = None,
+        pinyin_lookup_path: Optional[Path | str] = None,
     ) -> None:
         self._candidates: Dict[str, ClubCandidate] = {}
         self._strict_exact: Dict[str, str] = {}
         self._strict_sponsors: Dict[str, List[Tuple[str, Optional[int], Optional[int]]]] = {}
         self._search_pinyin: Dict[str, str] = {}
+        self._search_pinyin_ambiguous: Dict[str, Tuple[str, ...]] = {}
         self._search_typos: Dict[str, Tuple[str, str]] = dict(_SEARCH_TYPO_MAP)
         self._ambiguous: Dict[str, Tuple[str, ...]] = dict(_AMBIGUOUS_TERM_MAP)
         self._fuzzy_pool: Dict[str, str] = {}
+        self._char_syllables: Dict[str, set[str]] = {}
 
         for spec in _CLUB_SPECS:
             cand = ClubCandidate(
@@ -600,6 +604,92 @@ class ClubRegistry:
                                 self._search_pinyin[nk] = oid
                 except Exception:
                     pass
+
+        # REQ-261-1: Direct intake of COL v0.7.9 `pinyin_lookup.json` (schema `cba-kb.pinyin-lookup.v1`)
+        resolved_lookup: Optional[Mapping[str, Any]] = None
+        if isinstance(pinyin_lookup, Mapping):
+            resolved_lookup = pinyin_lookup
+        elif pinyin_lookup_path is not None:
+            pl_p = Path(pinyin_lookup_path)
+            if pl_p.is_file():
+                try:
+                    parsed_pl = json.loads(pl_p.read_text(encoding="utf-8"))
+                    if isinstance(parsed_pl, Mapping):
+                        resolved_lookup = parsed_pl
+                except Exception:
+                    pass
+        if resolved_lookup is not None:
+            self._ingest_pinyin_lookup(resolved_lookup)
+
+    def _ingest_pinyin_lookup(self, payload: Mapping[str, Any]) -> None:
+        """Index v0.7.9 `pinyin_lookup.json` clubs & char-level syllables for search-layer only."""
+        clubs_map = payload.get("clubs") if isinstance(payload.get("clubs"), Mapping) else {}
+        persons_map = payload.get("persons") if isinstance(payload.get("persons"), Mapping) else {}
+
+        # 1. Build zero-dependency char -> syllable set from both clubs and persons
+        for source_map in (clubs_map, persons_map):
+            for term, entry in source_map.items():
+                if not isinstance(term, str) or not isinstance(entry, Mapping):
+                    continue
+                clean_term = _norm(term)
+                sylls = entry.get("syllables")
+                if isinstance(sylls, list) and len(clean_term) == len(sylls) and clean_term:
+                    for ch, sy in zip(clean_term, sylls):
+                        sy_clean = _norm(sy)
+                        if sy_clean and not ch.isascii():
+                            self._char_syllables.setdefault(ch, set()).add(sy_clean)
+
+        # 2. Index club full_pinyin & initials with multi-org AMBIGUOUS collision detection
+        multi_map: Dict[str, set[str]] = {}
+        for club_term, entry in clubs_map.items():
+            if not isinstance(club_term, str) or not isinstance(entry, Mapping):
+                continue
+            strict_res = self.resolve_strict(club_term)
+            if not (strict_res.is_resolved and strict_res.organization_id):
+                continue
+            oid = strict_res.organization_id
+            for key_field in ("full_pinyin", "initials"):
+                pk = _norm(entry.get(key_field))
+                if not pk or len(pk) < 2 or pk in self._ambiguous:
+                    continue
+                multi_map.setdefault(pk, set()).add(oid)
+
+        for pk, oids in multi_map.items():
+            if len(oids) > 1:
+                self._search_pinyin.pop(pk, None)
+                self._search_pinyin_ambiguous[pk] = tuple(sorted(oids))
+            elif len(oids) == 1:
+                oid = next(iter(oids))
+                existing = self._search_pinyin.get(pk)
+                if existing and existing != oid:
+                    self._search_pinyin.pop(pk, None)
+                    self._search_pinyin_ambiguous[pk] = tuple(sorted({existing, oid}))
+                elif pk not in self._search_pinyin_ambiguous:
+                    self._search_pinyin[pk] = oid
+
+    def derive_pinyin_candidates(self, text: str, *, max_combos: int = 32) -> List[str]:
+        """Derive possible full-pinyin strings for a Chinese query using loaded char->syllable map."""
+        nk = _norm(text)
+        if not nk or nk.isascii() or not self._char_syllables:
+            return []
+        per_char: List[List[str]] = []
+        for ch in nk:
+            syls = self._char_syllables.get(ch)
+            if not syls:
+                return []
+            per_char.append(sorted(syls))
+        combos: List[str] = [""]
+        for syl_opts in per_char:
+            next_combos: List[str] = []
+            for prefix in combos:
+                for sy in syl_opts:
+                    next_combos.append(prefix + sy)
+                    if len(next_combos) >= max_combos:
+                        break
+                if len(next_combos) >= max_combos:
+                    break
+            combos = next_combos
+        return combos
 
     def get_candidate(self, organization_id: str) -> Optional[ClubCandidate]:
         return self._candidates.get(organization_id)
@@ -708,13 +798,32 @@ class ClubRegistry:
             notice = f"已为您匹配「{display_target}」（输入词「{raw_q}」为常见同音异形词）"
             return self._resolved(oid, match_kind="typo", correction_notice=notice)
 
-        # 3. Zero-dependency static pinyin / shuangpin match
+        # 3. Zero-dependency static / v0.7.9 pinyin & shuangpin match (with AMBIGUOUS collision guard)
+        if nk in self._search_pinyin_ambiguous:
+            return self._ambiguous_res(self._search_pinyin_ambiguous[nk])
         if nk in self._search_pinyin:
             oid = self._search_pinyin[nk]
             cand = self._candidates.get(oid)
             target_label = cand.canonical_name if cand else oid
             notice = f"已为您按拼音匹配「{target_label}」（输入词「{raw_q}」）"
             return self._resolved(oid, match_kind="pinyin", correction_notice=notice)
+
+        # 3b. Syllable-derived Chinese homophone match (Search Mode only)
+        if len(nk) >= 2 and not nk.isascii() and self._char_syllables:
+            homo_oids: set[str] = set()
+            for py_cand in self.derive_pinyin_candidates(raw_q):
+                if py_cand in self._search_pinyin_ambiguous:
+                    homo_oids.update(self._search_pinyin_ambiguous[py_cand])
+                elif py_cand in self._search_pinyin:
+                    homo_oids.add(self._search_pinyin[py_cand])
+            if len(homo_oids) > 1:
+                return self._ambiguous_res(sorted(homo_oids))
+            if len(homo_oids) == 1:
+                oid = next(iter(homo_oids))
+                cand = self._candidates.get(oid)
+                target_label = cand.canonical_name if cand else oid
+                notice = f"已为您按同音词匹配「{target_label}」（输入词「{raw_q}」）"
+                return self._resolved(oid, match_kind="homophone", correction_notice=notice)
 
         # 4. Guarded single-character edit distance on >=3 char Chinese club names (unique match only)
         if len(nk) >= 3 and not nk.isascii():
