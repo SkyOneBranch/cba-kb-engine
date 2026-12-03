@@ -17,12 +17,18 @@ from collections import defaultdict
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from urllib.parse import unquote, urlsplit
 
 from .club_registry import ClubRegistry
 from .mcp_auth import AuthContext
 from .mcp_tools import KnowledgeDataset, stat_visible_to_tier
 
 INVARIANT_REPORT_SCHEMA = "cba-kb.semantic-invariant-report.v1"
+
+PRODUCTION_COUNTER_BASELINES: Dict[str, int] = {
+    "enabled_invariants": 12,
+    "pre2025_bound_registration_rows": 1050,
+}
 
 _BARE_ENUM_RE = re.compile(
     r"\b(?:PRO_CLUB|COLLEGE_NCAA|COACHING_OVERSEAS|DRAFT_ENTRY|NATIONAL_TEAM|ASSISTANT_COACH|HEAD_COACH|ACTING_HEAD_COACH)\b"
@@ -159,7 +165,7 @@ def run_semantic_invariants(
 
     invariants: Dict[str, Dict[str, Any]] = {
         f"INV-{i:02d}": {"violations": 0, "samples": []}
-        for i in range(1, 11)
+        for i in range(1, 13)
     }
 
     def _add_violation(inv_id: str, detail: str) -> None:
@@ -574,6 +580,154 @@ def run_semantic_invariants(
             f"mcp_sharded_career_stats_persons({mcp_sharded_career_stats_persons})!=html({html_pers_career_stats_persons})",
         )
 
+    # INV-11 & INV-12: Unregistered lead historical-tense guard + 10-year registration count identity lock
+    html_text_by_uid: Dict[str, str] = {}
+    for _ph in person_htmls:
+        _ptxt = _ph.read_text(encoding="utf-8")
+        _m_id = re.search(r'"identifier"\s*:\s*"(PERS-[^"]+)"', _ptxt)
+        if _m_id:
+            html_text_by_uid[_m_id.group(1).casefold()] = _ptxt
+        elif _ph.name.startswith("pers-"):
+            _add_violation("INV-12", f"{_ph.name}:missing_jsonld_identifier")
+
+    def _count_raw_bound_events(target_uid: str) -> int:
+        seen_events: Set[Tuple[str, ...]] = set()
+        seen_base: Set[Tuple[str, str]] = set()
+
+        def _row_event_key(r: Mapping[str, Any], ss: str, oid: str, is_foreign: bool) -> Tuple[str, ...]:
+            cat = str(r.get("contract_category") or r.get("display_contract_category") or "").strip()
+            term = str(r.get("contract_expires_on") or r.get("contract_term_raw") or r.get("contract_term_official") or "").strip()
+            meth = str(r.get("registration_method") or r.get("registration_stage") or "").strip() or "常规注册"
+            former = str(r.get("former_club_raw") or r.get("former_club") or "").strip()
+            st = str(r.get("display_status") or r.get("registration_status") or r.get("status") or "注册完成").strip()
+            if st in ("ACTIVE", "RETAINED", "JOINED", "REGISTERED"):
+                st = "注册完成"
+            ev_date = str(r.get("effective_at") or r.get("published_at") or "").strip()[:10]
+            rec_id = str(r.get("record_id") or r.get("registration_id") or "").strip()
+            return (ss, oid, cat or ("FOREIGN" if is_foreign else ""), term, meth, former, st, ev_date, rec_id)
+
+        for _src_kind, _rows in (("domestic", ds.master_rows), ("foreign", ds.foreign_rows)):
+            for _r in _rows or ():
+                if not isinstance(_r, Mapping):
+                    continue
+                if str(_r.get("person_uid") or _r.get("player_uid") or "").strip() != target_uid:
+                    continue
+                _ss = str(_r.get("season") or "").strip().replace("–", "-")
+                if not _ss or not re.match(r"^\d{4}-\d{4}$", _ss):
+                    continue
+                _rc = str(
+                    _r.get("organization_id")
+                    or _r.get("club_official")
+                    or _r.get("club")
+                    or _r.get("organization_name")
+                    or ""
+                ).strip()
+                _res = registry.resolve_strict(_rc, season=_ss) if _rc else None
+                _oid = (_res.organization_id if (_res and _res.is_resolved and _res.organization_id) else _rc) or ""
+                if not _oid:
+                    continue
+                seen_events.add(_row_event_key(_r, _ss, _oid, _src_kind == "foreign"))
+                seen_base.add((_ss, _oid))
+        for _rl in ds.roster_ledger or ():
+            if not isinstance(_rl, Mapping):
+                continue
+            if str(_rl.get("person_uid") or _rl.get("player_uid") or "").strip() != target_uid:
+                continue
+            _ss = str(_rl.get("season") or "").strip().replace("–", "-")
+            if not _ss or not re.match(r"^\d{4}-\d{4}$", _ss):
+                continue
+            _rc = str(
+                _rl.get("organization_id")
+                or _rl.get("club_official")
+                or _rl.get("club")
+                or _rl.get("organization_name")
+                or ""
+            ).strip()
+            _res = registry.resolve_strict(_rc, season=_ss) if _rc else None
+            _oid = (_res.organization_id if (_res and _res.is_resolved and _res.organization_id) else _rc) or ""
+            if not _oid or (_ss, _oid) in seen_base:
+                continue
+            seen_events.add(_row_event_key(_rl, _ss, _oid, _rl.get("registration_type") == "FOREIGN"))
+            seen_base.add((_ss, _oid))
+        return len(seen_events)
+
+    for _p in ds.persons:
+        if not isinstance(_p, Mapping):
+            continue
+        _uid = str(_p.get("person_uid") or "").strip()
+        if not _uid:
+            continue
+        _erole = str(_p.get("entity_role") or _p.get("primary_role") or "").strip().upper()
+        if _erole in {"CHRONICLER", "JOURNALIST", "REPORTER", "MEDIA_CHRONICLER"}:
+            continue
+        _tenures = [t for t in (_p.get("role_tenures") or ()) if isinstance(t, Mapping)]
+        _is_pure_pre2025_retired = (
+            not str(_p.get("current_club") or "").strip()
+            and bool(_tenures)
+            and all(
+                str(t.get("season_end") or t.get("season") or "")
+                and str(t.get("season_end") or t.get("season") or "") < "2025-2026"
+                for t in _tenures
+            )
+        )
+        _ptxt = html_text_by_uid.get(_uid.casefold())
+        if _ptxt is None:
+            if not _is_pure_pre2025_retired:
+                _add_violation("INV-12", f"{_uid}:missing_person_html_page")
+            continue
+        if not _p.get("current_club"):
+            _m_deck = re.search(r'<p class="deck">(.*?)</p>', _ptxt, flags=re.S)
+            if not _m_deck:
+                _m_deck = re.search(r'<article[^>]*class="[^"]*card-body[^"]*"[^>]*>.*?<p>(.*?)</p>', _ptxt, flags=re.S)
+            _lead_plain = _html.unescape(re.sub(r"<[^>]+>", "", _m_deck.group(1))).strip() if _m_deck else ""
+            if _lead_plain and "效力于" in _lead_plain and not re.search(r"曾[^。；]*效力于", _lead_plain):
+                _add_violation("INV-11", f"{_uid}:present_tense_lead_on_unregistered_player")
+
+        _dossier_inv12 = ds.tool_get_person_dossier({"person_uid": _uid}, auth)
+        _mcp_reg_hist = _dossier_inv12.get("registration_history") or []
+        _bound_reg_count = _count_raw_bound_events(_uid)
+        _m_reg_tbl = re.search(
+            r'CBA 历年注册与合同记录.*?</h2[^>]*>\s*<table[^>]*>.*?<tbody>(.*?)</tbody>',
+            _ptxt,
+            flags=re.S,
+        )
+        _html_reg_rows = len(re.findall(r"<tr\b", _m_reg_tbl.group(1))) if _m_reg_tbl else 0
+        if len(_mcp_reg_hist) != _bound_reg_count or len(_mcp_reg_hist) != _html_reg_rows:
+            _add_violation(
+                "INV-12",
+                f"{_uid}:mcp={len(_mcp_reg_hist)}:html={_html_reg_rows}:bound={_bound_reg_count}",
+            )
+
+    pre2025_bound_registration_rows = 0
+    for _mr in ds.master_rows:
+        if not isinstance(_mr, Mapping):
+            continue
+        _ms = str(_mr.get("season") or "").strip()
+        _m_yr = re.match(r"^(\d{4})-", _ms)
+        if _m_yr and 2017 <= int(_m_yr.group(1)) <= 2024:
+            if str(_mr.get("person_uid") or "").strip().startswith("PERS-"):
+                pre2025_bound_registration_rows += 1
+
+    broken_links_total = 0
+    site_root_res = site_dir.resolve()
+    for _hf in sorted(site_dir.rglob("*.html")):
+        _htxt = _hf.read_text(encoding="utf-8")
+        for _raw_href in re.findall(r'href="([^"]+)"', _htxt):
+            _href_u = _html.unescape(_raw_href).strip()
+            if not _href_u or _href_u.startswith("#"):
+                continue
+            _parsed = urlsplit(_href_u)
+            if _parsed.scheme.lower() in {"http", "https", "mailto", "javascript", "data"}:
+                continue
+            _rel_path = unquote(_parsed.path)
+            if not _rel_path:
+                continue
+            _target = (_hf.parent / _rel_path).resolve()
+            if site_root_res not in _target.parents and _target != site_root_res:
+                broken_links_total += 1
+            elif not _target.exists():
+                broken_links_total += 1
+
     coach_discrepancy_count = sum(
         1 for f in ds.coach_role_facets if isinstance(f, Mapping) and f.get("has_institutional_discrepancy")
     )
@@ -592,10 +746,14 @@ def run_semantic_invariants(
         "html_career_stats_persons": html_career_stats_persons,
         "mcp_sharded_career_stats_persons": mcp_sharded_career_stats_persons,
         "unique_evidence_urls_total": len(unique_evidence_urls),
+        "pre2025_bound_registration_rows": pre2025_bound_registration_rows,
+        "broken_links_total": broken_links_total,
         "enabled_invariants": len(invariants),
     }
 
     counter_lock_failures: List[str] = []
+    if broken_links_total > 0:
+        counter_lock_failures.append(f"broken_links_total:{broken_links_total}>0")
     if counter_baselines:
         for k, min_val in counter_baselines.items():
             if not isinstance(min_val, int):
@@ -618,7 +776,8 @@ def run_semantic_invariants(
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if fail_closed and not passed:
+        failed_invs = [k for k, v in invariants.items() if v["violations"] > 0]
         raise ValueError(
-            f"SEMANTIC_INVARIANT_GATE_FAILED:violations={total_violations}:counter_failures={counter_lock_failures}"
+            f"SEMANTIC_INVARIANT_GATE_FAILED:violations={total_violations}:failed={failed_invs}:counter_failures={counter_lock_failures}"
         )
     return report

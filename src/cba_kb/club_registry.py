@@ -115,6 +115,8 @@ class _ClubSpec:
     predecessors: Tuple[str, ...]
     pinyins: Tuple[str, ...]
     status: str = "ACTIVE"
+    name_history: Tuple[Tuple[str, str, str, str], ...] = ()  # (era, club_name, home_city, note)
+    youth_affiliate: str = ""
 
 
 # Authoritative 21-club registry (20 active + ORG-CBA-BAYI historical dissolved)
@@ -140,6 +142,12 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("广东宏远",),
         pinyins=("guangdong", "gd", "gdhy", "guangdonghongyuan", "gddyg", "huananhu"),
+        name_history=(
+            ("1993–1995", "广东宏远队", "东莞", "俱乐部成立，CBA 元年创始球队之一"),
+            ("1995–2020", "广东宏远华南虎俱乐部", "东莞", "十一次夺得 CBA 总冠军"),
+            ("2020–至今", "广东宏远华南虎篮球俱乐部", "东莞", "现以“广东东阳光”冠名参赛"),
+        ),
+        youth_affiliate="广东宏远青年队",
     ),
     _ClubSpec(
         organization_id="ORG-CBA-SHENZHEN",
@@ -148,7 +156,7 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         short_name="深圳",
         legal_names=("深圳新世纪烈豹篮球俱乐部", "深圳新世纪篮球俱乐部", "深圳新世纪领航者篮球俱乐部"),
         short_names=("深圳", "新世纪", "深圳新世纪"),
-        mascots=("烈豹", "深圳烈豹", "领航者", "深圳领航者", "新世纪烈豹"),
+        mascots=("烈豹（2019–2021 曾用中性名：领航者）", "烈豹", "深圳烈豹", "领航者", "深圳领航者", "新世纪烈豹"),
         sponsors=(
             ("马可波罗", 2005, 2030),
             ("深圳马可波罗", 2015, 2030),
@@ -161,6 +169,14 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("东莞新世纪", "东莞马可波罗", "东莞烈豹", "湖北马可波罗", "湖北新世纪"),
         pinyins=("shenzhen", "sz", "szlb", "szxsj", "shenzhenliebao", "shenzhenxinshiji", "makeboluo"),
+        name_history=(
+            ("1995–2003", "湖北新世纪", "湖北", "俱乐部前身，早期征战乙级/NBL"),
+            ("2003–2015", "东莞新世纪烈豹", "东莞", "2005 年升入 CBA，主场设于东莞大朗"),
+            ("2015–2019", "深圳新世纪烈豹", "深圳", "主体迁至深圳龙岗大运中心"),
+            ("2019–2021", "深圳新世纪领航者", "深圳", "一度启用“领航者”中性队标名"),
+            ("2021–至今", "深圳新世纪烈豹篮球俱乐部", "深圳", "恢复“烈豹”队标，现冠名深圳马可波罗"),
+        ),
+        youth_affiliate="深圳新世纪青年队",
     ),
     _ClubSpec(
         organization_id="ORG-CBA-BEIJING",
@@ -178,6 +194,12 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("北京金隅", "北京万丰奥特"),
         pinyins=("beijingshougang", "bjsg", "shougang", "beijingbeiqi", "bjbq", "beiqi"),
+        name_history=(
+            ("1956–1995", "北京男篮", "北京", "CBA 元年创始球队"),
+            ("1995–2014", "北京首钢（金隅）", "北京", "2011–2014 两次夺得 CBA 总冠军"),
+            ("2014–2023", "北京首钢", "北京", "2014–2015 夺得队史第三冠"),
+            ("2023–至今", "北京首钢篮球俱乐部", "北京", "现以“北京北汽”冠名参赛"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-BEIKONG",
@@ -188,12 +210,18 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         short_names=("北控", "北京控股", "北京北控"),
         mascots=("紫禁勇士", "北控紫禁勇士", "翱龙"),
         sponsors=(
+            ("北京控股", 2015, 2030),
             ("北京农商银行", 2015, 2019),
             ("北控水务", 2015, 2020),
             ("北京紫禁勇士", 2019, 2030),
         ),
         predecessors=("重庆翱龙", "重庆三海兰陵", "广州自由人"),
         pinyins=("beikong", "bk", "bjkonggu", "beijingkonggu", "zijinyongshi"),
+        name_history=(
+            ("2009–2012", "广州自由人", "广州", "俱乐部前身参加 NBL"),
+            ("2012–2015", "重庆翱龙", "重庆", "2014 年升入 CBA 联赛"),
+            ("2015–至今", "北京控股篮球俱乐部", "北京", "迁入北京并由北控集团控股"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-LIAONING",
@@ -211,6 +239,12 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("辽宁盼盼", "辽宁衡业", "辽宁猎人"),
         pinyins=("liaoning", "ln", "lnbg", "liaolan", "liaoningbengang", "liaoningfeibao"),
+        name_history=(
+            ("1953–1996", "辽宁男篮 / 辽宁猎人", "沈阳", "CBA 元年创始球队"),
+            ("1996–2011", "辽宁盼盼", "营口 / 沈阳", "盼盼集团长期冠名"),
+            ("2011–2019", "辽宁衡业 / 辽宁衡润飞豹", "本溪 / 沈阳", "2017–2018 首夺 CBA 总冠军"),
+            ("2019–至今", "辽宁沈阳三生飞豹篮球俱乐部", "沈阳", "2021–2024 完成 CBA 三连冠"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-GUANGSHA",
@@ -230,6 +264,10 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("浙江广厦建设",),
         pinyins=("guangsha", "gs", "zjgs", "zhejiangguangsha", "fangxingdu"),
+        name_history=(
+            ("2005–2006", "浙江广厦建设", "杭州", "俱乐部成立并征战 NBL"),
+            ("2006–至今", "浙江广厦雄狮篮球俱乐部", "杭州", "2006 年升入 CBA，现冠名浙江方兴渡/浙江广厦"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-ZHEJIANG",
@@ -246,6 +284,10 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("浙江万马", "浙江万马旋风"),
         pinyins=("zhejiangchouzhou", "zjcz", "chouzhou", "zhejiangjinniu"),
+        name_history=(
+            ("1995–2009", "浙江万马旋风", "杭州 / 义乌", "CBA 元年球队之一"),
+            ("2009–至今", "浙江稠州金牛篮球俱乐部", "义乌 / 绍兴", "稠州商业银行入主，现冠名浙江稠州金租"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-SHANGHAI",
@@ -263,6 +305,11 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("上海东方", "上海汇中"),
         pinyins=("shanghai", "sh", "shjs", "shanghaijiushi", "dashayu"),
+        name_history=(
+            ("1996–2009", "上海东方大鲨鱼", "上海", "2001–2002 夺得 CBA 总冠军"),
+            ("2009–2019", "上海玛吉斯 / 上海哔哩哔哩", "上海", "姚明及哔哩哔哩持股时期"),
+            ("2019–至今", "上海久事大鲨鱼篮球俱乐部", "上海", "久事集团接手运营"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-XINJIANG",
@@ -280,6 +327,10 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("新疆广汇汽车",),
         pinyins=("xinjiang", "xj", "xjgh", "xinjiangguanghui", "xinjiangfeihu", "yilite"),
+        name_history=(
+            ("1999–2002", "新疆广汇", "乌鲁木齐", "俱乐部成立，2002 年升入 CBA"),
+            ("2002–至今", "新疆广汇飞虎篮球俱乐部", "乌鲁木齐", "2016–2017 夺得 CBA 总冠军"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-SHANDONG",
@@ -297,6 +348,11 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("山东黄金", "山东金斯顿", "山东火牛"),
         pinyins=("shandong", "sd", "sdgs", "shandonggaosu"),
+        name_history=(
+            ("1995–2014", "山东火牛 / 山东黄金", "济南", "CBA 元年球队之一"),
+            ("2014–2021", "山东高速 / 山东西王", "济南", "高速集团与西王集团先后运营"),
+            ("2021–至今", "山东高速麒麟篮球俱乐部", "济南", "高速集团回归控股"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-SHANXI",
@@ -310,9 +366,15 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
             ("汾酒", 2013, 2030),
             ("山西汾酒", 2013, 2030),
             ("山西汾酒股份", 2018, 2030),
+            ("山西国投", 2018, 2022),
         ),
         predecessors=("山西中宇", "河南仁和"),
         pinyins=("shanxi", "sx", "sxfj", "shanxifenjiu"),
+        name_history=(
+            ("2001–2006", "河南济钢 / 河南仁和", "郑州 / 洛阳", "俱乐部早期前身"),
+            ("2006–2013", "山西中宇", "太原", "迁至太原并更名中宇猛龙"),
+            ("2013–至今", "山西国投职业篮球俱乐部", "太原", "汾酒集团及山西国投运营"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-QINGDAO",
@@ -330,6 +392,10 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("青岛双星", "青岛济钢"),
         pinyins=("qingdao", "qd", "qdgx", "qingdaoguoxin"),
+        name_history=(
+            ("2003–2018", "青岛双星雄鹰", "青岛", "2008 年升入 CBA"),
+            ("2018–至今", "青岛国信海天篮球俱乐部", "青岛", "国信集团接手运营"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-GUANGZHOU",
@@ -347,6 +413,11 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("佛山龙狮", "佛山友诚金融", "陕西锂源动力", "陕西盖天力"),
         pinyins=("guangzhou", "gz", "gzls", "guangzhoulongshi", "longshi"),
+        name_history=(
+            ("2000–2010", "陕西盖天力 / 陕西锂源动力", "西安", "2001 年升入 CBA"),
+            ("2010–2016", "佛山龙狮", "佛山", "南迁佛山并更名龙狮"),
+            ("2016–至今", "龙狮篮球俱乐部", "广州", "迁入广州，现冠名广州朗肽海本"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-JILIN",
@@ -359,10 +430,16 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         sponsors=(
             ("九台农商银行", 2012, 2030),
             ("九台农商行", 2012, 2030),
+            ("吉林九台农商银行", 2012, 2030),
             ("吉林长白山恩都里", 2024, 2030),
+            ("长白山恩都里", 2024, 2030),
         ),
         predecessors=("吉林通钢", "吉林森工"),
         pinyins=("jilin", "jl", "jldbh", "jilindongbeihu", "jiutai"),
+        name_history=(
+            ("1956–2012", "吉林东北虎 / 吉林通钢", "长春", "1998 年升入 CBA"),
+            ("2012–至今", "吉林九台农商银行东北虎篮球俱乐部", "长春", "九台农商银行长期冠名"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-FUJIAN",
@@ -376,9 +453,14 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
             ("福建晋江文旅", 2023, 2030),
             ("晋江文旅", 2023, 2030),
             ("福建豹发力", 2019, 2021),
+            ("福建浔兴股份", 2015, 2030),
         ),
         predecessors=("福建SBS",),
         pinyins=("fujian", "fj", "fjxx", "fujianxunxing"),
+        name_history=(
+            ("1999–2004", "福建浔兴SBS", "晋江", "2004 年升入 CBA"),
+            ("2004–至今", "福建浔兴篮球俱乐部", "晋江", "现以“福建晋江文旅”冠名参赛"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-JIANGSU",
@@ -394,6 +476,10 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("江苏南钢", "江苏大华"),
         pinyins=("jiangsu", "js", "jskdy", "jiangsukendiya", "kendiya"),
+        name_history=(
+            ("1995–2015", "江苏南钢龙", "南京", "CBA 元年球队之一"),
+            ("2015–至今", "江苏肯帝亚篮球俱乐部", "常州 / 苏州", "肯帝亚集团接手"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-NANJING",
@@ -406,10 +492,15 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         sponsors=(
             ("南京头排苏酒", 2023, 2030),
             ("头排苏酒", 2023, 2030),
+            ("南京天之蓝", 2025, 2030),
             ("南京同曦宙光", 2020, 2022),
         ),
         predecessors=("江苏同曦",),
         pinyins=("nanjing", "nj", "njtx", "nanjingtongxi", "tongxi"),
+        name_history=(
+            ("2007–2014", "江苏同曦", "南京", "NBL 强队，2014 年升入 CBA"),
+            ("2014–至今", "南京同曦大圣篮球俱乐部", "南京", "主场设于南京五台山/青奥体育馆"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-NINGBO",
@@ -425,6 +516,9 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=(),
         pinyins=("ningbo", "nb", "nbfb", "ningbofubang", "ningbodingwo"),
+        name_history=(
+            ("2021–至今", "宁波富邦男子篮球俱乐部", "宁波", "继承八一男篮参赛资格，2021–2022 赛季加入 CBA"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-SICHUAN",
@@ -442,6 +536,11 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("四川金强", "四川爱家168"),
         pinyins=("sichuan", "sc", "scjq", "scjc", "sichuanjinqiang", "sichuanjincheng"),
+        name_history=(
+            ("2009–2013", "四川金强", "成都", "2013 年升入 CBA"),
+            ("2013–2024", "四川金强蓝鲸", "成都", "2015–2016 夺得 CBA 总冠军"),
+            ("2024–至今", "四川锦城蓝鲸篮球俱乐部", "成都", "更名四川锦城，现冠名四川丰谷酒业"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-TIANJIN",
@@ -457,6 +556,10 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         ),
         predecessors=("天津荣钢金狮",),
         pinyins=("tianjin", "tj", "tjrg", "tianjinronggang", "xianxingzhe"),
+        name_history=(
+            ("2007–2019", "天津荣钢金狮", "天津", "2008 年升入 CBA"),
+            ("2019–至今", "天津荣钢先行者篮球俱乐部", "天津", "启用“先行者”作为球队名称"),
+        ),
     ),
     _ClubSpec(
         organization_id="ORG-CBA-BAYI",
@@ -475,6 +578,11 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
         predecessors=("八一双鹿", "八一双鹿电池", "八一火箭", "八一南昌", "八一富邦"),
         pinyins=("bayi", "by", "byfb", "bayifubang", "bayishuanglu"),
         status="HISTORICAL_DISSOLVED",
+        name_history=(
+            ("1951–2006", "八一男子篮球队 / 八一火箭", "北京 / 宁波", "CBA 元年创始球队，夺得多次总冠军"),
+            ("2006–2018", "八一双鹿电池", "宁波", "八一富邦合作运营，主场设于宁波雅戈尔体育馆"),
+            ("2018–2020", "八一南昌", "南昌", "主场迁至南昌；2020 年 10 月正式退出 CBA 联赛"),
+        ),
     ),
 )
 
@@ -849,6 +957,24 @@ class ClubRegistry:
     @classmethod
     def builtin(cls) -> "ClubRegistry":
         return _DEFAULT_REGISTRY
+
+    def get_spec(self, organization_id: str) -> Optional[_ClubSpec]:
+        """Return the built-in `_ClubSpec` for an organization_id, if present."""
+        oid = str(organization_id or "").strip().upper()
+        for spec in _CLUB_SPECS:
+            if spec.organization_id == oid:
+                return spec
+        return None
+
+    def get_name_history(self, organization_id: str) -> Tuple[Tuple[str, str, str, str], ...]:
+        """Return `(era, club_name, home_city, note)` tuples for the given club."""
+        spec = self.get_spec(organization_id)
+        return spec.name_history if spec is not None else ()
+
+    def get_sponsor_history(self, organization_id: str) -> Tuple[Tuple[str, Optional[int], Optional[int]], ...]:
+        """Return `(sponsor_name, start_year, end_year)` tuples for the given club."""
+        spec = self.get_spec(organization_id)
+        return spec.sponsors if spec is not None else ()
 
     def resolve_era_name(
         self,

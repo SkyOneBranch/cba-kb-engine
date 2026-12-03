@@ -328,16 +328,194 @@ _CLUB_BLEED_SUFFIXES: Tuple[str, ...] = tuple(
 )
 
 
+_VALID_CONTRACT_TERM_RE = re.compile(
+    r"^(?:"
+    r"\d+(?:\.\d+)?年(?:\d+(?:\.\d+)?个月)?(?:\+\d+(?:\.\d+)?年)?(?:（(?:俱乐部选项|球员选项)）)?"
+    r"|\d+(?:\.\d+)?个月(?:\+\d+(?:\.\d+)?年)?(?:（(?:俱乐部选项|球员选项)）)?"
+    r"|\d+\+\d+年(?:（(?:俱乐部选项|球员选项)）)?"
+    r"|\d{4}年\d{1,2}月\d{1,2}日(?:（[^）]+）)?"
+    r"|\d{4}-\d{2}-\d{2}(?:（[^）]+）)?"
+    r"|老合同"
+    r")$"
+)
+_CONTRACT_CAT_TOKEN_RE = re.compile(r"^(?:[ABCDE]类|A[12]|老合同|[ABCDE])$")
+
+
+def _normalize_ocr_term_punctuation(text: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    replacements = (
+        ("【俱乐都选项】", "（俱乐部选项）"),
+        ("【俱乐部选项】", "（俱乐部选项）"),
+        ("（俱乐都选项）", "（俱乐部选项）"),
+        ("【球员选项】", "（球员选项）"),
+        ("[俱乐部选项]", "（俱乐部选项）"),
+        ("[球员选项]", "（球员选项）"),
+        ("(俱乐部选项)", "（俱乐部选项）"),
+        ("(球员选项)", "（球员选项）"),
+        ("(", "（"),
+        (")", "）"),
+    )
+    for old, new in replacements:
+        s = s.replace(old, new)
+    return s
+
+
+def normalize_csv_contract_fields(
+    contract_category: Optional[str],
+    contract_term_official: Optional[str],
+    former_club: Optional[str],
+    *,
+    registration_method: Optional[str] = None,
+    registry: Optional[ClubRegistry] = None,
+) -> Dict[str, Any]:
+    """Losslessly normalize window-period contract terms and 3-class OCR column shifts.
+
+    Classes handled:
+    1. `<valid_term_prefix><ClubRegistry club>` glued into `contract_term_official` when `former_club` is empty.
+    2. Whole-cell club name shifted into `contract_term_official` when `former_club` is empty.
+    3. Single-row 1-column left shift (e.g. `cat=""`, `term="A2"`, `former_club="2年"`).
+    """
+    from .club_registry import get_default_club_registry
+
+    reg = registry or get_default_club_registry()
+    cat = str(contract_category or "").strip()
+    term_raw = _normalize_ocr_term_punctuation(str(contract_term_official or "").strip())
+    former = str(former_club or "").strip()
+    method = str(registration_method or "").strip()
+
+    # Class 3: single-row 1-column left shift
+    if not cat and term_raw and _CONTRACT_CAT_TOKEN_RE.fullmatch(term_raw):
+        former_norm = _normalize_ocr_term_punctuation(former)
+        if former_norm and _VALID_CONTRACT_TERM_RE.fullmatch(former_norm):
+            return {
+                "contract_category": term_raw,
+                "contract_term": former_norm,
+                "former_club": "",
+                "format_anomaly": "FORMAT_ANOMALY_PENDING_CHECK",
+                "format_anomaly_detail": {
+                    "anomaly_code": "FORMAT_ANOMALY_PENDING_CHECK",
+                    "display_label": NULL_STATE_DISPLAY_ZH["FORMAT_ANOMALY_PENDING_CHECK"],
+                    "shift_class": "COLUMN_LEFT_SHIFT_1",
+                    "raw_value": term_raw,
+                },
+                "audit_note": f"原表格式异常待核项已自动拆列归位：合同类别「{term_raw}」｜合同期限「{former_norm}」",
+                "unrecoverable_bleed": False,
+            }
+
+    # Check if method itself has category glued (e.g. method="D类 续约", cat="5年", former="2021年8月26日17:00")
+    if method and not _CONTRACT_CAT_TOKEN_RE.fullmatch(cat):
+        m_cat = re.match(r"^([ABCDE]类|A[12]|老合同)\s+(.+)$", method)
+        if m_cat and _VALID_CONTRACT_TERM_RE.fullmatch(_normalize_ocr_term_punctuation(cat)):
+            return {
+                "contract_category": m_cat.group(1),
+                "contract_term": _normalize_ocr_term_punctuation(cat),
+                "former_club": former if reg.resolve_strict(former).is_resolved else "",
+                "format_anomaly": "FORMAT_ANOMALY_PENDING_CHECK",
+                "format_anomaly_detail": {
+                    "anomaly_code": "FORMAT_ANOMALY_PENDING_CHECK",
+                    "display_label": NULL_STATE_DISPLAY_ZH["FORMAT_ANOMALY_PENDING_CHECK"],
+                    "shift_class": "METHOD_CAT_RIGHT_SHIFT",
+                    "raw_value": method,
+                },
+                "audit_note": f"原表格式异常待核项已自动拆列归位：合同类别「{m_cat.group(1)}」｜合同期限「{cat}」",
+                "unrecoverable_bleed": False,
+            }
+
+    # Class 2: whole-cell club name shifted into contract_term_official when former_club is empty
+    if term_raw and not former:
+        res_whole = reg.resolve_strict(term_raw)
+        if res_whole.is_resolved and not _VALID_CONTRACT_TERM_RE.fullmatch(term_raw):
+            return {
+                "contract_category": cat,
+                "contract_term": "未公示",
+                "former_club": term_raw,
+                "format_anomaly": "FORMAT_ANOMALY_PENDING_CHECK",
+                "format_anomaly_detail": {
+                    "anomaly_code": "FORMAT_ANOMALY_PENDING_CHECK",
+                    "display_label": NULL_STATE_DISPLAY_ZH["FORMAT_ANOMALY_PENDING_CHECK"],
+                    "shift_class": "WHOLE_CELL_CLUB_SHIFT",
+                    "matched_club": term_raw,
+                    "raw_value": term_raw,
+                },
+                "audit_note": f"原表格式异常待核项已自动拆列归位：合同期限「未公示」｜原俱乐部「{term_raw}」",
+                "unrecoverable_bleed": False,
+            }
+
+    # Class 1: <valid_term_prefix><ClubRegistry club> glued into contract_term_official
+    bleed = detect_csv_contract_term_bleed(term_raw, former, registry=reg)
+    if bleed is not None:
+        club_tok = str(bleed["matched_club_suffix"])
+        prefix = term_raw[: -len(club_tok)].strip()
+        if prefix and _VALID_CONTRACT_TERM_RE.fullmatch(prefix) and not former:
+            return {
+                "contract_category": cat,
+                "contract_term": prefix,
+                "former_club": club_tok,
+                "format_anomaly": "FORMAT_ANOMALY_PENDING_CHECK",
+                "format_anomaly_detail": {
+                    **bleed,
+                    "shift_class": "TERM_CLUB_SUFFIX_BLEED",
+                },
+                "audit_note": f"原表格式异常待核项已自动拆列归位：合同期限「{prefix}」｜原俱乐部「{club_tok}」",
+                "unrecoverable_bleed": False,
+            }
+        return {
+            "contract_category": cat,
+            "contract_term": NULL_STATE_DISPLAY_ZH["FORMAT_ANOMALY_PENDING_CHECK"],
+            "former_club": former,
+            "format_anomaly": "FORMAT_ANOMALY_PENDING_CHECK",
+            "format_anomaly_detail": bleed,
+            "audit_note": f"原表格式异常待核：{term_raw}",
+            "unrecoverable_bleed": True,
+        }
+
+    return {
+        "contract_category": cat,
+        "contract_term": term_raw,
+        "former_club": former,
+        "format_anomaly": None,
+        "format_anomaly_detail": None,
+        "audit_note": None,
+        "unrecoverable_bleed": False,
+    }
+
+
 def detect_csv_contract_term_bleed(
     contract_term_raw: Optional[str],
     former_club_raw: Optional[str] = None,
+    *,
+    registry: Optional[ClubRegistry] = None,
 ) -> Optional[Dict[str, Any]]:
     """Detect CSV column bleed such as a club name glued onto the end of `contract_term_official`."""
     term = str(contract_term_raw or "").strip()
-    if not term:
+    if not term or _VALID_CONTRACT_TERM_RE.fullmatch(term):
         return None
     former = str(former_club_raw or "").strip()
-    for club_tok in _CLUB_BLEED_SUFFIXES:
+    reg = registry or get_default_club_registry()
+
+    # Generic split: <valid_contract_term_prefix><ClubRegistry strict club suffix>
+    # Scan from shortest prefix (longest suffix) so full sponsor names stay intact.
+    for split_idx in range(1, len(term) - 1):
+        prefix = term[:split_idx].strip()
+        suffix = term[split_idx:].strip()
+        if not prefix or len(suffix) < 2:
+            continue
+        if _VALID_CONTRACT_TERM_RE.fullmatch(prefix) and reg.resolve_strict(suffix).is_resolved:
+            return {
+                "anomaly_code": "FORMAT_ANOMALY_PENDING_CHECK",
+                "display_label": NULL_STATE_DISPLAY_ZH["FORMAT_ANOMALY_PENDING_CHECK"],
+                "field": "contract_term_official",
+                "matched_club_suffix": suffix,
+                "former_club_empty": not bool(former),
+                "raw_value": term,
+            }
+
+    # Fallback for unrecoverable bleeds (garbled prefix + known club suffix)
+    candidate_suffixes: List[str] = list(dict.fromkeys([*reg.iter_linkable_names(), *_CLUB_BLEED_SUFFIXES]))
+    candidate_suffixes.sort(key=len, reverse=True)
+    for club_tok in candidate_suffixes:
         if term.endswith(club_tok) and len(term) > len(club_tok):
             return {
                 "anomaly_code": "FORMAT_ANOMALY_PENDING_CHECK",
@@ -961,6 +1139,13 @@ def ingest_ten_year_domestic_corpus(
             if raw_org.startswith("ORG-CBA-"):
                 org_id = raw_org
         if not org_id:
+            from .club_registry import get_default_club_registry
+            _c_off = str(raw.get("club_official") or "").strip()
+            if _c_off:
+                _res_c = get_default_club_registry().resolve_strict(_c_off)
+                if _res_c.is_resolved and _res_c.organization_id:
+                    org_id = _res_c.organization_id
+        if not org_id:
             # Never silently drop unmapped clubs; record as UNMAPPED_CLUB so lineage gate fails closed
             unmapped_key = str(
                 raw.get("record_key")
@@ -1001,8 +1186,22 @@ def ingest_ten_year_domestic_corpus(
         # 4-class null/unknown state evaluation (distinguish absent column vs blank cell)
         cat_col_present = "contract_category" in raw
         raw_cat = str(raw.get("contract_category") or "").strip()
-        if raw_cat:
-            contract_cat_display = raw_cat
+        raw_former = str(raw.get("former_club") or "").strip()
+        raw_term_official = str(raw.get("contract_term_official") or "").strip()
+        raw_method = str(raw.get("registration_method") or "").strip()
+
+        norm_fields = normalize_csv_contract_fields(
+            raw_cat,
+            raw_term_official,
+            raw_former,
+            registration_method=raw_method,
+        )
+        eff_cat = str(norm_fields["contract_category"] or "").strip()
+        eff_former = str(norm_fields["former_club"] or "").strip()
+        eff_term = str(norm_fields["contract_term"] or "").strip()
+
+        if eff_cat:
+            contract_cat_display = eff_cat
             cat_state = "VERIFIED_VALUE"
         elif (not cat_col_present) or (season in PRE_SALARY_CAP_SEASONS):
             contract_cat_display = null_state_display(
@@ -1013,17 +1212,15 @@ def ingest_ten_year_domestic_corpus(
             contract_cat_display = NULL_STATE_DISPLAY_ZH["SOURCE_CELL_BLANK"]
             cat_state = "SOURCE_CELL_BLANK"
 
-        raw_former = str(raw.get("former_club") or "").strip()
-        former_display = raw_former if raw_former else NULL_STATE_DISPLAY_ZH["SOURCE_CELL_BLANK"]
+        former_display = eff_former if eff_former else NULL_STATE_DISPLAY_ZH["SOURCE_CELL_BLANK"]
 
-        raw_term_official = str(raw.get("contract_term_official") or "").strip()
-        bleed_anomaly = detect_csv_contract_term_bleed(raw_term_official, raw_former)
-        if bleed_anomaly is not None:
+        bleed_anomaly = norm_fields["format_anomaly_detail"]
+        if norm_fields["unrecoverable_bleed"]:
             resolved_expires_on = None
             resolved_term_raw: Optional[str] = NULL_STATE_DISPLAY_ZH["FORMAT_ANOMALY_PENDING_CHECK"]
         else:
-            resolved_expires_on = validate_iso_date_or_none(raw_term_official)
-            resolved_term_raw = raw_term_official or None
+            resolved_expires_on = validate_iso_date_or_none(eff_term)
+            resolved_term_raw = eff_term or None
 
         raw_status = str(raw.get("registration_status") or "").strip()
         status_code, status_display = normalize_registration_status_zh(None, raw_status)
@@ -1042,12 +1239,12 @@ def ingest_ten_year_domestic_corpus(
             "player_name": player_name,
             "registration_stage": str(raw.get("registration_stage") or "").strip(),
             "registration_method": str(raw.get("registration_method") or "").strip(),
-            "contract_category": raw_cat or None,
+            "contract_category": eff_cat or None,
             "display_contract_category": contract_cat_display,
             "contract_category_null_state": cat_state,
             "contract_expires_on": resolved_expires_on,
             "contract_term_raw": resolved_term_raw,
-            "former_club_raw": raw_former or None,
+            "former_club_raw": eff_former or None,
             "display_former_club": former_display,
             "notice_deadline_raw": str(raw.get("notice_deadline") or "").strip() or None,
             "registration_status": status_code,
@@ -1063,6 +1260,7 @@ def ingest_ten_year_domestic_corpus(
         if bleed_anomaly is not None:
             row_base["format_anomaly"] = "FORMAT_ANOMALY_PENDING_CHECK"
             row_base["format_anomaly_detail"] = bleed_anomaly
+            row_base["format_anomaly_audit_note"] = norm_fields["audit_note"]
             row_base["contract_term_original_raw"] = raw_term_official
 
         official_match = record_key_to_official.get(record_key)
@@ -1337,6 +1535,129 @@ def _row_field_state(row: Mapping[str, Any], field_name: str) -> str:
         if st:
             return st
     return ""
+
+
+def collect_person_registration_history(
+    person_uid: str,
+    master_rows: Sequence[Mapping[str, Any]],
+    foreign_rows: Sequence[Mapping[str, Any]],
+    roster_ledger: Sequence[Mapping[str, Any]],
+    *,
+    registry: Optional[ClubRegistry] = None,
+) -> List[Dict[str, Any]]:
+    """Collect deduplicated, reverse-chronological registration history for `person_uid`."""
+    uid = str(person_uid or "").strip()
+    if not uid:
+        return []
+    from .club_registry import get_default_club_registry
+
+    reg = registry or get_default_club_registry()
+    merged: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    base_keys_present: Dict[Tuple[str, str], List[Tuple[str, str, str]]] = {}
+
+    def _ingest(rows: Sequence[Mapping[str, Any]], source_kind: str) -> None:
+        for r in rows or ():
+            if not isinstance(r, Mapping):
+                continue
+            r_uid = str(r.get("person_uid") or r.get("player_uid") or "").strip()
+            if r_uid != uid:
+                continue
+            season = str(r.get("season") or "").strip()
+            if not season or not re.match(r"^\d{4}[-–]\d{4}$", season):
+                continue
+            season = season.replace("–", "-")
+            raw_club = str(
+                r.get("organization_id")
+                or r.get("club_official")
+                or r.get("club")
+                or r.get("organization_name")
+                or ""
+            ).strip()
+            res = reg.resolve_strict(raw_club, season=season) if raw_club else None
+            oid = (res.organization_id if (res and res.is_resolved and res.organization_id) else raw_club) or ""
+            club_disp = str(
+                r.get("club_official")
+                or r.get("organization_name")
+                or r.get("club")
+                or (reg.get_candidate(oid).canonical_name if reg.get_candidate(oid) else "")
+                or ""
+            ).strip()
+            if club_disp.startswith("ORG-CBA-"):
+                cand = reg.get_candidate(club_disp)
+                club_disp = cand.canonical_name if cand else "未记录"
+            if not oid and not club_disp:
+                continue
+            base_key = (season, oid or club_disp)
+            method = str(r.get("registration_method") or r.get("registration_stage") or "").strip()
+            cat = str(r.get("contract_category") or r.get("display_contract_category") or "").strip()
+            term = str(r.get("contract_expires_on") or r.get("contract_term_raw") or r.get("contract_term_official") or "").strip()
+            former = str(r.get("former_club_raw") or r.get("former_club") or "").strip()
+            status = str(r.get("display_status") or r.get("registration_status") or r.get("status") or "注册完成").strip()
+            if status in ("ACTIVE", "RETAINED", "JOINED", "REGISTERED"):
+                status = "注册完成"
+            event_date = str(r.get("effective_at") or r.get("published_at") or "").strip()[:10]
+            rec_id = str(r.get("record_id") or r.get("registration_id") or "").strip()
+            if source_kind == "ledger" and base_key in base_keys_present:
+                existing_key = base_keys_present[base_key][0]
+                existing = merged[existing_key]
+                if club_disp and (not existing["club"] or existing["club"] == existing["organization_id"]):
+                    existing["club"] = club_disp
+                if method and existing["registration_method"] in ("", "常规注册"):
+                    existing["registration_method"] = method
+                if cat and existing["contract_category"] in ("", "未公示"):
+                    existing["contract_category"] = cat
+                if term and existing["contract_term"] in ("", "未公示"):
+                    existing["contract_term"] = term
+                if former and existing["former_club"] in ("", "—"):
+                    existing["former_club"] = former
+                if status and existing["status"] in ("", "待核实"):
+                    existing["status"] = status
+                continue
+
+            ev_sig = "|".join([
+                cat or ("FOREIGN" if source_kind == "foreign" else ""),
+                term,
+                method or "常规注册",
+                former,
+                status,
+                event_date,
+                rec_id,
+            ])
+            key = (season, oid or club_disp, ev_sig)
+            existing = merged.get(key)
+            if existing is None:
+                merged[key] = {
+                    "season": season,
+                    "organization_id": oid,
+                    "club": club_disp or "未记录",
+                    "registration_method": method or "常规注册",
+                    "contract_category": cat or ("外籍球员" if source_kind == "foreign" or r.get("registration_type") == "FOREIGN" else "未公示"),
+                    "contract_term": term or "未公示",
+                    "former_club": former or "—",
+                    "status": status,
+                }
+                base_keys_present.setdefault(base_key, []).append(key)
+            else:
+                if club_disp and (not existing["club"] or existing["club"] == existing["organization_id"]):
+                    existing["club"] = club_disp
+                if method and existing["registration_method"] in ("", "常规注册"):
+                    existing["registration_method"] = method
+                if cat and existing["contract_category"] in ("", "未公示"):
+                    existing["contract_category"] = cat
+                if term and existing["contract_term"] in ("", "未公示"):
+                    existing["contract_term"] = term
+                if former and existing["former_club"] in ("", "—"):
+                    existing["former_club"] = former
+                if status and existing["status"] in ("", "待核实"):
+                    existing["status"] = status
+
+    _ingest(master_rows, "domestic")
+    _ingest(foreign_rows, "foreign")
+    _ingest(roster_ledger, "ledger")
+
+    out = list(merged.values())
+    out.sort(key=lambda item: (item["season"], item["organization_id"]), reverse=True)
+    return out
 
 
 def deduplicate_cross_source_domestic_rows(
