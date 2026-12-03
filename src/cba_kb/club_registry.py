@@ -153,6 +153,11 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
             ("马可波罗", 2005, 2030),
             ("深圳马可波罗", 2015, 2030),
             ("深圳烈豹", 2015, 2030),
+            ("东莞新世纪", 2003, 2014),
+            ("东莞马可波罗", 2005, 2014),
+            ("东莞烈豹", 2005, 2014),
+            ("湖北马可波罗", 1995, 2002),
+            ("湖北新世纪", 1995, 2002),
         ),
         predecessors=("东莞新世纪", "东莞马可波罗", "东莞烈豹", "湖北马可波罗", "湖北新世纪"),
         pinyins=("shenzhen", "sz", "szlb", "szxsj", "shenzhenliebao", "shenzhenxinshiji", "makeboluo"),
@@ -536,6 +541,7 @@ class ClubRegistry:
                 status=spec.status,
             )
             self._candidates[spec.organization_id] = cand
+            _era_bounded_norms = {_norm(sp_name) for sp_name, _, _ in spec.sponsors}
             for raw_key in (
                 spec.organization_id,
                 spec.legacy_id,
@@ -547,7 +553,7 @@ class ClubRegistry:
                 *spec.predecessors,
             ):
                 nk = _norm(raw_key)
-                if nk and nk not in self._ambiguous:
+                if nk and nk not in self._ambiguous and nk not in _era_bounded_norms:
                     self._strict_exact[nk] = spec.organization_id
                     if len(nk) >= 3 and not nk.isascii():
                         self._fuzzy_pool[nk] = spec.organization_id
@@ -839,6 +845,58 @@ class ClubRegistry:
                 return self._resolved(oid, match_kind="fuzzy", correction_notice=notice)
 
         return ClubResolution(status="UNRESOLVED")
+
+    @classmethod
+    def builtin(cls) -> "ClubRegistry":
+        return _DEFAULT_REGISTRY
+
+    def resolve_era_name(
+        self,
+        organization_id: str,
+        season_start: Optional[str],
+        season_end: Optional[str] = None,
+    ) -> str:
+        """Return era-appropriate club name (with modern successor note for pre-relocation eras)."""
+        oid = str(organization_id or "").strip().upper()
+        cand = self._candidates.get(oid)
+        modern = cand.short_name if (cand and cand.short_name and len(cand.short_name) >= 3) else (cand.canonical_name if cand else oid)
+        end_y = _season_start_year(season_end) or _season_start_year(season_start)
+        start_y = _season_start_year(season_start) or end_y
+        if oid == "ORG-CBA-SHENZHEN" and end_y is not None and end_y < 2015:
+            return "东莞马可波罗（今深圳新世纪）"
+        if oid == "ORG-CBA-GUANGZHOU" and end_y is not None and end_y < 2016:
+            return "佛山龙狮（今广州龙狮）"
+        if oid == "ORG-CBA-BEIJING" and end_y is not None and end_y < 2014:
+            return "北京金隅（今北京首钢）"
+        if oid == "ORG-CBA-BAYI" and start_y is not None and end_y is not None and end_y < 2018:
+            return "八一双鹿"
+        return cand.canonical_name if cand else oid
+
+    def iter_linkable_names(self) -> List[Tuple[str, str]]:
+        """Return deduplicated (club_name, organization_id) pairs for official/short/sponsor/predecessor names."""
+        pairs: List[Tuple[str, str]] = []
+        seen: set[str] = set()
+        for spec in _CLUB_SPECS:
+            oid = spec.organization_id
+            candidates: List[str] = [
+                spec.canonical_name,
+                spec.short_name,
+                *spec.legal_names,
+                *spec.short_names,
+                *spec.mascots,
+                *(s_name for s_name, _, _ in spec.sponsors),
+                *spec.predecessors,
+            ]
+            for raw_name in candidates:
+                clean = str(raw_name or "").strip()
+                if len(clean) < 2 or clean in seen:
+                    continue
+                if _norm(clean) in self._ambiguous or _norm(clean) in self._search_typos:
+                    continue
+                seen.add(clean)
+                pairs.append((clean, oid))
+        pairs.sort(key=lambda item: len(item[0]), reverse=True)
+        return pairs
 
 
 _DEFAULT_REGISTRY = ClubRegistry()

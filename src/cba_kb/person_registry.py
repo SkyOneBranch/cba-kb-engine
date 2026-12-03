@@ -153,7 +153,7 @@ class RoleTenure:
             _clean_required_str(self.authority_scope, "AUTHORITY_SCOPE"),
         )
         object.__setattr__(
-            self, "evidence_refs", _clean_str_tuple(self.evidence_refs, "EVIDENCE_REFS")
+            self, "evidence_refs", _clean_evidence_refs_tuple(self.evidence_refs, "EVIDENCE_REFS")
         )
 
     def to_dict(self) -> Dict[str, Any]:

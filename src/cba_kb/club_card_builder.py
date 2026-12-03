@@ -579,6 +579,13 @@ def build_club_panorama_card(
                     d_code = str(fd.get("discrepancy_code") or "LEAGUE_VS_CLUB_ROLE_DISCREPANCY")
                     d_label = display_discrepancy_zh(d_code) if is_public else d_code
                     raw_expl = str(fd.get("discrepancy_explanation") or "").strip()
+                    if is_public and raw_expl.startswith("League registration lists role as"):
+                        from .canonical_projection import display_role_zh
+                        raw_expl = (
+                            f"联赛官方注册职务为「{display_role_zh(l_role)}」，"
+                            f"俱乐部公开任命职务为「{display_role_zh(c_role)}」"
+                            f"（反映联赛注册资格槽位与俱乐部实际执教分工的制度口径差异）。"
+                        )
                     expl = _sanitize_public_free_text(raw_expl, fallback="-") if is_public else raw_expl
                     if expl and expl != "-":
                         lines.append(f"  * 制度口径差异（{d_label}）：{expl}")
