@@ -292,6 +292,7 @@ def _replace_inline_fn_refs(
     *,
     max_citation_index: int,
     seen_fnrefs: set[int],
+    citation_index_map: Optional[Mapping[int, int]] = None,
 ) -> str:
     if max_citation_index <= 0:
         return escaped_html
@@ -303,9 +304,10 @@ def _replace_inline_fn_refs(
             continue
 
         def _sub_fn(m: re.Match[str]) -> str:
-            idx = int(m.group(1))
-            if idx < 1 or idx > max_citation_index:
+            raw_idx = int(m.group(1))
+            if raw_idx < 1 or raw_idx > max_citation_index:
                 return m.group(0)
+            idx = citation_index_map.get(raw_idx, raw_idx) if citation_index_map else raw_idx
             if idx not in seen_fnrefs:
                 seen_fnrefs.add(idx)
                 return f'<sup class="cite-ref"><a class="fn-ref" href="#fn-{idx}" id="fnref-{idx}">[{idx}]</a></sup>'
@@ -321,6 +323,7 @@ def _format_inline_markdown(
     *,
     max_citation_index: int = 0,
     seen_fnrefs: Optional[set[int]] = None,
+    citation_index_map: Optional[Mapping[int, int]] = None,
 ) -> str:
     """Convert inline markdown links, bare URLs, entity links, and `[k]` footnote refs safely."""
     tokens: List[str] = []
@@ -342,6 +345,7 @@ def _format_inline_markdown(
             rendered,
             max_citation_index=max_citation_index,
             seen_fnrefs=seen_fnrefs,
+            citation_index_map=citation_index_map,
         )
     return rendered
 
@@ -380,6 +384,7 @@ def _markdown_to_html(
     max_citation_index: int = 0,
     seen_fnrefs: Optional[set[int]] = None,
     strip_references_section: bool = False,
+    citation_index_map: Optional[Mapping[int, int]] = None,
 ) -> str:
     lines = markdown.splitlines()
     blocks: List[str] = []
@@ -403,6 +408,7 @@ def _markdown_to_html(
             entity_links,
             max_citation_index=max_citation_index,
             seen_fnrefs=fnref_tracker,
+            citation_index_map=citation_index_map,
         )
 
     for raw_line in lines:
@@ -488,6 +494,40 @@ def _markdown_to_html(
 
     _close_open()
     return "\n".join(blocks)
+
+
+def _citation_dedup_key(cite: Mapping[str, str], fallback_idx: int) -> Tuple[str, str]:
+    raw_label = str(cite.get("label") or cite.get("url") or f"Source {fallback_idx}").strip()
+    publisher = str(cite.get("publisher") or "").strip()
+    published_at = str(cite.get("published_at") or "").strip()
+    captured_at = str(cite.get("captured_at") or "").strip()
+    parts = [raw_label] if raw_label else []
+    if publisher and publisher not in raw_label:
+        parts.append(publisher)
+    if published_at:
+        parts.append(f"发布于 {published_at[:10]}")
+    elif captured_at:
+        parts.append(f"检索于 {captured_at[:10]}")
+    label = html.escape(" · ".join(parts) if parts else f"Source {fallback_idx}")
+    url = str(cite.get("url") or "").strip()
+    return (url.rstrip("/").casefold(), label)
+
+
+def _deduplicate_citations_with_remap(
+    citations: Sequence[Mapping[str, str]],
+) -> Tuple[List[Mapping[str, str]], Dict[int, int]]:
+    deduped: List[Mapping[str, str]] = []
+    key_to_new_idx: Dict[Tuple[str, str], int] = {}
+    index_map: Dict[int, int] = {}
+    for orig_idx, cite in enumerate(citations, start=1):
+        key = _citation_dedup_key(cite, orig_idx)
+        new_idx = key_to_new_idx.get(key)
+        if new_idx is None:
+            new_idx = len(deduped) + 1
+            key_to_new_idx[key] = new_idx
+            deduped.append(cite)
+        index_map[orig_idx] = new_idx
+    return deduped, index_map
 
 
 def _render_footnotes_section(
@@ -784,7 +824,11 @@ def _is_chronicler_person(person: Mapping[str, Any]) -> bool:
     return role in CHRONICLER_ROLES
 
 
-def _render_wiki_infobox(person: Mapping[str, Any]) -> str:
+def _render_wiki_infobox(
+    person: Mapping[str, Any],
+    *,
+    entity_links: Sequence[Tuple[str, str]] = (),
+) -> str:
     bio = person.get("bio_profile")
     if hasattr(bio, "to_dict") and callable(bio.to_dict):
         bio = bio.to_dict()
@@ -845,8 +889,11 @@ def _render_wiki_infobox(person: Mapping[str, Any]) -> str:
     if not rows:
         return ""
 
+    _LINKABLE_INFOBOX_KEYS = {"现效力球队", "最近一次 CBA 注册", "所属机构/媒体"}
     tr_html = "\n".join(
-        f"      <tr><th>{html.escape(k)}</th><td>{html.escape(v)}</td></tr>"
+        f"      <tr><th>{html.escape(k)}</th><td>"
+        f"{_apply_entity_links(html.escape(v), entity_links) if (entity_links and k in _LINKABLE_INFOBOX_KEYS) else html.escape(v)}"
+        f"</td></tr>"
         for k, v in rows
     )
     return (
@@ -1395,20 +1442,22 @@ def build_public_site(
                 exclude_slug=person["slug"],
             )
         )
+        p_dedup_cites, p_cite_map = _deduplicate_citations_with_remap(person["citations"])
         p_seen_fnrefs: set[int] = set()
         p_body_html = _markdown_to_html(
             person["markdown"],
             entity_links=co_entity_links,
             max_citation_index=len(person["citations"]),
             seen_fnrefs=p_seen_fnrefs,
-            strip_references_section=bool(person["citations"] and p_is_wiki_v241),
+            strip_references_section=bool(p_dedup_cites and p_is_wiki_v241),
+            citation_index_map=p_cite_map,
         )
         p_ref_bar, p_footnotes_html = _render_footnotes_section(
-            person["citations"],
+            p_dedup_cites,
             has_inline_refs=bool(p_seen_fnrefs),
             is_wiki_v241=p_is_wiki_v241,
         )
-        infobox_html = _render_wiki_infobox(person)
+        infobox_html = _render_wiki_infobox(person, entity_links=co_entity_links)
         p_article_html = (
             '<article class="card-body">\n'
             f"{infobox_html}\n"
@@ -1791,6 +1840,7 @@ def build_multi_club_public_site(
     club_entity_links = _build_person_entity_links(validated_persons, href_prefix="../../persons/")
     rendered_clubs: List[Tuple[Dict[str, Any], str]] = []
     for c_info in validated_clubs:
+        c_dedup_cites, c_cite_map = _deduplicate_citations_with_remap(c_info["club_citations"])
         c_seen_fnrefs: set[int] = set()
         other_club_links = [
             (cname, f"../../clubs/{_club_by_oid[oid]['org_slug']}/index.html")
@@ -1802,10 +1852,11 @@ def build_multi_club_public_site(
             entity_links=[*[pair for pair in club_entity_links if pair[0] in c_info["club_md"]], *other_club_links],
             max_citation_index=len(c_info["club_citations"]),
             seen_fnrefs=c_seen_fnrefs,
-            strip_references_section=bool(c_info["club_citations"] and c_info["club_is_wiki_v241"]),
+            strip_references_section=bool(c_dedup_cites and c_info["club_is_wiki_v241"]),
+            citation_index_map=c_cite_map,
         )
         c_ref_bar, c_footnotes_html = _render_footnotes_section(
-            c_info["club_citations"],
+            c_dedup_cites,
             has_inline_refs=bool(c_seen_fnrefs),
             is_wiki_v241=c_info["club_is_wiki_v241"],
         )
@@ -1906,20 +1957,22 @@ def build_multi_club_public_site(
             if href != f'{person["slug"]}.html' and name in body
         )
 
+        p_dedup_cites, p_cite_map = _deduplicate_citations_with_remap(person["citations"])
         p_seen_fnrefs: set[int] = set()
         p_body_html = _markdown_to_html(
             person["markdown"],
             entity_links=co_entity_links,
             max_citation_index=len(person["citations"]),
             seen_fnrefs=p_seen_fnrefs,
-            strip_references_section=bool(person["citations"] and p_is_wiki_v241),
+            strip_references_section=bool(p_dedup_cites and p_is_wiki_v241),
+            citation_index_map=p_cite_map,
         )
         p_ref_bar, p_footnotes_html = _render_footnotes_section(
-            person["citations"],
+            p_dedup_cites,
             has_inline_refs=bool(p_seen_fnrefs),
             is_wiki_v241=p_is_wiki_v241,
         )
-        infobox_html = _render_wiki_infobox(person)
+        infobox_html = _render_wiki_infobox(person, entity_links=co_entity_links)
         p_article_html = (
             '<article class="card-body">\n'
             f"{infobox_html}\n"

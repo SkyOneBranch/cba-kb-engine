@@ -153,6 +153,11 @@ _CLUB_SPECS: Tuple[_ClubSpec, ...] = (
             ("马可波罗", 2005, 2030),
             ("深圳马可波罗", 2015, 2030),
             ("深圳烈豹", 2015, 2030),
+            ("东莞新世纪", 2003, 2014),
+            ("东莞马可波罗", 2005, 2014),
+            ("东莞烈豹", 2005, 2014),
+            ("湖北马可波罗", 1995, 2002),
+            ("湖北新世纪", 1995, 2002),
         ),
         predecessors=("东莞新世纪", "东莞马可波罗", "东莞烈豹", "湖北马可波罗", "湖北新世纪"),
         pinyins=("shenzhen", "sz", "szlb", "szxsj", "shenzhenliebao", "shenzhenxinshiji", "makeboluo"),
@@ -536,6 +541,7 @@ class ClubRegistry:
                 status=spec.status,
             )
             self._candidates[spec.organization_id] = cand
+            _era_bounded_norms = {_norm(sp_name) for sp_name, _, _ in spec.sponsors}
             for raw_key in (
                 spec.organization_id,
                 spec.legacy_id,
@@ -547,7 +553,7 @@ class ClubRegistry:
                 *spec.predecessors,
             ):
                 nk = _norm(raw_key)
-                if nk and nk not in self._ambiguous:
+                if nk and nk not in self._ambiguous and nk not in _era_bounded_norms:
                     self._strict_exact[nk] = spec.organization_id
                     if len(nk) >= 3 and not nk.isascii():
                         self._fuzzy_pool[nk] = spec.organization_id

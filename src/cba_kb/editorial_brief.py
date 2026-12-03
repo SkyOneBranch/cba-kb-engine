@@ -711,7 +711,11 @@ def compose_wiki_lead_paragraph(
     elif isinstance(career_season_stats, Sequence) and not isinstance(career_season_stats, (str, bytes)):
         reg_rows_seq = [
             r for r in career_season_stats
-            if isinstance(r, Mapping) and str(r.get("phase") or "REGULAR").strip().upper() in ("", "REGULAR", "REGULAR_SEASON")
+            if isinstance(r, Mapping)
+            and str(r.get("phase") or "REGULAR").strip().upper() in ("", "REGULAR", "REGULAR_SEASON")
+            and isinstance(r.get("games_played"), (int, float))
+            and not isinstance(r.get("games_played"), bool)
+            and float(r.get("games_played")) > 0
         ]
         if reg_rows_seq:
             seasons_count = len({str(r.get("season") or "").strip() for r in reg_rows_seq if str(r.get("season") or "").strip()})

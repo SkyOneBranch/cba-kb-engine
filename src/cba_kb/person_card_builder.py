@@ -1542,7 +1542,11 @@ def build_career_season_stats_tables(
     reg_seasons_seen = {
         str(r.get("season") or "").strip()
         for r in regular_rows
-        if isinstance(r, Mapping) and str(r.get("season") or "").strip()
+        if isinstance(r, Mapping)
+        and str(r.get("season") or "").strip()
+        and isinstance((r.get("metrics") or {}).get("games_played"), (int, float))
+        and not isinstance((r.get("metrics") or {}).get("games_played"), bool)
+        and float((r.get("metrics") or {}).get("games_played")) > 0
     }
     return {
         "regular_season_rows": regular_rows,

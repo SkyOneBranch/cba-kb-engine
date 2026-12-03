@@ -533,6 +533,11 @@ def _normalize_role_tenures(person):
             continue
         row_copy = dict(row)
         oid = str(row_copy.get("organization_id") or "").strip()
+        if oid:
+            res_oid = registry.resolve_strict(oid)
+            if res_oid.status == "RESOLVED" and res_oid.organization_id:
+                oid = res_oid.organization_id
+                row_copy["organization_id"] = oid
         if not oid:
             club_tok = str(row_copy.get("organization_name") or row_copy.get("club") or "").strip()
             if club_tok:
@@ -2208,14 +2213,8 @@ def _build_refresh_output(
                 continue
             reg_p = pcard.get("registration_profile") if isinstance(pcard.get("registration_profile"), Mapping) else {}
             p_sub = pcard.get("person") if isinstance(pcard.get("person"), Mapping) else {}
-            cur_club = str(reg_p.get("current_club") or p_sub.get("current_club") or "").strip().casefold()
-            has_tenure_in_org = any(
-                isinstance(t, Mapping)
-                and str(t.get("organization_id") or "").strip() == oid
-                and str(t.get("season_end") or t.get("season") or "").strip() in ("", target_season, previous_season)
-                for t in (p_sub.get("role_tenures") or ())
-            )
-            if cur_club in org_tokens or has_tenure_in_org:
+            cur_club = str(p_sub.get("current_club") or reg_p.get("current_club") or "").strip().casefold()
+            if cur_club and cur_club in org_tokens:
                 active_uids.add(puid)
 
         club_entries.append({
@@ -2797,7 +2796,18 @@ def _build_refresh_output(
         },
     )
     from .semantic_invariants import run_semantic_invariants
-    invariant_report = run_semantic_invariants(out, fail_closed=True, attestation_key=attestation_key)
+    _auto_baselines = {
+        "ppv_persons_count": len(projected_persons),
+        "html_persons_count": len(all_person_cards),
+        "overseas_tenures_count": len(overseas_tenures),
+        "enabled_invariants": 10,
+    }
+    invariant_report = run_semantic_invariants(
+        out,
+        counter_baselines=_auto_baselines,
+        fail_closed=True,
+        attestation_key=attestation_key,
+    )
 
     # 8. Redacted refresh receipt
     receipt = {

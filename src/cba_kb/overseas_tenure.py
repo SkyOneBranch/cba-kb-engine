@@ -89,12 +89,12 @@ def _is_public_https_url(url: str) -> bool:
     return True
 
 
-def _validate_evidence_ref(ref: Any) -> Dict[str, str]:
+def _validate_evidence_ref(ref: Any, *, allow_unverified_missing_sha: bool = False) -> Dict[str, str]:
     if not isinstance(ref, Mapping):
         raise OverseasTenureError("EVIDENCE_REF_OBJECT_REQUIRED")
     source_url = _validate_https_url(ref.get("source_url"), "EVIDENCE_SOURCE_URL")
     source_title = _required_str(
-        ref.get("source_title") or ref.get("label") or ref.get("source_kind") or source_url,
+        ref.get("source_title") or ref.get("label") or ref.get("source_kind"),
         "EVIDENCE_SOURCE_TITLE",
     )
     raw_sha_val = ref.get("raw_sha256")
@@ -102,19 +102,23 @@ def _validate_evidence_ref(ref: Any) -> Dict[str, str]:
         raw_sha = _required_str(raw_sha_val, "EVIDENCE_RAW_SHA256").lower()
         if not _HEX64_RE.fullmatch(raw_sha):
             raise OverseasTenureError("EVIDENCE_RAW_SHA256_INVALID")
-    else:
+    elif allow_unverified_missing_sha or ref.get("evidence_verification") == "UNVERIFIED_MISSING_RAW_SHA256":
         raw_sha = ""
+    else:
+        raise OverseasTenureError("EVIDENCE_RAW_SHA256_REQUIRED")
     captured_at = _required_str(
-        ref.get("captured_at") or ref.get("published_at") or "2026-01-01",
+        ref.get("captured_at") or ref.get("published_at"),
         "EVIDENCE_CAPTURED_AT",
     )
-    out = {
+    out: Dict[str, str] = {
         "source_title": source_title,
         "source_url": source_url,
         "captured_at": captured_at,
     }
     if raw_sha:
         out["raw_sha256"] = raw_sha
+    else:
+        out["evidence_verification"] = "UNVERIFIED_MISSING_RAW_SHA256"
     return out
 
 
@@ -151,9 +155,14 @@ def validate_overseas_tenure(
         tenure_type = "NATIONAL_TEAM"
 
     raw_rights = record.get("rights_tier")
-    rights_tier = D01_RIGHTS_TIER if raw_rights is None else _required_str(raw_rights, "RIGHTS_TIER")
-    if rights_tier != D01_RIGHTS_TIER:
-        raise OverseasTenureError(f"INVALID_RIGHTS_TIER:{rights_tier}")
+    if raw_rights is None or (raw_rights == "UNVERIFIED_UNSPECIFIED" and record.get("rights_verified") is False):
+        rights_tier = "UNVERIFIED_UNSPECIFIED"
+        rights_verified = False
+    else:
+        rights_tier = _required_str(raw_rights, "RIGHTS_TIER")
+        if rights_tier != D01_RIGHTS_TIER:
+            raise OverseasTenureError(f"INVALID_RIGHTS_TIER:{rights_tier}")
+        rights_verified = True
 
     # Reject forbidden copyright body fields fail-closed
     for key in _FORBIDDEN_COPYRIGHT_FIELDS:
@@ -191,15 +200,20 @@ def validate_overseas_tenure(
         official_honors = [_required_str(h, "OFFICIAL_HONOR") for h in raw_honors]
 
     raw_refs = record.get("evidence_refs")
+    used_singular_ref = False
     if raw_refs is None and isinstance(record.get("evidence_ref"), Mapping):
         raw_refs = [record.get("evidence_ref")]
+        used_singular_ref = True
     if (
         isinstance(raw_refs, (str, bytes))
         or not isinstance(raw_refs, Sequence)
         or len(raw_refs) == 0
     ):
         raise OverseasTenureError("EVIDENCE_REFS_NON_EMPTY_LIST_REQUIRED")
-    evidence_refs = [_validate_evidence_ref(ref) for ref in raw_refs]
+    evidence_refs = [
+        _validate_evidence_ref(ref, allow_unverified_missing_sha=used_singular_ref)
+        for ref in raw_refs
+    ]
 
     out: Dict[str, Any] = {
         "schema": OVERSEAS_TENURE_SCHEMA,
@@ -210,7 +224,8 @@ def validate_overseas_tenure(
         "organization_name": organization_name,
         "external_standard_ids": external_standard_ids,
         "official_honors": official_honors,
-        "rights_tier": D01_RIGHTS_TIER,
+        "rights_tier": rights_tier,
+        "rights_verified": rights_verified,
         "evidence_refs": evidence_refs,
     }
     for key in ("notes", "summary"):
