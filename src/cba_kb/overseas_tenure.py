@@ -307,6 +307,8 @@ def project_overseas_tenures_for_person(
                     "source_title": ref["source_title"],
                     "source_url": ref["source_url"],
                     "captured_at": ref["captured_at"],
+                    **({"raw_sha256": ref["raw_sha256"]} if ref.get("raw_sha256") else {}),
+                    **({"evidence_verification": ref["evidence_verification"]} if ref.get("evidence_verification") else {}),
                 }
                 for ref in rec["evidence_refs"]
                 if _is_public_https_url(ref["source_url"])

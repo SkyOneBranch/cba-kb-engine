@@ -1632,17 +1632,57 @@ def _build_refresh_output(
         if isinstance(_r, Mapping) and _r.get("identity_track") != "UNDECIDED":
             _record_reg(_r.get("person_uid"), _r.get("season"), _r.get("club") or _r.get("organization_name"), _r.get("organization_id"), True)
 
+    from .person_registry import CHRONICLER_ROLES as _CHRONICLER_ROLES
+
+    _bio_by_uid: Dict[str, Mapping[str, Any]] = {}
+    if isinstance(bio_profiles, Mapping):
+        _raw_bios = bio_profiles.get("profiles")
+        if isinstance(_raw_bios, list):
+            for _b in _raw_bios:
+                if isinstance(_b, Mapping) and _b.get("person_uid"):
+                    _bio_by_uid[str(_b["person_uid"]).strip()] = _b
+        elif isinstance(_raw_bios, Mapping):
+            for _b in _raw_bios.values():
+                if isinstance(_b, Mapping) and _b.get("person_uid"):
+                    _bio_by_uid[str(_b["person_uid"]).strip()] = _b
+        else:
+            for _b in bio_profiles.values():
+                if isinstance(_b, Mapping) and _b.get("person_uid"):
+                    _bio_by_uid[str(_b["person_uid"]).strip()] = _b
+
     _person_state_by_uid: Dict[str, Dict[str, Any]] = {}
     for _p in persons:
         if not isinstance(_p, dict) or not _p.get("person_uid"):
             continue
         _puid = str(_p["person_uid"]).strip()
-        if _puid in managed_registrations:
+        _bio_row = _bio_by_uid.get(_puid) or {}
+        _p_roles_set = {
+            str(r).strip().upper()
+            for r in (
+                _p.get("primary_role"),
+                _p.get("entity_role"),
+                *(_p.get("roles") or ()),
+                _bio_row.get("primary_role"),
+                _bio_row.get("current_role"),
+            )
+            if r
+        }
+        _is_chronicler = bool(_p_roles_set & _CHRONICLER_ROLES)
+
+        if _is_chronicler:
+            # Protect CHRONICLER club association without rendering player-only 现效力球队
+            _eff_club = _p.get("current_club") or _bio_row.get("current_club")
+            if _eff_club:
+                _p["current_club"] = _eff_club
+        elif _puid in managed_registrations:
             _eff_club = _p.get("current_club")
         else:
             _eff_club = _active_target_by_uid.get(_puid)
+            if not _eff_club and _bio_row.get("current_club") and _bio_row.get("current_club_season") == target_season:
+                _eff_club = _bio_row.get("current_club")
             _p["current_club"] = _eff_club
-        if not _eff_club:
+
+        if not _eff_club and not _is_chronicler:
             _orig_club = str(_p.get("current_club") or "").strip()
             _p["current_club"] = None
             _lr = _last_reg_by_uid.get(_puid)
@@ -1653,11 +1693,17 @@ def _build_refresh_output(
                         _tc = str(_t.get("organization_name") or _org_name_map.get(str(_t.get("organization_id") or "").strip()) or "").strip()
                         if _ts and _tc and (_lr is None or _ts >= _lr[0]):
                             _lr = (_ts, _tc)
+            _bio_lr_club = str(_bio_row.get("last_registered_club") or "").strip()
+            _bio_lr_season = str(_bio_row.get("registered_season") or "").strip()
+            if _bio_lr_club and _bio_lr_season and (_lr is None or _bio_lr_season > _lr[0]):
+                _lr = (_bio_lr_season, _bio_lr_club)
             if _lr is not None:
                 _p["last_registered_season"] = _lr[0]
                 _p["last_registered_club"] = _lr[1]
             elif _orig_club and not _p.get("last_registered_club"):
                 _p["last_registered_club"] = _orig_club
+            if _bio_row.get("last_registered_organization_id") and not _p.get("last_registered_organization_id"):
+                _p["last_registered_organization_id"] = _bio_row["last_registered_organization_id"]
         _eff_role = _p.get("primary_role") or ((_p.get("roles") or [None])[0]) or _p.get("entity_role")
         if not _eff_role and _puid in _player_uids_evidence:
             _eff_role = "PLAYER"
@@ -1988,6 +2034,7 @@ def _build_refresh_output(
                 historic_uids_by_org[t_oid].add(puid)
     retired = {
         person.get("person_uid") for person in persons if isinstance(person, Mapping)
+        and not str(person.get("current_club") or "").strip()
         and (tenures := [row for row in person.get("role_tenures") or [] if isinstance(row, Mapping)])
         and all((row.get("season_end") or "") < previous_season and row.get("season_end") for row in tenures)
     }
@@ -2061,6 +2108,21 @@ def _build_refresh_output(
 
     public_stats = [project_public_stat_row(row) for row in norm_season if stat_visible_to_tier(row, "public")]
     public_games = [project_public_stat_row(row) for row in norm_games if stat_visible_to_tier(row, "public")]
+    _public_overseas_tenures = [
+        _ot for _ot in overseas_tenures
+        if isinstance(_ot, Mapping)
+        and _ot.get("rights_verified") is not False
+        and _ot.get("rights_tier") == "D01_FACTUAL_INDEX_ONLY"
+        and (
+            not (_ot.get("evidence_refs") or [])
+            or any(
+                isinstance(_r, Mapping)
+                and bool(_r.get("raw_sha256"))
+                and _r.get("evidence_verification") != "UNVERIFIED_MISSING_RAW_SHA256"
+                for _r in (_ot.get("evidence_refs") or [])
+            )
+        )
+    ]
     for q in person_queries:
         candidates = exact_candidates.get(q, [])
         resolved = candidates[0] if q.startswith("PERS-") and len(candidates) == 1 else None
@@ -2080,7 +2142,7 @@ def _build_refresh_output(
             person_registry=local_registry,
             story_records=stories,
             person_bio_profiles=bio_profiles if isinstance(bio_profiles, Mapping) else None,
-            overseas_tenures=overseas_tenures or None,
+            overseas_tenures=_public_overseas_tenures or None,
             youth_national_tenures=youth_tenures or None,
             social_profiles=social_profiles_doc if social_profiles_doc else None,
             social_posts=social_posts or None,
@@ -2251,6 +2313,22 @@ def _build_refresh_output(
                 (staging / "pinyin_lookup.json").unlink(missing_ok=True)
         except (ValueError, UnicodeDecodeError):
             (staging / "pinyin_lookup.json").unlink(missing_ok=True)
+
+    _rs_blob = source.files.get("active_status_reconcile_signals.json") or source.files.get("data/active_status_reconcile_signals.json")
+    if _rs_blob is None:
+        for _hitem in reversed(history):
+            _rs_blob = getattr(_hitem, "files", {}).get("active_status_reconcile_signals.json") or getattr(_hitem, "files", {}).get("data/active_status_reconcile_signals.json")
+            if _rs_blob is not None:
+                break
+    if _rs_blob is not None:
+        try:
+            _parsed_rs = json.loads(_rs_blob.decode("utf-8"))
+            if isinstance(_parsed_rs, dict):
+                atomic(staging / "active_status_reconcile_signals.json", _rs_blob)
+            else:
+                (staging / "active_status_reconcile_signals.json").unlink(missing_ok=True)
+        except (ValueError, UnicodeDecodeError):
+            (staging / "active_status_reconcile_signals.json").unlink(missing_ok=True)
 
     # REQ-261 C5 / REQ-261-1 Cut 2: Prefer domain_coverage.json["freshness"]["sources"], fallback to runs.jsonl
     _dc_doc: Optional[Mapping[str, Any]] = None
@@ -2783,38 +2861,76 @@ def _build_refresh_output(
     # 7b. REQ-262: Three-party reconcile signals summary + INV-01..10 Semantic Invariant Gate (fail-closed)
     upstream_reconcile = None
     for _item in [*history, source]:
-        raw_rec = getattr(_item, "files", {}).get("active_status_reconcile_signals.json")
+        _item_files = getattr(_item, "files", {})
+        raw_rec = _item_files.get("active_status_reconcile_signals.json") or _item_files.get("data/active_status_reconcile_signals.json")
         if raw_rec:
             try:
                 upstream_reconcile = json.loads(raw_rec.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 pass
+    _reconcile_reg = ClubRegistry(organizations=clubs)
     reconcile_mismatches: List[Dict[str, Any]] = []
     for _buid, _binfo in sorted(_bio_reported_clubs.items()):
         _reg_c = (_person_state_by_uid.get(_buid) or {}).get("current_club")
         _bio_c = _binfo.get("bio_reported_club")
-        if (_bio_c or "") != (_reg_c or ""):
+        _r_reg = _reconcile_reg.resolve_strict(str(_reg_c or ""), season=target_season) if _reg_c else None
+        _r_bio = _reconcile_reg.resolve_strict(str(_bio_c or ""), season=target_season) if _bio_c else None
+        _oid_reg = _r_reg.organization_id if (_r_reg and _r_reg.status == "RESOLVED") else (_reg_c or "")
+        _oid_bio = _r_bio.organization_id if (_r_bio and _r_bio.status == "RESOLVED") else (_bio_c or "")
+        if (_oid_bio or "") != (_oid_reg or ""):
             reconcile_mismatches.append({
                 "person_uid": _buid,
                 "bio_or_api_reported_club": _bio_c,
                 "authoritative_2026_2027_club": _reg_c,
                 "registered_season": _binfo.get("registered_season"),
             })
+    _up_signals = upstream_reconcile.get("signals", []) if isinstance(upstream_reconcile, Mapping) else []
+    _up_summary_counts = dict(upstream_reconcile.get("summary_counts") or {}) if isinstance(upstream_reconcile, Mapping) else {}
+    _up_divergent = [
+        s for s in _up_signals
+        if isinstance(s, Mapping) and str(s.get("signal_class") or "") != "CONSISTENT_ACTIVE"
+    ]
     write_json(
         out / "reconcile_signals_summary.json",
         {
             "schema": "cba-kb.reconcile-signals-summary.v1",
             "target_season": target_season,
             "upstream_signals_present": upstream_reconcile is not None,
-            "upstream_signal_count": len(upstream_reconcile.get("signals", [])) if isinstance(upstream_reconcile, Mapping) else 0,
+            "upstream_signal_count": len(_up_signals),
+            "upstream_summary_counts": _up_summary_counts,
+            "upstream_divergent_signal_count": len(_up_divergent),
+            "upstream_divergent_signals": _up_divergent,
             "local_reconcile_mismatch_count": len(reconcile_mismatches),
             "mismatches": reconcile_mismatches,
         },
     )
     from .semantic_invariants import run_semantic_invariants
+    _non_retired_person_uids = {
+        str(p.get("person_uid") or "").strip()
+        for p in persons
+        if isinstance(p, Mapping) and p.get("person_uid")
+        and not (
+            not str(p.get("current_club") or "").strip()
+            and bool([t for t in (p.get("role_tenures") or ()) if isinstance(t, Mapping)])
+            and all(
+                str(t.get("season_end") or t.get("season") or "") < "2025-2026"
+                and str(t.get("season_end") or t.get("season") or "")
+                for t in (p.get("role_tenures") or ())
+                if isinstance(t, Mapping)
+            )
+        )
+    }
+    _public_stat_uids_all = {
+        str(s.get("person_uid") or "").strip()
+        for s in public_stats
+        if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip()
+    }
+    _public_stat_uids_html = _public_stat_uids_all & _non_retired_person_uids
     _auto_baselines = {
-        "ppv_persons_count": len(projected_persons),
-        "html_persons_count": len(all_person_cards),
+        "ppv_persons_count": len(persons),
+        "html_persons_count": len(_non_retired_person_uids),
+        "html_career_stats_persons": len(_public_stat_uids_html),
+        "mcp_sharded_career_stats_persons": len(_public_stat_uids_html),
         "overseas_tenures_count": len(overseas_tenures),
         "enabled_invariants": 10,
     }

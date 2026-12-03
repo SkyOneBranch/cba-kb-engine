@@ -104,13 +104,19 @@ def _clubs_equivalent(
         return True
 
     def _resolve_oid(tok: str) -> str:
+        r = registry.resolve_strict(tok, season=season)
+        if r.status == "RESOLVED" and r.organization_id:
+            canon = _canon_oid(registry, r.organization_id)
+            if club_oid_by_name and canon.casefold() in club_oid_by_name:
+                return club_oid_by_name[canon.casefold()]
+            return canon
+        from .club_registry import _norm as _cr_norm
+        if _cr_norm(tok) in registry._strict_sponsors:
+            return ""
         if club_oid_by_name:
             mapped = club_oid_by_name.get(tok.casefold(), "")
             if mapped:
                 return mapped
-        r = registry.resolve_strict(tok, season=season)
-        if r.status == "RESOLVED" and r.organization_id:
-            return _canon_oid(registry, r.organization_id)
         return ""
 
     oa = _resolve_oid(sa)
@@ -227,18 +233,44 @@ def run_semantic_invariants(
             reg_sec = re.search(r"<h3>常规赛</h3>\s*<table[^>]*>(.*?)</table>", raw_html, re.S)
             reg_seasons_in_html: Set[str] = set()
             if reg_sec:
-                reg_seasons_in_html = {
-                    f"{y1}-{y2}"
-                    for y1, y2 in re.findall(r"(20\d{2})[-–](\d{4})", reg_sec.group(1))
-                    if int(y2) == int(y1) + 1
-                }
+                tbl_html = reg_sec.group(1)
+                gp_col_idx: Optional[int] = None
+                m_thead = re.search(r"<thead>(.*?)</thead>", tbl_html, re.S)
+                if m_thead:
+                    ths = [re.sub(r"<[^>]+>", "", h).strip() for h in re.findall(r"<th[^>]*>(.*?)</th>", m_thead.group(1), re.S)]
+                    for idx_h, h_txt in enumerate(ths):
+                        if h_txt in ("场次", "出场", "GP", "出场数", "G"):
+                            gp_col_idx = idx_h
+                            break
+                tr_list = re.findall(r"<tr[^>]*>(.*?)</tr>", tbl_html, re.S)
+                if tr_list:
+                    for tr_html in tr_list:
+                        if "<th" in tr_html:
+                            continue
+                        tds = [re.sub(r"<[^>]+>", "", d).strip() for d in re.findall(r"<td[^>]*>(.*?)</td>", tr_html, re.S)]
+                        if not tds:
+                            continue
+                        if gp_col_idx is not None and gp_col_idx < len(tds):
+                            gp_val = tds[gp_col_idx].replace(",", "").strip()
+                            if gp_val in ("0", "0.0", "0.00"):
+                                continue
+                        for y1, y2 in re.findall(r"(20\d{2})[-–](\d{4})", " ".join(tds)):
+                            if int(y2) == int(y1) + 1:
+                                reg_seasons_in_html.add(f"{y1}-{y2}")
+                else:
+                    reg_seasons_in_html = {
+                        f"{y1}-{y2}"
+                        for y1, y2 in re.findall(r"(20\d{2})[-–](\d{4})", tbl_html)
+                        if int(y2) == int(y1) + 1
+                    }
             if m_lead and reg_seasons_in_html:
                 lead_n = int(m_lead.group(1))
                 if lead_n != len(reg_seasons_in_html):
                     _add_violation("INV-06", f"{html_path.name}:lead={lead_n}:table={len(reg_seasons_in_html)}")
 
             m_stats_tbl = re.search(r"<h3>(?:常规赛|季后赛)</h3>\s*<table[^>]*>(.*?)</table>", raw_html, re.S)
-            if m_stats_tbl and re.search(r"20\d{2}[-–]\d{4}", m_stats_tbl.group(1)):
+            has_stats_table = bool(m_stats_tbl and re.search(r"20\d{2}[-–]\d{4}", m_stats_tbl.group(1)))
+            if has_stats_table:
                 html_career_stats_persons += 1
 
             # Extract infobox current_club (支持 现效力球队：<td>...</td> 与 无 <a> 或含 <a>)
@@ -255,6 +287,7 @@ def run_semantic_invariants(
             html_by_uid[html_path.stem.casefold()] = {
                 "current_club": html_cur_club,
                 "regular_seasons": reg_seasons_in_html,
+                "has_stats_table": has_stats_table,
             }
 
     # 2. Active 2026-2027 roster from PPV club_cards_by_org
@@ -276,6 +309,7 @@ def run_semantic_invariants(
     ppv_persons_list = [p for p in (ppv.get("persons") or ()) if isinstance(p, Mapping) and p.get("person_uid")]
     ppv_by_uid: Dict[str, Mapping[str, Any]] = {str(p["person_uid"]): p for p in ppv_persons_list}
 
+    _builtin_reg = ClubRegistry.builtin()
     club_oid_by_name: Dict[str, str] = {}
     for org in ds.organizations:
         if not isinstance(org, Mapping):
@@ -288,12 +322,12 @@ def run_semantic_invariants(
             for tok in (raw_oid, org.get("canonical_name"), org.get("short_name"), *(org.get("aliases") or ()))
             if str(tok or "").strip()
         ]
-        c_oid = _canon_oid(registry, raw_oid)
+        c_oid = _canon_oid(_builtin_reg, raw_oid)
         if c_oid == raw_oid:
             for s_tok in tokens:
-                r_tok = registry.resolve_strict(s_tok, season="2026-2027")
+                r_tok = _builtin_reg.resolve_strict(s_tok, season="2026-2027")
                 if r_tok.status == "RESOLVED" and r_tok.organization_id:
-                    c_oid = _canon_oid(registry, r_tok.organization_id)
+                    c_oid = _canon_oid(_builtin_reg, r_tok.organization_id)
                     break
         for s_tok in tokens:
             club_oid_by_name.setdefault(s_tok.casefold(), c_oid)
@@ -317,12 +351,39 @@ def run_semantic_invariants(
         for s_tok in tokens:
             club_oid_by_name.setdefault(s_tok.casefold(), c_oid)
 
+    known_uids: Set[str] = {str(p.get("person_uid") or "").strip().casefold() for p in ds.persons if p.get("person_uid")}
+    known_uids.update(str(p.get("person_uid") or "").strip().casefold() for p in ppv_persons_list if p.get("person_uid"))
+    for pc in ppv.get("person_cards") or ():
+        if isinstance(pc, Mapping):
+            for k_slug in ("slug", "person_uid"):
+                if pc.get(k_slug):
+                    known_uids.add(str(pc[k_slug]).strip().casefold())
+    prev_published_uids: Set[str] = set()
+    content_index_path = root / "refresh_content_index.json"
+    if content_index_path.is_file():
+        try:
+            ci_doc = json.loads(content_index_path.read_text(encoding="utf-8"))
+            if isinstance(ci_doc, Mapping):
+                for _k, _v in (ci_doc.get("persons") or {}).items() if isinstance(ci_doc.get("persons"), Mapping) else ():
+                    if _k:
+                        prev_published_uids.add(str(_k).strip().casefold())
+        except (ValueError, UnicodeDecodeError):
+            pass
+
+    for stem_cf in sorted(html_by_uid):
+        if stem_cf not in known_uids and not stem_cf.startswith("pers-") and not re.fullmatch(r"person-\d+", stem_cf):
+            _add_violation("INV-10", f"unknown_placeholder_html:{stem_cf}.html")
+
+    valid_person_htmls_count = sum(1 for s in html_by_uid if s in known_uids)
+
     expected_html_persons = 0
     for p in ds.persons:
+        p_uid_cf = str(p.get("person_uid") or "").strip().casefold()
         tenures_p = [t for t in (p.get("role_tenures") or ()) if isinstance(t, Mapping)]
         is_retired_only = (
             not str(p.get("current_club") or "").strip()
             and bool(tenures_p)
+            and p_uid_cf not in prev_published_uids
             and all(
                 str(t.get("season_end") or t.get("season") or "") < "2025-2026"
                 and str(t.get("season_end") or t.get("season") or "")
@@ -337,8 +398,8 @@ def run_semantic_invariants(
         _add_violation("INV-10", f"missing_invariants:{len(invariants)}")
     if len(ppv_persons_list) < len(ds.persons):
         _add_violation("INV-10", f"ppv_persons_truncated:{len(ppv_persons_list)}<{len(ds.persons)}")
-    if len(person_htmls) < expected_html_persons:
-        _add_violation("INV-10", f"html_persons_truncated:{len(person_htmls)}<{expected_html_persons}")
+    if valid_person_htmls_count < expected_html_persons:
+        _add_violation("INV-10", f"html_persons_truncated:{valid_person_htmls_count}<{expected_html_persons}")
 
     # 3. Check every person in KnowledgeDataset (shards) against PPV and HTML
     for p in ds.persons:
@@ -384,6 +445,20 @@ def run_semantic_invariants(
         summary = dossier.get("summary") or {}
         bio = dossier.get("bio") or {}
         mcp_club = summary.get("current_club")
+        from .person_registry import CHRONICLER_ROLES as _INV_CHRONICLER_ROLES
+        _p_roles_inv = {
+            str(r).strip().upper()
+            for r in (
+                p.get("primary_role"),
+                p.get("entity_role"),
+                *(p.get("roles") or ()),
+                summary.get("primary_role"),
+                bio.get("current_role") if isinstance(bio, Mapping) else None,
+            )
+            if r
+        }
+        _is_chr_inv = bool(_p_roles_inv & _INV_CHRONICLER_ROLES)
+
         if isinstance(summary, Mapping) and isinstance(bio, Mapping) and bio:
             if not _clubs_equivalent(registry, mcp_club, bio.get("current_club"), club_oid_by_name=club_oid_by_name):
                 _add_violation("INV-07", f"{uid}:summary_vs_bio_current_club")
@@ -398,31 +473,51 @@ def run_semantic_invariants(
             tenures_p = [t for t in (p.get("role_tenures") or ()) if isinstance(t, Mapping)]
             is_retired_only = (
                 mcp_club is None
+                and uid.casefold() not in prev_published_uids
                 and bool(tenures_p)
                 and all(str(t.get("season_end") or "") < "2025-2026" and str(t.get("season_end") or "") for t in tenures_p)
             )
             if not is_retired_only:
                 _add_violation("INV-07", f"{uid}:missing_in_html")
+        elif _is_chr_inv:
+            if html_info.get("current_club") is not None:
+                _add_violation("INV-07", f"{uid}:chronicler_rendered_current_club")
         else:
             if not _clubs_equivalent(registry, mcp_club, html_info.get("current_club"), club_oid_by_name=club_oid_by_name):
                 _add_violation("INV-07", f"{uid}:mcp_vs_html_current_club")
 
         cs_seasons = (dossier.get("career_stats") or {}).get("seasons") or []
         if cs_seasons:
-            mcp_sharded_career_stats_persons += 1
+            if html_info is not None:
+                mcp_sharded_career_stats_persons += 1
+                if not html_info.get("has_stats_table"):
+                    _add_violation("INV-07", f"{uid}:html_missing_career_stats_table")
         elif any(
             str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, "public")
             for s in ds.season_stats
         ):
             _add_violation("INV-07", f"{uid}:sharded_dossier_dropped_existing_season_stats")
 
-        # INV-03: strict bidirectional active symmetry (including missing/None on either side)
-        if club_cards_by_org:
+        # INV-03: strict bidirectional active symmetry (including missing/None on either side & cross-club conflicts)
+        if not _is_chr_inv:
             in_clubs = active_by_uid_from_clubs.get(uid) or []
             if bool(mcp_club) != bool(in_clubs):
                 _add_violation("INV-03", f"{uid}:asymmetric_active:claimed={mcp_club!r}:club_roster={in_clubs!r}")
-            elif mcp_club and in_clubs and not any(_clubs_equivalent(registry, mcp_club, c, club_oid_by_name=club_oid_by_name) for c in in_clubs):
-                _add_violation("INV-03", f"{uid}:claimed={mcp_club}:club_roster={in_clubs}")
+            elif mcp_club and in_clubs:
+                allowed_clubs = [mcp_club]
+                for _t in p.get("role_tenures") or ():
+                    if isinstance(_t, Mapping):
+                        _ts = str(_t.get("season_start") or _t.get("season") or "").strip()
+                        _te = str(_t.get("season_end") or _t.get("season") or _ts).strip()
+                        if _ts and _te and _ts <= "2026-2027" <= _te:
+                            _tn = str(_t.get("organization_name") or _t.get("organization_id") or "").strip()
+                            if _tn and _tn not in allowed_clubs:
+                                allowed_clubs.append(_tn)
+                if not any(_clubs_equivalent(registry, mcp_club, c, club_oid_by_name=club_oid_by_name) for c in in_clubs) or not all(
+                    any(_clubs_equivalent(registry, c, ac, club_oid_by_name=club_oid_by_name) for ac in allowed_clubs)
+                    for c in in_clubs
+                ):
+                    _add_violation("INV-03", f"{uid}:claimed={mcp_club}:club_roster={in_clubs}")
 
         # INV-09: bio.evidence_refs dedup
         if isinstance(bio, Mapping) and isinstance(bio.get("evidence_refs"), list):
@@ -447,21 +542,17 @@ def run_semantic_invariants(
         if ("national team" in org_n or "国家队" in org_n) and tt == "PRO_CLUB":
             _add_violation("INV-08", f"{ot.get('person_uid')}:national_team_as_PRO_CLUB")
 
-    # Also include public-visible season_stats UIDs not in ds.persons (e.g. foreign_rows-only players)
+    # Also check active_by_uid_from_clubs has no unknown UIDs not in ds.persons
     seen_ds_uids = {str(p.get("person_uid") or "").strip() for p in ds.persons if p.get("person_uid")}
-    extra_stat_uids = {
-        str(s.get("person_uid") or "").strip()
-        for s in ds.season_stats
-        if str(s.get("person_uid") or "").strip()
-        and str(s.get("person_uid") or "").strip() not in seen_ds_uids
-        and stat_visible_to_tier(s, "public")
-    }
-    mcp_sharded_career_stats_persons += len(extra_stat_uids)
+    if seen_ds_uids:
+        for _act_uid in sorted(active_by_uid_from_clubs):
+            if _act_uid not in seen_ds_uids:
+                _add_violation("INV-03", f"{_act_uid}:unknown_uid_in_club_roster")
 
-    if html_career_stats_persons > 0 and mcp_sharded_career_stats_persons == 0:
+    if mcp_sharded_career_stats_persons != html_career_stats_persons:
         _add_violation(
             "INV-07",
-            f"mcp_sharded_career_stats_persons({mcp_sharded_career_stats_persons})<html({html_career_stats_persons})",
+            f"mcp_sharded_career_stats_persons({mcp_sharded_career_stats_persons})!=html({html_career_stats_persons})",
         )
 
     coach_discrepancy_count = sum(

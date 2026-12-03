@@ -758,6 +758,7 @@ class KnowledgeDataset:
         canonical_facts: Optional[List[Dict[str, Any]]] = None,
         foreign_rows: Optional[List[Dict[str, Any]]] = None,
         pinyin_lookup: Optional[Mapping[str, Any]] = None,
+        active_status_reconcile_signals: Optional[Mapping[str, Any]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -818,6 +819,11 @@ class KnowledgeDataset:
 
         self._person_by_uid = person_by_uid
         self.pinyin_lookup: Dict[str, Any] = copy.deepcopy(dict(pinyin_lookup)) if isinstance(pinyin_lookup, Mapping) else {}
+        self.active_status_reconcile_signals: Dict[str, Any] = (
+            copy.deepcopy(dict(active_status_reconcile_signals))
+            if isinstance(active_status_reconcile_signals, Mapping)
+            else {}
+        )
         self.club_registry = ClubRegistry(self.organizations, pinyin_lookup=self.pinyin_lookup or None)
         self._person_by_pinyin: Dict[str, List[str]] = {}
         self._person_by_initials: Dict[str, List[str]] = {}
@@ -949,6 +955,7 @@ class KnowledgeDataset:
         social_profiles: List[Dict[str, Any]] = []
         social_posts: List[Dict[str, Any]] = []
         pinyin_lookup: Dict[str, Any] = {}
+        active_status_reconcile_signals: Dict[str, Any] = {}
 
         for rel_path in sorted(files.keys()):
             data = files[rel_path]
@@ -1039,6 +1046,13 @@ class KnowledgeDataset:
                         pinyin_lookup = parsed
                 except (ValueError, UnicodeDecodeError):
                     pinyin_lookup = {}
+            elif fname_low == "active_status_reconcile_signals.json":
+                try:
+                    parsed = _parse_json_bytes(data)
+                    if isinstance(parsed, dict):
+                        active_status_reconcile_signals = parsed
+                except (ValueError, UnicodeDecodeError):
+                    active_status_reconcile_signals = {}
 
         verified = frozenset()
         if audited_shards and EVIDENCE_RECEIPT in files:
@@ -1053,6 +1067,7 @@ class KnowledgeDataset:
             master_rows=master_rows,
             foreign_rows=foreign_rows,
             pinyin_lookup=pinyin_lookup or None,
+            active_status_reconcile_signals=active_status_reconcile_signals or None,
             season_stats=season_stats,
             game_logs=game_logs,
             stories=stories,
@@ -1679,7 +1694,32 @@ class KnowledgeDataset:
             key=lambda g: str(g.get("game_date") or ""),
             reverse=True,
         )
-        overseas_rows = [o for o in self.overseas_tenures if str(o.get("person_uid") or "") == uid]
+        def _project_overseas_for_tier(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+            if tier_allows_internal(tier):
+                return [dict(o) for o in rows]
+            out: List[Dict[str, Any]] = []
+            for o in rows:
+                if o.get("rights_verified") is False or o.get("rights_tier") != "D01_FACTUAL_INDEX_ONLY":
+                    continue
+                refs = o.get("evidence_refs") or []
+                verified_refs = [
+                    dict(r)
+                    for r in refs
+                    if isinstance(r, Mapping)
+                    and bool(r.get("raw_sha256"))
+                    and r.get("evidence_verification") != "UNVERIFIED_MISSING_RAW_SHA256"
+                ]
+                if refs and not verified_refs:
+                    continue
+                oc = dict(o)
+                if verified_refs:
+                    oc["evidence_refs"] = verified_refs
+                out.append(oc)
+            return out
+
+        overseas_rows = _project_overseas_for_tier(
+            [o for o in self.overseas_tenures if str(o.get("person_uid") or "") == uid]
+        )
         youth_rows = [y for y in self.youth_tenures if str(y.get("person_uid") or "") == uid]
 
         person_stories: List[Dict[str, Any]] = []
@@ -2498,7 +2538,26 @@ class KnowledgeDataset:
                     }
 
             # 2c) Overseas tenure check
-            overseas_rows = [o for o in self.overseas_tenures if str(o.get("person_uid") or "") == uid]
+            overseas_rows = [
+                o for o in self.overseas_tenures
+                if str(o.get("person_uid") or "") == uid
+                and (
+                    tier_allows_internal(tier)
+                    or (
+                        o.get("rights_verified") is not False
+                        and o.get("rights_tier") == "D01_FACTUAL_INDEX_ONLY"
+                        and (
+                            not (o.get("evidence_refs") or [])
+                            or any(
+                                isinstance(r, Mapping)
+                                and bool(r.get("raw_sha256"))
+                                and r.get("evidence_verification") != "UNVERIFIED_MISSING_RAW_SHA256"
+                                for r in (o.get("evidence_refs") or [])
+                            )
+                        )
+                    )
+                )
+            ]
             for o in overseas_rows:
                 org_name = str(o.get("organization_name") or "")
                 league = str(o.get("league_name") or "")
