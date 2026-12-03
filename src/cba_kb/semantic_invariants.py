@@ -174,6 +174,7 @@ def run_semantic_invariants(
     total_club_hyperlinks = 0
     pages_with_lead_stats_summary = 0
     html_career_stats_persons = 0
+    html_pers_career_stats_persons = 0
     mcp_sharded_career_stats_persons = 0
     unique_evidence_urls: Set[str] = set()
 
@@ -486,16 +487,19 @@ def run_semantic_invariants(
             if not _clubs_equivalent(registry, mcp_club, html_info.get("current_club"), club_oid_by_name=club_oid_by_name):
                 _add_violation("INV-07", f"{uid}:mcp_vs_html_current_club")
 
+        has_public_stat_for_uid = any(
+            str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, "public")
+            for s in ds.season_stats
+        )
+        if html_info is not None and html_info.get("has_stats_table") and has_public_stat_for_uid:
+            html_pers_career_stats_persons += 1
         cs_seasons = (dossier.get("career_stats") or {}).get("seasons") or []
         if cs_seasons:
             if html_info is not None:
                 mcp_sharded_career_stats_persons += 1
                 if not html_info.get("has_stats_table"):
                     _add_violation("INV-07", f"{uid}:html_missing_career_stats_table")
-        elif any(
-            str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, "public")
-            for s in ds.season_stats
-        ):
+        elif has_public_stat_for_uid:
             _add_violation("INV-07", f"{uid}:sharded_dossier_dropped_existing_season_stats")
 
         # INV-03: strict bidirectional active symmetry (including missing/None on either side & cross-club conflicts)
@@ -549,10 +553,10 @@ def run_semantic_invariants(
             if _act_uid not in seen_ds_uids:
                 _add_violation("INV-03", f"{_act_uid}:unknown_uid_in_club_roster")
 
-    if mcp_sharded_career_stats_persons != html_career_stats_persons:
+    if mcp_sharded_career_stats_persons != html_pers_career_stats_persons:
         _add_violation(
             "INV-07",
-            f"mcp_sharded_career_stats_persons({mcp_sharded_career_stats_persons})!=html({html_career_stats_persons})",
+            f"mcp_sharded_career_stats_persons({mcp_sharded_career_stats_persons})!=html({html_pers_career_stats_persons})",
         )
 
     coach_discrepancy_count = sum(
