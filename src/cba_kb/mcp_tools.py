@@ -759,6 +759,8 @@ class KnowledgeDataset:
         foreign_rows: Optional[List[Dict[str, Any]]] = None,
         pinyin_lookup: Optional[Mapping[str, Any]] = None,
         active_status_reconcile_signals: Optional[Mapping[str, Any]] = None,
+        club_season_standings: Optional[List[Dict[str, Any]]] = None,
+        club_honors: Optional[Mapping[str, Any]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -811,6 +813,8 @@ class KnowledgeDataset:
         )
         self.social_profiles = list(social_profiles or [])
         self.social_posts = list(social_posts or [])
+        self.club_season_standings = list(club_season_standings or [])
+        self.club_honors = dict(club_honors or {})
         if demand_ledger_path is not None:
             self.demand_ledger_path: Optional[Path] = Path(demand_ledger_path)
         else:
@@ -956,6 +960,8 @@ class KnowledgeDataset:
         social_posts: List[Dict[str, Any]] = []
         pinyin_lookup: Dict[str, Any] = {}
         active_status_reconcile_signals: Dict[str, Any] = {}
+        club_season_standings: List[Dict[str, Any]] = []
+        club_honors: Dict[str, Any] = {}
 
         for rel_path in sorted(files.keys()):
             data = files[rel_path]
@@ -1050,6 +1056,15 @@ class KnowledgeDataset:
                         pinyin_lookup = parsed
                 except (ValueError, UnicodeDecodeError):
                     pinyin_lookup = {}
+            elif fname_low in ("club_season_standings.jsonl", "club_season_standings.json"):
+                club_season_standings.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low == "club_honors.json":
+                try:
+                    parsed = _parse_json_bytes(data)
+                    if isinstance(parsed, dict):
+                        club_honors = parsed
+                except (ValueError, UnicodeDecodeError):
+                    club_honors = {}
             elif fname_low == "active_status_reconcile_signals.json":
                 try:
                     parsed = _parse_json_bytes(data)
@@ -1072,6 +1087,8 @@ class KnowledgeDataset:
             foreign_rows=foreign_rows,
             pinyin_lookup=pinyin_lookup or None,
             active_status_reconcile_signals=active_status_reconcile_signals or None,
+            club_season_standings=club_season_standings,
+            club_honors=club_honors,
             season_stats=season_stats,
             game_logs=game_logs,
             stories=stories,
@@ -1858,6 +1875,24 @@ class KnowledgeDataset:
                         "registration_method": latest_master.get("registration_method"),
                         "former_club_raw": latest_master.get("former_club_raw"),
                     }
+            _raw_tenures = copy.deepcopy(person.get("role_tenures") or [])
+            _dedup_tenures: List[Dict[str, Any]] = []
+            _seen_tkeys: set[tuple[str, str, str, str]] = set()
+            for _t in _raw_tenures:
+                if not isinstance(_t, Mapping):
+                    continue
+                _tk = (
+                    str(_t.get("organization_id") or "").strip(),
+                    str(_t.get("season_start") or _t.get("season") or "").strip(),
+                    str(_t.get("season_end") or _t.get("season") or "").strip(),
+                    str(_t.get("role") or "PLAYER").strip().upper(),
+                    str(_t.get("valid_from") or "").strip(),
+                    str(_t.get("valid_to") or "").strip(),
+                )
+                if _tk in _seen_tkeys:
+                    continue
+                _seen_tkeys.add(_tk)
+                _dedup_tenures.append(dict(_t))
             result["summary"] = {
                 "person_uid": uid,
                 "canonical_name": person.get("canonical_name"),
@@ -1867,7 +1902,7 @@ class KnowledgeDataset:
                 "current_club": person.get("current_club"),
                 "primary_role": person.get("primary_role"),
                 "roles": list(person.get("roles") or []),
-                "role_tenures": copy.deepcopy(person.get("role_tenures") or []),
+                "role_tenures": _dedup_tenures,
                 "contract_summary": contract_summary,
                 "temporal_registrations": [
                     {
@@ -2156,6 +2191,24 @@ class KnowledgeDataset:
             if isinstance(entry_proj, Mapping) and isinstance(entry_proj.get("markdown"), str):
                 proj_club_md = entry_proj["markdown"]
 
+        club_standings = [
+            copy.deepcopy(sr)
+            for sr in self.club_season_standings
+            if isinstance(sr, Mapping)
+            and (
+                (org_id and str(sr.get("organization_id") or "").strip().upper() == org_id.upper())
+                or self._club_matches(sr.get("canonical_club_name") or sr.get("club") or sr.get("club_name"), club_query)
+            )
+            and (not season or str(sr.get("season") or "").strip() == season)
+        ]
+        club_standings.sort(key=lambda x: str(x.get("season") or ""), reverse=True)
+        honors_clubs = self.club_honors.get("clubs") if isinstance(self.club_honors, Mapping) else None
+        club_honor_entry = (
+            copy.deepcopy(honors_clubs.get(org_id))
+            if isinstance(honors_clubs, Mapping) and org_id and isinstance(honors_clubs.get(org_id), Mapping)
+            else None
+        )
+
         result = {
             "club": club_display,
             "organization_id": org_id,
@@ -2168,6 +2221,8 @@ class KnowledgeDataset:
             },
             "contract_distribution": contract_dist,
             "coaching_staff": coaching_staff,
+            "standings": club_standings,
+            "club_honors": club_honor_entry,
             "ruleset_version": self._ruleset_version(season),
             "freshness": freshness,
             "effective_tier": tier,

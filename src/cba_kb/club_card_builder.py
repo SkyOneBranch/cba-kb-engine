@@ -586,6 +586,22 @@ def build_club_panorama_card(
             return {}
         return cand
 
+    # Extract club honors if provided (supports cba-kb.club-honors.v1 top-level or per-club mapping)
+    _club_honor_entry: Mapping[str, Any] = {}
+    if isinstance(club_honors, Mapping):
+        if isinstance(club_honors.get("clubs"), Mapping):
+            _club_honor_entry = club_honors["clubs"].get(organization_id) or {}
+        elif str(club_honors.get("organization_id") or "").strip().upper() == organization_id or "championships" in club_honors or "championship_count" in club_honors:
+            _club_honor_entry = club_honors
+    _champ_count_raw = _club_honor_entry.get("championship_count") if isinstance(_club_honor_entry, Mapping) else None
+    _championships_list = list(_club_honor_entry.get("championships") or ()) if isinstance(_club_honor_entry, Mapping) else []
+    _awards_list = list(
+        (_club_honor_entry.get("major_individual_awards") or _club_honor_entry.get("official_awards") or _club_honor_entry.get("awards") or ())
+        if isinstance(_club_honor_entry, Mapping) else ()
+    )
+    _retired_list = list(_club_honor_entry.get("retired_jerseys") or ()) if isinstance(_club_honor_entry, Mapping) else []
+    _champ_count = int(_champ_count_raw) if isinstance(_champ_count_raw, int) else len(_championships_list)
+
     # Build 5-slot Infobox metadata
     legal_full = (_spec_b1.legal_names[0] if (_spec_b1 and _spec_b1.legal_names) else club_name)
     short_disp = (" / ".join(_spec_b1.short_names[:2]) if (_spec_b1 and _spec_b1.short_names) else short_name)
@@ -598,6 +614,8 @@ def build_club_panorama_card(
         ("常用简称", short_disp),
         ("队标与吉祥物", mascot_disp),
     ]
+    if _champ_count > 0:
+        club_infobox_rows.append(("CBA 总冠军", f"{_champ_count} 次 CBA 总冠军"))
     if youth_disp:
         club_infobox_rows.append(("预备队 / 青训关联名", youth_disp))
     club_infobox_rows.append(("所属联赛", str(org.get("league") or "CBA")))
@@ -904,25 +922,117 @@ def build_club_panorama_card(
                         return v
                 return None
 
+            def _resolve_opp_name(opp_oid: Any, opp_fallback: Any = None) -> str:
+                raw_oid = str(opp_oid or "").strip()
+                if raw_oid:
+                    cand = _reg_b1.get_candidate(raw_oid)
+                    if cand is not None:
+                        return cand.canonical_name
+                fb = str(opp_fallback or "").strip()
+                if fb and not fb.startswith("ORG-CBA-"):
+                    return fb
+                return ""
+
+            def _format_playoff_finish(sr: Mapping[str, Any], po_nested: Mapping[str, Any]) -> str:
+                code = str(_first_not_none(sr.get("playoff_finish_code"), po_nested.get("finish_code")) or "").strip().upper()
+                po_base = str(_first_not_none(sr.get("playoff_finish"), sr.get("playoff_result"), po_nested.get("finish")) or "—").strip()
+                series = str(_first_not_none(sr.get("finals_series_record"), po_nested.get("finals_series_record")) or "").strip()
+                opp_oid = _first_not_none(sr.get("finals_opponent_org_id"), po_nested.get("finals_opponent_org_id"))
+                opp_name = _resolve_opp_name(opp_oid, _first_not_none(sr.get("finals_opponent_name"), po_nested.get("finals_opponent_name")))
+                if series and "-" in series:
+                    parts = [p.strip() for p in series.split("-", 1)]
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                        a_s, b_s = parts
+                        if code == "CHAMPION":
+                            opp_txt = f"胜{opp_name}" if opp_name else "胜对手"
+                            return f"总冠军（{a_s}–{b_s} {opp_txt}）"
+                        if code == "RUNNER_UP":
+                            opp_txt = f"负{opp_name}" if opp_name else "负对手"
+                            return f"亚军（{b_s}–{a_s} {opp_txt}）"
+                return po_base
+
             club_standings.sort(key=lambda x: str(x.get("season") or ""), reverse=True)
             lines.extend([
                 "",
                 "## 历年成绩",
-                "| 赛季 | 胜 | 负 | 排名 | 季后赛成绩 |",
-                "| --- | --- | --- | --- | --- |",
+                "| 赛季 | 参赛队名 | 胜 | 负 | 胜率 | 排名 | 季后赛成绩 |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
             ])
             for sr in club_standings:
                 reg_nested = sr.get("regular_season") if isinstance(sr.get("regular_season"), Mapping) else {}
                 po_nested = sr.get("playoffs") if isinstance(sr.get("playoffs"), Mapping) else {}
+                team_v = str(_first_not_none(sr.get("season_team_name"), sr.get("team_name"), sr.get("canonical_club_name")) or "—").strip()
                 wins_v = _first_not_none(sr.get("reg_wins"), sr.get("wins"), reg_nested.get("wins"))
                 losses_v = _first_not_none(sr.get("reg_losses"), sr.get("losses"), reg_nested.get("losses"))
+                win_rate_v = _first_not_none(sr.get("reg_win_rate"), sr.get("win_rate"), reg_nested.get("win_rate"))
+                if win_rate_v is None and isinstance(wins_v, int) and isinstance(losses_v, int) and (wins_v + losses_v) > 0:
+                    win_rate_v = f"{(wins_v / (wins_v + losses_v)) * 100:.1f}%"
                 rank_v = _first_not_none(sr.get("reg_rank"), sr.get("rank"), reg_nested.get("rank"))
-                po_v = _first_not_none(sr.get("playoff_finish"), sr.get("playoff_result"), po_nested.get("finish"))
+                po_disp = _format_playoff_finish(sr, po_nested)
+                if is_public:
+                    team_v = _sanitize_public_free_text(team_v, fallback="—")
+                    po_disp = _sanitize_public_free_text(po_disp, fallback="—")
                 lines.append(
-                    f"| {sr.get('season') or '—'} | {wins_v if wins_v is not None else '—'} | "
-                    f"{losses_v if losses_v is not None else '—'} | "
-                    f"{rank_v if rank_v is not None else '—'} | {po_v or '—'} |"
+                    f"| {sr.get('season') or '—'} | {team_v} | {wins_v if wins_v is not None else '—'} | "
+                    f"{losses_v if losses_v is not None else '—'} | {win_rate_v or '—'} | "
+                    f"{rank_v if rank_v is not None else '—'} | {po_disp} |"
                 )
+
+        # --- Optional Club Honors & Official Awards Slot (render ONLY when data exists; Unknown != 0) ---
+        if _championships_list or _awards_list or _retired_list:
+            lines.extend(["", "## 队史荣誉与官方奖项"])
+            if _championships_list:
+                lines.extend([
+                    "",
+                    "### CBA 总冠军记录",
+                    "| 赛季 | 夺冠队名 | 总决赛比分 | 亚军对手 | 总决赛MVP |",
+                    "| --- | --- | --- | --- | --- |",
+                ])
+                for ch in sorted(_championships_list, key=lambda x: str(x.get("season") or ""), reverse=True):
+                    if not isinstance(ch, Mapping):
+                        continue
+                    c_ss = str(ch.get("season") or "—")
+                    c_tm = str(ch.get("season_team_name") or club_name)
+                    c_rec = str(ch.get("finals_series_record") or "—").replace("-", "–")
+                    r_oid = str(ch.get("runner_up_org_id") or "").strip()
+                    r_cand = _reg_b1.get_candidate(r_oid) if r_oid else None
+                    c_opp = r_cand.canonical_name if r_cand else str(ch.get("runner_up_team_name") or "—")
+                    c_mvp = str(ch.get("finals_mvp") or "—")
+                    if is_public:
+                        c_tm = _sanitize_public_free_text(c_tm, fallback="—")
+                        c_opp = _sanitize_public_free_text(c_opp, fallback="—")
+                        c_mvp = _sanitize_public_free_text(c_mvp, fallback="—")
+                    lines.append(f"| {c_ss} | {c_tm} | {c_rec} | {c_opp} | {c_mvp} |")
+            if _awards_list:
+                lines.extend([
+                    "",
+                    "### 联赛官方个人奖项",
+                    "| 赛季 | 奖项 | 获奖人 | 所属队名 |",
+                    "| --- | --- | --- | --- |",
+                ])
+                for aw in sorted(_awards_list, key=lambda x: str(x.get("season") or ""), reverse=True):
+                    if not isinstance(aw, Mapping):
+                        continue
+                    a_ss = str(aw.get("season") or "—")
+                    a_nm = str(aw.get("award_name") or aw.get("award_key") or "—")
+                    a_pl = str(aw.get("player_name") or "—")
+                    a_tm = str(aw.get("team_name") or club_name)
+                    if is_public:
+                        a_nm = _sanitize_public_free_text(a_nm, fallback="—")
+                        a_pl = _sanitize_public_free_text(a_pl, fallback="—")
+                        a_tm = _sanitize_public_free_text(a_tm, fallback="—")
+                    lines.append(f"| {a_ss} | {a_nm} | {a_pl} | {a_tm} |")
+            if _retired_list:
+                lines.extend([
+                    "",
+                    "### 退役球衣",
+                    "| 球衣号码 | 球员 | 备注 |",
+                    "| --- | --- | --- |",
+                ])
+                for rj in _retired_list:
+                    if not isinstance(rj, Mapping):
+                        continue
+                    lines.append(f"| {rj.get('jersey_number') or '—'} | {rj.get('player_name') or '—'} | {rj.get('note') or '—'} |")
 
         if current_staff_facets:
             lines.extend(["", "## 教练组与治理角色"])
@@ -1199,6 +1309,7 @@ def build_club_panorama_card(
         "observed_until": observed_until,
         "club_deck": club_deck,
         "club_infobox": club_infobox_rows,
+        "championship_count": _champ_count,
         "roster_by_season": roster_by_season,
         "offseason_roster_changes": offseason_roster_changes,
         "all_roster_members": all_roster_members,
