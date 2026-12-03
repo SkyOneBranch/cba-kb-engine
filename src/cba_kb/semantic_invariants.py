@@ -591,8 +591,21 @@ def run_semantic_invariants(
             _add_violation("INV-12", f"{_ph.name}:missing_jsonld_identifier")
 
     def _count_raw_bound_events(target_uid: str) -> int:
-        seen_events: Set[Tuple[str, str, str]] = set()
+        seen_events: Set[Tuple[str, ...]] = set()
         seen_base: Set[Tuple[str, str]] = set()
+
+        def _row_event_key(r: Mapping[str, Any], ss: str, oid: str, is_foreign: bool) -> Tuple[str, ...]:
+            cat = str(r.get("contract_category") or r.get("display_contract_category") or "").strip()
+            term = str(r.get("contract_expires_on") or r.get("contract_term_raw") or r.get("contract_term_official") or "").strip()
+            meth = str(r.get("registration_method") or r.get("registration_stage") or "").strip() or "常规注册"
+            former = str(r.get("former_club_raw") or r.get("former_club") or "").strip()
+            st = str(r.get("display_status") or r.get("registration_status") or r.get("status") or "注册完成").strip()
+            if st in ("ACTIVE", "RETAINED", "JOINED", "REGISTERED"):
+                st = "注册完成"
+            ev_date = str(r.get("effective_at") or r.get("published_at") or "").strip()[:10]
+            rec_id = str(r.get("record_id") or r.get("registration_id") or "").strip()
+            return (ss, oid, cat or ("FOREIGN" if is_foreign else ""), term, meth, former, st, ev_date, rec_id)
+
         for _src_kind, _rows in (("domestic", ds.master_rows), ("foreign", ds.foreign_rows)):
             for _r in _rows or ():
                 if not isinstance(_r, Mapping):
@@ -613,12 +626,7 @@ def run_semantic_invariants(
                 _oid = (_res.organization_id if (_res and _res.is_resolved and _res.organization_id) else _rc) or ""
                 if not _oid:
                     continue
-                _cat = str(_r.get("contract_category") or _r.get("display_contract_category") or "").strip()
-                _term = str(_r.get("contract_expires_on") or _r.get("contract_term_raw") or _r.get("contract_term_official") or "").strip()
-                _meth = str(_r.get("registration_method") or _r.get("registration_stage") or "").strip() or "常规注册"
-                _former = str(_r.get("former_club_raw") or _r.get("former_club") or "").strip()
-                _sig = "|".join([_cat or ("FOREIGN" if _src_kind == "foreign" else ""), _term, _meth, _former])
-                seen_events.add((_ss, _oid, _sig))
+                seen_events.add(_row_event_key(_r, _ss, _oid, _src_kind == "foreign"))
                 seen_base.add((_ss, _oid))
         for _rl in ds.roster_ledger or ():
             if not isinstance(_rl, Mapping):
@@ -639,12 +647,7 @@ def run_semantic_invariants(
             _oid = (_res.organization_id if (_res and _res.is_resolved and _res.organization_id) else _rc) or ""
             if not _oid or (_ss, _oid) in seen_base:
                 continue
-            _cat = str(_rl.get("contract_category") or _rl.get("display_contract_category") or "").strip()
-            _term = str(_rl.get("contract_expires_on") or _rl.get("contract_term_raw") or _rl.get("contract_term_official") or "").strip()
-            _meth = str(_rl.get("registration_method") or _rl.get("registration_stage") or "").strip() or "常规注册"
-            _former = str(_rl.get("former_club_raw") or _rl.get("former_club") or "").strip()
-            _sig = "|".join([_cat or ("FOREIGN" if _rl.get("registration_type") == "FOREIGN" else ""), _term, _meth, _former])
-            seen_events.add((_ss, _oid, _sig))
+            seen_events.add(_row_event_key(_rl, _ss, _oid, _rl.get("registration_type") == "FOREIGN"))
             seen_base.add((_ss, _oid))
         return len(seen_events)
 

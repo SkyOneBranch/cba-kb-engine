@@ -453,8 +453,9 @@ def _anchor_ten_year_registrations(
             return res.organization_id
         return ""
 
-    # Detect same-season same-name collisions across all master_rows (Tier 3 circuit breaker)
+    # Detect same-season same-name collisions across ALL sources (Tier 3 circuit breaker)
     name_season_counts: Counter = Counter()
+    uids_by_name_season: Dict[Tuple[str, str], set[str]] = defaultdict(set)
     for r in master_rows:
         if not isinstance(r, Mapping):
             continue
@@ -462,7 +463,9 @@ def _anchor_ten_year_registrations(
         ss = str(r.get("season") or "").strip()
         if nm and ss:
             name_season_counts[(nm, ss)] += 1
-    collided_keys = {k for k, cnt in name_season_counts.items() if cnt > 1}
+            uid = str(r.get("person_uid") or "").strip()
+            if uid.startswith("PERS-"):
+                uids_by_name_season[(nm, ss)].add(uid)
 
     # Build Tier 1 stats corroboration index: (norm_name, season, org_id) -> set(person_uid)
     stats_anchor_by_key: Dict[Tuple[str, str, str], set[str]] = defaultdict(set)
@@ -477,9 +480,27 @@ def _anchor_ten_year_registrations(
         nm = _norm_nm(st.get("player_name") or (p_obj.get("canonical_name") if p_obj else ""))
         ss = str(st.get("season") or "").strip()
         oid = _canon_oid(st.get("organization_id") or st.get("club"), ss)
+        if nm and ss:
+            uids_by_name_season[(nm, ss)].add(uid)
         if nm and ss and oid:
             stats_anchor_by_key[(nm, ss, oid)].add(uid)
             stats_by_name_season[(nm, ss)].add((uid, oid))
+
+    for rl in roster_ledger:
+        if not isinstance(rl, Mapping):
+            continue
+        uid = str(rl.get("person_uid") or "").strip()
+        if not uid.startswith("PERS-"):
+            continue
+        p_obj = persons_by_uid.get(uid)
+        nm = _norm_nm(rl.get("canonical_name") or rl.get("player") or (p_obj.get("canonical_name") if p_obj else ""))
+        ss = str(rl.get("season") or "").strip()
+        if nm and ss:
+            uids_by_name_season[(nm, ss)].add(uid)
+
+    collided_keys = {k for k, cnt in name_season_counts.items() if cnt > 1} | {
+        k for k, uids in uids_by_name_season.items() if len(uids) > 1
+    }
 
     # Seed known_anchors: norm_name -> {season: set((person_uid, org_id))}
     known_anchors: Dict[str, Dict[str, set[Tuple[str, str]]]] = defaultdict(lambda: defaultdict(set))
@@ -496,7 +517,7 @@ def _anchor_ten_year_registrations(
         nm = _norm_nm(rl.get("canonical_name") or rl.get("player") or (p_obj.get("canonical_name") if p_obj else ""))
         ss = str(rl.get("season") or "").strip()
         oid = _canon_oid(rl.get("organization_id") or rl.get("club"), ss)
-        if nm and ss and oid:
+        if nm and ss and oid and (nm, ss) not in collided_keys:
             known_anchors[nm][ss].add((uid, oid))
 
     # Index master_rows by (norm_name, season) for Tier 2 reverse former_club lookups
@@ -510,7 +531,7 @@ def _anchor_ten_year_registrations(
         if oid and not r.get("organization_id"):
             r["organization_id"] = oid
         uid = str(r.get("person_uid") or "").strip()
-        if uid.startswith("PERS-") and nm and ss and oid:
+        if uid.startswith("PERS-") and nm and ss and oid and (nm, ss) not in collided_keys:
             known_anchors[nm][ss].add((uid, oid))
         if nm and ss:
             rows_by_name_season[(nm, ss)].append(r)
@@ -542,33 +563,48 @@ def _anchor_ten_year_registrations(
             known_anchors[nm][ss].add((uid, oid))
             newly_bound += 1
 
-    # Tier 2 bidirectional fixed-point pass
+    # Tier 2 order-independent 2-phase candidate propagation:
+    # Phase 1: collect all reachable UIDs per unbound row until fixed point (never bind mid-loop).
+    # Phase 2: commit ONLY rows with exactly 1 reachable candidate UID.
+    unbound_rows: List[Tuple[int, Dict[str, Any], str, str, int, str, str]] = []
+    id_to_idx: Dict[int, int] = {}
+    row_candidates: Dict[int, set[str]] = {}
+    for idx, r in enumerate(master_rows):
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("person_uid") or "").strip().startswith("PERS-"):
+            continue
+        nm = _norm_nm(r.get("player") or r.get("player_name"))
+        ss = str(r.get("season") or "").strip()
+        yr = _start_yr(ss)
+        if not nm or not ss or yr is None or (nm, ss) in collided_keys:
+            continue
+        oid = _canon_oid(r.get("organization_id") or r.get("club_official"), ss)
+        if not oid:
+            continue
+        former_oid = _canon_oid(r.get("former_club_raw") or r.get("former_club"), ss)
+        unbound_rows.append((idx, r, nm, ss, yr, oid, former_oid))
+        id_to_idx[id(r)] = idx
+        row_candidates[idx] = set()
+
+    reachable_anchors: Dict[str, Dict[str, set[Tuple[str, str]]]] = defaultdict(lambda: defaultdict(set))
+    for nm_k, ss_map in known_anchors.items():
+        for ss_k, pairs_k in ss_map.items():
+            reachable_anchors[nm_k][ss_k].update(pairs_k)
+
     for _ in range(15):
         changed = False
-        for r in master_rows:
-            if not isinstance(r, dict):
-                continue
-            if str(r.get("person_uid") or "").strip().startswith("PERS-"):
-                continue
-            nm = _norm_nm(r.get("player") or r.get("player_name"))
-            ss = str(r.get("season") or "").strip()
-            yr = _start_yr(ss)
-            if not nm or not ss or yr is None or (nm, ss) in collided_keys:
-                continue
-            oid = _canon_oid(r.get("organization_id") or r.get("club_official"), ss)
-            if not oid:
-                continue
-            former_oid = _canon_oid(r.get("former_club_raw") or r.get("former_club"), ss)
+        for idx, r, nm, ss, yr, oid, former_oid in unbound_rows:
             matched_uids: set[str] = set()
 
             prev_ss = f"{yr - 1}-{yr}"
             if (nm, prev_ss) not in collided_keys:
-                for prev_uid, prev_oid in known_anchors.get(nm, {}).get(prev_ss, set()):
+                for prev_uid, prev_oid in reachable_anchors.get(nm, {}).get(prev_ss, set()):
                     if prev_oid == oid or (former_oid and former_oid == prev_oid):
                         matched_uids.add(prev_uid)
 
             next_ss = f"{yr + 1}-{yr + 2}"
-            next_pairs = known_anchors.get(nm, {}).get(next_ss, set())
+            next_pairs = reachable_anchors.get(nm, {}).get(next_ss, set())
             if next_pairs and (nm, next_ss) not in collided_keys:
                 next_rows = rows_by_name_season.get((nm, next_ss), [])
                 for next_uid, next_oid in next_pairs:
@@ -576,7 +612,10 @@ def _anchor_ten_year_registrations(
                         matched_uids.add(next_uid)
                         continue
                     has_direct_former_match = any(
-                        str(nr.get("person_uid") or "").strip() == next_uid
+                        (
+                            str(nr.get("person_uid") or "").strip() == next_uid
+                            or next_uid in row_candidates.get(id_to_idx.get(id(nr), -1), ())
+                        )
                         and _canon_oid(nr.get("organization_id") or nr.get("club_official"), next_ss) == next_oid
                         and _canon_oid(nr.get("former_club_raw") or nr.get("former_club"), next_ss) == oid
                         for nr in next_rows
@@ -584,14 +623,22 @@ def _anchor_ten_year_registrations(
                     if has_direct_former_match:
                         matched_uids.add(next_uid)
 
-            if len(matched_uids) == 1:
-                uid = next(iter(matched_uids))
-                _bind_row(r, uid, "CORROBORATED_BY_TRANSFER_CHAIN")
-                known_anchors[nm][ss].add((uid, oid))
-                newly_bound += 1
+            new_uids = matched_uids - row_candidates[idx]
+            if new_uids:
+                row_candidates[idx].update(new_uids)
+                for u in new_uids:
+                    reachable_anchors[nm][ss].add((u, oid))
                 changed = True
         if not changed:
             break
+
+    for idx, r, nm, ss, _yr, oid, _former_oid in unbound_rows:
+        cands = row_candidates[idx]
+        if len(cands) == 1:
+            uid = next(iter(cands))
+            _bind_row(r, uid, "CORROBORATED_BY_TRANSFER_CHAIN")
+            known_anchors[nm][ss].add((uid, oid))
+            newly_bound += 1
 
     # Backfill role_tenures for newly anchored rows
     touched_uids: set[str] = set()

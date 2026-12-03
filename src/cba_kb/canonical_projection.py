@@ -1595,6 +1595,8 @@ def collect_person_registration_history(
             status = str(r.get("display_status") or r.get("registration_status") or r.get("status") or "注册完成").strip()
             if status in ("ACTIVE", "RETAINED", "JOINED", "REGISTERED"):
                 status = "注册完成"
+            event_date = str(r.get("effective_at") or r.get("published_at") or "").strip()[:10]
+            rec_id = str(r.get("record_id") or r.get("registration_id") or "").strip()
             if source_kind == "ledger" and base_key in base_keys_present:
                 existing_key = base_keys_present[base_key][0]
                 existing = merged[existing_key]
@@ -1617,6 +1619,9 @@ def collect_person_registration_history(
                 term,
                 method or "常规注册",
                 former,
+                status,
+                event_date,
+                rec_id,
             ])
             key = (season, oid or club_disp, ev_sig)
             existing = merged.get(key)
