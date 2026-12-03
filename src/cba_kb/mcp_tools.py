@@ -1886,6 +1886,8 @@ class KnowledgeDataset:
                     str(_t.get("season_start") or _t.get("season") or "").strip(),
                     str(_t.get("season_end") or _t.get("season") or "").strip(),
                     str(_t.get("role") or "PLAYER").strip().upper(),
+                    str(_t.get("valid_from") or "").strip(),
+                    str(_t.get("valid_to") or "").strip(),
                 )
                 if _tk in _seen_tkeys:
                     continue
