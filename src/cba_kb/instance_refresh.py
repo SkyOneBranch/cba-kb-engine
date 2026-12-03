@@ -44,7 +44,7 @@ from .club_card_builder import build_club_panorama_card
 from .club_sharding import (
     build_sharded_bundle, local_public_rights_generation, refresh_attestation_key, refresh_rights_path,
 )
-from .common import atomic, publish_directory
+from .common import atomic, canonical_json_bytes, publish_directory
 from .demand_ledger import ingest_demand_receipts, normalize_demand_receipts
 from .file_handoff import legacy_collector_digest, pin_snapshot, read_member, snapshot_paths, validate_originals
 from .identity_links import EVIDENCE_RECEIPT, IdentityLinks, evidence_row_fingerprint, jsonl_bytes, jsonl_rows, original_verified
@@ -55,13 +55,14 @@ from .mcp_tools import (
     record_visible_to_tier, stat_visible_to_tier,
 )
 from .refresh_inputs import (
-    COLLECTOR_ROWS, CONTROLS, assemble_business_files, collector_accounts, deduplicate_stats, json_objects, read_input,
-    registration_key, registration_projection, registration_rows, resolve_identity_merges, rewrite_rows_uid, trusted_controls,
+    COLLECTOR_ROWS, CONTROLS, OPERATIONAL_METADATA_FILES, _url_host, assemble_business_files, collector_accounts,
+    deduplicate_stats, inspect_domain_admission, json_objects, read_input, registration_key, registration_projection,
+    registration_rows, resolve_identity_merges, rewrite_rows_uid, tree_hash, trusted_controls,
 )
 from .refresh_publish import (
-    INVENTORY, REGISTRATIONS, RefreshPublication, applies, audit_content, identifier_hash, persist_operations,
-    portal_inventory, read_json, receipt_fields, registration_record_id, site_pages, story_inventory,
-    story_merges, write_json,
+    INVENTORY, RECEIPT, REGISTRATIONS, RefreshPublication, applies, audit_content, digest_tree, identifier_hash,
+    persist_operations, portal_inventory, read_json, receipt_fields, registration_record_id, site_pages,
+    story_inventory, story_merges, utc_now, write_json,
 )
 from .person_card_builder import _build_candidate_pool, build_person_card
 from .social_workbench import apply_social_workbench_csv, ingest_social_feed_batch
@@ -657,12 +658,22 @@ def _anchor_ten_year_registrations(
             continue
         club_disp = str(r.get("club_official") or r.get("organization_name") or oid).strip()
         tenures = p_obj.setdefault("role_tenures", [])
-        exists = any(
-            isinstance(t, Mapping)
-            and _canon_oid(t.get("organization_id") or t.get("organization_name"), ss) == oid
-            and str(t.get("season_start") or "") <= ss <= str(t.get("season_end") or t.get("season_start") or "")
-            for t in tenures
-        )
+        exists = False
+        for t in tenures:
+            if not isinstance(t, Mapping):
+                continue
+            t_raw_oid = str(t.get("organization_id") or "").strip()
+            t_token = (
+                t_raw_oid
+                if t_raw_oid and t_raw_oid.upper() not in _PLACEHOLDER_OIDS
+                else (t.get("organization_name") or t.get("club"))
+            )
+            if (
+                _canon_oid(t_token, ss) == oid
+                and str(t.get("season_start") or "") <= ss <= str(t.get("season_end") or t.get("season_start") or "")
+            ):
+                exists = True
+                break
         if not exists:
             tenures.append(
                 {
@@ -680,7 +691,7 @@ def _anchor_ten_year_registrations(
     for uid in touched_uids:
         p_obj = persons_by_uid.get(uid)
         if p_obj is not None:
-            _normalize_role_tenures(p_obj)
+            _normalize_role_tenures(p_obj, organizations=organizations)
     return newly_bound
 
 
@@ -709,8 +720,10 @@ def refresh_instance_shards(
         blocked_scope = transaction.restricted.is_dir() and not out.is_dir()
         try:
             source = read_input(paths[0])
+            source_observed_horizon = _resolve_authoritative_observed_until(source, (), out, {})
             revocations = persist_operations(
                 refresh_rights_path(out), source, "public_rights_revocations.jsonl",
+                observed_until=source_observed_horizon,
             )
             operation_ids = sorted(row["operation_id"] for row in revocations)
             if operation_ids and out.is_dir() and operation_ids != read_json(out / "refresh_applied_revocations.json", []):
@@ -719,6 +732,7 @@ def refresh_instance_shards(
             history = [read_input(root) for root in paths[1:]]
             deletions = persist_operations(
                 out.with_name(f".{out.name}.refresh-deletions"), source, "source_deletions.jsonl",
+                observed_until=source_observed_horizon,
             )
             previous = transaction.previous()
             with TemporaryDirectory(prefix=f".{out.name}.candidate-", dir=out.parent) as scratch:
@@ -796,35 +810,52 @@ def _merge_evidence_refs(existing: Sequence[Any], incoming: Sequence[Any]) -> li
     return merged
 
 
-def _normalize_role_tenures(person):
+_PLACEHOLDER_OIDS = frozenset({"", "ORG-UNKNOWN", "UNKNOWN", "UNDECIDED"})
+
+
+def _normalize_role_tenures(person, *, organizations: Optional[Sequence[Mapping[str, Any]]] = None):
     raw_tenures = person.get("role_tenures") or []
     if not raw_tenures:
         person["role_tenures"] = []
         return
     from .club_registry import ClubRegistry
-    registry = ClubRegistry.builtin()
+    builtin_reg = ClubRegistry.builtin()
+    registry = ClubRegistry(organizations=organizations) if organizations else builtin_reg
+
+    def _resolve_token(tok: str, season_hint: Optional[str]) -> str:
+        if not tok:
+            return ""
+        res = registry.resolve_strict(tok, season=season_hint)
+        if res.status == "RESOLVED" and res.organization_id:
+            return res.organization_id
+        if registry is not builtin_reg:
+            res_b = builtin_reg.resolve_strict(tok, season=season_hint)
+            if res_b.status == "RESOLVED" and res_b.organization_id:
+                return res_b.organization_id
+        return ""
+
     grouped: dict[tuple[str, str], list[tuple[int, int, dict]]] = defaultdict(list)
     non_season: dict[Any, dict] = {}
     for row in raw_tenures:
         if not isinstance(row, Mapping):
             continue
         row_copy = dict(row)
-        oid = str(row_copy.get("organization_id") or "").strip()
-        if oid:
-            res_oid = registry.resolve_strict(oid)
-            if res_oid.status == "RESOLVED" and res_oid.organization_id:
-                oid = res_oid.organization_id
-                row_copy["organization_id"] = oid
-        if not oid:
-            club_tok = str(row_copy.get("organization_name") or row_copy.get("club") or "").strip()
-            if club_tok:
-                res = registry.resolve_strict(club_tok)
-                if res.status == "RESOLVED" and res.organization_id:
-                    oid = res.organization_id
-                    row_copy["organization_id"] = oid
-        role = str(row_copy.get("role") or "PLAYER").strip().upper()
         s_start = row_copy.get("season_start") or row_copy.get("season")
         s_end = row_copy.get("season_end") or row_copy.get("season") or s_start
+        s_hint = str(s_start).strip() if s_start else None
+        oid = str(row_copy.get("organization_id") or "").strip()
+        if oid.upper() not in _PLACEHOLDER_OIDS:
+            resolved = _resolve_token(oid, s_hint)
+            if resolved:
+                oid = resolved
+                row_copy["organization_id"] = oid
+        if oid.upper() in _PLACEHOLDER_OIDS:
+            club_tok = str(row_copy.get("organization_name") or row_copy.get("club") or "").strip()
+            resolved = _resolve_token(club_tok, s_hint)
+            if resolved:
+                oid = resolved
+                row_copy["organization_id"] = oid
+        role = str(row_copy.get("role") or "PLAYER").strip().upper()
         p1 = _parse_season_years(s_start)
         p2 = _parse_season_years(s_end)
         if oid and p1 is not None and p2 is not None and not row_copy.get("valid_from") and not row_copy.get("valid_to"):
@@ -844,6 +875,44 @@ def _normalize_role_tenures(person):
                 if merged_refs:
                     combined["evidence_refs"] = merged_refs
                 non_season[key] = combined
+
+    # Absorb any residual ORG-UNKNOWN tenures when a concrete ORG-* tenure covers the same (role, interval)
+    placeholder_keys = [k for k in grouped if k[0].upper() in _PLACEHOLDER_OIDS]
+    for p_key in placeholder_keys:
+        p_oid, p_role = p_key
+        remaining_items: list[tuple[int, int, dict]] = []
+        for y_start, y_end, p_row in grouped[p_key]:
+            p_name = str(p_row.get("organization_name") or p_row.get("club") or "").strip().casefold()
+            absorbed = False
+            for (c_oid, c_role), c_items in grouped.items():
+                if c_oid.upper() in _PLACEHOLDER_OIDS or c_role != p_role:
+                    continue
+                for idx_c, (cy_start, cy_end, c_row) in enumerate(c_items):
+                    if cy_start <= y_end and y_start <= cy_end:
+                        c_name = str(c_row.get("organization_name") or c_row.get("club") or "").strip().casefold()
+                        if not p_name or not c_name or p_name == c_name or p_name in c_name or c_name in p_name:
+                            c_items[idx_c] = (
+                                min(cy_start, y_start),
+                                max(cy_end, y_end),
+                                {
+                                    **c_row,
+                                    **(
+                                        {"evidence_refs": _merge_evidence_refs(c_row.get("evidence_refs") or (), p_row.get("evidence_refs") or ())}
+                                        if (c_row.get("evidence_refs") or p_row.get("evidence_refs"))
+                                        else {}
+                                    ),
+                                },
+                            )
+                            absorbed = True
+                            break
+                if absorbed:
+                    break
+            if not absorbed:
+                remaining_items.append((y_start, y_end, p_row))
+        if remaining_items:
+            grouped[p_key] = remaining_items
+        else:
+            del grouped[p_key]
 
     coalesced: list[dict] = []
     for (oid, role), items in grouped.items():
@@ -972,6 +1041,54 @@ def _apply_collector_projection(
                                         organization_id=org, reason=reason))
         managed_keys = set(effective) | set(inactive)
         ledger[:] = [row for row in legacy if registration_key(row) not in managed_keys]
+        inactive_foreign_specs: list[tuple[str, str, str, str]] = []
+        name_by_uid = {
+            str(p.get("person_uid") or ""): str(p.get("canonical_name") or "").strip()
+            for p in people.values()
+            if isinstance(p, Mapping) and p.get("person_uid")
+        }
+        for f_fact in facts:
+            if isinstance(f_fact, Mapping) and f_fact.get("person_uid") and f_fact.get("canonical_name"):
+                name_by_uid.setdefault(str(f_fact["person_uid"]), str(f_fact["canonical_name"]).strip())
+        for (i_org, i_season, _i_role, i_kind, i_uid), i_reason in inactive.items():
+            if i_kind == "FOREIGN":
+                inactive_foreign_specs.append((
+                    str(i_org or ""),
+                    str(i_season or ""),
+                    str(i_uid or ""),
+                    name_by_uid.get(str(i_uid or ""), "").casefold(),
+                ))
+        prior_foreign_len = len(foreign)
+
+        def _matches_inactive_foreign(row: Mapping[str, Any]) -> bool:
+            r_uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
+            r_season = str(row.get("season") or "").strip()
+            r_org = str(row.get("organization_id") or "").strip()
+            if not r_org:
+                r_club = str(row.get("club") or row.get("club_official") or "").strip()
+                if r_club:
+                    for o_id, o_obj in orgs.items():
+                        c_names = {
+                            str(x or "").strip()
+                            for x in (o_obj.get("canonical_name"), o_obj.get("short_name"), *(o_obj.get("aliases") or ()))
+                            if x
+                        }
+                        if r_club in c_names:
+                            r_org = o_id
+                            break
+            if (r_org, r_season, row.get("role") or "PLAYER", "FOREIGN", r_uid) in managed_keys:
+                return True
+            r_name = str(
+                row.get("player_zh") or row.get("player_name") or row.get("canonical_name") or ""
+            ).strip().casefold()
+            for i_org, i_season, i_uid, i_name in inactive_foreign_specs:
+                if r_org == i_org and r_season == i_season:
+                    if (r_uid and r_uid == i_uid) or (not r_uid and r_name and i_name and r_name == i_name):
+                        return True
+            return False
+
+        foreign[:] = [row for row in foreign if not _matches_inactive_foreign(row)]
+        foreign_dirty = len(foreign) != prior_foreign_len
         latest = {}
         for key, row in effective.items():
             uid = row["person_uid"]
@@ -1029,6 +1146,7 @@ def _apply_collector_projection(
                 staff.append(dict(data, person_name=row["canonical_name"], role=role, listed_role_raw=role_zh))
             elif kind == "FOREIGN":
                 foreign.append(dict(data, player_zh=row["canonical_name"]))
+                foreign_dirty = True
             else:
                 master.append(dict(data, player=row["canonical_name"]))
             if season == target_season:
@@ -1044,6 +1162,21 @@ def _apply_collector_projection(
             tenure_key = _tenure_key(tenure)
             if not any(_tenure_key(existing) == tenure_key for existing in tenures):
                 tenures.append(tenure)
+        for (i_org, i_season, i_role, i_kind, i_uid), reason in inactive.items():
+            if i_kind == "FOREIGN":
+                ledger.append({
+                    "person_uid": i_uid,
+                    "player_uid": i_uid,
+                    "organization_id": i_org,
+                    "season": i_season,
+                    "role": i_role,
+                    "registration_type": "FOREIGN",
+                    "player_name": name_by_uid.get(str(i_uid or ""), ""),
+                    "status": "CANCELLED" if reason == "REGISTRATION_CANCELLED" else "DEPARTED",
+                    "display_status": "取消注册" if reason == "REGISTRATION_CANCELLED" else "离队",
+                    "movement_category": "REGISTRATION_CANCELLED" if reason == "REGISTRATION_CANCELLED" else "DEPARTED_OR_TRANSFERRED",
+                    "collector_registration": True,
+                })
         for row in legacy:
             key = registration_key(row)
             if key in inactive:
@@ -1059,8 +1192,10 @@ def _apply_collector_projection(
         for uid in managed & people.keys():
             person = people[uid]
             person["current_club"] = latest.get(uid)
-            _normalize_role_tenures(person)
+            _normalize_role_tenures(person, organizations=clubs)
         atomic(staging / "club_season_roster_ledger.jsonl", jsonl_bytes(ledger))
+        if foreign_dirty or (staging / "foreign_rows.jsonl").is_file():
+            atomic(staging / "foreign_rows.jsonl", jsonl_bytes(foreign))
         registry = _read_json_if_exists(staging / "person_registry.json", {})
         write_json(staging / "person_registry.json", {
             **(registry if isinstance(registry, dict) else {"schema": "cba-kb.person-registry.v1"}),
@@ -1450,6 +1585,648 @@ def _run_wiki_ratchet_gates(
                     raise ValueError(f"RATCHET_GATE4_BANNED_HTML_TOKEN:{label}:{html_file.name}")
 
 
+_ISO_DATE_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+_HEX64_RE_REFRESH = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def _extract_iso_date(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    m = _ISO_DATE_PREFIX_RE.match(val.strip())
+    if not m:
+        return None
+    from datetime import date as _date
+    try:
+        _date.fromisoformat(m.group(1))
+        return m.group(1)
+    except ValueError:
+        return None
+
+
+def _parse_domain_coverage_and_runs(source: Any) -> tuple[Optional[Mapping[str, Any]], List[Dict[str, Any]]]:
+    files_map = source.expanded_files() if hasattr(source, "expanded_files") else getattr(source, "files", {})
+    dc_doc: Optional[Mapping[str, Any]] = None
+    dc_blob = files_map.get("domain_coverage.json")
+    if dc_blob is not None:
+        try:
+            parsed_dc = json.loads(dc_blob.decode("utf-8"))
+            if isinstance(parsed_dc, Mapping) and isinstance(parsed_dc.get("freshness"), Mapping):
+                dc_doc = parsed_dc
+        except (ValueError, UnicodeDecodeError):
+            dc_doc = None
+
+    runs_rows: List[Dict[str, Any]] = []
+    if "runs.jsonl" in files_map:
+        runs_rows = json_objects(files_map["runs.jsonl"], "RUNS_JSONL_INVALID")
+    elif hasattr(source, "path") and isinstance(source.path, Path) and source.path.is_dir():
+        for cand in (source.path.parent / "runs.jsonl", source.path.parent.parent / "runs.jsonl"):
+            if cand.is_file():
+                try:
+                    runs_rows = json_objects(cand.read_bytes(), "RUNS_JSONL_INVALID")
+                    break
+                except ValueError:
+                    runs_rows = []
+    return dc_doc, runs_rows
+
+
+def _resolve_authoritative_observed_until(
+    source: Any,
+    history: Sequence[Any],
+    staging: Path,
+    checkpoint: Mapping[str, Any],
+) -> str:
+    """Resolve authoritative observed_until before projection/age gates."""
+    files_map = source.expanded_files() if hasattr(source, "expanded_files") else getattr(source, "files", {})
+    candidates: List[str] = []
+
+    source_cp_blob = files_map.get("operational_checkpoint.json")
+    source_pinned_cp = False
+    if source_cp_blob:
+        try:
+            parsed_scp = json.loads(source_cp_blob.decode("utf-8"))
+            if isinstance(parsed_scp, Mapping):
+                d_scp = _extract_iso_date(parsed_scp.get("observed_until"))
+                if d_scp:
+                    candidates.append(d_scp)
+                    source_pinned_cp = True
+        except (ValueError, UnicodeDecodeError):
+            pass
+
+    dc_doc, runs_rows = _parse_domain_coverage_and_runs(source)
+    has_upstream_freshness = dc_doc is not None or bool(runs_rows)
+
+    if dc_doc is not None:
+        fr = dc_doc["freshness"]
+        for k in ("last_success_at", "last_attempt_at", "checked_at"):
+            d_val = _extract_iso_date(fr.get(k))
+            if d_val:
+                candidates.append(d_val)
+        srcs = fr.get("sources")
+        if isinstance(srcs, Mapping):
+            for sv in srcs.values():
+                if isinstance(sv, Mapping):
+                    for k in ("last_success_at", "last_attempt_at"):
+                        d_val = _extract_iso_date(sv.get(k))
+                        if d_val:
+                            candidates.append(d_val)
+
+    for r_row in runs_rows[-5:]:
+        if isinstance(r_row, Mapping):
+            for k in ("last_success_at", "checked_at"):
+                d_val = _extract_iso_date(r_row.get(k))
+                if d_val:
+                    candidates.append(d_val)
+
+    manifest_blob = files_map.get("manifest.json")
+    if manifest_blob:
+        try:
+            m_doc = json.loads(manifest_blob.decode("utf-8"))
+            if isinstance(m_doc, Mapping):
+                for k in ("observed_until", "generated_at", "created_at"):
+                    d_val = _extract_iso_date(m_doc.get(k))
+                    if d_val:
+                        candidates.append(d_val)
+        except (ValueError, UnicodeDecodeError):
+            pass
+
+    # Inspect input record dates when source didn't explicitly pin a narrower checkpoint,
+    # or when upstream freshness signals are present.
+    if (not source_pinned_cp) or has_upstream_freshness:
+        for fname in ("registration_roster.jsonl", "foreign_rows.jsonl", "official_events.jsonl"):
+            blob = files_map.get(fname)
+            if not blob:
+                continue
+            for row in _parse_json_or_jsonl_bytes(blob):
+                if isinstance(row, Mapping):
+                    for k in ("published_at", "effective_at", "observed_until"):
+                        d_val = _extract_iso_date(row.get(k))
+                        if d_val:
+                            candidates.append(d_val)
+
+    if not candidates:
+        cp_date = _extract_iso_date(checkpoint.get("observed_until"))
+        if cp_date:
+            candidates.append(cp_date)
+    return max(candidates) if candidates else "2026-11-28"
+
+
+def _compute_freshness_summary(source: Any, observed_until: str) -> Dict[str, Any]:
+    dc_doc, runs_rows = _parse_domain_coverage_and_runs(source)
+    summary: Dict[str, Any] = {
+        "as_of": observed_until,
+        "checked_at": None,
+        "last_success_at": None,
+        "source_health": "OK",
+        "consecutive_failures": 0,
+        "downstream_status": "OK",
+        "is_stale": False,
+        "notice_zh": f"数据观察截止至 {observed_until}",
+        "domains": {},
+    }
+    if dc_doc is not None:
+        dc_fr = dc_doc["freshness"]
+        dc_sources = dc_fr.get("sources") if isinstance(dc_fr.get("sources"), Mapping) else {}
+        domain_keys = ("domestic", "coaches", "notices", "national_games", "fiba_reports", "club_injuries")
+        domains_map: Dict[str, Dict[str, Any]] = {}
+        for dk in domain_keys:
+            dv = dc_sources.get(dk)
+            if isinstance(dv, Mapping):
+                d_status = str(dv.get("status") or "UNKNOWN").strip().upper()
+                d_stale = bool(dv.get("stale"))
+                d_entry: Dict[str, Any] = {
+                    "status": d_status,
+                    "stale": d_stale,
+                    "last_success_at": dv.get("last_success_at"),
+                }
+                if dk == "club_injuries" and (d_status != "SUCCEEDED" or d_stale):
+                    d_entry["note_zh"] = "俱乐部伤病直抓暂未启用/未更新"
+                domains_map[dk] = d_entry
+        core_3 = ("domestic", "coaches", "notices")
+        core_all_present = all(k in domains_map for k in core_3)
+        core_ok = core_all_present and all(
+            domains_map[k]["status"] == "SUCCEEDED" and not domains_map[k]["stale"]
+            for k in core_3
+        )
+        top_stale = bool(dc_fr.get("stale"))
+        last_succ = str(dc_fr.get("last_success_at") or "").strip() or None
+        checked_at = str(dc_fr.get("last_attempt_at") or "").strip() or last_succ
+        date_basis = (last_succ or checked_at or observed_until)[:10]
+        elapsed_stale = False
+        if date_basis:
+            from datetime import date as _date
+            try:
+                d_basis = _date.fromisoformat(date_basis[:10])
+                crit_h = dc_fr.get("stale_critical_hours")
+                try:
+                    max_days = max(1, int(float(crit_h) // 24)) if crit_h is not None else 14
+                except (TypeError, ValueError):
+                    max_days = 14
+                if (_date.today() - d_basis).days > max_days:
+                    elapsed_stale = True
+            except ValueError:
+                pass
+        is_stale = top_stale or elapsed_stale or (not core_ok)
+        if top_stale or elapsed_stale:
+            src_health = "STALE"
+        elif core_ok:
+            src_health = "OK"
+        else:
+            src_health = "DEGRADED"
+        notice_parts = [
+            f"数据截止至 {date_basis}（上游源暂未更新）" if is_stale else f"数据观察截止至 {date_basis}"
+        ]
+        if "club_injuries" in domains_map and domains_map["club_injuries"].get("note_zh"):
+            notice_parts.append(domains_map["club_injuries"]["note_zh"])
+        summary = {
+            "as_of": date_basis,
+            "checked_at": checked_at,
+            "last_success_at": last_succ,
+            "source_health": src_health,
+            "consecutive_failures": 0 if src_health == "OK" else 1,
+            "downstream_status": src_health,
+            "is_stale": is_stale,
+            "notice_zh": " · ".join(notice_parts),
+            "domains": domains_map,
+        }
+    elif runs_rows:
+        last_run = runs_rows[-1]
+        checked_at = str(last_run.get("checked_at") or "").strip() or None
+        last_succ = str(last_run.get("last_success_at") or "").strip() or None
+        raw_health = str(last_run.get("source_health") or "").strip().upper()
+        src_health = raw_health if raw_health else "UNKNOWN"
+        raw_down = str(last_run.get("downstream_status") or "").strip().upper()
+        down_st = raw_down if raw_down else "UNKNOWN"
+        try:
+            consec_fail = int(last_run.get("consecutive_failures") or 0)
+        except (TypeError, ValueError):
+            consec_fail = 0
+        date_basis = (last_succ or checked_at or observed_until)[:10]
+        is_stale = (
+            consec_fail > 0
+            or src_health in {"STALE", "DEGRADED", "FAILED", "ERROR"}
+            or down_st in {"STALE", "DEGRADED", "FAILED", "ERROR"}
+        )
+        if not is_stale and date_basis:
+            from datetime import date as _date
+            try:
+                d_basis = _date.fromisoformat(date_basis[:10])
+                eval_candidates = [_date.today()]
+                if checked_at:
+                    try:
+                        eval_candidates.append(_date.fromisoformat(checked_at[:10]))
+                    except ValueError:
+                        pass
+                if observed_until:
+                    try:
+                        eval_candidates.append(_date.fromisoformat(str(observed_until)[:10]))
+                    except ValueError:
+                        pass
+                eval_date = max(eval_candidates)
+                if (eval_date - d_basis).days > 14:
+                    is_stale = True
+            except ValueError:
+                pass
+        summary = {
+            "as_of": date_basis,
+            "checked_at": checked_at,
+            "last_success_at": last_succ,
+            "source_health": src_health,
+            "consecutive_failures": consec_fail,
+            "downstream_status": down_st,
+            "is_stale": is_stale,
+            "notice_zh": (
+                f"数据截止至 {date_basis}（上游源暂未更新）"
+                if is_stale
+                else f"数据观察截止至 {date_basis}"
+            ),
+        }
+    return summary
+
+
+def _synthesize_retired_jerseys_into_honors(
+    staging: Path,
+    club_honors_doc: Optional[Dict[str, Any]],
+    organizations: Sequence[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Incrementally merge verified retired_jerseys_sourced.jsonl rows into club_honors.json."""
+    sourced_path = staging / "retired_jerseys_sourced.jsonl"
+    if not sourced_path.is_file():
+        return club_honors_doc
+    rows = _parse_json_or_jsonl_bytes(sourced_path.read_bytes())
+    if not rows:
+        return club_honors_doc
+
+    from .club_registry import ClubRegistry
+    registry = ClubRegistry(organizations=organizations) if organizations else ClubRegistry.builtin()
+    org_names = {
+        str(o.get("organization_id") or "").strip(): str(o.get("canonical_name") or o.get("short_name") or "")
+        for o in organizations
+        if isinstance(o, Mapping) and o.get("organization_id")
+    }
+
+    doc: Dict[str, Any] = dict(club_honors_doc) if isinstance(club_honors_doc, Mapping) else {
+        "schema": "cba-kb.club-honors.v1",
+        "clubs": {},
+        "summary": {},
+    }
+    clubs_map: Dict[str, Any] = dict(doc.get("clubs") or {}) if isinstance(doc.get("clubs"), Mapping) else {}
+    added_count = 0
+
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        url = str(row.get("source_url") or "").strip()
+        raw_sha = str(row.get("raw_sha256") or "").strip().lower()
+        jersey_num = str(row.get("jersey_number") or "").strip()
+        player_name = str(row.get("player_name") or "").strip()
+        if _url_host(url) is None or not _HEX64_RE_REFRESH.fullmatch(raw_sha) or not jersey_num or not player_name:
+            continue
+        raw_org = str(row.get("organization_id") or row.get("club") or row.get("club_name") or "").strip()
+        if not raw_org:
+            continue
+        res = registry.resolve_strict(raw_org)
+        oid = res.organization_id if (res.status == "RESOLVED" and res.organization_id) else raw_org
+        if not oid.startswith("ORG-"):
+            continue
+        club_entry = dict(clubs_map.get(oid) or {
+            "organization_id": oid,
+            "canonical_club_name": org_names.get(oid, oid),
+            "championship_count": 0,
+            "championships": [],
+            "major_individual_awards": [],
+            "retired_jerseys": [],
+        })
+        existing_rj = list(club_entry.get("retired_jerseys") or ())
+        seen_rj = {
+            (str(x.get("jersey_number") or "").strip(), str(x.get("player_name") or "").strip())
+            for x in existing_rj
+            if isinstance(x, Mapping)
+        }
+        if (jersey_num, player_name) not in seen_rj:
+            existing_rj.append({
+                "jersey_number": jersey_num,
+                "player_name": player_name,
+                "note": str(row.get("note") or "").strip() or "官方公告退役球衣",
+                "source_url": url,
+                "raw_sha256": raw_sha,
+            })
+            club_entry["retired_jerseys"] = existing_rj
+            clubs_map[oid] = club_entry
+            added_count += 1
+
+    if added_count > 0 or sourced_path.is_file():
+        doc["clubs"] = clubs_map
+        summary_block = dict(doc.get("summary") or {}) if isinstance(doc.get("summary"), Mapping) else {}
+        total_rj = sum(
+            len(c.get("retired_jerseys") or ())
+            for c in clubs_map.values()
+            if isinstance(c, Mapping)
+        )
+        summary_block["sourced_retired_jerseys_count"] = max(
+            int(summary_block.get("sourced_retired_jerseys_count") or 0),
+            total_rj,
+        )
+        doc["summary"] = summary_block
+        atomic(staging / "club_honors.json", json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"))
+    return doc
+
+
+def _compute_refresh_digests(
+    source: Any,
+    history: Sequence[Any],
+    previous: Path,
+    revocations: Sequence[Mapping[str, Any]],
+    deletions: Sequence[Mapping[str, Any]],
+    contract_admission: Mapping[str, Any],
+) -> tuple[str, str, str]:
+    """Compute separated business_content_digest, control_operations_digest, and admission_digest."""
+    skip_business = set(OPERATIONAL_METADATA_FILES) | set(CONTROLS) | {
+        "manifest.json",
+        "shard_manifest.json",
+        "collector_shard_manifest.json",
+        ".identity-links.lock",
+        "identity_unmerge_ledger.jsonl",
+        "shared_core.tar.gz",
+    }
+    upstream_business_hashes: Dict[str, str] = {}
+    for item_idx, item in enumerate([*history, source]):
+        item_files = item.expanded_files() if hasattr(item, "expanded_files") else getattr(item, "files", {})
+        prefix = f"h{item_idx}:" if item is not source else "src:"
+        for name, blob in sorted(item_files.items()):
+            if name in skip_business or Path(name).name in skip_business:
+                continue
+            upstream_business_hashes[f"{prefix}{name}"] = hashlib.sha256(blob).hexdigest()
+
+    # Include unmerge rows + revocations + deletions + coverage_scope strictly in control_operations_digest
+    expanded_src = source.expanded_files() if hasattr(source, "expanded_files") else getattr(source, "files", {})
+    unmerge_records: List[Any] = []
+    for cand in (previous / "staging" / "identity_unmerge_ledger.jsonl",):
+        if cand.is_file():
+            unmerge_records.extend(jsonl_rows(cand.read_bytes()))
+    if "identity_unmerge_ledger.jsonl" in expanded_src:
+        unmerge_records.extend(jsonl_rows(expanded_src["identity_unmerge_ledger.jsonl"]))
+    for il_name in ("identity_links.jsonl",):
+        if il_name in expanded_src:
+            for r in jsonl_rows(expanded_src[il_name]):
+                if isinstance(r, Mapping) and (r.get("status") in ("UNMERGED", "REVOKED") or "operated_at" in r):
+                    unmerge_records.append(r)
+
+    control_payload = {
+        "revocations": sorted(
+            (dict(r) for r in revocations if isinstance(r, Mapping)),
+            key=lambda x: str(x.get("operation_id") or ""),
+        ),
+        "deletions": sorted(
+            (dict(d) for d in deletions if isinstance(d, Mapping)),
+            key=lambda x: str(x.get("operation_id") or ""),
+        ),
+        "unmerge_fingerprints": sorted(
+            evidence_row_fingerprint(r) for r in unmerge_records if isinstance(r, Mapping)
+        ),
+        "source_revocations_sha": (
+            hashlib.sha256(expanded_src["public_rights_revocations.jsonl"]).hexdigest()
+            if "public_rights_revocations.jsonl" in expanded_src else None
+        ),
+        "source_deletions_sha": (
+            hashlib.sha256(expanded_src["source_deletions.jsonl"]).hexdigest()
+            if "source_deletions.jsonl" in expanded_src else None
+        ),
+        "source_coverage_scope_sha": (
+            hashlib.sha256(expanded_src["coverage_scope.json"]).hexdigest()
+            if "coverage_scope.json" in expanded_src else None
+        ),
+    }
+    admission_family_payload = {
+        "schema_family": contract_admission.get("schema_family"),
+        "admitted_domains": contract_admission.get("admitted_domains"),
+        "unsupported_domains": contract_admission.get("unsupported_domains"),
+    }
+    return (
+        tree_hash(upstream_business_hashes),
+        tree_hash(control_payload),
+        tree_hash(admission_family_payload),
+    )
+
+
+def _compute_operational_freshness_digest(source: Any) -> tuple[bool, str]:
+    dc_doc, runs_rows = _parse_domain_coverage_and_runs(source)
+    has_freshness = dc_doc is not None or bool(runs_rows)
+    payload = {
+        "has_freshness": has_freshness,
+        "domain_coverage": dc_doc.get("freshness") if isinstance(dc_doc, Mapping) else None,
+        "last_run": runs_rows[-1] if runs_rows else None,
+    }
+    return has_freshness, tree_hash(payload)
+
+
+def _can_short_circuit_noop(
+    previous: Path,
+    source: Any,
+    business_digest: str,
+    control_digest: str,
+    admission_digest: str,
+    has_upstream_freshness: bool,
+    operational_freshness_digest: str,
+    reference_year: int,
+    local_archive_viewer: bool,
+    counter_baselines: Optional[Mapping[str, int]],
+    enforce_production_floors: bool,
+) -> bool:
+    """Return True iff only upstream freshness heartbeat advanced while business/control/admission unchanged."""
+    if not previous.is_dir() or not has_upstream_freshness:
+        return False
+    prior_receipt = _read_json_if_exists(previous / RECEIPT, {})
+    if not isinstance(prior_receipt, Mapping):
+        return False
+    if (prior_receipt.get("replacement") or {}).get("stage") != "CONFIRMED":
+        return False
+    if prior_receipt.get("operational_freshness_digest") == operational_freshness_digest:
+        return False
+    if prior_receipt.get("business_content_digest") != business_digest:
+        return False
+    if prior_receipt.get("control_operations_digest") != control_digest:
+        return False
+    if prior_receipt.get("contract_admission_digest") != admission_digest:
+        return False
+    if prior_receipt.get("reference_year") != reference_year:
+        return False
+    if bool(prior_receipt.get("local_archive_viewer", True)) != bool(local_archive_viewer):
+        return False
+
+    # Security non-bypass: never short-circuit if incoming source carries control/unmerge files
+    expanded_src = source.expanded_files() if hasattr(source, "expanded_files") else getattr(source, "files", {})
+    for ctrl_name in ("public_rights_revocations.jsonl", "source_deletions.jsonl", "identity_unmerge_ledger.jsonl"):
+        if ctrl_name in expanded_src and expanded_src[ctrl_name].strip():
+            return False
+
+    required_paths = (
+        previous / "published_projection_view.json",
+        previous / "shards" / "shard_manifest.json",
+        previous / "public_site",
+        previous / "staging" / "operational_checkpoint.json",
+        previous / "semantic_invariant_report.json",
+        previous / INVENTORY,
+        previous / "content_diff.json",
+    )
+    if not all(p.exists() for p in required_paths):
+        return False
+
+    if counter_baselines or enforce_production_floors:
+        prev_inv = _read_json_if_exists(previous / "semantic_invariant_report.json", {})
+        if not isinstance(prev_inv, Mapping) or not prev_inv.get("passed"):
+            return False
+        prev_metrics = prev_inv.get("counter_metrics") or {}
+        if counter_baselines:
+            for k, v in counter_baselines.items():
+                if isinstance(v, int) and int(prev_metrics.get(k, 0)) < v:
+                    return False
+    return True
+
+
+def _apply_noop_heartbeat_short_circuit(
+    source: Any,
+    history: Sequence[Any],
+    previous: Path,
+    out: Path,
+    *,
+    attestation_key: bytes,
+    reject_synthetic_stubs: bool,
+    build_single_bundle: bool,
+    reference_year: int,
+    local_archive_viewer: bool,
+    public_rights_generation: Any,
+    contract_admission: Mapping[str, Any],
+    business_digest: str,
+    control_digest: str,
+    admission_digest: str,
+    operational_freshness_digest: str,
+) -> tuple[dict, list, dict]:
+    """Reuse verified HTML/projection outputs while advancing operational freshness & checkpoint."""
+    prior_receipt = _read_json_if_exists(previous / RECEIPT, {})
+    for child in sorted(previous.iterdir()):
+        if child.name == RECEIPT:
+            continue
+        dest = out / child.name
+        if child.is_dir():
+            shutil.copytree(child, dest, dirs_exist_ok=True)
+        elif child.is_file():
+            shutil.copy2(child, dest)
+
+    staging = out / "staging"
+    shards_dir = out / "shards"
+    public_site_root = out / "public_site"
+    cards_dir = out / "cards"
+
+    checkpoint = _read_json_if_exists(staging / "operational_checkpoint.json", {})
+    observed_until = _resolve_authoritative_observed_until(source, history, staging, checkpoint)
+    freshness_summary = _compute_freshness_summary(source, observed_until)
+    effective_as_of = str(freshness_summary.get("as_of") or observed_until)
+
+    # Update operational_checkpoint.json
+    cp_doc = dict(checkpoint) if isinstance(checkpoint, Mapping) else {}
+    expanded_src = source.expanded_files() if hasattr(source, "expanded_files") else getattr(source, "files", {})
+    if "operational_checkpoint.json" in expanded_src:
+        try:
+            src_cp = json.loads(expanded_src["operational_checkpoint.json"].decode("utf-8"))
+            if isinstance(src_cp, Mapping):
+                cp_doc.update(src_cp)
+        except (ValueError, UnicodeDecodeError):
+            pass
+    cp_doc["observed_until"] = effective_as_of
+    cp_doc["freshness"] = freshness_summary
+    write_json(staging / "operational_checkpoint.json", cp_doc)
+
+    # Update published_projection_view.json freshness & as_of
+    for ppv_path in (out / "published_projection_view.json", staging / "published_projection_view.json"):
+        ppv_doc = _read_json_if_exists(ppv_path, {})
+        if isinstance(ppv_doc, dict) and ppv_doc:
+            ppv_doc["as_of"] = effective_as_of
+            ppv_doc["freshness"] = freshness_summary
+            write_json(ppv_path, ppv_doc)
+
+    # Refresh shards & single bundle so KnowledgeDataset.from_sharded_dir sees updated checkpoint/freshness
+    build_sharded_bundle(
+        staging,
+        shards_dir,
+        reject_synthetic_stubs=reject_synthetic_stubs,
+        attestation_key=attestation_key,
+        public_rights_generation=public_rights_generation,
+    )
+    single_sha: Optional[str] = None
+    if build_single_bundle:
+        single_sha = _write_single_bundle_tarball(staging, out / "instance_bundle.tar.gz")
+
+    tier_checks = _audit_shard_projections(shards_dir, attestation_key)
+    dispositions_doc = _read_json_if_exists(out / "content_diff.json", {})
+    dispositions = list(dispositions_doc.get("records") or ()) if isinstance(dispositions_doc, Mapping) else []
+
+    os.chmod(out, 0o751)
+    for priv_dir in (staging, shards_dir, cards_dir):
+        if priv_dir.is_dir():
+            os.chmod(priv_dir, 0o700)
+    if public_site_root.is_dir():
+        os.chmod(public_site_root, 0o755)
+        for p in public_site_root.rglob("*"):
+            if p.is_dir():
+                os.chmod(p, 0o755)
+            elif p.is_file():
+                os.chmod(p, 0o644)
+
+    import_stages = {
+        "SAVED_RAW": {
+            "status": "PASSED",
+            "passed": True,
+            "manifest_sha256": source.manifest_sha,
+            "batch_id": source.batch_id,
+            "immutable_verified": True,
+        },
+        "CONTRACT_ADMITTED": {
+            "status": "PASSED",
+            "passed": True,
+            **dict(contract_admission),
+        },
+        "PROJECTED": {
+            "status": "PASSED",
+            "passed": True,
+            "semantic_invariants_passed": bool(prior_receipt.get("semantic_invariants_passed", True)),
+            "total_violations": int(prior_receipt.get("semantic_invariant_violations") or 0),
+            "noop_business_short_circuit": True,
+        },
+        "ACTIVATED": {
+            "status": "PENDING",
+            "passed": False,
+        },
+    }
+    receipt = {
+        "release_id": str(cp_doc.get("release_id") or prior_receipt.get("release_id") or "unknown"),
+        "observed_until": effective_as_of,
+        "copied_files": int(prior_receipt.get("copied_files") or 0),
+        "story_count": int(prior_receipt.get("story_count") or 0),
+        "season_stats_count": int(prior_receipt.get("season_stats_count") or 0),
+        "game_logs_count": int(prior_receipt.get("game_logs_count") or 0),
+        "clubs": list(prior_receipt.get("clubs") or ()),
+        "shard_manifest_sha256": hashlib.sha256((shards_dir / "shard_manifest.json").read_bytes()).hexdigest(),
+        "single_bundle_sha256": single_sha,
+        "audit_passed": True,
+        "audits": prior_receipt.get("audits") or {},
+        "semantic_invariants_passed": bool(prior_receipt.get("semantic_invariants_passed", True)),
+        "semantic_invariant_violations": int(prior_receipt.get("semantic_invariant_violations") or 0),
+        "unresolved_person_queries": list(prior_receipt.get("unresolved_person_queries") or ()),
+        "reference_year": reference_year,
+        "local_archive_viewer": local_archive_viewer,
+        "noop_business_short_circuit": True,
+        "business_content_digest": business_digest,
+        "control_operations_digest": control_digest,
+        "contract_admission_digest": admission_digest,
+        "operational_freshness_digest": operational_freshness_digest,
+        "unsupported_domains": list(contract_admission.get("unsupported_domains") or ()),
+        "import_stages": import_stages,
+    }
+    if source.manifest_sha is not None:
+        receipt["source_manifest_sha256"] = source.manifest_sha
+    return receipt, dispositions, tier_checks
+
+
 def _build_refresh_output(
     source,
     files,
@@ -1471,6 +2248,41 @@ def _build_refresh_output(
     paths = sorted(files)
     source_manifest = source.manifest_sha
     collector_manifest = legacy_collector_digest(source.files.get("collector_shard_manifest.json"))
+    contract_admission = inspect_domain_admission(source)
+    business_digest, control_digest, admission_digest = _compute_refresh_digests(
+        source, history, previous, revocations, deletions, contract_admission
+    )
+    has_upstream_freshness, operational_freshness_digest = _compute_operational_freshness_digest(source)
+    if _can_short_circuit_noop(
+        previous,
+        source,
+        business_digest,
+        control_digest,
+        admission_digest,
+        has_upstream_freshness,
+        operational_freshness_digest,
+        reference_year,
+        local_archive_viewer,
+        counter_baselines,
+        enforce_production_floors,
+    ):
+        return _apply_noop_heartbeat_short_circuit(
+            source,
+            history,
+            previous,
+            out,
+            attestation_key=attestation_key,
+            reject_synthetic_stubs=reject_synthetic_stubs,
+            build_single_bundle=build_single_bundle,
+            reference_year=reference_year,
+            local_archive_viewer=local_archive_viewer,
+            public_rights_generation=public_rights_generation,
+            contract_admission=contract_admission,
+            business_digest=business_digest,
+            control_digest=control_digest,
+            admission_digest=admission_digest,
+            operational_freshness_digest=operational_freshness_digest,
+        )
     demand_name = "demand_receipts.jsonl"
     previous_demand = previous / "staging" / demand_name
     normalized_receipts = None
@@ -1573,7 +2385,10 @@ def _build_refresh_output(
 
     seed_uids: set[str] = set()
     for seed_blob in [
-        *[item.files.get("person_registry.json") for item in history],
+        *[
+            (item.expanded_files() if hasattr(item, "expanded_files") else item.files).get("person_registry.json")
+            for item in history
+        ],
         (previous / "staging" / "person_registry.json").read_bytes() if (previous / "staging" / "person_registry.json").is_file() else None,
     ]:
         if seed_blob:
@@ -1588,7 +2403,8 @@ def _build_refresh_output(
 
     raw_reg_rows = []
     for item in [*history, source]:
-        raw_reg_rows.extend(json_objects(item.files.get("registration_roster.jsonl"), "REGISTRATION_INPUT_INVALID"))
+        item_files = item.expanded_files() if hasattr(item, "expanded_files") else item.files
+        raw_reg_rows.extend(json_objects(item_files.get("registration_roster.jsonl"), "REGISTRATION_INPUT_INVALID"))
     unmerge_rows = jsonl_rows(audit_path.read_bytes()) if audit_path.is_file() else []
     persons, uid_remap, identity_merges, _filtered_reg_rows, unresolved_registrations = resolve_identity_merges(
         persons, raw_reg_rows, organizations, identity_links, unmerge_rows, seed_uids=seed_uids,
@@ -1598,6 +2414,25 @@ def _build_refresh_output(
         for r in unresolved_registrations
         if str(r.get("person_uid") or "").startswith("PERS-")
     }
+    revoked_person_uids = {
+        str(p.get("person_uid") or "")
+        for p in persons
+        if isinstance(p, Mapping) and p.get("person_uid")
+        and any(
+            applies(op, "person", str(p.get("person_uid") or ""), ())
+            or (
+                str(op.get("domain") or "").lower() == "persons"
+                and str(op.get("record_id") or "") == str(p.get("person_uid") or "")
+            )
+            for op in [*revocations, *deletions]
+        )
+    }
+    if revoked_person_uids:
+        persons = [
+            p for p in persons
+            if not (isinstance(p, Mapping) and str(p.get("person_uid") or "") in revoked_person_uids)
+        ]
+        isolated_uids |= revoked_person_uids
     for p in persons:
         if isinstance(p, dict):
             validate_display_slot_value(p.get("canonical_name"), slot_name="person.canonical_name")
@@ -1607,7 +2442,7 @@ def _build_refresh_output(
                 if isinstance(t, Mapping):
                     validate_display_slot_value(t.get("organization_name"), slot_name="tenure.organization_name")
                     validate_display_slot_value(t.get("club"), slot_name="tenure.club")
-            _normalize_role_tenures(p)
+            _normalize_role_tenures(p, organizations=organizations)
     write_json(
         staging / "person_registry.json",
         {
@@ -1678,9 +2513,10 @@ def _build_refresh_output(
         )
         if id_reg_doc is None:
             for item in [*history, source]:
+                item_files = item.expanded_files() if hasattr(item, "expanded_files") else item.files
                 for k_reg in ("player_identity/identity_registry.json", "identity_registry.json"):
-                    if k_reg in item.files:
-                        id_reg_doc = json.loads(item.files[k_reg].decode("utf-8"))
+                    if k_reg in item_files:
+                        id_reg_doc = json.loads(item_files[k_reg].decode("utf-8"))
                         break
                 if id_reg_doc is not None:
                     break
@@ -1697,6 +2533,9 @@ def _build_refresh_output(
                 all_csv_rows, id_reg_doc, persons, organizations, source_sha256=csv_sha,
                 unmerge_rows=unmerge_rows, revocations=revocations,
             )
+            for p in persons:
+                if isinstance(p, dict):
+                    _normalize_role_tenures(p, organizations=organizations)
             write_json(
                 staging / "organization_profiles.json",
                 {
@@ -1721,7 +2560,7 @@ def _build_refresh_output(
 
     clubs = _discover_configured_clubs(staging, organizations)
     checkpoint = _read_json_if_exists(staging / "operational_checkpoint.json", {})
-    observed_until = str(checkpoint.get("observed_until") or "2026-11-28")
+    observed_until = _resolve_authoritative_observed_until(source, history, staging, checkpoint)
     target_season = str(checkpoint.get("target_season") or "2026-2027")
     roster_ledger = _parse_json_or_jsonl_bytes((staging / "club_season_roster_ledger.jsonl").read_bytes()) if (staging / "club_season_roster_ledger.jsonl").is_file() else []
     if verified_ten_year_rows or undecided_by_org:
@@ -1879,7 +2718,14 @@ def _build_refresh_output(
     def _record_reg(uid_v: Any, season_v: Any, club_v: Any, oid_v: Any, active_v: bool) -> None:
         suid = str(uid_v or "").strip()
         sseason = str(season_v or "").strip()
-        sclub = str(club_v or _org_name_map.get(str(oid_v or "").strip()) or "").strip()
+        raw_oid_s = str(oid_v or "").strip()
+        raw_club_s = str(club_v or "").strip()
+        sclub = (
+            _org_name_map.get(raw_club_s)
+            or (raw_club_s if raw_club_s and not raw_club_s.startswith("ORG-") else "")
+            or _org_name_map.get(raw_oid_s)
+            or raw_club_s
+        )
         if not suid or not sclub:
             return
         if active_v and sseason == target_season:
@@ -2508,7 +3354,8 @@ def _build_refresh_output(
     if isinstance(_staged_facets_doc, Mapping):
         _facet_sources.append(_staged_facets_doc)
     for _hitem in [*history, source]:
-        _raw_cf_bytes = _hitem.files.get("coach_role_facets.json")
+        _hfiles = _hitem.expanded_files() if hasattr(_hitem, "expanded_files") else _hitem.files
+        _raw_cf_bytes = _hfiles.get("coach_role_facets.json")
         if _raw_cf_bytes:
             try:
                 _parsed_cf = json.loads(_raw_cf_bytes.decode("utf-8"))
@@ -2532,7 +3379,8 @@ def _build_refresh_output(
     _pilot_ctx = _read_json_if_exists(staging / "shenzhen_pilot_context.json", None)
     if _pilot_ctx is None:
         for _hitem in [*history, source]:
-            _raw_pc = _hitem.files.get("shenzhen_pilot_context.json")
+            _hfiles = _hitem.expanded_files() if hasattr(_hitem, "expanded_files") else _hitem.files
+            _raw_pc = _hfiles.get("shenzhen_pilot_context.json")
             if _raw_pc:
                 _pilot_ctx = json.loads(_raw_pc.decode("utf-8"))
                 break
@@ -2543,59 +3391,23 @@ def _build_refresh_output(
                 if _coid:
                     facets_by_org[_coid].append(dict(_cf))
 
-    def _read_sidecar_blob(target_name: str) -> Optional[bytes]:
-        if (staging / target_name).is_file():
-            return (staging / target_name).read_bytes()
-        for _item in (source, *reversed(history)):
-            files_map = getattr(_item, "files", None)
-            if not isinstance(files_map, Mapping):
-                continue
-            blob = files_map.get(target_name) or files_map.get(f"data/{target_name}")
-            if blob is not None:
-                return blob
-            tar_bytes = files_map.get("shared_core.tar.gz")
-            if not tar_bytes:
-                continue
-            import io as _io
-            import tarfile as _tarfile
-            from pathlib import PurePosixPath as _PurePosixPath
-            try:
-                with _tarfile.open(fileobj=_io.BytesIO(tar_bytes), mode="r:gz") as _tf:
-                    for _member in _tf.getmembers():
-                        if not _member.isreg() or _member.size > 50 * 1024 * 1024:
-                            continue
-                        _norm = _member.name.replace("\\", "/").lstrip("./")
-                        _parts = _PurePosixPath(_norm).parts
-                        if not _parts or any(p in ("", ".", "..") for p in _parts) or _norm.startswith("/"):
-                            continue
-                        if _PurePosixPath(_norm).name.lower() == target_name.lower():
-                            _ex = _tf.extractfile(_member)
-                            if _ex is not None:
-                                return _ex.read()
-            except (_tarfile.TarError, EOFError, OSError, ValueError):
-                continue
-        return None
-
     _club_season_standings: List[Dict[str, Any]] = []
-    _raw_cs = _read_sidecar_blob("club_season_standings.jsonl")
-    if _raw_cs:
+    _cs_path = staging / "club_season_standings.jsonl"
+    if _cs_path.is_file():
         _club_season_standings = [
-            dict(r) for r in _parse_json_or_jsonl_bytes(_raw_cs) if isinstance(r, Mapping)
+            dict(r) for r in _parse_json_or_jsonl_bytes(_cs_path.read_bytes()) if isinstance(r, Mapping)
         ]
-        if not (staging / "club_season_standings.jsonl").is_file():
-            atomic(staging / "club_season_standings.jsonl", _raw_cs)
 
     _club_honors_doc: Optional[Dict[str, Any]] = None
-    _raw_honors = _read_sidecar_blob("club_honors.json")
-    if _raw_honors:
+    _honors_path = staging / "club_honors.json"
+    if _honors_path.is_file():
         try:
-            _parsed_honors = json.loads(_raw_honors.decode("utf-8"))
+            _parsed_honors = json.loads(_honors_path.read_text(encoding="utf-8"))
             if isinstance(_parsed_honors, Mapping):
                 _club_honors_doc = dict(_parsed_honors)
-                if not (staging / "club_honors.json").is_file():
-                    atomic(staging / "club_honors.json", _raw_honors)
         except (ValueError, UnicodeDecodeError):
             _club_honors_doc = None
+    _club_honors_doc = _synthesize_retired_jerseys_into_honors(staging, _club_honors_doc, clubs)
 
     club_entries: List[Dict[str, Any]] = []
     for org in clubs:
@@ -2696,206 +3508,17 @@ def _build_refresh_output(
         except (ValueError, UnicodeDecodeError):
             (staging / "pinyin_lookup.json").unlink(missing_ok=True)
 
-    def _read_reconcile_signals_blob(item: Any) -> Optional[bytes]:
-        files_map = getattr(item, "files", None)
-        if not isinstance(files_map, Mapping):
-            return None
-        blob = files_map.get("active_status_reconcile_signals.json") or files_map.get("data/active_status_reconcile_signals.json")
-        if blob is not None:
-            return blob
-        tar_bytes = files_map.get("shared_core.tar.gz")
-        if not tar_bytes:
-            return None
-        import io
-        import tarfile
-        from pathlib import PurePosixPath
+    # Validate staged active_status_reconcile_signals.json if present (unpacked via assemble_business_files)
+    _rs_path = staging / "active_status_reconcile_signals.json"
+    if _rs_path.is_file():
         try:
-            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
-                for member in tf.getmembers():
-                    if not member.isreg() or member.size > 20 * 1024 * 1024:
-                        continue
-                    norm_name = member.name.replace("\\", "/").lstrip("./")
-                    parts = PurePosixPath(norm_name).parts
-                    if not parts or any(p in ("", ".", "..") for p in parts) or norm_name.startswith("/"):
-                        continue
-                    if PurePosixPath(norm_name).name.lower() == "active_status_reconcile_signals.json":
-                        extracted = tf.extractfile(member)
-                        if extracted is not None:
-                            return extracted.read()
-        except (tarfile.TarError, EOFError, OSError, ValueError):
-            return None
-        return None
-
-    _rs_blob = _read_reconcile_signals_blob(source)
-    if _rs_blob is None:
-        for _hitem in reversed(history):
-            _rs_blob = _read_reconcile_signals_blob(_hitem)
-            if _rs_blob is not None:
-                break
-    if _rs_blob is not None:
-        try:
-            _parsed_rs = json.loads(_rs_blob.decode("utf-8"))
-            if isinstance(_parsed_rs, dict):
-                atomic(staging / "active_status_reconcile_signals.json", _rs_blob)
-            else:
-                (staging / "active_status_reconcile_signals.json").unlink(missing_ok=True)
+            if not isinstance(json.loads(_rs_path.read_text(encoding="utf-8")), dict):
+                _rs_path.unlink(missing_ok=True)
         except (ValueError, UnicodeDecodeError):
-            (staging / "active_status_reconcile_signals.json").unlink(missing_ok=True)
+            _rs_path.unlink(missing_ok=True)
 
     # REQ-261 C5 / REQ-261-1 Cut 2: Prefer domain_coverage.json["freshness"]["sources"], fallback to runs.jsonl
-    _dc_doc: Optional[Mapping[str, Any]] = None
-    _dc_blob = source.files.get("domain_coverage.json")
-    if _dc_blob is not None:
-        try:
-            _parsed_dc = json.loads(_dc_blob.decode("utf-8"))
-            if isinstance(_parsed_dc, Mapping) and isinstance(_parsed_dc.get("freshness"), Mapping):
-                _dc_doc = _parsed_dc
-        except (ValueError, UnicodeDecodeError):
-            _dc_doc = None
-
-    _runs_rows: List[Dict[str, Any]] = []
-    if "runs.jsonl" in source.files:
-        _runs_rows = json_objects(source.files["runs.jsonl"], "RUNS_JSONL_INVALID")
-    elif source.path.is_dir():
-        for _runs_cand in (source.path.parent / "runs.jsonl", source.path.parent.parent / "runs.jsonl"):
-            if _runs_cand.is_file():
-                try:
-                    _runs_rows = json_objects(_runs_cand.read_bytes(), "RUNS_JSONL_INVALID")
-                    break
-                except ValueError:
-                    _runs_rows = []
-    _freshness_summary: Dict[str, Any] = {
-        "as_of": observed_until,
-        "checked_at": None,
-        "last_success_at": None,
-        "source_health": "OK",
-        "consecutive_failures": 0,
-        "downstream_status": "OK",
-        "is_stale": False,
-        "notice_zh": f"数据观察截止至 {observed_until}",
-        "domains": {},
-    }
-    if _dc_doc is not None:
-        _dc_fr = _dc_doc["freshness"]
-        _dc_sources = _dc_fr.get("sources") if isinstance(_dc_fr.get("sources"), Mapping) else {}
-        # Exact key mapping: domestic (NEVER domestic_registration placeholder!), coaches, notices, national_games, fiba_reports, club_injuries
-        _DOMAIN_KEYS = ("domestic", "coaches", "notices", "national_games", "fiba_reports", "club_injuries")
-        _domains_map: Dict[str, Dict[str, Any]] = {}
-        for _dk in _DOMAIN_KEYS:
-            _dv = _dc_sources.get(_dk)
-            if isinstance(_dv, Mapping):
-                _d_status = str(_dv.get("status") or "UNKNOWN").strip().upper()
-                _d_stale = bool(_dv.get("stale"))
-                _d_entry: Dict[str, Any] = {
-                    "status": _d_status,
-                    "stale": _d_stale,
-                    "last_success_at": _dv.get("last_success_at"),
-                }
-                if _dk == "club_injuries" and (_d_status != "SUCCEEDED" or _d_stale):
-                    _d_entry["note_zh"] = "俱乐部伤病直抓暂未启用/未更新"
-                _domains_map[_dk] = _d_entry
-        _core_3 = ("domestic", "coaches", "notices")
-        _core_all_present = all(k in _domains_map for k in _core_3)
-        _core_ok = _core_all_present and all(
-            _domains_map[k]["status"] == "SUCCEEDED" and not _domains_map[k]["stale"]
-            for k in _core_3
-        )
-        _top_stale = bool(_dc_fr.get("stale"))
-        _last_succ = str(_dc_fr.get("last_success_at") or "").strip() or None
-        _checked_at = str(_dc_fr.get("last_attempt_at") or "").strip() or _last_succ
-        _date_basis = (_last_succ or _checked_at or observed_until)[:10]
-        # Re-evaluate staleness against current evaluation date so frozen old snapshots cannot stay healthy forever
-        _elapsed_stale = False
-        if _date_basis:
-            from datetime import date as _date
-            try:
-                _d_basis = _date.fromisoformat(_date_basis[:10])
-                _crit_h = _dc_fr.get("stale_critical_hours")
-                try:
-                    _max_days = max(1, int(float(_crit_h) // 24)) if _crit_h is not None else 14
-                except (TypeError, ValueError):
-                    _max_days = 14
-                if (_date.today() - _d_basis).days > _max_days:
-                    _elapsed_stale = True
-            except ValueError:
-                pass
-        _is_stale = _top_stale or _elapsed_stale or (not _core_ok)
-        if _top_stale or _elapsed_stale:
-            _src_health = "STALE"
-        elif _core_ok:
-            _src_health = "OK"
-        elif not _core_all_present:
-            _src_health = "DEGRADED"
-        else:
-            _src_health = "DEGRADED"
-        _notice_parts = [
-            f"数据截止至 {_date_basis}（上游源暂未更新）" if _is_stale else f"数据观察截止至 {_date_basis}"
-        ]
-        if "club_injuries" in _domains_map and _domains_map["club_injuries"].get("note_zh"):
-            _notice_parts.append(_domains_map["club_injuries"]["note_zh"])
-        _freshness_summary = {
-            "as_of": _date_basis,
-            "checked_at": _checked_at,
-            "last_success_at": _last_succ,
-            "source_health": _src_health,
-            "consecutive_failures": 0 if _src_health == "OK" else 1,
-            "downstream_status": _src_health,
-            "is_stale": _is_stale,
-            "notice_zh": " · ".join(_notice_parts),
-            "domains": _domains_map,
-        }
-    elif _runs_rows:
-        _last_run = _runs_rows[-1]
-        _checked_at = str(_last_run.get("checked_at") or "").strip() or None
-        _last_succ = str(_last_run.get("last_success_at") or "").strip() or None
-        _raw_health = str(_last_run.get("source_health") or "").strip().upper()
-        _src_health = _raw_health if _raw_health else "UNKNOWN"
-        _raw_down = str(_last_run.get("downstream_status") or "").strip().upper()
-        _down_st = _raw_down if _raw_down else "UNKNOWN"
-        try:
-            _consec_fail = int(_last_run.get("consecutive_failures") or 0)
-        except (TypeError, ValueError):
-            _consec_fail = 0
-        _date_basis = (_last_succ or _checked_at or observed_until)[:10]
-        _is_stale = (
-            _consec_fail > 0
-            or _src_health in {"STALE", "DEGRADED", "FAILED", "ERROR"}
-            or _down_st in {"STALE", "DEGRADED", "FAILED", "ERROR"}
-        )
-        if not _is_stale and _date_basis:
-            from datetime import date as _date
-            try:
-                _d_basis = _date.fromisoformat(_date_basis[:10])
-                _eval_candidates = [_date.today()]
-                if _checked_at:
-                    try:
-                        _eval_candidates.append(_date.fromisoformat(_checked_at[:10]))
-                    except ValueError:
-                        pass
-                if observed_until:
-                    try:
-                        _eval_candidates.append(_date.fromisoformat(str(observed_until)[:10]))
-                    except ValueError:
-                        pass
-                _eval_date = max(_eval_candidates)
-                if (_eval_date - _d_basis).days > 14:
-                    _is_stale = True
-            except ValueError:
-                pass
-        _freshness_summary = {
-            "as_of": _date_basis,
-            "checked_at": _checked_at,
-            "last_success_at": _last_succ,
-            "source_health": _src_health,
-            "consecutive_failures": _consec_fail,
-            "downstream_status": _down_st,
-            "is_stale": _is_stale,
-            "notice_zh": (
-                f"数据截止至 {_date_basis}（上游源暂未更新）"
-                if _is_stale
-                else f"数据观察截止至 {_date_basis}"
-            ),
-        }
+    _freshness_summary = _compute_freshness_summary(source, observed_until)
 
     if club_entries:
         _ev_search_dirs = [
@@ -2955,6 +3578,8 @@ def _build_refresh_output(
 
     # REQ-260: Emit Published Projection View + Bidirectional 100% Lineage Accounting Ledger
     generation_id = str(checkpoint.get("release_id") or source_manifest or f"gen-{observed_until}")
+    if (revocations or deletions or unmerge_rows) and not checkpoint.get("release_id"):
+        generation_id = f"{generation_id}-ctrl-{control_digest[:8]}"
     public_temporal_facts = tuple(
         f for f in req260_canonical_facts
         if f.get("public_export_allowed") is True and f.get("visibility") == "public_safe"
@@ -3157,8 +3782,9 @@ def _build_refresh_output(
     # story_candidates.jsonl -> CANDIDATE_HELD (never publicly promoted)
     story_cand_rows: List[Dict[str, Any]] = []
     for item in [*history, source]:
-        if "story_candidates.jsonl" in item.files:
-            story_cand_rows.extend(json_objects(item.files["story_candidates.jsonl"], "STORY_CANDIDATES_INVALID"))
+        item_files = item.expanded_files() if hasattr(item, "expanded_files") else item.files
+        if "story_candidates.jsonl" in item_files:
+            story_cand_rows.extend(json_objects(item_files["story_candidates.jsonl"], "STORY_CANDIDATES_INVALID"))
     for idx_sc, sc in enumerate(story_cand_rows):
         sc_id = str(sc.get("candidate_id") or f"CAND-{idx_sc}")
         lineage_inputs.append({
@@ -3173,8 +3799,9 @@ def _build_refresh_output(
     # negative_receipts.jsonl -> EXPIRED_TTL vs RESTRICTED
     neg_rows: List[Dict[str, Any]] = []
     for item in [*history, source]:
-        if "negative_receipts.jsonl" in item.files:
-            neg_rows.extend(json_objects(item.files["negative_receipts.jsonl"], "NEGATIVE_RECEIPTS_INVALID"))
+        item_files = item.expanded_files() if hasattr(item, "expanded_files") else item.files
+        if "negative_receipts.jsonl" in item_files:
+            neg_rows.extend(json_objects(item_files["negative_receipts.jsonl"], "NEGATIVE_RECEIPTS_INVALID"))
     for idx_nr, nr in enumerate(neg_rows):
         nr_id = str(nr.get("receipt_id") or f"NEG-{idx_nr}")
         exp_str = str(nr.get("expires_at") or "").strip()
@@ -3283,15 +3910,8 @@ def _build_refresh_output(
         reject_synthetic_stubs=reject_synthetic_stubs,
     )
 
-    # 7b. REQ-262: Three-party reconcile signals summary + INV-01..10 Semantic Invariant Gate (fail-closed)
-    upstream_reconcile = None
-    for _item in [*history, source]:
-        raw_rec = _read_reconcile_signals_blob(_item)
-        if raw_rec:
-            try:
-                upstream_reconcile = json.loads(raw_rec.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
-                pass
+    # 7b. REQ-262 / REQ-264: Three-party reconcile signals summary + Explainable Semantic Invariant Gate
+    upstream_reconcile = _read_json_if_exists(staging / "active_status_reconcile_signals.json", None)
     _reconcile_reg = ClubRegistry(organizations=clubs)
     reconcile_mismatches: List[Dict[str, Any]] = []
     for _buid, _binfo in sorted(_bio_reported_clubs.items()):
@@ -3370,7 +3990,37 @@ def _build_refresh_output(
         counter_baselines=_auto_baselines,
         fail_closed=True,
         attestation_key=attestation_key,
+        revocations=revocations,
+        deletions=deletions,
+        unmerge_rows=unmerge_rows,
+        registration_transitions=registration_transitions,
     )
+
+    import_stages = {
+        "SAVED_RAW": {
+            "status": "PASSED",
+            "passed": True,
+            "manifest_sha256": source_manifest,
+            "batch_id": source.batch_id,
+            "immutable_verified": True,
+        },
+        "CONTRACT_ADMITTED": {
+            "status": "PASSED",
+            "passed": True,
+            **dict(contract_admission),
+        },
+        "PROJECTED": {
+            "status": "PASSED",
+            "passed": True,
+            "semantic_invariants_passed": bool(invariant_report.get("passed")),
+            "total_violations": int(invariant_report.get("total_violations") or 0),
+            "noop_business_short_circuit": False,
+        },
+        "ACTIVATED": {
+            "status": "PENDING",
+            "passed": False,
+        },
+    }
 
     # 8. Redacted refresh receipt
     receipt = {
@@ -3389,6 +4039,14 @@ def _build_refresh_output(
         "semantic_invariant_violations": int(invariant_report.get("total_violations") or 0),
         "unresolved_person_queries": unresolved_person_queries,
         "reference_year": reference_year,
+        "local_archive_viewer": local_archive_viewer,
+        "noop_business_short_circuit": False,
+        "business_content_digest": business_digest,
+        "control_operations_digest": control_digest,
+        "contract_admission_digest": admission_digest,
+        "operational_freshness_digest": operational_freshness_digest,
+        "unsupported_domains": list(contract_admission.get("unsupported_domains") or ()),
+        "import_stages": import_stages,
     }
     if source_manifest is not None:
         receipt["source_manifest_sha256"] = source_manifest

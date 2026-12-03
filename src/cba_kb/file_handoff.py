@@ -12,6 +12,7 @@ import unicodedata
 
 
 DIGEST = re.compile(r"[a-f0-9]{64}")
+CONTRACT_VERSION_02X = re.compile(r"0\.2\.\d+")
 ORIGINAL_SUFFIXES = frozenset({"txt", "json", "pdf", "html", "md", "xml", "csv", "bin"})
 
 
@@ -99,8 +100,11 @@ def verified_snapshot(root: Path, paths: list[str]) -> tuple[str | None, dict[st
     if not isinstance(document, dict):
         raise ValueError("INVALID_SNAPSHOT_MANIFEST")
     if "contract_version" in document:
+        cv = document["contract_version"]
         if (
-            document["contract_version"] != "0.2.0" or document.get("batch_id") != root.name
+            not isinstance(cv, str)
+            or not CONTRACT_VERSION_02X.fullmatch(cv)
+            or document.get("batch_id") != root.name
             or "schema_version" in document or "files" in document
         ):
             raise ValueError("INVALID_COLLECTOR_SNAPSHOT_MANIFEST")

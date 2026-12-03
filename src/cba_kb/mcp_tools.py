@@ -2082,16 +2082,38 @@ class KnowledgeDataset:
         active_domestic: List[Dict[str, Any]] = []
         active_foreign: List[Dict[str, Any]] = []
 
+        _INACTIVE_FOREIGN_STATUSES = {
+            "CANCELLED", "CANCELED", "DELETED", "WAIVED", "TRANSFERRED", "INACTIVE", "DEPARTED", "取消注册", "撤销注册",
+        }
+        inactive_foreign_uids: set[str] = set()
+        inactive_foreign_names: set[str] = set()
+
         for entry in ledger_entries:
             cat = str(entry.get("movement_category") or "UNKNOWN")
             movement_ledger.setdefault(cat, []).append(entry)
-            ctype = str(entry.get("contract_type") or "UNKNOWN")
-            contract_dist[ctype] = contract_dist.get(ctype, 0) + 1
-            if str(entry.get("status") or "").upper() == "ACTIVE" and entry.get("registration_type") != "STAFF":
-                if ctype == "外援" or entry.get("registration_type") == "FOREIGN" or "FOREIGN" in cat.upper():
+            reg_type = str(entry.get("registration_type") or "").strip().upper()
+            raw_ctype = str(entry.get("contract_category") or entry.get("contract_type") or "").strip()
+            ctype = raw_ctype or ("外援" if reg_type == "FOREIGN" else "UNKNOWN")
+            if reg_type != "STAFF":
+                contract_dist[ctype] = contract_dist.get(ctype, 0) + 1
+            entry_statuses = {
+                str(entry.get(k) or "").strip().upper()
+                for k in ("status_code", "status", "registration_status", "registration_status_raw", "display_status")
+            }
+            if str(entry.get("status") or "").upper() == "ACTIVE" and reg_type != "STAFF":
+                if ctype == "外援" or reg_type == "FOREIGN" or "FOREIGN" in cat.upper():
                     active_foreign.append(entry)
                 else:
                     active_domestic.append(entry)
+            elif entry_statuses & _INACTIVE_FOREIGN_STATUSES:
+                e_uid = str(entry.get("person_uid") or entry.get("player_uid") or "").strip()
+                e_name = str(
+                    entry.get("player_zh") or entry.get("player_name") or entry.get("canonical_name") or ""
+                ).strip().casefold()
+                if e_uid:
+                    inactive_foreign_uids.add(e_uid)
+                if e_name:
+                    inactive_foreign_names.add(e_name)
 
         # Supplement from master_rows / foreign_rows (using pre-built index when available)
         if not active_domestic:
@@ -2109,18 +2131,18 @@ class KnowledgeDataset:
                 clean_row = {k: v for k, v in row.items() if k != "_index_source"}
                 active_domestic.append(copy.deepcopy(clean_row))
 
+        existing_foreign_uids = {
+            str(r.get("person_uid") or r.get("player_uid") or "").strip()
+            for r in active_foreign
+            if str(r.get("person_uid") or r.get("player_uid") or "").strip()
+        }
         existing_foreign_names = {
             str(r.get("player_zh") or r.get("player_name") or r.get("canonical_name") or "").strip().casefold()
             for r in active_foreign
-        }
-        _INACTIVE_FOREIGN_STATUSES = {
-            "CANCELLED", "CANCELED", "DELETED", "WAIVED", "TRANSFERRED", "取消注册", "撤销注册",
+            if str(r.get("player_zh") or r.get("player_name") or r.get("canonical_name") or "").strip()
         }
         for frow in foreign_source:
             if not record_visible_to_tier(frow, tier):
-                continue
-            # Only supplement verified foreign rows when ledger has no entries; always include active UNDECIDED foreign rows
-            if ledger_entries and frow.get("identity_track") != "UNDECIDED":
                 continue
             f_st_vals = {
                 str(frow.get(k) or "").strip().upper()
@@ -2136,9 +2158,16 @@ class KnowledgeDataset:
                     continue
                 if season and str(frow.get("season") or "").strip() != season:
                     continue
-            fname_k = str(frow.get("player_zh") or frow.get("player_en") or frow.get("player") or "").strip().casefold()
-            if fname_k and fname_k in existing_foreign_names:
+            f_uid = str(frow.get("person_uid") or frow.get("player_uid") or "").strip()
+            fname_k = str(
+                frow.get("player_zh") or frow.get("player_en") or frow.get("player") or frow.get("canonical_name") or ""
+            ).strip().casefold()
+            if f_uid and (f_uid in existing_foreign_uids or f_uid in inactive_foreign_uids):
                 continue
+            if fname_k and (fname_k in existing_foreign_names or fname_k in inactive_foreign_names):
+                continue
+            if f_uid:
+                existing_foreign_uids.add(f_uid)
             if fname_k:
                 existing_foreign_names.add(fname_k)
             clean_frow = {k: v for k, v in frow.items() if k != "_index_source"}

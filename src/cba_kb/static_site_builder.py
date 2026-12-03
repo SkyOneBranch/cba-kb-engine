@@ -2521,6 +2521,12 @@ def build_multi_club_public_site(
         (c_dir / "index.html").write_text(c_html, encoding="utf-8")
         flat_club_html = c_html.replace('href="../../', 'href="../')
         (out_root / "clubs" / f"{c_info['org_slug']}.html").write_text(flat_club_html, encoding="utf-8")
+        if c_info["org_slug"].startswith("org-cba-"):
+            short_slug = c_info["org_slug"].removeprefix("org-cba-")
+            if short_slug and short_slug not in used_org_slugs:
+                short_dir = out_root / "clubs" / short_slug
+                short_dir.mkdir(parents=True, exist_ok=True)
+                (short_dir / "index.html").write_text(c_html, encoding="utf-8")
 
     # Write local provenance pages at sources/<slug>.html and raw PDFs (when local_archive_viewer=True)
     sources_dir = out_root / "sources"
