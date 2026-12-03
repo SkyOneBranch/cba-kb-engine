@@ -545,9 +545,9 @@ def build_club_panorama_card(
     _reg_b1 = ClubRegistry.builtin()
     _spec_b1 = _reg_b1.get_spec(organization_id)
 
-    # Build bio lookup for merged active roster
+    # Build bio lookup for merged active roster (F2: never fall back to name when UID is explicit)
     bio_by_uid: Dict[str, Mapping[str, Any]] = {}
-    bio_by_name: Dict[str, Mapping[str, Any]] = {}
+    bios_by_name: Dict[str, List[Mapping[str, Any]]] = {}
     raw_bios = (
         person_bio_profiles.get("profiles")
         if isinstance(person_bio_profiles, Mapping) and isinstance(person_bio_profiles.get("profiles"), Sequence)
@@ -569,7 +569,22 @@ def build_club_panorama_card(
         if b_uid:
             bio_by_uid[b_uid] = b_item
         if b_nm:
-            bio_by_name[b_nm.casefold()] = b_item
+            bios_by_name.setdefault(b_nm.casefold(), []).append(b_item)
+
+    def _resolve_roster_bio(p_uid: str, p_name: str) -> Mapping[str, Any]:
+        if p_uid:
+            return bio_by_uid.get(p_uid) or {}
+        cands = bios_by_name.get(p_name.casefold(), [])
+        if len(cands) != 1:
+            return {}
+        cand = cands[0]
+        c_oid = str(cand.get("organization_id") or "").strip().upper()
+        if c_oid and c_oid != organization_id:
+            return {}
+        c_club = _norm_token(cand.get("current_club") or cand.get("club"))
+        if c_club and c_club not in club_tokens:
+            return {}
+        return cand
 
     # Build 5-slot Infobox metadata
     legal_full = (_spec_b1.legal_names[0] if (_spec_b1 and _spec_b1.legal_names) else club_name)
@@ -626,7 +641,7 @@ def build_club_panorama_card(
                 for r in dom_rows:
                     p_disp = str(r.get("player") or r.get("player_name") or "-").strip()
                     p_uid = str(r.get("person_uid") or r.get("player_uid") or "").strip()
-                    bio_m = bio_by_uid.get(p_uid) or bio_by_name.get(p_disp.casefold()) or {}
+                    bio_m = _resolve_roster_bio(p_uid, p_disp)
                     jersey_v = str(r.get("jersey_number") or bio_m.get("jersey_number") or "—").strip() or "—"
                     pos_v = str(r.get("position") or bio_m.get("position") or "—").strip() or "—"
                     h_raw = bio_m.get("height_cm")
@@ -683,7 +698,7 @@ def build_club_panorama_card(
                     p_zh = str(r.get("player_zh") or r.get("canonical_name") or r.get("player_name") or "-").strip()
                     p_en = str(r.get("player_en") or r.get("player_name_en") or r.get("player") or "-").strip()
                     p_uid = str(r.get("person_uid") or r.get("player_uid") or "").strip()
-                    bio_m = bio_by_uid.get(p_uid) or bio_by_name.get(p_zh.casefold()) or {}
+                    bio_m = _resolve_roster_bio(p_uid, p_zh)
                     pos = str(r.get("position") or bio_m.get("position") or "-").strip()
                     jersey = str(r.get("jersey_number") or bio_m.get("jersey_number") or "-").strip()
                     nat = str(r.get("nationality") or bio_m.get("nationality") or "—").strip()
@@ -879,10 +894,16 @@ def build_club_panorama_card(
             if isinstance(sr, Mapping)
             and (
                 str(sr.get("organization_id") or "").strip().upper() == organization_id
-                or _norm_token(sr.get("club") or sr.get("club_name")) in club_tokens
+                or _norm_token(sr.get("club") or sr.get("club_name") or sr.get("team_name")) in club_tokens
             )
         ]
         if club_standings:
+            def _first_not_none(*vals: Any) -> Any:
+                for v in vals:
+                    if v is not None and v != "":
+                        return v
+                return None
+
             club_standings.sort(key=lambda x: str(x.get("season") or ""), reverse=True)
             lines.extend([
                 "",
@@ -891,10 +912,16 @@ def build_club_panorama_card(
                 "| --- | --- | --- | --- | --- |",
             ])
             for sr in club_standings:
+                reg_nested = sr.get("regular_season") if isinstance(sr.get("regular_season"), Mapping) else {}
+                po_nested = sr.get("playoffs") if isinstance(sr.get("playoffs"), Mapping) else {}
+                wins_v = _first_not_none(sr.get("reg_wins"), sr.get("wins"), reg_nested.get("wins"))
+                losses_v = _first_not_none(sr.get("reg_losses"), sr.get("losses"), reg_nested.get("losses"))
+                rank_v = _first_not_none(sr.get("reg_rank"), sr.get("rank"), reg_nested.get("rank"))
+                po_v = _first_not_none(sr.get("playoff_finish"), sr.get("playoff_result"), po_nested.get("finish"))
                 lines.append(
-                    f"| {sr.get('season') or '—'} | {sr.get('wins') if sr.get('wins') is not None else '—'} | "
-                    f"{sr.get('losses') if sr.get('losses') is not None else '—'} | "
-                    f"{sr.get('rank') if sr.get('rank') is not None else '—'} | {sr.get('playoff_result') or '—'} |"
+                    f"| {sr.get('season') or '—'} | {wins_v if wins_v is not None else '—'} | "
+                    f"{losses_v if losses_v is not None else '—'} | "
+                    f"{rank_v if rank_v is not None else '—'} | {po_v or '—'} |"
                 )
 
         if current_staff_facets:

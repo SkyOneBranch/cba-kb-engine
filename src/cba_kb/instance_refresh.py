@@ -562,20 +562,26 @@ def _anchor_ten_year_registrations(
             matched_uids: set[str] = set()
 
             prev_ss = f"{yr - 1}-{yr}"
-            for prev_uid, prev_oid in known_anchors.get(nm, {}).get(prev_ss, set()):
-                if prev_oid == oid or (former_oid and former_oid == prev_oid):
-                    matched_uids.add(prev_uid)
+            if (nm, prev_ss) not in collided_keys:
+                for prev_uid, prev_oid in known_anchors.get(nm, {}).get(prev_ss, set()):
+                    if prev_oid == oid or (former_oid and former_oid == prev_oid):
+                        matched_uids.add(prev_uid)
 
             next_ss = f"{yr + 1}-{yr + 2}"
             next_pairs = known_anchors.get(nm, {}).get(next_ss, set())
-            if next_pairs:
+            if next_pairs and (nm, next_ss) not in collided_keys:
                 next_rows = rows_by_name_season.get((nm, next_ss), [])
-                next_former_oids = {
-                    _canon_oid(nr.get("former_club_raw") or nr.get("former_club"), next_ss)
-                    for nr in next_rows
-                }
                 for next_uid, next_oid in next_pairs:
-                    if next_oid == oid or oid in next_former_oids:
+                    if next_oid == oid:
+                        matched_uids.add(next_uid)
+                        continue
+                    has_direct_former_match = any(
+                        str(nr.get("person_uid") or "").strip() == next_uid
+                        and _canon_oid(nr.get("organization_id") or nr.get("club_official"), next_ss) == next_oid
+                        and _canon_oid(nr.get("former_club_raw") or nr.get("former_club"), next_ss) == oid
+                        for nr in next_rows
+                    )
+                    if has_direct_former_match:
                         matched_uids.add(next_uid)
 
             if len(matched_uids) == 1:
@@ -640,6 +646,8 @@ def refresh_instance_shards(
     build_single_bundle: bool = True,
     reference_year: int = 2026,
     local_archive_viewer: bool = True,
+    counter_baselines: Optional[Mapping[str, int]] = None,
+    enforce_production_floors: bool = False,
 ) -> Dict[str, Any]:
     """Build, audit, and read back a complete local publication."""
     if not Path(instance_dir).is_dir():
@@ -675,6 +683,8 @@ def refresh_instance_shards(
                     public_rights_generation=local_public_rights_generation(out), revocations=revocations, deletions=deletions, reject_synthetic_stubs=reject_synthetic_stubs,
                     build_single_bundle=build_single_bundle, reference_year=reference_year, attestation_key=key,
                     local_archive_viewer=local_archive_viewer,
+                    counter_baselines=counter_baselines,
+                    enforce_production_floors=enforce_production_floors,
                 )
                 if operation_ids:
                     write_json(candidate / "refresh_applied_revocations.json", operation_ids)
@@ -1408,6 +1418,8 @@ def _build_refresh_output(
     build_single_bundle: bool,
     reference_year: int,
     local_archive_viewer: bool = True,
+    counter_baselines: Optional[Mapping[str, int]] = None,
+    enforce_production_floors: bool = False,
 ) -> tuple[dict, list, dict]:
     paths = sorted(files)
     source_manifest = source.manifest_sha
@@ -3229,7 +3241,7 @@ def _build_refresh_output(
             "mismatches": reconcile_mismatches,
         },
     )
-    from .semantic_invariants import run_semantic_invariants
+    from .semantic_invariants import PRODUCTION_COUNTER_BASELINES, run_semantic_invariants
     _non_retired_person_uids = {
         str(p.get("person_uid") or "").strip()
         for p in persons
@@ -3257,8 +3269,15 @@ def _build_refresh_output(
         "html_career_stats_persons": len(_public_stat_uids_html),
         "mcp_sharded_career_stats_persons": len(_public_stat_uids_html),
         "overseas_tenures_count": len(overseas_tenures),
-        "enabled_invariants": 10,
+        "enabled_invariants": 12,
     }
+    if enforce_production_floors:
+        for _k, _v in PRODUCTION_COUNTER_BASELINES.items():
+            _auto_baselines[_k] = max(_auto_baselines.get(_k, 0), _v)
+    if counter_baselines:
+        for _k, _v in counter_baselines.items():
+            if isinstance(_v, int):
+                _auto_baselines[_k] = max(_auto_baselines.get(_k, 0), _v)
     invariant_report = run_semantic_invariants(
         out,
         counter_baselines=_auto_baselines,

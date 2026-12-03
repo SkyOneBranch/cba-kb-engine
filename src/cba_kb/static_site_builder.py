@@ -521,6 +521,18 @@ def _citation_dedup_key(cite: Mapping[str, Any], fallback_idx: int) -> Tuple[str
 def _deduplicate_citations_with_remap(
     citations: Sequence[Mapping[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], Dict[int, int]]:
+    # F10: Pre-scan distinct non-empty dates per normalized title.
+    # An undated citation can merge with a dated one ONLY when that title has a single unique date.
+    dates_by_title: Dict[str, set[str]] = {}
+    for cite in citations:
+        raw_label = str(cite.get("label") or cite.get("title") or "").strip()
+        if not raw_label:
+            continue
+        norm_title = re.sub(r"\s+", " ", raw_label).strip().casefold()
+        pub_date = str(cite.get("published_at") or cite.get("published_date") or "").strip()[:10]
+        if pub_date:
+            dates_by_title.setdefault(norm_title, set()).add(pub_date.casefold())
+
     deduped: List[Dict[str, Any]] = []
     key_to_new_idx: Dict[Tuple[str, str], int] = {}
     title_only_to_idx: Dict[str, int] = {}
@@ -530,15 +542,16 @@ def _deduplicate_citations_with_remap(
         raw_label = str(cite.get("label") or cite.get("title") or "").strip()
         norm_title = re.sub(r"\s+", " ", raw_label).strip().casefold() if raw_label else ""
         pub_date = str(cite.get("published_at") or cite.get("published_date") or "").strip()[:10]
+        single_date_for_title = len(dates_by_title.get(norm_title, set())) == 1
         new_idx = key_to_new_idx.get(key)
-        if new_idx is None and norm_title and not pub_date:
+        if new_idx is None and norm_title and not pub_date and single_date_for_title:
             new_idx = title_only_to_idx.get(norm_title)
-        if new_idx is None and norm_title and pub_date:
+        if new_idx is None and norm_title and pub_date and single_date_for_title:
             new_idx = key_to_new_idx.get(("title_date", f"{norm_title}|"))
         if new_idx is None:
             new_idx = len(deduped) + 1
             key_to_new_idx[key] = new_idx
-            if norm_title and norm_title not in title_only_to_idx:
+            if norm_title and norm_title not in title_only_to_idx and (not pub_date or single_date_for_title):
                 title_only_to_idx[norm_title] = new_idx
             deduped.append(dict(cite))
         else:
@@ -546,7 +559,8 @@ def _deduplicate_citations_with_remap(
             for fld in ("url", "source_id", "evidence_sha256", "raw_sha256", "source_page", "source_kind", "publisher", "published_at", "published_date"):
                 if cite.get(fld) and not kept.get(fld):
                     kept[fld] = cite[fld]
-            if norm_title and pub_date:
+            if norm_title and pub_date and single_date_for_title:
+                key_to_new_idx.pop(("title_date", f"{norm_title}|"), None)
                 key_to_new_idx[("title_date", f"{norm_title}|{pub_date.casefold()}")] = new_idx
         index_map[orig_idx] = new_idx
     return deduped, index_map
@@ -1753,13 +1767,23 @@ def build_public_site(
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 _FORBIDDEN_SOURCE_FILENAMES = (".env", ".credentials", "mcp_acl", "secret", "token", "key")
+_PUBLIC_REDISTRIBUTABLE_SOURCE_KINDS = frozenset({
+    "official_notice",
+    "league_notice",
+    "official_roster",
+    "cba_official_roster",
+    "official_bulletin",
+    "public_domain",
+    "cc0",
+    "cc_by",
+})
 
 
-def _resolve_safe_evidence_file(
+def _load_verified_evidence_file(
     evidence_sha256: Optional[str],
     search_dirs: Sequence[Path],
-) -> Optional[Path]:
-    """Resolve a local evidence file strictly by hex64 digest inside whitelisted dirs."""
+) -> Optional[Tuple[Path, bytes]]:
+    """Resolve and read a local evidence file, verifying its actual SHA-256 content digest."""
     sha = str(evidence_sha256 or "").strip().lower()
     if not _HEX64_RE.fullmatch(sha):
         return None
@@ -1783,9 +1807,26 @@ def _resolve_safe_evidence_file(
             low_name = cand_res.name.lower()
             if any(bad in low_name for bad in _FORBIDDEN_SOURCE_FILENAMES):
                 continue
-            if cand_res.is_file():
-                return cand_res
+            if not cand_res.is_file():
+                continue
+            try:
+                with cand_res.open("rb") as fh:
+                    data = fh.read()
+            except OSError:
+                continue
+            if hashlib.sha256(data).hexdigest().lower() != sha:
+                continue
+            return cand_res, data
     return None
+
+
+def _resolve_safe_evidence_file(
+    evidence_sha256: Optional[str],
+    search_dirs: Sequence[Path],
+) -> Optional[Path]:
+    """Resolve a local evidence file strictly by hex64 content digest inside whitelisted dirs."""
+    verified = _load_verified_evidence_file(evidence_sha256, search_dirs)
+    return verified[0] if verified is not None else None
 
 
 def _source_slug_for_citation(cite: Mapping[str, Any]) -> str:
@@ -1969,7 +2010,7 @@ def build_multi_club_public_site(
 
     evidence_dirs: List[Path] = [Path(d) for d in (evidence_search_dirs or ())]
     sources_registry: Dict[str, Dict[str, Any]] = {}
-    raw_pdfs_to_copy: Dict[str, Path] = {}
+    raw_pdfs_to_copy: Dict[str, bytes] = {}
 
     def _register_source_entry(cite: Mapping[str, Any], entity_label: str) -> Tuple[str, Optional[str]]:
         slug = _source_slug_for_citation(cite)
@@ -1978,22 +2019,25 @@ def build_multi_club_public_site(
         page_frag = f"#page={int(spage)}" if isinstance(spage, int) or (isinstance(spage, str) and spage.strip().isdigit()) else ""
         entry = sources_registry.get(slug)
         if entry is None:
-            matched_file = _resolve_safe_evidence_file(sha, evidence_dirs) if sha else None
+            verified_file = _load_verified_evidence_file(sha, evidence_dirs) if sha else None
             pdf_rel: Optional[str] = None
             text_excerpt = ""
-            if matched_file is not None:
+            if verified_file is not None:
+                matched_file, verified_bytes = verified_file
                 if matched_file.suffix.lower() == ".pdf" and local_archive_viewer:
                     pdf_name = f"{sha[:12]}.pdf"
                     pdf_rel = f"sources/raw/{pdf_name}"
-                    raw_pdfs_to_copy[pdf_name] = matched_file
+                    raw_pdfs_to_copy[pdf_name] = verified_bytes
                 elif matched_file.suffix.lower() in (".txt", ".md", ".html", ".json"):
                     kind_low = str(cite.get("source_kind") or "").strip().lower()
-                    is_third_party_article = "media" in kind_low or "article" in kind_low or "news" in kind_low
-                    if local_archive_viewer or not is_third_party_article:
-                        try:
-                            text_excerpt = matched_file.read_text(encoding="utf-8", errors="replace")[:4000]
-                        except OSError:
-                            text_excerpt = ""
+                    redist_status = str(cite.get("redistribution_status") or "").strip().lower()
+                    is_public_redistributable = (
+                        kind_low in _PUBLIC_REDISTRIBUTABLE_SOURCE_KINDS
+                        or cite.get("public_redistributable") is True
+                        or redist_status in {"public_redistributable", "open_license", "official_public_notice"}
+                    )
+                    if local_archive_viewer or is_public_redistributable:
+                        text_excerpt = verified_bytes.decode("utf-8", errors="replace")[:4000]
             entry = {
                 "slug": slug,
                 "cite": dict(cite),
@@ -2081,9 +2125,33 @@ def build_multi_club_public_site(
             "function filterSeason(btn, season) {\n"
             "  document.querySelectorAll('.filters .filter-pill').forEach(b => b.classList.remove('active'));\n"
             "  btn.classList.add('active');\n"
-            "  document.querySelectorAll('article.card-body h3, article.card-body table.wiki-table').forEach(el => {\n"
-            "    if (season === 'ALL') { el.classList.remove('hidden'); return; }\n"
-            "  });\n"
+            "  const body = document.querySelector('article.card-body');\n"
+            "  if (!body) return;\n"
+            "  const children = Array.from(body.children);\n"
+            "  const blocks = [];\n"
+            "  let cur = null;\n"
+            "  for (const el of children) {\n"
+            "    const tag = el.tagName;\n"
+            "    if (tag === 'H3') {\n"
+            "      const m = (el.textContent || '').trim().match(/^(\\d{4}-\\d{4})\\b/);\n"
+            "      if (m) {\n"
+            "        cur = { season: m[1], els: [el] };\n"
+            "        blocks.push(cur);\n"
+            "        continue;\n"
+            "      }\n"
+            "      cur = null;\n"
+            "    } else if (tag === 'H1' || tag === 'H2') {\n"
+            "      cur = null;\n"
+            "    } else if (cur) {\n"
+            "      cur.els.push(el);\n"
+            "    }\n"
+            "  }\n"
+            "  for (const blk of blocks) {\n"
+            "    const show = (season === 'ALL' || blk.season === season);\n"
+            "    for (const el of blk.els) {\n"
+            "      el.classList.toggle('hidden', !show);\n"
+            "    }\n"
+            "  }\n"
             "}\n"
             "</script>"
             if c_seasons
@@ -2452,8 +2520,8 @@ def build_multi_club_public_site(
     if local_archive_viewer and raw_pdfs_to_copy:
         raw_dir = sources_dir / "raw"
         raw_dir.mkdir(parents=True, exist_ok=True)
-        for pdf_name, src_pdf in raw_pdfs_to_copy.items():
-            shutil.copy2(src_pdf, raw_dir / pdf_name)
+        for pdf_name, pdf_bytes in raw_pdfs_to_copy.items():
+            (raw_dir / pdf_name).write_bytes(pdf_bytes)
     for s_slug, s_entry in sources_registry.items():
         c_item = s_entry["cite"]
         s_title = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1: \2", str(c_item.get("label") or c_item.get("title") or s_slug).strip())

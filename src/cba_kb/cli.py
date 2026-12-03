@@ -599,6 +599,7 @@ def main():
     q.add_argument('--allow-synthetic-stubs',action='store_true',default=False)
     q.add_argument('--no-single-bundle',action='store_true',default=False)
     q.add_argument('--reference-year',type=int,default=2026)
+    q.add_argument('--production-floors',action='store_true',default=False)
     q=sub.add_parser('assemble-history-seed')
     q.add_argument('--source',type=Path,required=True)
     q.add_argument('--output',type=Path,required=True)
@@ -2596,6 +2597,7 @@ def main():
                 reject_synthetic_stubs=not bool(a.allow_synthetic_stubs),
                 build_single_bundle=not bool(a.no_single_bundle),
                 reference_year=a.reference_year,
+                enforce_production_floors=bool(getattr(a, 'production_floors', False)),
             )
         elif a.command == 'mcp-serve':
             if a.legacy_snowball or (a.data_dir is None and a.bundle_tarball is None and a.shard_dir is None and a.r2_shard_prefix is None):

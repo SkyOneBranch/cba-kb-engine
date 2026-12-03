@@ -444,7 +444,7 @@ def normalize_csv_contract_fields(
             }
 
     # Class 1: <valid_term_prefix><ClubRegistry club> glued into contract_term_official
-    bleed = detect_csv_contract_term_bleed(term_raw, former)
+    bleed = detect_csv_contract_term_bleed(term_raw, former, registry=reg)
     if bleed is not None:
         club_tok = str(bleed["matched_club_suffix"])
         prefix = term_raw[: -len(club_tok)].strip()
@@ -485,13 +485,37 @@ def normalize_csv_contract_fields(
 def detect_csv_contract_term_bleed(
     contract_term_raw: Optional[str],
     former_club_raw: Optional[str] = None,
+    *,
+    registry: Optional[ClubRegistry] = None,
 ) -> Optional[Dict[str, Any]]:
     """Detect CSV column bleed such as a club name glued onto the end of `contract_term_official`."""
     term = str(contract_term_raw or "").strip()
-    if not term:
+    if not term or _VALID_CONTRACT_TERM_RE.fullmatch(term):
         return None
     former = str(former_club_raw or "").strip()
-    for club_tok in _CLUB_BLEED_SUFFIXES:
+    reg = registry or get_default_club_registry()
+
+    # Generic split: <valid_contract_term_prefix><ClubRegistry strict club suffix>
+    # Scan from shortest prefix (longest suffix) so full sponsor names stay intact.
+    for split_idx in range(1, len(term) - 1):
+        prefix = term[:split_idx].strip()
+        suffix = term[split_idx:].strip()
+        if not prefix or len(suffix) < 2:
+            continue
+        if _VALID_CONTRACT_TERM_RE.fullmatch(prefix) and reg.resolve_strict(suffix).is_resolved:
+            return {
+                "anomaly_code": "FORMAT_ANOMALY_PENDING_CHECK",
+                "display_label": NULL_STATE_DISPLAY_ZH["FORMAT_ANOMALY_PENDING_CHECK"],
+                "field": "contract_term_official",
+                "matched_club_suffix": suffix,
+                "former_club_empty": not bool(former),
+                "raw_value": term,
+            }
+
+    # Fallback for unrecoverable bleeds (garbled prefix + known club suffix)
+    candidate_suffixes: List[str] = list(dict.fromkeys([*reg.iter_linkable_names(), *_CLUB_BLEED_SUFFIXES]))
+    candidate_suffixes.sort(key=len, reverse=True)
+    for club_tok in candidate_suffixes:
         if term.endswith(club_tok) and len(term) > len(club_tok):
             return {
                 "anomaly_code": "FORMAT_ANOMALY_PENDING_CHECK",
@@ -1528,7 +1552,8 @@ def collect_person_registration_history(
     from .club_registry import get_default_club_registry
 
     reg = registry or get_default_club_registry()
-    merged: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    merged: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    base_keys_present: Dict[Tuple[str, str], List[Tuple[str, str, str]]] = {}
 
     def _ingest(rows: Sequence[Mapping[str, Any]], source_kind: str) -> None:
         for r in rows or ():
@@ -1562,7 +1587,7 @@ def collect_person_registration_history(
                 club_disp = cand.canonical_name if cand else "未记录"
             if not oid and not club_disp:
                 continue
-            key = (season, oid or club_disp)
+            base_key = (season, oid or club_disp)
             method = str(r.get("registration_method") or r.get("registration_stage") or "").strip()
             cat = str(r.get("contract_category") or r.get("display_contract_category") or "").strip()
             term = str(r.get("contract_expires_on") or r.get("contract_term_raw") or r.get("contract_term_official") or "").strip()
@@ -1570,6 +1595,30 @@ def collect_person_registration_history(
             status = str(r.get("display_status") or r.get("registration_status") or r.get("status") or "注册完成").strip()
             if status in ("ACTIVE", "RETAINED", "JOINED", "REGISTERED"):
                 status = "注册完成"
+            if source_kind == "ledger" and base_key in base_keys_present:
+                existing_key = base_keys_present[base_key][0]
+                existing = merged[existing_key]
+                if club_disp and (not existing["club"] or existing["club"] == existing["organization_id"]):
+                    existing["club"] = club_disp
+                if method and existing["registration_method"] in ("", "常规注册"):
+                    existing["registration_method"] = method
+                if cat and existing["contract_category"] in ("", "未公示"):
+                    existing["contract_category"] = cat
+                if term and existing["contract_term"] in ("", "未公示"):
+                    existing["contract_term"] = term
+                if former and existing["former_club"] in ("", "—"):
+                    existing["former_club"] = former
+                if status and existing["status"] in ("", "待核实"):
+                    existing["status"] = status
+                continue
+
+            ev_sig = "|".join([
+                cat or ("FOREIGN" if source_kind == "foreign" else ""),
+                term,
+                method or "常规注册",
+                former,
+            ])
+            key = (season, oid or club_disp, ev_sig)
             existing = merged.get(key)
             if existing is None:
                 merged[key] = {
@@ -1582,6 +1631,7 @@ def collect_person_registration_history(
                     "former_club": former or "—",
                     "status": status,
                 }
+                base_keys_present.setdefault(base_key, []).append(key)
             else:
                 if club_disp and (not existing["club"] or existing["club"] == existing["organization_id"]):
                     existing["club"] = club_disp

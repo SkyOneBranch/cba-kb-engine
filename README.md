@@ -4,7 +4,7 @@
 
 **CBA-KB is an open-source research and document engine for Chinese Basketball Association (CBA) basketball.** It helps researchers and AI tools organize player records, league notices, interviews, and media reports without confusing an unverified statement with a confirmed fact.
 
-**Latest official Engine release: [v2.6.1](https://github.com/SkyOneBranch/cba-kb-engine/releases/tag/v2.6.1) ([all GitHub Releases](https://github.com/SkyOneBranch/cba-kb-engine/releases/latest)).**
+**Latest official Engine release: [v2.6.3](https://github.com/SkyOneBranch/cba-kb-engine/releases/tag/v2.6.3) ([all GitHub Releases](https://github.com/SkyOneBranch/cba-kb-engine/releases/latest)).**
 
 ## Why CBA-KB?
 
