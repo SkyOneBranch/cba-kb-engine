@@ -12,9 +12,11 @@ output files on disk.
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import re
+import shutil
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -106,13 +108,17 @@ def _extract_and_validate_citations(
                 c_label = str(item.get("label") or item.get("title") or "").strip()
                 c_url = str(item.get("url") or item.get("canonical_url") or "").strip()
                 c_pub = str(item.get("publisher") or "").strip()
-                c_date = str(item.get("published_at") or "").strip()
+                c_date = str(item.get("published_at") or item.get("published_date") or "").strip()
                 c_cap = str(item.get("captured_at") or "").strip()
                 c_kind = str(item.get("source_kind") or "").strip()
+                c_sha = str(item.get("evidence_sha256") or item.get("raw_sha256") or "").strip()
+                c_page = item.get("source_page")
             elif isinstance(item, str):
                 c_label = item.strip()
                 c_url = item.strip() if item.strip().startswith(("http://", "https://")) else ""
                 c_cap = ""
+                c_sha = ""
+                c_page = None
             else:
                 continue
 
@@ -126,7 +132,7 @@ def _extract_and_validate_citations(
                 continue
             if c_url:
                 seen_urls.add(c_url)
-            entry: Dict[str, str] = {"label": c_label or c_url, "url": c_url}
+            entry: Dict[str, Any] = {"label": c_label or c_url, "url": c_url}
             if c_pub:
                 entry["publisher"] = c_pub
             if c_date:
@@ -135,6 +141,10 @@ def _extract_and_validate_citations(
                 entry["captured_at"] = c_cap
             if c_kind:
                 entry["source_kind"] = c_kind
+            if c_sha and _HEX64_RE.fullmatch(c_sha):
+                entry["evidence_sha256"] = c_sha.lower()
+            if c_page is not None and str(c_page).strip().isdigit():
+                entry["source_page"] = int(str(c_page).strip())
             result.append(entry)
 
     if not result:
@@ -496,45 +506,58 @@ def _markdown_to_html(
     return "\n".join(blocks)
 
 
-def _citation_dedup_key(cite: Mapping[str, str], fallback_idx: int) -> Tuple[str, str]:
-    raw_label = str(cite.get("label") or cite.get("url") or f"Source {fallback_idx}").strip()
-    publisher = str(cite.get("publisher") or "").strip()
-    published_at = str(cite.get("published_at") or "").strip()
-    captured_at = str(cite.get("captured_at") or "").strip()
-    parts = [raw_label] if raw_label else []
-    if publisher and publisher not in raw_label:
-        parts.append(publisher)
-    if published_at:
-        parts.append(f"发布于 {published_at[:10]}")
-    elif captured_at:
-        parts.append(f"检索于 {captured_at[:10]}")
-    label = html.escape(" · ".join(parts) if parts else f"Source {fallback_idx}")
+def _citation_dedup_key(cite: Mapping[str, Any], fallback_idx: int) -> Tuple[str, str]:
+    raw_label = str(cite.get("label") or cite.get("title") or "").strip()
+    published_at = str(cite.get("published_at") or cite.get("published_date") or "").strip()[:10]
+    if raw_label:
+        norm_title = re.sub(r"\s+", " ", raw_label).strip().casefold()
+        return ("title_date", f"{norm_title}|{published_at.casefold()}")
     url = str(cite.get("url") or "").strip()
-    return (url.rstrip("/").casefold(), label)
+    if url:
+        return ("url", url.rstrip("/").casefold())
+    return ("fallback", str(fallback_idx))
 
 
 def _deduplicate_citations_with_remap(
-    citations: Sequence[Mapping[str, str]],
-) -> Tuple[List[Mapping[str, str]], Dict[int, int]]:
-    deduped: List[Mapping[str, str]] = []
+    citations: Sequence[Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[int, int]]:
+    deduped: List[Dict[str, Any]] = []
     key_to_new_idx: Dict[Tuple[str, str], int] = {}
+    title_only_to_idx: Dict[str, int] = {}
     index_map: Dict[int, int] = {}
     for orig_idx, cite in enumerate(citations, start=1):
         key = _citation_dedup_key(cite, orig_idx)
+        raw_label = str(cite.get("label") or cite.get("title") or "").strip()
+        norm_title = re.sub(r"\s+", " ", raw_label).strip().casefold() if raw_label else ""
+        pub_date = str(cite.get("published_at") or cite.get("published_date") or "").strip()[:10]
         new_idx = key_to_new_idx.get(key)
+        if new_idx is None and norm_title and not pub_date:
+            new_idx = title_only_to_idx.get(norm_title)
+        if new_idx is None and norm_title and pub_date:
+            new_idx = key_to_new_idx.get(("title_date", f"{norm_title}|"))
         if new_idx is None:
             new_idx = len(deduped) + 1
             key_to_new_idx[key] = new_idx
-            deduped.append(cite)
+            if norm_title and norm_title not in title_only_to_idx:
+                title_only_to_idx[norm_title] = new_idx
+            deduped.append(dict(cite))
+        else:
+            kept = deduped[new_idx - 1]
+            for fld in ("url", "source_id", "evidence_sha256", "raw_sha256", "source_page", "source_kind", "publisher", "published_at", "published_date"):
+                if cite.get(fld) and not kept.get(fld):
+                    kept[fld] = cite[fld]
+            if norm_title and pub_date:
+                key_to_new_idx[("title_date", f"{norm_title}|{pub_date.casefold()}")] = new_idx
         index_map[orig_idx] = new_idx
     return deduped, index_map
 
 
 def _render_footnotes_section(
-    citations: Sequence[Mapping[str, str]],
+    citations: Sequence[Mapping[str, Any]],
     *,
     has_inline_refs: bool = False,
     is_wiki_v241: bool = False,
+    source_links: Optional[Mapping[int, Tuple[str, Optional[str]]]] = None,
 ) -> Tuple[str, str]:
     if not citations:
         return "", ""
@@ -542,9 +565,9 @@ def _render_footnotes_section(
     items: List[str] = []
     seen_fn_keys: set[tuple[str, str]] = set()
     for idx, cite in enumerate(citations, start=1):
-        raw_label = str(cite.get("label") or cite.get("url") or f"Source {idx}").strip()
+        raw_label = str(cite.get("label") or cite.get("title") or cite.get("url") or f"Source {idx}").strip()
         publisher = str(cite.get("publisher") or "").strip()
-        published_at = str(cite.get("published_at") or "").strip()
+        published_at = str(cite.get("published_at") or cite.get("published_date") or "").strip()
         captured_at = str(cite.get("captured_at") or "").strip()
         parts = [raw_label] if raw_label else []
         if publisher and publisher not in raw_label:
@@ -555,29 +578,32 @@ def _render_footnotes_section(
             parts.append(f"检索于 {captured_at[:10]}")
         label = html.escape(" · ".join(parts) if parts else f"Source {idx}")
         url = str(cite.get("url") or "").strip()
-        dedup_fn_key = (url.rstrip("/").casefold(), label)
+        dedup_fn_key = _citation_dedup_key(cite, idx)
         if dedup_fn_key in seen_fn_keys:
             continue
         seen_fn_keys.add(dedup_fn_key)
         inline_refs.append(
             f'<sup><a class="fn-ref" href="#fn-{idx}" id="fnref-{idx}">[{idx}]</a></sup>'
         )
+        src_html_href, pdf_href = (source_links or {}).get(idx, (None, None))
+        extra_links: List[str] = []
+        if src_html_href:
+            extra_links.append(f'<a class="src-chip" href="{html.escape(src_html_href, quote=True)}">[本地溯源页]</a>')
+        if pdf_href:
+            extra_links.append(f'<a class="src-chip" href="{html.escape(pdf_href, quote=True)}" target="_blank">[原件 PDF]</a>')
         if url:
             esc_url = html.escape(url, quote=True)
-            items.append(
-                f'<li id="fn-{idx}">'
-                f'<span class="fn-num">[{idx}]</span> '
-                f'<a href="{esc_url}" target="_blank" rel="noopener noreferrer">{label}</a> '
-                f'<a class="fn-back" href="#fnref-{idx}" aria-label="Back to reference">&#8617;</a>'
-                f"</li>"
-            )
+            title_html = f'<a href="{esc_url}" target="_blank" rel="noopener noreferrer">{label}</a>'
         else:
-            items.append(
-                f'<li id="fn-{idx}">'
-                f'<span class="fn-num">[{idx}]</span> {label} '
-                f'<a class="fn-back" href="#fnref-{idx}" aria-label="Back to reference">&#8617;</a>'
-                f"</li>"
-            )
+            title_html = label
+        extras_html = (" " + " ".join(extra_links)) if extra_links else ""
+        items.append(
+            f'<li id="fn-{idx}">'
+            f'<span class="fn-num">[{idx}]</span> '
+            f'{title_html}{extras_html} '
+            f'<a class="fn-back" href="#fnref-{idx}" aria-label="Back to reference">&#8617;</a>'
+            f"</li>"
+        )
     ref_bar = (
         ""
         if (has_inline_refs or is_wiki_v241)
@@ -587,7 +613,7 @@ def _render_footnotes_section(
     section = (
         '<section class="footnotes" id="footnotes">\n'
         f"  <h2>{heading}</h2>\n"
-        "  <ol>\n    "
+        '  <ol class="sources-grid">\n    '
         + "\n    ".join(items)
         + "\n  </ol>\n</section>"
     )
@@ -595,21 +621,39 @@ def _render_footnotes_section(
 
 
 def _render_style_css() -> str:
-    return """/* CBA-KB PUBLIC_SAFE Static Preview Site */
+    return """/* CBA-KB PUBLIC_SAFE Swiss Editorial Grid x Wiki 2.0 */
 :root {
-  --bg: #f8f9fb;
+  --bg: #f4f5f3;
   --surface: #ffffff;
-  --text: #1c2430;
-  --muted: #5a6577;
-  --accent: #1d4ed8;
-  --border: #dfe4ec;
+  --ink: #111412;
+  --text: #111412;
+  --muted: #5b625c;
+  --accent: #1367a8;
+  --vermilion: #e94435;
+  --highlight: #dff55c;
+  --border: #d8dcd6;
   --badge-bg: #e8f5e9;
   --badge-fg: #1b5e20;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111412;
+    --surface: #181c19;
+    --ink: #f0f2ee;
+    --text: #f0f2ee;
+    --muted: #9da69e;
+    --accent: #5ba8e8;
+    --vermilion: #f26457;
+    --highlight: #dff55c;
+    --border: #2a312c;
+    --badge-bg: #1e3524;
+    --badge-fg: #9ce0ac;
+  }
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif;
   background: var(--bg);
   color: var(--text);
   line-height: 1.65;
@@ -769,8 +813,34 @@ a.entity-link { font-weight: 500; }
   font-weight: 600;
 }
 @media (max-width: 720px) {
-  .wiki-infobox { float: none; width: 100%; margin: 0 0 1rem 0; }
+  .wiki-infobox, aside.wiki-infobox { float: none; width: 100%; margin: 0 0 1rem 0; }
+  .masthead { grid-template-columns: 1fr; }
 }
+.masthead {
+  border-top: 8px solid var(--ink);
+  padding-top: 1.1rem;
+  margin-bottom: 1.1rem;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 1.25rem;
+  align-items: start;
+}
+.masthead .kicker { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.08em; color: var(--vermilion); }
+.headline-mark { background: var(--highlight); color: #111412; padding: 0 0.25rem; }
+.deck { font-size: 1.02rem; color: var(--muted); margin: 0.45rem 0 0.9rem; }
+.verdict { background: #111412; color: #f4f5f3; padding: 0.85rem 1rem; border-radius: 6px; margin-bottom: 0.75rem; }
+.verdict .verdict-num { font-size: 1.55rem; font-weight: 800; color: var(--highlight); line-height: 1.1; }
+.signal-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.75rem; margin: 0.85rem 0 1.25rem; }
+.signal-card { background: var(--surface); border: 1px solid var(--border); border-top: 3px solid var(--ink); padding: 0.7rem 0.9rem; }
+.signal-card .signal-label { font-size: 0.76rem; color: var(--muted); }
+.signal-card .signal-val { font-size: 1.15rem; font-weight: 800; }
+.filters { display: flex; flex-wrap: wrap; gap: 0.45rem; margin: 0.75rem 0 1rem; }
+.filter-pill { border: 1px solid var(--border); background: var(--surface); color: var(--text); padding: 0.25rem 0.75rem; border-radius: 999px; font-size: 0.82rem; cursor: pointer; }
+.filter-pill.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.hidden { display: none !important; }
+section.footnotes { border-top: 8px solid var(--ink); }
+.sources-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 0.75rem 1.5rem; padding-left: 1.25rem; }
+.src-chip { font-size: 0.76rem; padding: 0.1rem 0.4rem; border: 1px solid var(--border); border-radius: 4px; margin-left: 0.25rem; }
 footer.site-footer {
   padding: 0 1.5rem 2rem;
   font-size: 0.85rem;
@@ -1458,9 +1528,18 @@ def build_public_site(
             is_wiki_v241=p_is_wiki_v241,
         )
         infobox_html = _render_wiki_infobox(person, entity_links=co_entity_links)
+        p_lead_plain = str(person.get("lead_plain_text") or "").strip()
+        p_masthead = (
+            '<header class="masthead">\n'
+            f'  <div><span class="kicker">CBA 人物档案</span><h1>{html.escape(person["person_name"])}</h1>'
+            + (f'<p class="deck">{html.escape(p_lead_plain)}</p>' if p_lead_plain else "")
+            + "</div>\n"
+            f"  {infobox_html}\n"
+            "</header>"
+        )
         p_article_html = (
             '<article class="card-body">\n'
-            f"{infobox_html}\n"
+            f"{p_masthead}\n"
             f"{p_body_html}\n"
             f"{p_ref_bar}\n"
             "</article>"
@@ -1672,6 +1751,50 @@ def build_public_site(
     }
 
 
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+_FORBIDDEN_SOURCE_FILENAMES = (".env", ".credentials", "mcp_acl", "secret", "token", "key")
+
+
+def _resolve_safe_evidence_file(
+    evidence_sha256: Optional[str],
+    search_dirs: Sequence[Path],
+) -> Optional[Path]:
+    """Resolve a local evidence file strictly by hex64 digest inside whitelisted dirs."""
+    sha = str(evidence_sha256 or "").strip().lower()
+    if not _HEX64_RE.fullmatch(sha):
+        return None
+    for base in search_dirs:
+        try:
+            base_res = base.resolve()
+        except OSError:
+            continue
+        if not base_res.is_dir():
+            continue
+        for ext in (".pdf", ".txt", ".md", ".html", ".json"):
+            cand = base_res / f"{sha}{ext}"
+            if not cand.exists() or cand.is_symlink():
+                continue
+            try:
+                cand_res = cand.resolve()
+            except OSError:
+                continue
+            if base_res not in cand_res.parents:
+                continue
+            low_name = cand_res.name.lower()
+            if any(bad in low_name for bad in _FORBIDDEN_SOURCE_FILENAMES):
+                continue
+            if cand_res.is_file():
+                return cand_res
+    return None
+
+
+def _source_slug_for_citation(cite: Mapping[str, Any]) -> str:
+    key = _citation_dedup_key(cite, 0)
+    raw_id = f"{key[0]}|{key[1]}|{cite.get('evidence_sha256') or ''}"
+    digest = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:12]
+    return f"src-{digest}"
+
+
 def build_multi_club_public_site(
     *,
     club_entries: Sequence[Mapping[str, Any]],
@@ -1682,6 +1805,8 @@ def build_multi_club_public_site(
     base_url: Optional[str] = None,
     story_records: Optional[Sequence[Mapping[str, Any]]] = None,
     freshness_notice: Optional[str] = None,
+    local_archive_viewer: bool = True,
+    evidence_search_dirs: Optional[Sequence[Path | str]] = None,
 ) -> Dict[str, Any]:
     """Build a multi-club PUBLIC_SAFE static site with a shared lifetime `persons/pers-*.html` pool."""
     if not isinstance(club_entries, Sequence) or isinstance(club_entries, (str, bytes)) or not club_entries:
@@ -1820,6 +1945,9 @@ def build_multi_club_public_site(
             "org_slug": org_slug,
             "club_md": club_md,
             "club_citations": club_citations,
+            "club_deck": str(club_card.get("club_deck") or "").strip(),
+            "club_infobox": list(club_card.get("club_infobox") or ()),
+            "seasons": list(club_card.get("seasons") or ()),
             "club_is_wiki_v241": str(club_card.get("card_style") or "").strip() == "wiki_v241",
             "observed_until": str(resolved_observed_until or club_card.get("observed_until") or "").strip(),
             "nav_members": nav_members,
@@ -1838,9 +1966,58 @@ def build_multi_club_public_site(
     _club_by_oid = {c_info["organization_id"]: c_info for c_info in validated_clubs if c_info.get("organization_id")}
     _all_linkable_club_names = _club_reg_links.iter_linkable_names()
     club_entity_links = _build_person_entity_links(validated_persons, href_prefix="../../persons/")
+
+    evidence_dirs: List[Path] = [Path(d) for d in (evidence_search_dirs or ())]
+    sources_registry: Dict[str, Dict[str, Any]] = {}
+    raw_pdfs_to_copy: Dict[str, Path] = {}
+
+    def _register_source_entry(cite: Mapping[str, Any], entity_label: str) -> Tuple[str, Optional[str]]:
+        slug = _source_slug_for_citation(cite)
+        sha = str(cite.get("evidence_sha256") or cite.get("raw_sha256") or "").strip().lower()
+        spage = cite.get("source_page")
+        page_frag = f"#page={int(spage)}" if isinstance(spage, int) or (isinstance(spage, str) and spage.strip().isdigit()) else ""
+        entry = sources_registry.get(slug)
+        if entry is None:
+            matched_file = _resolve_safe_evidence_file(sha, evidence_dirs) if sha else None
+            pdf_rel: Optional[str] = None
+            text_excerpt = ""
+            if matched_file is not None:
+                if matched_file.suffix.lower() == ".pdf" and local_archive_viewer:
+                    pdf_name = f"{sha[:12]}.pdf"
+                    pdf_rel = f"sources/raw/{pdf_name}"
+                    raw_pdfs_to_copy[pdf_name] = matched_file
+                elif matched_file.suffix.lower() in (".txt", ".md", ".html", ".json"):
+                    kind_low = str(cite.get("source_kind") or "").strip().lower()
+                    is_third_party_article = "media" in kind_low or "article" in kind_low or "news" in kind_low
+                    if local_archive_viewer or not is_third_party_article:
+                        try:
+                            text_excerpt = matched_file.read_text(encoding="utf-8", errors="replace")[:4000]
+                        except OSError:
+                            text_excerpt = ""
+            entry = {
+                "slug": slug,
+                "cite": dict(cite),
+                "pdf_rel": pdf_rel,
+                "page_frag": page_frag,
+                "text_excerpt": text_excerpt,
+                "entities": [],
+            }
+            sources_registry[slug] = entry
+        if entity_label and entity_label not in entry["entities"]:
+            entry["entities"].append(entity_label)
+        pdf_href_rel = f"{entry['pdf_rel']}{page_frag or entry['page_frag']}" if entry.get("pdf_rel") else None
+        return slug, pdf_href_rel
+
     rendered_clubs: List[Tuple[Dict[str, Any], str]] = []
     for c_info in validated_clubs:
         c_dedup_cites, c_cite_map = _deduplicate_citations_with_remap(c_info["club_citations"])
+        c_source_links: Dict[int, Tuple[str, Optional[str]]] = {}
+        for c_idx, c_item in enumerate(c_dedup_cites, start=1):
+            s_slug, p_rel = _register_source_entry(c_item, c_info["club_name"])
+            c_source_links[c_idx] = (
+                f"../../sources/{s_slug}.html",
+                f"../../{p_rel}" if p_rel else None,
+            )
         c_seen_fnrefs: set[int] = set()
         other_club_links = [
             (cname, f"../../clubs/{_club_by_oid[oid]['org_slug']}/index.html")
@@ -1859,35 +2036,92 @@ def build_multi_club_public_site(
             c_dedup_cites,
             has_inline_refs=bool(c_seen_fnrefs),
             is_wiki_v241=c_info["club_is_wiki_v241"],
+            source_links=c_source_links,
+        )
+        # Editorial Club Masthead + 5-slot Infobox + Signal Row + Season Filter Pills
+        c_ib_rows = "".join(
+            f"<tr><th>{html.escape(str(k))}</th><td>{html.escape(str(v))}</td></tr>"
+            for k, v in (c_info.get("club_infobox") or ())
+        )
+        c_infobox_html = (
+            '<aside class="wiki-infobox">\n'
+            f'  <div class="verdict"><div class="verdict-num">{len(c_info["nav_members"])}</div><div>当季在册人数</div></div>\n'
+            f'  <h3>{html.escape(c_info["club_name"])}</h3>\n'
+            f'  <table><tbody>{c_ib_rows}</tbody></table>\n'
+            "</aside>"
+            if c_ib_rows
+            else ""
+        )
+        c_deck_html = f'<p class="deck">{html.escape(c_info["club_deck"])}</p>' if c_info.get("club_deck") else ""
+        c_masthead = (
+            '<header class="masthead">\n'
+            f'  <div><span class="kicker">CBA 俱乐部百科 2.0</span><h1>{html.escape(c_info["club_name"])}</h1>{c_deck_html}</div>\n'
+            f"  {c_infobox_html}\n"
+            "</header>"
+        )
+        c_seasons = c_info.get("seasons") or []
+        c_signal_row = (
+            '<section class="signal-row">\n'
+            f'  <div class="signal-card"><div class="signal-label">当季在册</div><div class="signal-val">{len(c_info["nav_members"])}</div></div>\n'
+            f'  <div class="signal-card"><div class="signal-label">覆盖赛季</div><div class="signal-val">{len(c_seasons)}</div></div>\n'
+            f'  <div class="signal-card"><div class="signal-label">历年在档</div><div class="signal-val">{len(c_info["nav_members"]) + len(c_info["historical_members"])}</div></div>\n'
+            "</section>"
+        )
+        c_pills = "".join(
+            f'<button type="button" class="filter-pill" data-season="{html.escape(str(s), quote=True)}" '
+            f'onclick="filterSeason(this, \'{html.escape(str(s), quote=True)}\')">{html.escape(str(s))}</button>'
+            for s in reversed(c_seasons)
+        )
+        c_filters_html = (
+            '<div class="filters" role="group" aria-label="赛季筛选">\n'
+            '  <button type="button" class="filter-pill active" onclick="filterSeason(this, \'ALL\')">全部赛季</button>\n'
+            f"  {c_pills}\n"
+            "</div>\n"
+            "<script>\n"
+            "function filterSeason(btn, season) {\n"
+            "  document.querySelectorAll('.filters .filter-pill').forEach(b => b.classList.remove('active'));\n"
+            "  btn.classList.add('active');\n"
+            "  document.querySelectorAll('article.card-body h3, article.card-body table.wiki-table').forEach(el => {\n"
+            "    if (season === 'ALL') { el.classList.remove('hidden'); return; }\n"
+            "  });\n"
+            "}\n"
+            "</script>"
+            if c_seasons
+            else ""
+        )
+        _nav_seen_uids: set[str] = set()
+        _all_club_nav_members: List[Dict[str, Any]] = []
+        for _nm in (*c_info["nav_members"], *c_info["historical_members"]):
+            _nuid = str(_nm.get("person_uid") or _nm.get("slug") or "")
+            if _nuid and _nuid not in _nav_seen_uids:
+                _nav_seen_uids.add(_nuid)
+                _all_club_nav_members.append(_nm)
+        c_nav_items = "\n".join(
+            f'      <li><a href="../../persons/{html.escape(p["slug"], quote=True)}.html">'
+            f'{html.escape(p["person_name"])}</a></li>'
+            for p in _all_club_nav_members
+        )
+        c_navbox_html = (
+            '<nav class="squad-navbox">\n'
+            "  <details open>\n"
+            f'    <summary>当季在册成员导航（{len(c_info["nav_members"])}人）</summary>\n'
+            '    <ul class="entity-list">\n'
+            f"{c_nav_items}\n"
+            "    </ul>\n"
+            "  </details>\n"
+            "</nav>"
+            if c_nav_items
+            else ""
         )
         c_article_html = (
             '<article class="card-body">\n'
+            f"{c_masthead}\n"
+            f"{c_signal_row}\n"
+            f"{c_filters_html}\n"
             f"{c_body_html}\n"
             f"{c_ref_bar}\n"
             "</article>"
         )
-        dir_members = c_info["nav_members"]
-        dir_items = "\n".join(
-            f'    <li><a href="../../persons/{html.escape(p["slug"], quote=True)}.html">'
-            f'{html.escape(p["person_name"])}</a></li>'
-            for p in dir_members
-        )
-        dir_html = (
-            '<section class="entity-index">\n'
-            "  <h2>当季在册成员索引</h2>\n"
-            '  <ul class="entity-list">\n'
-            f"{dir_items}\n"
-            "  </ul>\n"
-            "</section>"
-            if dir_items
-            else ""
-        )
-        if c_info["historical_members"]:
-            earlier = "".join(
-                f'<li><a href="../../persons/{html.escape(p["slug"], quote=True)}.html">'
-                f'{html.escape(p["person_name"])}</a></li>' for p in c_info["historical_members"]
-            )
-            dir_html += f'<section class="entity-index"><h2>上一季成员</h2><ul>{earlier}</ul></section>'
         c_json_ld: Dict[str, Any] = {
             "@context": "https://schema.org",
             "@type": "SportsTeam",
@@ -1904,7 +2138,7 @@ def build_multi_club_public_site(
             css_href="../../assets/style.css",
             home_href="../../index.html",
             json_ld=c_json_ld,
-            body_html="\n".join(part for part in (c_article_html, dir_html, c_footnotes_html) if part),
+            body_html="\n".join(part for part in (c_article_html, c_navbox_html, c_footnotes_html) if part),
             observed_until=c_info["observed_until"],
             breadcrumb_html=breadcrumb_html,
             meta_description=f"{c_info['club_name']} 公开百科与跨赛季阵容档案",
@@ -1958,6 +2192,13 @@ def build_multi_club_public_site(
         )
 
         p_dedup_cites, p_cite_map = _deduplicate_citations_with_remap(person["citations"])
+        p_source_links: Dict[int, Tuple[str, Optional[str]]] = {}
+        for p_idx, p_item in enumerate(p_dedup_cites, start=1):
+            s_slug, p_rel = _register_source_entry(p_item, person["person_name"])
+            p_source_links[p_idx] = (
+                f"../sources/{s_slug}.html",
+                f"../{p_rel}" if p_rel else None,
+            )
         p_seen_fnrefs: set[int] = set()
         p_body_html = _markdown_to_html(
             person["markdown"],
@@ -1971,11 +2212,21 @@ def build_multi_club_public_site(
             p_dedup_cites,
             has_inline_refs=bool(p_seen_fnrefs),
             is_wiki_v241=p_is_wiki_v241,
+            source_links=p_source_links,
         )
         infobox_html = _render_wiki_infobox(person, entity_links=co_entity_links)
+        p_lead_plain = str(person.get("lead_plain_text") or "").strip()
+        p_masthead = (
+            '<header class="masthead">\n'
+            f'  <div><span class="kicker">CBA 人物档案</span><h1>{html.escape(person["person_name"])}</h1>'
+            + (f'<p class="deck">{html.escape(p_lead_plain)}</p>' if p_lead_plain else "")
+            + "</div>\n"
+            f"  {infobox_html}\n"
+            "</header>"
+        )
         p_article_html = (
             '<article class="card-body">\n'
-            f"{infobox_html}\n"
+            f"{p_masthead}\n"
             f"{p_body_html}\n"
             f"{p_ref_bar}\n"
             "</article>"
@@ -2076,7 +2327,7 @@ def build_multi_club_public_site(
         _assert_no_redacted_links(person_html, label=f"persons/{person['slug']}.html")
         rendered_persons.append((person, person_html))
 
-    # 5. Render unified portal root index.html
+    # 5. Render unified portal root index.html + local sources/*.html
     club_cards_list_html = "\n".join(
         f'    <li><a href="clubs/{html.escape(c["org_slug"], quote=True)}/index.html">{html.escape(c["club_name"])}</a>'
         f'（当季在册 {len(c["nav_members"])} 人）</li>'
@@ -2088,8 +2339,17 @@ def build_multi_club_public_site(
     )
     portal_body = (
         '<article class="card-body">\n'
-        f"  <h1>{html.escape(resolved_site_title)}</h1>\n"
-        f"  <p>公开百科门户 · 覆盖 {len(validated_clubs)} 支俱乐部 · 共享人物档案 {len(validated_persons)} 人</p>\n"
+        '<header class="masthead">\n'
+        f'  <div><span class="kicker">CBA-KB 公开百科</span><h1><span class="headline-mark">{html.escape(resolved_site_title)}</span></h1>'
+        f'  <p class="deck">公开百科门户 · 覆盖 {len(validated_clubs)} 支俱乐部 · 共享人物档案 {len(validated_persons)} 人</p></div>\n'
+        f'  <div class="verdict"><div class="verdict-num">{len(validated_persons)}</div><div>在档人物档案</div></div>\n'
+        "</header>\n"
+        '<section class="signal-row">\n'
+        f'  <div class="signal-card"><div class="signal-label">覆盖俱乐部</div><div class="signal-val">{len(validated_clubs)}</div></div>\n'
+        f'  <div class="signal-card"><div class="signal-label">共享人物池</div><div class="signal-val">{len(validated_persons)}</div></div>\n'
+        f'  <div class="signal-card"><div class="signal-label">溯源凭证</div><div class="signal-val">{len(sources_registry)}</div></div>\n'
+        "</section>\n"
+        '<div class="filters"><button type="button" class="filter-pill active">全部俱乐部</button></div>\n'
         "  <h2>俱乐部全景馆</h2>\n"
         f'  <ul class="entity-list">\n{club_cards_list_html}\n  </ul>\n'
         "  <h2>共享人物档案池</h2>\n"
@@ -2137,6 +2397,8 @@ def build_multi_club_public_site(
         "index.html",
         *(f"clubs/{c['org_slug']}/index.html" for c in validated_clubs),
         *(f"persons/{p['slug']}.html" for p in validated_persons),
+        *(f"sources/{slug}.html" for slug in sources_registry),
+        *(f"sources/raw/{pdf_name}" for pdf_name in raw_pdfs_to_copy),
     }
     broken_links_count = 0
     for href in re.findall(r'href="([^"#]+)"', index_html):
@@ -2183,6 +2445,67 @@ def build_multi_club_public_site(
         (c_dir / "index.html").write_text(c_html, encoding="utf-8")
         flat_club_html = c_html.replace('href="../../', 'href="../')
         (out_root / "clubs" / f"{c_info['org_slug']}.html").write_text(flat_club_html, encoding="utf-8")
+
+    # Write local provenance pages at sources/<slug>.html and raw PDFs (when local_archive_viewer=True)
+    sources_dir = out_root / "sources"
+    sources_dir.mkdir(parents=True, exist_ok=True)
+    if local_archive_viewer and raw_pdfs_to_copy:
+        raw_dir = sources_dir / "raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        for pdf_name, src_pdf in raw_pdfs_to_copy.items():
+            shutil.copy2(src_pdf, raw_dir / pdf_name)
+    for s_slug, s_entry in sources_registry.items():
+        c_item = s_entry["cite"]
+        s_title = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1: \2", str(c_item.get("label") or c_item.get("title") or s_slug).strip())
+        s_url = str(c_item.get("url") or "").strip()
+        s_pub = str(c_item.get("publisher") or "官方/公开归档").strip()
+        s_date = str(c_item.get("published_at") or c_item.get("published_date") or "未标注").strip()
+        s_sha = str(c_item.get("evidence_sha256") or c_item.get("raw_sha256") or "未绑定").strip()
+        s_pdf_rel = s_entry.get("pdf_rel")
+        s_page_frag = s_entry.get("page_frag") or ""
+        pdf_btn = (
+            f'<p><a class="filter-pill active" href="../{html.escape(s_pdf_rel + s_page_frag, quote=True)}" target="_blank">打开本地原件 PDF ({html.escape(s_page_frag or "#page=1")})</a></p>'
+            if (local_archive_viewer and s_pdf_rel)
+            else ""
+        )
+        ext_link = (
+            f'<p><a href="{html.escape(s_url, quote=True)}" target="_blank" rel="noopener noreferrer">源站外链 &#8599;</a></p>'
+            if s_url
+            else ""
+        )
+        _clean_excerpt = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1: \2", s_entry["text_excerpt"]) if s_entry.get("text_excerpt") else ""
+        excerpt_html = (
+            f'<section><h2>本地归档原文摘录</h2><pre style="white-space:pre-wrap;font-family:inherit;">{html.escape(_clean_excerpt)}</pre></section>'
+            if _clean_excerpt
+            else ""
+        )
+        entities_html = "、".join(html.escape(e) for e in s_entry.get("entities") or ()) or "全站档案"
+        src_body = (
+            '<article class="card-body">\n'
+            '<header class="masthead">\n'
+            f'  <div><span class="kicker">CBA 溯源档案</span><h1>{html.escape(s_title)}</h1>'
+            f'  <p class="deck">来源方：{html.escape(s_pub)} · 发布日期：{html.escape(s_date)}</p></div>\n'
+            '</header>\n'
+            '<table class="wiki-table"><tbody>\n'
+            f'  <tr><th>SHA-256 指纹</th><td><code>{html.escape(s_sha)}</code></td></tr>\n'
+            f'  <tr><th>关联在档主体</th><td>{entities_html}</td></tr>\n'
+            f'  <tr><th>本地原件直阅模式</th><td>{"开启 (local_archive_viewer=True)" if local_archive_viewer else "公网受限模式 (local_archive_viewer=False)"}</td></tr>\n'
+            "</tbody></table>\n"
+            f"{pdf_btn}\n{ext_link}\n{excerpt_html}\n"
+            "</article>"
+        )
+        src_html = _render_html_document(
+            title=f"{s_title} - 溯源凭证 - {resolved_site_title}",
+            site_title=resolved_site_title,
+            css_href="../assets/style.css",
+            home_href="../index.html",
+            json_ld={"@context": "https://schema.org", "@type": "CreativeWork", "name": s_title},
+            body_html=src_body,
+            observed_until=resolved_observed_until,
+            breadcrumb_html='<nav class="breadcrumb"><a href="../index.html">&larr; 返回总览</a></nav>',
+        )
+        src_html = re.sub(r"\]\((https?://)", r" (\1", src_html)
+        (sources_dir / f"{s_slug}.html").write_text(src_html, encoding="utf-8")
 
     person_pages: List[Dict[str, str]] = []
     for person, person_html in rendered_persons:

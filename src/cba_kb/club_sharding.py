@@ -49,6 +49,51 @@ def local_public_rights_generation(output: Path) -> str | None:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _read_attestation_key_file(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        current = os.fstat(stream.fileno())
+        if not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid() or current.st_mode & 0o077:
+            raise ValueError("UNSAFE_SHARD_ATTESTATION_KEY")
+        key = stream.read(4096)
+    if len(key) == 32:
+        return key
+    stripped = key.strip()
+    if len(stripped) < 16:
+        raise ValueError("INVALID_SHARD_ATTESTATION_KEY")
+    return hashlib.sha256(stripped).digest()
+
+
+def find_shard_attestation_key(shard_dir: Path | str | None, *, manifest: dict | None = None) -> bytes | None:
+    """Discover and validate the shard attestation key for any shard directory name."""
+    setting = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
+    if setting:
+        return _read_attestation_key_file(Path(setting))
+    if shard_dir is None:
+        return None
+    root = Path(shard_dir)
+    candidates = [
+        root / ".shard-attestation-key",
+        root.parent / f".{root.name}.shard-attestation-key",
+    ]
+    if root.name == "shards":
+        candidates.append(root.parent.parent / f".{root.parent.name}.shard-attestation-key")
+    for cand in candidates:
+        try:
+            return _read_attestation_key_file(cand)
+        except FileNotFoundError:
+            continue
+    if manifest is not None and isinstance(manifest.get("engine_attestation"), str):
+        for cand in sorted(root.parent.glob(".*.shard-attestation-key")):
+            try:
+                key = _read_attestation_key_file(cand)
+            except (FileNotFoundError, OSError, ValueError):
+                continue
+            if _is_attested(manifest, key):
+                return key
+    return None
+
+
 def refresh_attestation_key(output: Path | None, *, create: bool = False) -> bytes | None:
     """Read the operator-owned signing key outside the published artifact."""
     setting = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")

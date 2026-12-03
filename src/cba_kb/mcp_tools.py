@@ -987,6 +987,10 @@ class KnowledgeDataset:
                     organizations.extend(o for o in parsed["organizations"] if isinstance(o, dict))
                 elif isinstance(parsed, list):
                     organizations.extend(o for o in parsed if isinstance(o, dict))
+            elif fname_low in ("master_rows.jsonl", "master_rows.json"):
+                master_rows.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low in ("foreign_rows.jsonl", "foreign_rows.json"):
+                foreign_rows.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low == "master.csv" or (fname_low.endswith(".csv") and ("domestic" in fname_low or "foreign" in fname_low)):
                 master_rows.extend(_parse_csv_bytes(data))
             elif "game_logs" in parent_names and (fname_low.endswith(".json") or fname_low.endswith(".jsonl")):
@@ -1156,7 +1160,7 @@ class KnowledgeDataset:
             raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
         dataset = cls._from_shard_snapshot(
             files, manifest, blob, local_output=root.parent if root.name == "shards" else None,
-            demand_ledger_path=demand_ledger_path, clubs=clubs,
+            demand_ledger_path=demand_ledger_path, clubs=clubs, shard_dir=root,
         )
         dataset.record_loaded_supply()
         return dataset
@@ -1164,10 +1168,10 @@ class KnowledgeDataset:
     load_from_shards = from_sharded_dir
 
     @classmethod
-    def _from_shard_snapshot(cls, files, manifest, blob, *, local_output, demand_ledger_path, clubs):
-        from .club_sharding import _is_attested, refresh_attestation_key
+    def _from_shard_snapshot(cls, files, manifest, blob, *, local_output, demand_ledger_path, clubs, shard_dir=None):
+        from .club_sharding import _is_attested, find_shard_attestation_key, refresh_attestation_key
 
-        key = refresh_attestation_key(local_output)
+        key = find_shard_attestation_key(shard_dir, manifest=manifest) if shard_dir is not None else refresh_attestation_key(local_output)
         audited = _is_attested(manifest, key)
         if key is not None and not audited:
             raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
@@ -1877,6 +1881,14 @@ class KnowledgeDataset:
                     for f in person_facts
                 ],
             }
+            from .canonical_projection import collect_person_registration_history
+            result["registration_history"] = collect_person_registration_history(
+                uid,
+                self.master_rows,
+                self.foreign_rows,
+                self.roster_ledger,
+                registry=self.club_registry,
+            )
 
         if "bio" in sections:
             bio_out = copy.deepcopy(bio)

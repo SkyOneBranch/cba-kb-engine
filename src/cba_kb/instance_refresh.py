@@ -413,6 +413,224 @@ def _old_business(previous):
             if Path(name).stem not in {"official_events", "identity_links", "ruleset_versions"}}
 
 
+def _anchor_ten_year_registrations(
+    master_rows: List[Dict[str, Any]],
+    *,
+    persons: List[Dict[str, Any]],
+    roster_ledger: Sequence[Mapping[str, Any]],
+    season_stats: Sequence[Mapping[str, Any]],
+    game_logs: Sequence[Mapping[str, Any]],
+    organizations: Sequence[Mapping[str, Any]],
+) -> int:
+    """Three-tier deterministic cross-season registration anchoring.
+
+    Tier 1: Same-(name, season, org_id) corroboration against season_stats / game_logs.
+    Tier 2: Bidirectional same-club continuation & former_club transfer-chain propagation.
+    Tier 3: Same-season same-name collision or uncorroborated island circuit breaker (stays None).
+    """
+    from .club_registry import ClubRegistry
+
+    registry = ClubRegistry(organizations)
+    persons_by_uid = {
+        str(p.get("person_uid") or "").strip(): p
+        for p in persons
+        if isinstance(p, dict) and str(p.get("person_uid") or "").strip()
+    }
+
+    def _norm_nm(val: Any) -> str:
+        return re.sub(r"[\s·•.\-_]+", "", str(val or "").strip()).casefold()
+
+    def _start_yr(s: str) -> Optional[int]:
+        m = re.match(r"^(\d{4})-", str(s or "").strip())
+        return int(m.group(1)) if m else None
+
+    def _canon_oid(tok: Any, season: str = "") -> str:
+        raw = str(tok or "").strip()
+        if not raw:
+            return ""
+        res = registry.resolve_strict(raw, season=season or None)
+        if res.is_resolved and res.organization_id:
+            return res.organization_id
+        return ""
+
+    # Detect same-season same-name collisions across all master_rows (Tier 3 circuit breaker)
+    name_season_counts: Counter = Counter()
+    for r in master_rows:
+        if not isinstance(r, Mapping):
+            continue
+        nm = _norm_nm(r.get("player") or r.get("player_name"))
+        ss = str(r.get("season") or "").strip()
+        if nm and ss:
+            name_season_counts[(nm, ss)] += 1
+    collided_keys = {k for k, cnt in name_season_counts.items() if cnt > 1}
+
+    # Build Tier 1 stats corroboration index: (norm_name, season, org_id) -> set(person_uid)
+    stats_anchor_by_key: Dict[Tuple[str, str, str], set[str]] = defaultdict(set)
+    stats_by_name_season: Dict[Tuple[str, str], set[Tuple[str, str]]] = defaultdict(set)
+    for st in (*season_stats, *game_logs):
+        if not isinstance(st, Mapping):
+            continue
+        uid = str(st.get("person_uid") or "").strip()
+        if not uid.startswith("PERS-"):
+            continue
+        p_obj = persons_by_uid.get(uid)
+        nm = _norm_nm(st.get("player_name") or (p_obj.get("canonical_name") if p_obj else ""))
+        ss = str(st.get("season") or "").strip()
+        oid = _canon_oid(st.get("organization_id") or st.get("club"), ss)
+        if nm and ss and oid:
+            stats_anchor_by_key[(nm, ss, oid)].add(uid)
+            stats_by_name_season[(nm, ss)].add((uid, oid))
+
+    # Seed known_anchors: norm_name -> {season: set((person_uid, org_id))}
+    known_anchors: Dict[str, Dict[str, set[Tuple[str, str]]]] = defaultdict(lambda: defaultdict(set))
+    for (nm, ss), pairs in stats_by_name_season.items():
+        if (nm, ss) not in collided_keys and len(pairs) == 1:
+            known_anchors[nm][ss].update(pairs)
+    for rl in roster_ledger:
+        if not isinstance(rl, Mapping):
+            continue
+        uid = str(rl.get("person_uid") or "").strip()
+        if not uid.startswith("PERS-"):
+            continue
+        p_obj = persons_by_uid.get(uid)
+        nm = _norm_nm(rl.get("canonical_name") or rl.get("player") or (p_obj.get("canonical_name") if p_obj else ""))
+        ss = str(rl.get("season") or "").strip()
+        oid = _canon_oid(rl.get("organization_id") or rl.get("club"), ss)
+        if nm and ss and oid:
+            known_anchors[nm][ss].add((uid, oid))
+
+    # Index master_rows by (norm_name, season) for Tier 2 reverse former_club lookups
+    rows_by_name_season: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    for r in master_rows:
+        if not isinstance(r, dict):
+            continue
+        nm = _norm_nm(r.get("player") or r.get("player_name"))
+        ss = str(r.get("season") or "").strip()
+        oid = _canon_oid(r.get("organization_id") or r.get("club_official"), ss)
+        if oid and not r.get("organization_id"):
+            r["organization_id"] = oid
+        uid = str(r.get("person_uid") or "").strip()
+        if uid.startswith("PERS-") and nm and ss and oid:
+            known_anchors[nm][ss].add((uid, oid))
+        if nm and ss:
+            rows_by_name_season[(nm, ss)].append(r)
+
+    def _bind_row(r: Dict[str, Any], uid: str, tier: str) -> None:
+        r["person_uid"] = uid
+        r["player_uid"] = uid
+        r["identity_track"] = "VERIFIED_PERS"
+        r["anchoring_tier"] = tier
+
+    newly_bound = 0
+    # Tier 1 pass
+    for r in master_rows:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("person_uid") or "").strip().startswith("PERS-"):
+            continue
+        nm = _norm_nm(r.get("player") or r.get("player_name"))
+        ss = str(r.get("season") or "").strip()
+        if not nm or not ss or (nm, ss) in collided_keys:
+            continue
+        oid = _canon_oid(r.get("organization_id") or r.get("club_official"), ss)
+        if not oid:
+            continue
+        cands = stats_anchor_by_key.get((nm, ss, oid), set())
+        if len(cands) == 1:
+            uid = next(iter(cands))
+            _bind_row(r, uid, "CORROBORATED_BY_SEASON_STATS")
+            known_anchors[nm][ss].add((uid, oid))
+            newly_bound += 1
+
+    # Tier 2 bidirectional fixed-point pass
+    for _ in range(15):
+        changed = False
+        for r in master_rows:
+            if not isinstance(r, dict):
+                continue
+            if str(r.get("person_uid") or "").strip().startswith("PERS-"):
+                continue
+            nm = _norm_nm(r.get("player") or r.get("player_name"))
+            ss = str(r.get("season") or "").strip()
+            yr = _start_yr(ss)
+            if not nm or not ss or yr is None or (nm, ss) in collided_keys:
+                continue
+            oid = _canon_oid(r.get("organization_id") or r.get("club_official"), ss)
+            if not oid:
+                continue
+            former_oid = _canon_oid(r.get("former_club_raw") or r.get("former_club"), ss)
+            matched_uids: set[str] = set()
+
+            prev_ss = f"{yr - 1}-{yr}"
+            for prev_uid, prev_oid in known_anchors.get(nm, {}).get(prev_ss, set()):
+                if prev_oid == oid or (former_oid and former_oid == prev_oid):
+                    matched_uids.add(prev_uid)
+
+            next_ss = f"{yr + 1}-{yr + 2}"
+            next_pairs = known_anchors.get(nm, {}).get(next_ss, set())
+            if next_pairs:
+                next_rows = rows_by_name_season.get((nm, next_ss), [])
+                next_former_oids = {
+                    _canon_oid(nr.get("former_club_raw") or nr.get("former_club"), next_ss)
+                    for nr in next_rows
+                }
+                for next_uid, next_oid in next_pairs:
+                    if next_oid == oid or oid in next_former_oids:
+                        matched_uids.add(next_uid)
+
+            if len(matched_uids) == 1:
+                uid = next(iter(matched_uids))
+                _bind_row(r, uid, "CORROBORATED_BY_TRANSFER_CHAIN")
+                known_anchors[nm][ss].add((uid, oid))
+                newly_bound += 1
+                changed = True
+        if not changed:
+            break
+
+    # Backfill role_tenures for newly anchored rows
+    touched_uids: set[str] = set()
+    for r in master_rows:
+        if not isinstance(r, Mapping):
+            continue
+        uid = str(r.get("person_uid") or "").strip()
+        if not uid.startswith("PERS-"):
+            continue
+        p_obj = persons_by_uid.get(uid)
+        if p_obj is None:
+            continue
+        ss = str(r.get("season") or "").strip()
+        oid = _canon_oid(r.get("organization_id") or r.get("club_official"), ss)
+        if not ss or not oid:
+            continue
+        club_disp = str(r.get("club_official") or r.get("organization_name") or oid).strip()
+        tenures = p_obj.setdefault("role_tenures", [])
+        exists = any(
+            isinstance(t, Mapping)
+            and _canon_oid(t.get("organization_id") or t.get("organization_name"), ss) == oid
+            and str(t.get("season_start") or "") <= ss <= str(t.get("season_end") or t.get("season_start") or "")
+            for t in tenures
+        )
+        if not exists:
+            tenures.append(
+                {
+                    "organization_id": oid,
+                    "organization_name": club_disp,
+                    "club": club_disp,
+                    "season_start": ss,
+                    "season_end": ss,
+                    "role": "PLAYER",
+                    "display_status": str(r.get("display_status") or "注册完成"),
+                }
+            )
+            touched_uids.add(uid)
+
+    for uid in touched_uids:
+        p_obj = persons_by_uid.get(uid)
+        if p_obj is not None:
+            _normalize_role_tenures(p_obj)
+    return newly_bound
+
+
 def refresh_instance_shards(
     instance_dir: Path | str,
     output_dir: Path | str,
@@ -421,6 +639,7 @@ def refresh_instance_shards(
     reject_synthetic_stubs: bool = True,
     build_single_bundle: bool = True,
     reference_year: int = 2026,
+    local_archive_viewer: bool = True,
 ) -> Dict[str, Any]:
     """Build, audit, and read back a complete local publication."""
     if not Path(instance_dir).is_dir():
@@ -455,6 +674,7 @@ def refresh_instance_shards(
                     source, files, candidate, previous=previous, history=history,
                     public_rights_generation=local_public_rights_generation(out), revocations=revocations, deletions=deletions, reject_synthetic_stubs=reject_synthetic_stubs,
                     build_single_bundle=build_single_bundle, reference_year=reference_year, attestation_key=key,
+                    local_archive_viewer=local_archive_viewer,
                 )
                 if operation_ids:
                     write_json(candidate / "refresh_applied_revocations.json", operation_ids)
@@ -1187,6 +1407,7 @@ def _build_refresh_output(
     reject_synthetic_stubs: bool,
     build_single_bundle: bool,
     reference_year: int,
+    local_archive_viewer: bool = True,
 ) -> tuple[dict, list, dict]:
     paths = sorted(files)
     source_manifest = source.manifest_sha
@@ -1581,6 +1802,11 @@ def _build_refresh_output(
         conflicts_out=req260_conflicts, dispositions_out=req260_reg_dispositions,
         canonical_facts_out=req260_canonical_facts,
     )
+    _effective_roster_ledger = (
+        _parse_json_or_jsonl_bytes((staging / "club_season_roster_ledger.jsonl").read_bytes())
+        if (staging / "club_season_roster_ledger.jsonl").is_file()
+        else roster_ledger
+    )
     # REQ-262 Module 1: Single temporal active state machine + strip bio dynamic override + C8 bio.evidence_refs dedup
     _active_target_by_uid: Dict[str, str] = {}
     _last_reg_by_uid: Dict[str, tuple[str, str]] = {}
@@ -1974,13 +2200,44 @@ def _build_refresh_output(
     for _rk_u, _lin_entry in _unresolved_lineage_by_rk.items():
         if _rk_u not in _absorbed_rks:
             ten_year_lineage_inputs.append(_lin_entry)
+
+    # REQ-263 Module A2: 3-tier deterministic 10-year registration anchoring & role_tenures backfill
+    if master_rows:
+        _newly_anchored_cnt = _anchor_ten_year_registrations(
+            master_rows,
+            persons=persons,
+            roster_ledger=roster_ledger,
+            season_stats=norm_season,
+            game_logs=norm_games,
+            organizations=clubs,
+        )
+        if _newly_anchored_cnt > 0:
+            write_json(
+                staging / "person_registry.json",
+                {
+                    **(reg_doc if isinstance(reg_doc, dict) and reg_doc.get("schema") else {"schema": "cba-kb.person-registry.v1"}),
+                    "persons": persons,
+                },
+            )
+
     # Persist updated master_rows (containing full atomic contract fields) into staging for MCP shards
     if master_rows:
+        _unmerged_pers_uids = {
+            str(u.get("person_uid") or "").strip()
+            for u in (unmerge_rows or ())
+            if isinstance(u, Mapping) and u.get("person_uid")
+        } | set(isolated_uids or ())
+        _persisted_master = []
         for _mrow in master_rows:
             if isinstance(_mrow, dict):
                 _surl = str(_mrow.get("source_url") or "").strip()
                 if _surl.lower().startswith("<redacted-") and _surl.endswith(">"):
                     _mrow["source_url"] = ""
+                _muid = str(_mrow.get("person_uid") or _mrow.get("player_uid") or "").strip()
+                if _muid and _muid in _unmerged_pers_uids and str(_mrow.get("season") or "").strip() == target_season:
+                    continue
+                _persisted_master.append(_mrow)
+        master_rows = _persisted_master
         atomic(staging / "master_rows.jsonl", jsonl_bytes(master_rows))
     if foreign_rows:
         for _frow in foreign_rows:
@@ -2129,11 +2386,16 @@ def _build_refresh_output(
     for q in person_queries:
         candidates = exact_candidates.get(q, [])
         resolved = candidates[0] if q.startswith("PERS-") and len(candidates) == 1 else None
-        local_registry, local_roster = person_registry_arg, roster_ledger
+        local_registry, local_roster = person_registry_arg, _effective_roster_ledger
         if resolved is not None and q in registry_by_uid:
             local_registry = {**person_registry_arg, "persons": [registry_by_uid[q]]}
-            name = str(resolved.get("player_name") or "").strip().casefold()
-            local_roster = roster_by_person[q] + (roster_by_name[name] if q not in managed_registrations else [])
+            local_roster = [
+                r for r in _effective_roster_ledger
+                if isinstance(r, Mapping) and str(r.get("person_uid") or "").strip() == q
+            ]
+            if not local_roster and q not in managed_registrations:
+                name = str(resolved.get("player_name") or "").strip().casefold()
+                local_roster = roster_by_name[name]
         pcard = build_person_card(
             q,
             season=target_season,
@@ -2222,6 +2484,21 @@ def _build_refresh_output(
                 if _coid:
                     facets_by_org[_coid].append(dict(_cf))
 
+    _club_season_standings: List[Dict[str, Any]] = []
+    if (staging / "club_season_standings.jsonl").is_file():
+        _club_season_standings = [
+            dict(r) for r in _parse_json_or_jsonl_bytes((staging / "club_season_standings.jsonl").read_bytes())
+            if isinstance(r, Mapping)
+        ]
+    else:
+        for _hitem in [*history, source]:
+            _raw_cs = _hitem.files.get("club_season_standings.jsonl")
+            if _raw_cs:
+                _club_season_standings = [
+                    dict(r) for r in _parse_json_or_jsonl_bytes(_raw_cs) if isinstance(r, Mapping)
+                ]
+                break
+
     club_entries: List[Dict[str, Any]] = []
     for org in clubs:
         oid = str(org.get("organization_id") or "").strip()
@@ -2256,6 +2533,9 @@ def _build_refresh_output(
             social_posts=social_posts or None,
             output_dir=cards_dir / oid,
             observed_until=observed_until,
+            person_bio_profiles=bio_profiles,
+            career_stats=norm_season,
+            club_season_standings=_club_season_standings or None,
         )
         _append_notices(club_card, notices_by_org.get(oid, []))
         org_tokens = club_tokens_by_oid[oid]
@@ -2519,6 +2799,17 @@ def _build_refresh_output(
         }
 
     if club_entries:
+        _ev_search_dirs = [
+            d for d in (
+                Path(source.path) / "evidence",
+                Path(source.path) / "inbox",
+                Path(source.path).parent / "evidence",
+                Path(source.path).parent / "inbox",
+                *(Path(h.path) / "evidence" for h in history),
+                *(Path(h.path) / "inbox" for h in history),
+            )
+            if d.is_dir()
+        ]
         site_receipt = build_multi_club_public_site(
             club_entries=club_entries,
             person_cards=all_person_cards,
@@ -2527,6 +2818,8 @@ def _build_refresh_output(
             observed_until=observed_until,
             story_records=stories,
             freshness_notice=_freshness_summary["notice_zh"],
+            local_archive_viewer=local_archive_viewer,
+            evidence_search_dirs=_ev_search_dirs,
         )
         broken_links_total += int(site_receipt.get("broken_internal_links") or 0)
     pages, actual_broken = site_pages(public_site_root)

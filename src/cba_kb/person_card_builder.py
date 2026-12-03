@@ -2261,6 +2261,8 @@ def build_person_card(
         "player_uid": person.get("player_uid"),
         "player_id": person.get("player_id"),
         "current_club": effective_club,
+        "last_registered_season": person.get("last_registered_season"),
+        "last_registered_club": person.get("last_registered_club"),
         "clubs_history": person.get("clubs_history") or [],
         "registration_type": person.get("registration_type"),
         "position": person.get("position"),
@@ -2406,9 +2408,14 @@ def build_person_card(
                 if not resolved_person_uid and _norm_key(pd.get("canonical_name")) == _norm_key(player_name):
                     resolved_bio = pd
                     break
+        raw_bio_ev_refs: List[Mapping[str, Any]] = []
         if resolved_bio is not None:
+            raw_bio_ev_refs = [
+                dict(r) for r in (resolved_bio.get("evidence_refs") or ()) if isinstance(r, Mapping)
+            ]
             if vis == "public_safe":
                 resolved_bio = project_public_bio(resolved_bio)
+            resolved_bio["current_club"] = effective_club
             payload["bio_profile"] = resolved_bio
 
         unified_map = payload.get("unified_profile") if isinstance(payload.get("unified_profile"), Mapping) else {}
@@ -2449,6 +2456,38 @@ def build_person_card(
             entity_role=effective_role,
             visibility=vis,
         )
+        for _raw_ref in raw_bio_ev_refs:
+            if _raw_ref.get("evidence_sha256") or _raw_ref.get("raw_sha256") or _raw_ref.get("source_page") is not None:
+                cit_reg.register(
+                    label=str(_raw_ref.get("label") or _raw_ref.get("title") or _raw_ref.get("url") or _raw_ref.get("source_url") or "").strip(),
+                    url=_raw_ref.get("url") or _raw_ref.get("canonical_url") or _raw_ref.get("source_url"),
+                    source_kind=_raw_ref.get("source_kind"),
+                    published_at=_raw_ref.get("published_at") or _raw_ref.get("published_date"),
+                    publisher=_raw_ref.get("publisher"),
+                    source_id=_raw_ref.get("source_id"),
+                    evidence_sha256=_raw_ref.get("evidence_sha256") or _raw_ref.get("raw_sha256"),
+                    source_page=_raw_ref.get("source_page"),
+                )
+        if not cit_reg.entries():
+            for _rl_ref in roster_ledger or ():
+                if not isinstance(_rl_ref, Mapping):
+                    continue
+                if str(_rl_ref.get("person_uid") or "").strip() != (resolved_person_uid or str(person.get("person_uid") or "").strip()):
+                    continue
+                _rl_url = str(_rl_ref.get("source_url") or "").strip()
+                if _rl_url.startswith(("https://", "http://")):
+                    _rl_cidx = cit_reg.register(
+                        label="CBA官方球员注册名单",
+                        url=_rl_url,
+                        source_kind="official_roster",
+                        evidence_sha256=str(_rl_ref.get("evidence_sha256") or _rl_ref.get("raw_sha256") or "").strip() or None,
+                        source_page=_rl_ref.get("source_page"),
+                    )
+                    if _rl_cidx is not None and isinstance(lead_paragraph_dict, dict):
+                        _lmd = str(lead_paragraph_dict.get("lead_markdown") or "").rstrip()
+                        if _lmd and f"[{_rl_cidx}]" not in _lmd:
+                            lead_paragraph_dict["lead_markdown"] = f"{_lmd}{cit_reg.format_ref(_rl_cidx)}"
+                    break
         payload["lead_paragraph"] = lead_paragraph_dict
 
         raw_sp = (
@@ -2486,6 +2525,24 @@ def build_person_card(
             has_bio=resolved_bio is not None,
         )
         payload["overall_verification_status"] = overall_verification_status
+
+        from .canonical_projection import collect_person_registration_history
+        from .club_registry import ClubRegistry
+        _uid_for_hist = resolved_person_uid or str(person.get("person_uid") or person.get("player_uid") or "").strip()
+        if _uid_for_hist:
+            _orgs_for_hist = (
+                instance.get("organizations")
+                if isinstance(instance, Mapping) and isinstance(instance.get("organizations"), Sequence)
+                else ()
+            )
+            _reg_for_hist = ClubRegistry(organizations=_orgs_for_hist) if _orgs_for_hist else None
+            payload["registration_history"] = collect_person_registration_history(
+                _uid_for_hist,
+                m_rows,
+                f_rows,
+                list(roster_ledger or ()),
+                registry=_reg_for_hist,
+            )
 
     raw_markdown = render_research_card(
         payload,

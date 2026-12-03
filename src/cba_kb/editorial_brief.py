@@ -559,16 +559,25 @@ def _register_evidence_ref_item(citation_registry: Optional[Any], ref: Any) -> O
     if citation_registry is None or not hasattr(citation_registry, "register"):
         return None
     if isinstance(ref, Mapping):
-        label = str(ref.get("label") or ref.get("title") or ref.get("url") or "").strip()
-        return _register_cite_duck(
-            citation_registry,
-            label=label,
-            url=ref.get("url") or ref.get("canonical_url"),
-            source_kind=ref.get("source_kind"),
-            published_at=ref.get("published_at"),
-            publisher=ref.get("publisher"),
-            source_id=ref.get("source_id"),
-        )
+        label = str(ref.get("label") or ref.get("title") or ref.get("url") or ref.get("source_url") or "").strip()
+        kwargs: Dict[str, Any] = {
+            "label": label,
+            "url": ref.get("url") or ref.get("canonical_url") or ref.get("source_url"),
+            "source_kind": ref.get("source_kind"),
+            "published_at": ref.get("published_at") or ref.get("published_date"),
+            "publisher": ref.get("publisher"),
+            "source_id": ref.get("source_id"),
+        }
+        if ref.get("evidence_sha256") or ref.get("raw_sha256"):
+            kwargs["evidence_sha256"] = ref.get("evidence_sha256") or ref.get("raw_sha256")
+        if ref.get("source_page") is not None:
+            kwargs["source_page"] = ref.get("source_page")
+        try:
+            return citation_registry.register(**kwargs)
+        except TypeError:
+            kwargs.pop("evidence_sha256", None)
+            kwargs.pop("source_page", None)
+            return citation_registry.register(**kwargs)
     if isinstance(ref, str) and ref.strip():
         s = ref.strip()
         is_url = s.startswith(("https://", "http://"))
@@ -661,13 +670,23 @@ def compose_wiki_lead_paragraph(
     jersey = _clean_wiki_field(bio.get("jersey_number") or reg.get("jersey_number") or for_reg.get("jersey_number"))
     raw_club = _clean_wiki_field(
         bio.get("current_club")
-        or dom_cur.get("club_official")
-        or for_reg.get("club")
         or reg.get("current_club")
     )
     roster_status = str(bio.get("roster_status") or reg.get("roster_status") or "").strip().upper()
     is_departed_club_token = bool(raw_club and raw_club.casefold() in _DEPARTED_CLUB_SENTINELS)
     club = None if is_departed_club_token else raw_club
+    last_reg_season = _clean_wiki_field(
+        reg.get("last_registered_season") or dom_cur.get("season") or for_reg.get("season")
+    )
+    last_reg_club = _clean_wiki_field(
+        reg.get("last_registered_club") or dom_cur.get("club_official") or for_reg.get("club")
+    )
+    if not last_reg_club and isinstance(unified.get("role_tenures"), Sequence):
+        for _rt in reversed(unified.get("role_tenures") or ()):
+            if isinstance(_rt, Mapping) and (_rt.get("organization_name") or _rt.get("club")):
+                last_reg_club = _clean_wiki_field(_rt.get("organization_name") or _rt.get("club"))
+                last_reg_season = last_reg_season or _clean_wiki_field(_rt.get("season_end") or _rt.get("season_start"))
+                break
     current_role_raw = _clean_wiki_field(bio.get("current_role"))
     youth_origin = _clean_wiki_field(bio.get("draft_or_youth_origin"))
     honors = [
@@ -789,6 +808,7 @@ def compose_wiki_lead_paragraph(
         and (
             is_departed_club_token
             or roster_status in _DEPARTED_ROSTER_STATUSES
+            or (club is None and bool(last_reg_club))
         )
     )
     is_rookie_or_unplayed = bool(
@@ -864,14 +884,17 @@ def compose_wiki_lead_paragraph(
             c1_parts.append(f"身高{valid_height}厘米")
         elif valid_weight:
             c1_parts.append(f"体重{valid_weight}公斤")
+        hist_club = club or last_reg_club
+        hist_season_prefix = f"{last_reg_season}赛季" if last_reg_season else ""
+        jersey_hist = f"身披{jersey}号球衣" if jersey else ""
         if roster_status in ("STAGED", "STAGED_FOREIGN", "STAGED_FOREIGN_25_26"):
-            if club:
-                c1_parts.append(f"曾阶段性注册并代表{club}出战CBA联赛")
+            if hist_club:
+                c1_parts.append(f"{hist_season_prefix}曾阶段性注册并代表{hist_club}出战CBA联赛")
             else:
                 c1_parts.append("曾阶段性注册出战CBA联赛")
         else:
-            if club:
-                c1_parts.append(f"曾效力于{club}，目前已离队")
+            if hist_club:
+                c1_parts.append(f"{hist_season_prefix}曾{jersey_hist}效力于{hist_club}，当季未见在册")
             else:
                 c1_parts.append("曾效力CBA联赛，目前已离队")
     elif lead_template == "ROOKIE_OR_UNPLAYED_YOUTH":

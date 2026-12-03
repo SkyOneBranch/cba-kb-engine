@@ -159,7 +159,7 @@ def run_semantic_invariants(
 
     invariants: Dict[str, Dict[str, Any]] = {
         f"INV-{i:02d}": {"violations": 0, "samples": []}
-        for i in range(1, 11)
+        for i in range(1, 13)
     }
 
     def _add_violation(inv_id: str, detail: str) -> None:
@@ -574,6 +574,74 @@ def run_semantic_invariants(
             f"mcp_sharded_career_stats_persons({mcp_sharded_career_stats_persons})!=html({html_pers_career_stats_persons})",
         )
 
+    # INV-11 & INV-12: Unregistered lead historical-tense guard + 10-year registration count identity lock
+    from .canonical_projection import collect_person_registration_history
+    html_text_by_uid: Dict[str, str] = {}
+    for _ph in person_htmls:
+        _ptxt = _ph.read_text(encoding="utf-8")
+        _m_id = re.search(r'"identifier"\s*:\s*"(PERS-[^"]+)"', _ptxt)
+        if _m_id:
+            html_text_by_uid[_m_id.group(1).casefold()] = _ptxt
+
+    for _p in ds.persons:
+        if not isinstance(_p, Mapping):
+            continue
+        _uid = str(_p.get("person_uid") or "").strip()
+        if not _uid:
+            continue
+        _erole = str(_p.get("entity_role") or _p.get("primary_role") or "").strip().upper()
+        if _erole in {"CHRONICLER", "JOURNALIST", "REPORTER", "MEDIA_CHRONICLER"}:
+            continue
+        _ptxt = html_text_by_uid.get(_uid.casefold())
+        if _ptxt is None:
+            continue
+        if not _p.get("current_club"):
+            _m_deck = re.search(r'<p class="deck">(.*?)</p>', _ptxt, flags=re.S)
+            if not _m_deck:
+                _m_deck = re.search(r'<article[^>]*class="[^"]*card-body[^"]*"[^>]*>.*?<p>(.*?)</p>', _ptxt, flags=re.S)
+            _lead_plain = _html.unescape(re.sub(r"<[^>]+>", "", _m_deck.group(1))).strip() if _m_deck else ""
+            if _lead_plain and "效力于" in _lead_plain and not re.search(r"曾[^。；]*效力于", _lead_plain):
+                _add_violation("INV-11", f"{_uid}:present_tense_lead_on_unregistered_player")
+
+        _dossier_inv12 = ds.tool_get_person_dossier({"person_uid": _uid}, auth)
+        _mcp_reg_hist = _dossier_inv12.get("registration_history") or []
+        _bound_reg_hist = collect_person_registration_history(
+            _uid, ds.master_rows, ds.foreign_rows, ds.roster_ledger, registry=registry
+        )
+        _m_reg_tbl = re.search(
+            r'CBA 历年注册与合同记录.*?</h2[^>]*>\s*<table[^>]*>.*?<tbody>(.*?)</tbody>',
+            _ptxt,
+            flags=re.S,
+        )
+        _html_reg_rows = len(re.findall(r"<tr\b", _m_reg_tbl.group(1))) if _m_reg_tbl else 0
+        if len(_mcp_reg_hist) != len(_bound_reg_hist) or len(_mcp_reg_hist) != _html_reg_rows:
+            _add_violation(
+                "INV-12",
+                f"{_uid}:mcp={len(_mcp_reg_hist)}:html={_html_reg_rows}:bound={len(_bound_reg_hist)}",
+            )
+
+    pre2025_bound_registration_rows = 0
+    for _mr in ds.master_rows:
+        if not isinstance(_mr, Mapping):
+            continue
+        _ms = str(_mr.get("season") or "").strip()
+        _m_yr = re.match(r"^(\d{4})-", _ms)
+        if _m_yr and 2017 <= int(_m_yr.group(1)) <= 2024:
+            if str(_mr.get("person_uid") or "").strip().startswith("PERS-"):
+                pre2025_bound_registration_rows += 1
+
+    broken_links_total = 0
+    for _hf in sorted(site_dir.rglob("*.html")):
+        _htxt = _hf.read_text(encoding="utf-8")
+        for _href in re.findall(r'href="([^"#]+)"', _htxt):
+            if _href.startswith(("http://", "https://", "mailto:", "javascript:", "data:")):
+                continue
+            _target = (_hf.parent / _href).resolve()
+            if site_dir.resolve() not in _target.parents and _target != site_dir.resolve():
+                broken_links_total += 1
+            elif not _target.exists():
+                broken_links_total += 1
+
     coach_discrepancy_count = sum(
         1 for f in ds.coach_role_facets if isinstance(f, Mapping) and f.get("has_institutional_discrepancy")
     )
@@ -592,6 +660,8 @@ def run_semantic_invariants(
         "html_career_stats_persons": html_career_stats_persons,
         "mcp_sharded_career_stats_persons": mcp_sharded_career_stats_persons,
         "unique_evidence_urls_total": len(unique_evidence_urls),
+        "pre2025_bound_registration_rows": pre2025_bound_registration_rows,
+        "broken_links_total": broken_links_total,
         "enabled_invariants": len(invariants),
     }
 
@@ -618,7 +688,8 @@ def run_semantic_invariants(
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if fail_closed and not passed:
+        failed_invs = [k for k, v in invariants.items() if v["violations"] > 0]
         raise ValueError(
-            f"SEMANTIC_INVARIANT_GATE_FAILED:violations={total_violations}:counter_failures={counter_lock_failures}"
+            f"SEMANTIC_INVARIANT_GATE_FAILED:violations={total_violations}:failed={failed_invs}:counter_failures={counter_lock_failures}"
         )
     return report

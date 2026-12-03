@@ -248,6 +248,8 @@ class CitationRegistry:
         captured_at: Optional[str] = None,
         publisher: Optional[str] = None,
         source_id: Optional[str] = None,
+        evidence_sha256: Optional[str] = None,
+        source_page: Optional[Any] = None,
     ) -> Optional[int]:
         raw_label = str(label or "").strip()
         raw_url = str(url or "").strip()
@@ -293,6 +295,7 @@ class CitationRegistry:
             return None
 
         display_label = clean_label or raw_url
+        norm_title_key = ("title_date", re.sub(r"\s+", " ", display_label).strip().casefold(), raw_date[:10].casefold()) if clean_label else None
         if raw_url:
             dedup_key: Any = ("url", raw_url.rstrip("/").casefold())
         else:
@@ -304,7 +307,19 @@ class CitationRegistry:
             )
 
         existing_idx = self._key_to_index.get(dedup_key)
+        if existing_idx is None and norm_title_key is not None:
+            existing_idx = self._key_to_index.get(norm_title_key)
         if existing_idx is not None:
+            existing_entry = self._entries[existing_idx - 1]
+            if raw_url and not existing_entry.get("url"):
+                existing_entry["url"] = raw_url
+                self._key_to_index[("url", raw_url.rstrip("/").casefold())] = existing_idx
+            if evidence_sha256 and not existing_entry.get("evidence_sha256"):
+                existing_entry["evidence_sha256"] = str(evidence_sha256).strip()
+            if source_page is not None and not existing_entry.get("source_page"):
+                existing_entry["source_page"] = source_page
+            if raw_kind and not existing_entry.get("source_kind"):
+                existing_entry["source_kind"] = raw_kind
             return existing_idx
 
         idx = len(self._entries) + 1
@@ -318,9 +333,13 @@ class CitationRegistry:
                 "captured_at": raw_cap or None,
                 "publisher": clean_pub or None,
                 "source_id": None if self._is_public else (raw_sid or None),
+                "evidence_sha256": str(evidence_sha256).strip() if evidence_sha256 else None,
+                "source_page": source_page,
             }
         )
         self._key_to_index[dedup_key] = idx
+        if norm_title_key is not None:
+            self._key_to_index[norm_title_key] = idx
         return idx
 
     def entries(self) -> List[Dict[str, Any]]:
@@ -1288,11 +1307,12 @@ def _render_wiki_v241_card(
         if youth_lines:
             lines.extend(["", "## 国字号及青年赛事经历", *youth_lines])
 
-    # 5. Registration & Contract Information (## 注册与合同信息) — omitted for CHRONICLER
+    # 5. Registration & Contract Information (## 注册与合同信息 & ## CBA 历年注册与合同记录) — omitted for CHRONICLER
+    reg_history = payload.get("registration_history") if isinstance(payload.get("registration_history"), list) else []
     dom_cur = reg_profile.get("domestic_current") if isinstance(reg_profile.get("domestic_current"), Mapping) else None
     dom_hist = reg_profile.get("domestic_history") if isinstance(reg_profile.get("domestic_history"), list) else []
     for_reg = reg_profile.get("foreign_registration") if isinstance(reg_profile.get("foreign_registration"), Mapping) else None
-    if not is_chronicler and (dom_cur or for_reg or reg_profile.get("current_club")):
+    if not is_chronicler and (reg_history or dom_cur or for_reg or reg_profile.get("current_club")):
         reg_lines: List[str] = []
         club_disp = str(
             (dom_cur or {}).get("club_official")
@@ -1318,7 +1338,7 @@ def _render_wiki_v241_card(
                 reg_lines.append(f"- 国籍：{for_reg['nationality']}")
             if for_reg.get("published_at"):
                 reg_lines.append(f"- 外援注册公示时间：{for_reg['published_at']}")
-        if dom_hist:
+        if dom_hist and not reg_history:
             for h in dom_hist[:3]:
                 if not isinstance(h, Mapping):
                     continue
@@ -1328,6 +1348,29 @@ def _render_wiki_v241_card(
                 reg_lines.append(f"- 历史注册（{h_s}）：{h_c}｜{h_cat}")
         if reg_lines:
             lines.extend(["", "## 注册与合同信息", *reg_lines])
+        if reg_history:
+            lines.extend([
+                "",
+                "## CBA 历年注册与合同记录",
+                "",
+                "| 赛季 | 俱乐部 | 注册方式 | 合同类别 | 合同期限 | 原俱乐部 | 注册状态 |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ])
+            for hr in reg_history:
+                if not isinstance(hr, Mapping):
+                    continue
+                h_season = str(hr.get("season") or "-").strip()
+                h_club = str(hr.get("club") or "-").strip()
+                h_method = str(hr.get("registration_method") or "-").strip()
+                h_cat = str(hr.get("contract_category") or "-").strip()
+                h_term = str(hr.get("contract_term") or "-").strip()
+                h_former = str(hr.get("former_club") or "—").strip()
+                h_status = str(hr.get("status") or "-").strip()
+                lines.append(
+                    f"| {h_season} | {h_club} | {h_method} | {h_cat} | {h_term} | {h_former} | {h_status} |"
+                )
+            lines.append("")
+            lines.append("- 薪资说明：官方仅公示合同类别与期限，个人实领薪资未公开")
 
     # 6. Narrative & Key Stories (## 人物故事与关键事件)
     proj_stories = payload.get("projected_stories")
