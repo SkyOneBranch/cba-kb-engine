@@ -1701,19 +1701,20 @@ class KnowledgeDataset:
             for o in rows:
                 if o.get("rights_verified") is False or o.get("rights_tier") != "D01_FACTUAL_INDEX_ONLY":
                     continue
-                refs = o.get("evidence_refs") or []
+                raw_refs = list(o.get("evidence_refs") or [])
+                if isinstance(o.get("evidence_ref"), Mapping):
+                    raw_refs.append(o["evidence_ref"])
                 verified_refs = [
                     dict(r)
-                    for r in refs
+                    for r in raw_refs
                     if isinstance(r, Mapping)
                     and bool(r.get("raw_sha256"))
                     and r.get("evidence_verification") != "UNVERIFIED_MISSING_RAW_SHA256"
                 ]
-                if refs and not verified_refs:
+                if not verified_refs:
                     continue
                 oc = dict(o)
-                if verified_refs:
-                    oc["evidence_refs"] = verified_refs
+                oc["evidence_refs"] = verified_refs
                 out.append(oc)
             return out
 
@@ -2546,13 +2547,13 @@ class KnowledgeDataset:
                     or (
                         o.get("rights_verified") is not False
                         and o.get("rights_tier") == "D01_FACTUAL_INDEX_ONLY"
-                        and (
-                            not (o.get("evidence_refs") or [])
-                            or any(
-                                isinstance(r, Mapping)
-                                and bool(r.get("raw_sha256"))
-                                and r.get("evidence_verification") != "UNVERIFIED_MISSING_RAW_SHA256"
-                                for r in (o.get("evidence_refs") or [])
+                        and any(
+                            isinstance(r, Mapping)
+                            and bool(r.get("raw_sha256"))
+                            and r.get("evidence_verification") != "UNVERIFIED_MISSING_RAW_SHA256"
+                            for r in (
+                                list(o.get("evidence_refs") or [])
+                                + ([o["evidence_ref"]] if isinstance(o.get("evidence_ref"), Mapping) else [])
                             )
                         )
                     )

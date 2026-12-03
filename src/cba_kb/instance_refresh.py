@@ -2108,20 +2108,23 @@ def _build_refresh_output(
 
     public_stats = [project_public_stat_row(row) for row in norm_season if stat_visible_to_tier(row, "public")]
     public_games = [project_public_stat_row(row) for row in norm_games if stat_visible_to_tier(row, "public")]
+    def _has_verified_public_overseas_ref(ot: Mapping[str, Any]) -> bool:
+        raw_refs = list(ot.get("evidence_refs") or [])
+        if isinstance(ot.get("evidence_ref"), Mapping):
+            raw_refs.append(ot["evidence_ref"])
+        return any(
+            isinstance(_r, Mapping)
+            and bool(_r.get("raw_sha256"))
+            and _r.get("evidence_verification") != "UNVERIFIED_MISSING_RAW_SHA256"
+            for _r in raw_refs
+        )
+
     _public_overseas_tenures = [
         _ot for _ot in overseas_tenures
         if isinstance(_ot, Mapping)
         and _ot.get("rights_verified") is not False
         and _ot.get("rights_tier") == "D01_FACTUAL_INDEX_ONLY"
-        and (
-            not (_ot.get("evidence_refs") or [])
-            or any(
-                isinstance(_r, Mapping)
-                and bool(_r.get("raw_sha256"))
-                and _r.get("evidence_verification") != "UNVERIFIED_MISSING_RAW_SHA256"
-                for _r in (_ot.get("evidence_refs") or [])
-            )
-        )
+        and _has_verified_public_overseas_ref(_ot)
     ]
     for q in person_queries:
         candidates = exact_candidates.get(q, [])
@@ -2314,10 +2317,40 @@ def _build_refresh_output(
         except (ValueError, UnicodeDecodeError):
             (staging / "pinyin_lookup.json").unlink(missing_ok=True)
 
-    _rs_blob = source.files.get("active_status_reconcile_signals.json") or source.files.get("data/active_status_reconcile_signals.json")
+    def _read_reconcile_signals_blob(item: Any) -> Optional[bytes]:
+        files_map = getattr(item, "files", None)
+        if not isinstance(files_map, Mapping):
+            return None
+        blob = files_map.get("active_status_reconcile_signals.json") or files_map.get("data/active_status_reconcile_signals.json")
+        if blob is not None:
+            return blob
+        tar_bytes = files_map.get("shared_core.tar.gz")
+        if not tar_bytes:
+            return None
+        import io
+        import tarfile
+        from pathlib import PurePosixPath
+        try:
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+                for member in tf.getmembers():
+                    if not member.isreg() or member.size > 20 * 1024 * 1024:
+                        continue
+                    norm_name = member.name.replace("\\", "/").lstrip("./")
+                    parts = PurePosixPath(norm_name).parts
+                    if not parts or any(p in ("", ".", "..") for p in parts) or norm_name.startswith("/"):
+                        continue
+                    if PurePosixPath(norm_name).name.lower() == "active_status_reconcile_signals.json":
+                        extracted = tf.extractfile(member)
+                        if extracted is not None:
+                            return extracted.read()
+        except (tarfile.TarError, EOFError, OSError, ValueError):
+            return None
+        return None
+
+    _rs_blob = _read_reconcile_signals_blob(source)
     if _rs_blob is None:
         for _hitem in reversed(history):
-            _rs_blob = getattr(_hitem, "files", {}).get("active_status_reconcile_signals.json") or getattr(_hitem, "files", {}).get("data/active_status_reconcile_signals.json")
+            _rs_blob = _read_reconcile_signals_blob(_hitem)
             if _rs_blob is not None:
                 break
     if _rs_blob is not None:
@@ -2861,8 +2894,7 @@ def _build_refresh_output(
     # 7b. REQ-262: Three-party reconcile signals summary + INV-01..10 Semantic Invariant Gate (fail-closed)
     upstream_reconcile = None
     for _item in [*history, source]:
-        _item_files = getattr(_item, "files", {})
-        raw_rec = _item_files.get("active_status_reconcile_signals.json") or _item_files.get("data/active_status_reconcile_signals.json")
+        raw_rec = _read_reconcile_signals_blob(_item)
         if raw_rec:
             try:
                 upstream_reconcile = json.loads(raw_rec.decode("utf-8"))

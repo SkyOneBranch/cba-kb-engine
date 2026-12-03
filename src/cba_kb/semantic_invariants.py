@@ -365,9 +365,20 @@ def run_semantic_invariants(
         try:
             ci_doc = json.loads(content_index_path.read_text(encoding="utf-8"))
             if isinstance(ci_doc, Mapping):
-                for _k, _v in (ci_doc.get("persons") or {}).items() if isinstance(ci_doc.get("persons"), Mapping) else ():
-                    if _k:
-                        prev_published_uids.add(str(_k).strip().casefold())
+                if isinstance(ci_doc.get("persons"), Mapping):
+                    for _k in ci_doc["persons"]:
+                        if _k:
+                            prev_published_uids.add(str(_k).strip().casefold())
+                for _entry in ci_doc.values():
+                    if not isinstance(_entry, Mapping):
+                        continue
+                    _epath = str(_entry.get("path") or "").replace("\\", "/").strip()
+                    if _epath.startswith("persons/") and _epath.endswith(".html"):
+                        _stem = Path(_epath).stem.strip().casefold()
+                        if _stem:
+                            prev_published_uids.add(_stem)
+                    if str(_entry.get("domain") or "").strip().lower() == "person" and _entry.get("record_id"):
+                        prev_published_uids.add(str(_entry["record_id"]).strip().casefold())
         except (ValueError, UnicodeDecodeError):
             pass
 
@@ -509,14 +520,18 @@ def run_semantic_invariants(
                 _add_violation("INV-03", f"{uid}:asymmetric_active:claimed={mcp_club!r}:club_roster={in_clubs!r}")
             elif mcp_club and in_clubs:
                 allowed_clubs = [mcp_club]
-                for _t in p.get("role_tenures") or ():
-                    if isinstance(_t, Mapping):
-                        _ts = str(_t.get("season_start") or _t.get("season") or "").strip()
-                        _te = str(_t.get("season_end") or _t.get("season") or _ts).strip()
-                        if _ts and _te and _ts <= "2026-2027" <= _te:
-                            _tn = str(_t.get("organization_name") or _t.get("organization_id") or "").strip()
-                            if _tn and _tn not in allowed_clubs:
-                                allowed_clubs.append(_tn)
+                for _rl in ds.roster_ledger:
+                    if not isinstance(_rl, Mapping):
+                        continue
+                    if str(_rl.get("person_uid") or "").strip() != uid:
+                        continue
+                    if str(_rl.get("season") or "").strip() != "2026-2027":
+                        continue
+                    if str(_rl.get("status") or "").strip().upper() not in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED"}:
+                        continue
+                    _r_club = str(_rl.get("organization_name") or _rl.get("club") or _rl.get("organization_id") or "").strip()
+                    if _r_club and _r_club not in allowed_clubs:
+                        allowed_clubs.append(_r_club)
                 if not any(_clubs_equivalent(registry, mcp_club, c, club_oid_by_name=club_oid_by_name) for c in in_clubs) or not all(
                     any(_clubs_equivalent(registry, c, ac, club_oid_by_name=club_oid_by_name) for ac in allowed_clubs)
                     for c in in_clubs
