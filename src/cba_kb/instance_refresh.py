@@ -2543,20 +2543,59 @@ def _build_refresh_output(
                 if _coid:
                     facets_by_org[_coid].append(dict(_cf))
 
+    def _read_sidecar_blob(target_name: str) -> Optional[bytes]:
+        if (staging / target_name).is_file():
+            return (staging / target_name).read_bytes()
+        for _item in (source, *reversed(history)):
+            files_map = getattr(_item, "files", None)
+            if not isinstance(files_map, Mapping):
+                continue
+            blob = files_map.get(target_name) or files_map.get(f"data/{target_name}")
+            if blob is not None:
+                return blob
+            tar_bytes = files_map.get("shared_core.tar.gz")
+            if not tar_bytes:
+                continue
+            import io as _io
+            import tarfile as _tarfile
+            from pathlib import PurePosixPath as _PurePosixPath
+            try:
+                with _tarfile.open(fileobj=_io.BytesIO(tar_bytes), mode="r:gz") as _tf:
+                    for _member in _tf.getmembers():
+                        if not _member.isreg() or _member.size > 50 * 1024 * 1024:
+                            continue
+                        _norm = _member.name.replace("\\", "/").lstrip("./")
+                        _parts = _PurePosixPath(_norm).parts
+                        if not _parts or any(p in ("", ".", "..") for p in _parts) or _norm.startswith("/"):
+                            continue
+                        if _PurePosixPath(_norm).name.lower() == target_name.lower():
+                            _ex = _tf.extractfile(_member)
+                            if _ex is not None:
+                                return _ex.read()
+            except (_tarfile.TarError, EOFError, OSError, ValueError):
+                continue
+        return None
+
     _club_season_standings: List[Dict[str, Any]] = []
-    if (staging / "club_season_standings.jsonl").is_file():
+    _raw_cs = _read_sidecar_blob("club_season_standings.jsonl")
+    if _raw_cs:
         _club_season_standings = [
-            dict(r) for r in _parse_json_or_jsonl_bytes((staging / "club_season_standings.jsonl").read_bytes())
-            if isinstance(r, Mapping)
+            dict(r) for r in _parse_json_or_jsonl_bytes(_raw_cs) if isinstance(r, Mapping)
         ]
-    else:
-        for _hitem in [*history, source]:
-            _raw_cs = _hitem.files.get("club_season_standings.jsonl")
-            if _raw_cs:
-                _club_season_standings = [
-                    dict(r) for r in _parse_json_or_jsonl_bytes(_raw_cs) if isinstance(r, Mapping)
-                ]
-                break
+        if not (staging / "club_season_standings.jsonl").is_file():
+            atomic(staging / "club_season_standings.jsonl", _raw_cs)
+
+    _club_honors_doc: Optional[Dict[str, Any]] = None
+    _raw_honors = _read_sidecar_blob("club_honors.json")
+    if _raw_honors:
+        try:
+            _parsed_honors = json.loads(_raw_honors.decode("utf-8"))
+            if isinstance(_parsed_honors, Mapping):
+                _club_honors_doc = dict(_parsed_honors)
+                if not (staging / "club_honors.json").is_file():
+                    atomic(staging / "club_honors.json", _raw_honors)
+        except (ValueError, UnicodeDecodeError):
+            _club_honors_doc = None
 
     club_entries: List[Dict[str, Any]] = []
     for org in clubs:
@@ -2595,6 +2634,7 @@ def _build_refresh_output(
             person_bio_profiles=bio_profiles,
             career_stats=norm_season,
             club_season_standings=_club_season_standings or None,
+            club_honors=_club_honors_doc,
         )
         _append_notices(club_card, notices_by_org.get(oid, []))
         org_tokens = club_tokens_by_oid[oid]

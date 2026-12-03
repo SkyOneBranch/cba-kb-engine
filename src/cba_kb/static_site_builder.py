@@ -1988,6 +1988,7 @@ def build_multi_club_public_site(
             "club_citations": club_citations,
             "club_deck": str(club_card.get("club_deck") or "").strip(),
             "club_infobox": list(club_card.get("club_infobox") or ()),
+            "championship_count": int(club_card.get("championship_count") or 0),
             "seasons": list(club_card.get("seasons") or ()),
             "club_is_wiki_v241": str(club_card.get("card_style") or "").strip() == "wiki_v241",
             "observed_until": str(resolved_observed_until or club_card.get("observed_until") or "").strip(),
@@ -2104,11 +2105,18 @@ def build_multi_club_public_site(
             "</header>"
         )
         c_seasons = c_info.get("seasons") or []
+        c_champ_n = int(c_info.get("championship_count") or 0)
+        c_champ_card = (
+            f'  <div class="signal-card"><div class="signal-label">CBA 总冠军</div><div class="signal-val">{c_champ_n} 次</div></div>\n'
+            if c_champ_n > 0
+            else ""
+        )
         c_signal_row = (
             '<section class="signal-row">\n'
             f'  <div class="signal-card"><div class="signal-label">当季在册</div><div class="signal-val">{len(c_info["nav_members"])}</div></div>\n'
             f'  <div class="signal-card"><div class="signal-label">覆盖赛季</div><div class="signal-val">{len(c_seasons)}</div></div>\n'
             f'  <div class="signal-card"><div class="signal-label">历年在档</div><div class="signal-val">{len(c_info["nav_members"]) + len(c_info["historical_members"])}</div></div>\n'
+            f"{c_champ_card}"
             "</section>"
         )
         c_pills = "".join(
