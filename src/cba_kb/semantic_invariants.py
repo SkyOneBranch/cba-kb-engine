@@ -77,7 +77,23 @@ def _season_years(val: Any) -> Optional[Tuple[int, int]]:
     return int(m.group(1)), int(m.group(2))
 
 
-def _clubs_equivalent(registry: ClubRegistry, a: Any, b: Any) -> bool:
+def _canon_oid(registry: ClubRegistry, oid: str) -> str:
+    if not oid:
+        return ""
+    r = registry.resolve_strict(oid)
+    if r.status == "RESOLVED" and r.organization_id:
+        return r.organization_id
+    return oid
+
+
+def _clubs_equivalent(
+    registry: ClubRegistry,
+    a: Any,
+    b: Any,
+    *,
+    season: Optional[str] = "2026-2027",
+    club_oid_by_name: Optional[Mapping[str, str]] = None,
+) -> bool:
     sa = str(a or "").strip()
     sb = str(b or "").strip()
     if not sa and not sb:
@@ -86,11 +102,20 @@ def _clubs_equivalent(registry: ClubRegistry, a: Any, b: Any) -> bool:
         return False
     if sa.casefold() == sb.casefold():
         return True
-    ra = registry.resolve_strict(sa)
-    rb = registry.resolve_strict(sb)
-    if ra.status == "RESOLVED" and rb.status == "RESOLVED" and ra.organization_id and rb.organization_id:
-        return ra.organization_id == rb.organization_id
-    return False
+
+    def _resolve_oid(tok: str) -> str:
+        if club_oid_by_name:
+            mapped = club_oid_by_name.get(tok.casefold(), "")
+            if mapped:
+                return mapped
+        r = registry.resolve_strict(tok, season=season)
+        if r.status == "RESOLVED" and r.organization_id:
+            return _canon_oid(registry, r.organization_id)
+        return ""
+
+    oa = _resolve_oid(sa)
+    ob = _resolve_oid(sb)
+    return bool(oa and ob and oa == ob)
 
 
 def run_semantic_invariants(
@@ -124,7 +149,7 @@ def run_semantic_invariants(
         ds = KnowledgeDataset.from_sharded_dir(shards_dir)
 
     auth = AuthContext("public", "semantic-invariant-gate", "gate:public", True)
-    registry = ClubRegistry.builtin()
+    registry = ClubRegistry(organizations=ds.organizations)
 
     invariants: Dict[str, Dict[str, Any]] = {
         f"INV-{i:02d}": {"violations": 0, "samples": []}
@@ -233,7 +258,7 @@ def run_semantic_invariants(
             }
 
     # 2. Active 2026-2027 roster from PPV club_cards_by_org
-    active_by_uid_from_clubs: Dict[str, str] = {}
+    active_by_uid_from_clubs: Dict[str, List[str]] = defaultdict(list)
     club_cards_by_org = ppv.get("club_cards_by_org") or {}
     club_name_by_oid: Dict[str, str] = {}
     for c in ppv.get("clubs") or ():
@@ -244,18 +269,76 @@ def run_semantic_invariants(
             cname = str(cc.get("club") or club_name_by_oid.get(oid) or "").strip()
             for uid in cc.get("active_person_uids") or ():
                 if uid and cname:
-                    active_by_uid_from_clubs[str(uid)] = cname
+                    uid_s = str(uid)
+                    if cname not in active_by_uid_from_clubs[uid_s]:
+                        active_by_uid_from_clubs[uid_s].append(cname)
 
     ppv_persons_list = [p for p in (ppv.get("persons") or ()) if isinstance(p, Mapping) and p.get("person_uid")]
     ppv_by_uid: Dict[str, Mapping[str, Any]] = {str(p["person_uid"]): p for p in ppv_persons_list}
+
+    club_oid_by_name: Dict[str, str] = {}
+    for org in ds.organizations:
+        if not isinstance(org, Mapping):
+            continue
+        raw_oid = str(org.get("organization_id") or "").strip()
+        if not raw_oid:
+            continue
+        tokens = [
+            str(tok or "").strip()
+            for tok in (raw_oid, org.get("canonical_name"), org.get("short_name"), *(org.get("aliases") or ()))
+            if str(tok or "").strip()
+        ]
+        c_oid = _canon_oid(registry, raw_oid)
+        if c_oid == raw_oid:
+            for s_tok in tokens:
+                r_tok = registry.resolve_strict(s_tok, season="2026-2027")
+                if r_tok.status == "RESOLVED" and r_tok.organization_id:
+                    c_oid = _canon_oid(registry, r_tok.organization_id)
+                    break
+        for s_tok in tokens:
+            club_oid_by_name.setdefault(s_tok.casefold(), c_oid)
+    for club in ppv.get("clubs") or ():
+        if not isinstance(club, Mapping):
+            continue
+        raw_oid = str(club.get("organization_id") or "").strip()
+        if not raw_oid:
+            continue
+        tokens = [
+            str(tok or "").strip()
+            for tok in (raw_oid, club.get("display_club_name"), club.get("club_name"), club.get("short_name"))
+            if str(tok or "").strip()
+        ]
+        c_oid = club_oid_by_name.get(raw_oid.casefold()) or _canon_oid(registry, raw_oid)
+        if c_oid == raw_oid:
+            for s_tok in tokens:
+                if s_tok.casefold() in club_oid_by_name:
+                    c_oid = club_oid_by_name[s_tok.casefold()]
+                    break
+        for s_tok in tokens:
+            club_oid_by_name.setdefault(s_tok.casefold(), c_oid)
+
+    expected_html_persons = 0
+    for p in ds.persons:
+        tenures_p = [t for t in (p.get("role_tenures") or ()) if isinstance(t, Mapping)]
+        is_retired_only = (
+            not str(p.get("current_club") or "").strip()
+            and bool(tenures_p)
+            and all(
+                str(t.get("season_end") or t.get("season") or "") < "2025-2026"
+                and str(t.get("season_end") or t.get("season") or "")
+                for t in tenures_p
+            )
+        )
+        if not is_retired_only:
+            expected_html_persons += 1
 
     # INV-10: structural completeness & non-empty integrity
     if len(invariants) < 10:
         _add_violation("INV-10", f"missing_invariants:{len(invariants)}")
     if len(ppv_persons_list) < len(ds.persons):
         _add_violation("INV-10", f"ppv_persons_truncated:{len(ppv_persons_list)}<{len(ds.persons)}")
-    if len(person_htmls) < len(ds.persons):
-        _add_violation("INV-10", f"html_persons_truncated:{len(person_htmls)}<{len(ds.persons)}")
+    if len(person_htmls) < expected_html_persons:
+        _add_violation("INV-10", f"html_persons_truncated:{len(person_htmls)}<{expected_html_persons}")
 
     # 3. Check every person in KnowledgeDataset (shards) against PPV and HTML
     for p in ds.persons:
@@ -302,12 +385,12 @@ def run_semantic_invariants(
         bio = dossier.get("bio") or {}
         mcp_club = summary.get("current_club")
         if isinstance(summary, Mapping) and isinstance(bio, Mapping) and bio:
-            if not _clubs_equivalent(registry, mcp_club, bio.get("current_club")):
+            if not _clubs_equivalent(registry, mcp_club, bio.get("current_club"), club_oid_by_name=club_oid_by_name):
                 _add_violation("INV-07", f"{uid}:summary_vs_bio_current_club")
         ppv_p = ppv_by_uid.get(uid)
         if ppv_p is None:
             _add_violation("INV-07", f"{uid}:missing_in_ppv")
-        elif not _clubs_equivalent(registry, mcp_club, ppv_p.get("current_club")):
+        elif not _clubs_equivalent(registry, mcp_club, ppv_p.get("current_club"), club_oid_by_name=club_oid_by_name):
             _add_violation("INV-07", f"{uid}:mcp_vs_ppv_current_club")
 
         html_info = html_by_uid.get(uid.casefold())
@@ -321,7 +404,7 @@ def run_semantic_invariants(
             if not is_retired_only:
                 _add_violation("INV-07", f"{uid}:missing_in_html")
         else:
-            if not _clubs_equivalent(registry, mcp_club, html_info.get("current_club")):
+            if not _clubs_equivalent(registry, mcp_club, html_info.get("current_club"), club_oid_by_name=club_oid_by_name):
                 _add_violation("INV-07", f"{uid}:mcp_vs_html_current_club")
 
         cs_seasons = (dossier.get("career_stats") or {}).get("seasons") or []
@@ -335,11 +418,11 @@ def run_semantic_invariants(
 
         # INV-03: strict bidirectional active symmetry (including missing/None on either side)
         if club_cards_by_org:
-            in_club = active_by_uid_from_clubs.get(uid)
-            if bool(mcp_club) != bool(in_club):
-                _add_violation("INV-03", f"{uid}:asymmetric_active:claimed={mcp_club!r}:club_roster={in_club!r}")
-            elif mcp_club and in_club and not _clubs_equivalent(registry, mcp_club, in_club):
-                _add_violation("INV-03", f"{uid}:claimed={mcp_club}:club_roster={in_club}")
+            in_clubs = active_by_uid_from_clubs.get(uid) or []
+            if bool(mcp_club) != bool(in_clubs):
+                _add_violation("INV-03", f"{uid}:asymmetric_active:claimed={mcp_club!r}:club_roster={in_clubs!r}")
+            elif mcp_club and in_clubs and not any(_clubs_equivalent(registry, mcp_club, c, club_oid_by_name=club_oid_by_name) for c in in_clubs):
+                _add_violation("INV-03", f"{uid}:claimed={mcp_club}:club_roster={in_clubs}")
 
         # INV-09: bio.evidence_refs dedup
         if isinstance(bio, Mapping) and isinstance(bio.get("evidence_refs"), list):

@@ -1970,6 +1970,22 @@ def _build_refresh_output(
     for row in roster_ledger:
         if row.get("season") == previous_season and row.get("person_uid"):
             historic_uids_by_org[row.get("organization_id")].add(row["person_uid"])
+    for person in persons:
+        if not isinstance(person, Mapping):
+            continue
+        puid = str(person.get("person_uid") or "").strip()
+        if not puid:
+            continue
+        for t in person.get("role_tenures") or ():
+            if not isinstance(t, Mapping):
+                continue
+            t_oid = str(t.get("organization_id") or "").strip()
+            if not t_oid:
+                continue
+            t_start = str(t.get("season_start") or t.get("season") or "").strip()
+            t_end = str(t.get("season_end") or t.get("season") or t_start).strip()
+            if t_start and t_end and t_start <= previous_season <= t_end:
+                historic_uids_by_org[t_oid].add(puid)
     retired = {
         person.get("person_uid") for person in persons if isinstance(person, Mapping)
         and (tenures := [row for row in person.get("role_tenures") or [] if isinstance(row, Mapping)])
