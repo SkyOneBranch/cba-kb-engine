@@ -348,7 +348,7 @@ TIERED_TOOL_DEFINITIONS.extend([
             "type": "object",
             "properties": {
                 "since_generation_id": {"type": "string", "description": "基线代次 generation_id。"},
-                "domain": {"type": "string", "description": "可选领域过滤（stories/official_events/domestic_registrations/foreign_registrations）。"},
+                "domain": {"type": "string", "description": "可选领域过滤（stories/official_events/domestic_registrations/foreign_registrations/season_stats）。"},
                 "club": {"type": "string", "description": "可选俱乐部过滤（名称、简称或 organization_id）。"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
                 "cursor": {"type": "string", "description": "分页游标。"},
@@ -933,6 +933,25 @@ class KnowledgeDataset:
                 stories=self.stories,
                 club_honors=self.club_honors,
             )
+        # Re-enforce story/event public_export_allowed revocation state onto evidence_docs
+        if self.evidence_docs and self.stories:
+            story_by_id: Dict[str, Mapping[str, Any]] = {
+                str(st.get("story_id")): st
+                for st in self.stories
+                if isinstance(st, Mapping) and st.get("story_id")
+            }
+            for doc in self.evidence_docs:
+                st_id = str(doc.get("story_id") or "").strip()
+                if st_id and st_id in story_by_id:
+                    st_row = story_by_id[st_id]
+                    vp = st_row.get("visibility_policy")
+                    if (
+                        not record_visible_to_tier(st_row, "public")
+                        or (isinstance(vp, Mapping) and vp.get("public_export_allowed") is False)
+                    ):
+                        doc["public_export_allowed"] = False
+                        if str(doc.get("visibility") or "").lower() == "public_safe":
+                            doc["visibility"] = "internal_full"
 
     def _build_person_pinyin_indexes(self) -> None:
         """Cross-index v0.7.9 `pinyin_lookup.json['persons']` against registered PERS-* identities."""
@@ -1193,13 +1212,21 @@ class KnowledgeDataset:
             verified = frozenset(entries)
         if evidence_docs is None and ("official_events.jsonl" in files or any(k.startswith("evidence/") for k in files)):
             from .evidence_search import build_evidence_corpus_records
+            from .file_handoff import original_digest
 
             ev_rows = _parse_json_or_jsonl_bytes(files["official_events.jsonl"]) if "official_events.jsonl" in files else []
+            v_shas = {
+                original_digest(k)
+                for k, b in files.items()
+                if k.startswith("evidence/") and original_digest(k) and hashlib.sha256(b).hexdigest() == original_digest(k)
+            }
             evidence_docs = build_evidence_corpus_records(
                 stories=stories,
                 official_events_rows=ev_rows,
                 evidence_files=files,
                 club_honors=club_honors,
+                verified_shas=v_shas,
+                validated_rows=verified,
             )
 
         dataset = cls(
@@ -2340,7 +2367,7 @@ class KnowledgeDataset:
             clean_frow = {k: v for k, v in frow.items() if k != "_index_source"}
             active_foreign.append(copy.deepcopy(clean_frow))
 
-        # Deduplicate active_domestic & active_foreign by (person_uid / name) within active_roster (INV-13)
+        # Deduplicate active_domestic & active_foreign: confirmed PERS-* UIDs never merge by name alone (INV-13 / F5)
         def _dedup_active_list(rows_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             seen_u: set[str] = set()
             seen_n: set[str] = set()
@@ -2348,6 +2375,7 @@ class KnowledgeDataset:
             ordered = sorted(
                 rows_list,
                 key=lambda r: (
+                    1 if str(r.get("person_uid") or r.get("player_uid") or "").strip() else 0,
                     1 if r.get("is_current_active") is not False else 0,
                     0 if "PRE_REGISTERED" in str(r.get("registration_status") or "").upper() else 1,
                     1 if str(r.get("contract_category") or "").strip() else 0,
@@ -2357,12 +2385,13 @@ class KnowledgeDataset:
             for r in ordered:
                 ru = str(r.get("person_uid") or r.get("player_uid") or "").strip().casefold()
                 rnames = _entry_names(r)
-                if ru and ru in seen_u:
-                    continue
-                if any(rn in seen_n for rn in rnames):
-                    continue
                 if ru:
+                    if ru in seen_u:
+                        continue
                     seen_u.add(ru)
+                else:
+                    if any(rn in seen_n for rn in rnames):
+                        continue
                 for rn in rnames:
                     seen_n.add(rn)
                 out_list.append(r)
@@ -3330,12 +3359,13 @@ class KnowledgeDataset:
         prefix = "cba-kb://evidence/"
         raw_uri = str(uri or "").strip()
         if not raw_uri.startswith(prefix):
-            raise ValueError(f"INVALID_RESOURCE_URI:{raw_uri}")
+            raise ValueError("RESOURCE_NOT_FOUND_OR_FORBIDDEN")
         sid = raw_uri[len(prefix) :].strip()
         for doc in self.evidence_docs:
             if str(doc.get("source_id") or "").strip() == sid:
                 if not tier_can_access_doc(doc, auth_context.effective_tier):
-                    raise PermissionError(f"RESOURCE_ACCESS_DENIED:{sid}")
+                    # Uniform error for non-existent & forbidden docs to prevent existence side-channel (F4)
+                    raise ValueError("RESOURCE_NOT_FOUND_OR_FORBIDDEN")
                 paras = [str(p) for p in (doc.get("paragraphs") or ()) if str(p).strip()]
                 text = "\n\n".join(paras) if paras else str(doc.get("title") or "")
                 return {
@@ -3343,7 +3373,7 @@ class KnowledgeDataset:
                     "mimeType": "text/plain",
                     "text": text,
                 }
-        raise ValueError(f"RESOURCE_NOT_FOUND:{sid}")
+        raise ValueError("RESOURCE_NOT_FOUND_OR_FORBIDDEN")
 
     def _attach_mcp_envelope(self, result: Dict[str, Any], tool_name: str) -> Dict[str, Any]:
         out = dict(result)
@@ -3420,6 +3450,10 @@ class KnowledgeDataset:
         if extra_keys:
             raise ValueError(f"Unexpected arguments for {tool_name}: {sorted(extra_keys)}")
 
+        # Unconditional revocation check: never allow stale Dataset generation bypass even when expected_generation_id matches (F7)
+        if not self.public_rights_current():
+            raise ValueError("GENERATION_REVOKED_RESTART_REQUIRED")
+
         exp_gen = arguments.get("expected_generation_id")
         if exp_gen is not None and str(exp_gen).strip():
             exp_clean = str(exp_gen).strip()
@@ -3439,5 +3473,9 @@ class KnowledgeDataset:
             cutoff = parse_as_of(call_args["as_of"])
             view, gaps = self._historical_view(cutoff, tool_name, call_args, auth_context.effective_tier)
             result = getattr(view, handler.__name__)(call_args, auth_context)
-            return self._attach_mcp_envelope({**result, "effective_as_of": cutoff.label, "gap_count": gaps}, tool_name)
-        return self._attach_mcp_envelope(handler(call_args, auth_context), tool_name)
+            out = self._attach_mcp_envelope({**result, "effective_as_of": cutoff.label, "gap_count": gaps}, tool_name)
+        else:
+            out = self._attach_mcp_envelope(handler(call_args, auth_context), tool_name)
+        if not self.public_rights_current():
+            raise ValueError("GENERATION_REVOKED_RESTART_REQUIRED")
+        return out

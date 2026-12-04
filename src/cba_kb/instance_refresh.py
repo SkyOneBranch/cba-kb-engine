@@ -4088,19 +4088,41 @@ def _build_refresh_output(
         _raw_event_rows = [
             r for r in _parse_json_or_jsonl_bytes(_ev_jsonl_path.read_bytes()) if isinstance(r, Mapping)
         ]
+    _verified_ev_shas: set[str] = set()
+    for _fk, _fblob in files.items():
+        if isinstance(_fk, str) and _fk.startswith("evidence/") and isinstance(_fblob, (bytes, bytearray)):
+            _edig = Path(_fk).stem.lower()
+            if len(_edig) == 64 and hashlib.sha256(_fblob).hexdigest() == _edig:
+                _verified_ev_shas.add(_edig)
+    _validated_ev_fps: set[str] = set()
+    _ev_rec_path = staging / EVIDENCE_RECEIPT
+    if _ev_rec_path.is_file():
+        try:
+            _validated_ev_fps = {
+                str(x).strip().lower()
+                for x in json.loads(_ev_rec_path.read_bytes())
+                if isinstance(x, str)
+            }
+        except (OSError, ValueError):
+            _validated_ev_fps = set()
     _evidence_docs = build_evidence_corpus_records(
-        stories=stories,
+        stories=shard_stories,
         official_events_rows=_raw_event_rows,
         evidence_files=files,
         club_honors=_club_honors_doc,
+        verified_shas=_verified_ev_shas,
+        validated_rows=frozenset(_validated_ev_fps),
+        revocations=revocations,
+        deletions=deletions,
     )
     atomic(staging / "evidence_corpus.jsonl", jsonl_bytes(_evidence_docs))
     _changes_ledger = build_changes_ledger(
         previous_dir=previous if previous.is_dir() else None,
-        current_stories=stories,
+        current_stories=shard_stories,
         current_master_rows=master_rows,
         current_foreign_rows=foreign_rows,
         current_official_events=_raw_event_rows,
+        current_season_stats=norm_season,
         current_observed_until=observed_until,
         current_public_rights_generation=public_rights_generation,
         revocations=revocations,

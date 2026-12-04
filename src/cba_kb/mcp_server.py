@@ -400,10 +400,8 @@ class TieredKnowledgeMCPServer:
                 return _jsonrpc_error(msg_id, -32003, "PUBLIC_SCOPE_BLOCKED")
             try:
                 content = self.dataset.read_evidence_resource(params["uri"], ctx)
-            except PermissionError as exc:
-                return _jsonrpc_error(msg_id, -32003, str(exc))
-            except ValueError as exc:
-                return _jsonrpc_error(msg_id, -32602, str(exc))
+            except (PermissionError, ValueError):
+                return _jsonrpc_error(msg_id, -32003, "RESOURCE_NOT_FOUND_OR_FORBIDDEN")
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -443,10 +441,14 @@ class TieredKnowledgeMCPServer:
         try:
             rights_current = getattr(dataset, "public_rights_current", None)
             if callable(rights_current) and not rights_current():
-                raise ValueError("PUBLIC_SCOPE_BLOCKED")
+                if arguments.get("expected_generation_id"):
+                    raise ValueError("GENERATION_REVOKED_RESTART_REQUIRED")
+                raise ValueError("PUBLIC_SCOPE_BLOCKED:GENERATION_REVOKED_RESTART_REQUIRED")
             result = dataset.call_tool(tool_name, arguments, auth_context=auth_context)
             if callable(rights_current) and not rights_current():
-                raise ValueError("PUBLIC_SCOPE_BLOCKED")
+                if arguments.get("expected_generation_id"):
+                    raise ValueError("GENERATION_REVOKED_RESTART_REQUIRED")
+                raise ValueError("PUBLIC_SCOPE_BLOCKED:GENERATION_REVOKED_RESTART_REQUIRED")
             response = {
                 "jsonrpc": "2.0",
                 "id": msg_id,

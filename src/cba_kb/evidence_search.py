@@ -12,16 +12,31 @@ import math
 import re
 import sqlite3
 from collections import Counter
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from urllib.parse import urlsplit
 
 from .club_registry import _CLUB_SPECS, ClubRegistry
+from .identity_links import evidence_row_fingerprint, evidence_verified
 from .mcp_auth import TIER_RANK
 
 _CJK_SEQ_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOK_RE = re.compile(r"[a-z0-9_]+")
 _ISO_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_BLOCKED_PUBLIC_EPISTEMIC = frozenset({
+    "NEEDS_SOURCE",
+    "INTERNAL_CLUE",
+    "UNVERIFIED",
+    "UNVERIFIED_EXTERNAL_CONFLICT",
+})
+_BLOCKED_PUBLIC_KINDS = frozenset({
+    "unreferenced_encyclopedia",
+    "internal_memo",
+    "internal_note",
+    "archived_raw",
+})
 _VISIBLE_TIERS_MAP: Dict[str, Tuple[str, ...]] = {
     "public": ("public_safe",),
     "club_media": ("public_safe", "club_media"),
@@ -56,23 +71,81 @@ def _split_paragraphs(text: str) -> List[str]:
     return blocks
 
 
+def _explicit_public_export_flag(row: Mapping[str, Any]) -> Optional[bool]:
+    vals: List[Optional[bool]] = []
+    if "public_export_allowed" in row:
+        vals.append(row.get("public_export_allowed") if isinstance(row.get("public_export_allowed"), bool) else False)
+    for k in ("visibility_policy", "rights"):
+        sub = row.get(k)
+        if isinstance(sub, Mapping) and "public_export_allowed" in sub:
+            vals.append(sub.get("public_export_allowed") if isinstance(sub.get("public_export_allowed"), bool) else False)
+    if False in vals:
+        return False
+    if True in vals:
+        return True
+    return None
+
+
 def _doc_visibility(row: Mapping[str, Any]) -> str:
     raw_vis = str(row.get("visibility") or "").strip().lower()
-    if raw_vis in ("public_safe", "club_media", "internal_full"):
-        return raw_vis
-    vp = row.get("visibility_policy")
-    if isinstance(vp, Mapping):
-        if vp.get("public_export_allowed") is True:
-            return "public_safe"
-        if vp.get("public_export_allowed") is False:
-            return "internal_full"
+    explicit_allowed = _explicit_public_export_flag(row)
+    if explicit_allowed is False:
+        return "club_media" if raw_vis == "club_media" else "internal_full"
+    if raw_vis == "internal_full":
+        return "internal_full"
+    if raw_vis == "club_media":
+        return "club_media"
+    if raw_vis == "public_safe":
+        return "public_safe" if explicit_allowed is True else "internal_full"
+    if explicit_allowed is True:
+        return "public_safe"
+    return "internal_full"
+
+
+def _stat_visibility(row: Mapping[str, Any]) -> str:
+    raw_vis = str(row.get("visibility") or "").strip().lower()
+    if raw_vis == "internal_full" or row.get("public_rights_revoked") is True:
+        return "internal_full"
+    if raw_vis == "club_media":
+        return "club_media"
     rights = row.get("rights")
     if isinstance(rights, Mapping):
-        if rights.get("public_export_allowed") is True:
-            return "public_safe"
-        if rights.get("public_export_allowed") is False:
+        cls = str(rights.get("classification") or "").strip().upper()
+        if cls in ("RESTRICTED", "REVOKED"):
             return "internal_full"
-    return "internal_full"
+        if rights.get("public_export_allowed") is True or cls == "UNKNOWN_FOR_REDISTRIBUTION":
+            return "public_safe"
+        return "internal_full"
+    return "public_safe" if raw_vis in ("", "public_safe") else "internal_full"
+
+
+def _op_applies(
+    op: Mapping[str, Any],
+    domain: str,
+    record_id: Any,
+    targets: Sequence[Any] = (),
+) -> bool:
+    if str(op.get("domain") or "").strip() != domain:
+        return False
+    rec_s = str(record_id or "").strip()
+    op_rec = str(op.get("record_id") or "").strip()
+    if op_rec and rec_s and op_rec == rec_s:
+        return True
+    op_oid = str(op.get("organization_id") or "").strip()
+    if not op_rec and op_oid and op_oid in {str(t or "").strip() for t in targets}:
+        return True
+    return False
+
+
+def _extract_input_epistemic(row: Mapping[str, Any], *nested: Mapping[str, Any]) -> str:
+    for obj in (row, *nested):
+        if not isinstance(obj, Mapping):
+            continue
+        for k in ("epistemic_status", "verification_status"):
+            val = str(obj.get(k) or "").strip().upper()
+            if val:
+                return val
+    return ""
 
 
 def tier_can_access_doc(doc: Mapping[str, Any], tier: str) -> bool:
@@ -83,12 +156,26 @@ def tier_can_access_doc(doc: Mapping[str, Any], tier: str) -> bool:
     allowed_vis = _VISIBLE_TIERS_MAP.get(tier, ("public_safe",))
     if vis not in allowed_vis:
         return False
+    if doc.get("revoked") is True or doc.get("deleted") is True:
+        return False
+    explicit_allowed = _explicit_public_export_flag(doc)
     ep = str(doc.get("epistemic_status") or "").strip().upper()
+    sk = str(doc.get("source_kind") or "").strip().lower()
     if tier == "public":
-        if ep in ("NEEDS_SOURCE", "INTERNAL_CLUE"):
+        if explicit_allowed is False:
             return False
-        sk = str(doc.get("source_kind") or "").strip().lower()
-        if sk in ("unreferenced_encyclopedia", "internal_memo", "internal_note"):
+        if doc.get("schema") == "cba-kb.evidence-doc.v1" and explicit_allowed is not True:
+            return False
+        if doc.get("original_verified") is False:
+            return False
+        if ep in _BLOCKED_PUBLIC_EPISTEMIC:
+            return False
+        if sk in _BLOCKED_PUBLIC_KINDS:
+            return False
+    elif tier == "club_media":
+        if ep in ("INTERNAL_CLUE", "NEEDS_SOURCE"):
+            return False
+        if doc.get("original_verified") is False:
             return False
     return True
 
@@ -99,18 +186,34 @@ def build_evidence_corpus_records(
     official_events_rows: Sequence[Mapping[str, Any]] = (),
     evidence_files: Mapping[str, bytes] | None = None,
     club_honors: Mapping[str, Any] | None = None,
+    verified_shas: Iterable[str] = (),
+    validated_rows: frozenset[str] = frozenset(),
+    revocations: Sequence[Mapping[str, Any]] = (),
+    deletions: Sequence[Mapping[str, Any]] = (),
 ) -> List[Dict[str, Any]]:
     """Build tier-tagged, paragraph-indexed evidence corpus records for sharded MCP search/read."""
     ev_by_sha: Dict[str, str] = {}
-    if evidence_files:
-        for rel_path, blob in evidence_files.items():
+    verified_sha_set: Set[str] = {str(s).strip().lower() for s in (verified_shas or ()) if str(s).strip()}
+    files_map: Mapping[str, bytes] = evidence_files if evidence_files is not None else {}
+    if files_map:
+        for rel_path, blob in files_map.items():
             norm = rel_path.replace("\\", "/")
             if norm.startswith("evidence/") and norm.endswith(".txt"):
                 sha = Path(norm).stem.lower()
                 try:
-                    ev_by_sha[sha] = blob.decode("utf-8", errors="replace")
+                    if hashlib.sha256(blob).hexdigest() == sha:
+                        verified_sha_set.add(sha)
+                        ev_by_sha[sha] = blob.decode("utf-8", errors="replace")
                 except Exception:
                     continue
+
+    def _sha_is_verified(digest: str, row: Optional[Mapping[str, Any]] = None) -> bool:
+        d_low = str(digest or "").strip().lower()
+        if _HEX64_RE.fullmatch(d_low) and d_low in verified_sha_set:
+            return True
+        if row is not None and validated_rows and evidence_row_fingerprint(row) in validated_rows:
+            return True
+        return False
 
     docs_by_id: Dict[str, Dict[str, Any]] = {}
     seen_shas: Set[str] = set()
@@ -118,17 +221,53 @@ def build_evidence_corpus_records(
     for idx, st in enumerate(stories or ()):
         if not isinstance(st, Mapping):
             continue
+        sid_key = str(st.get("story_id") or "").strip()
+        org_targets = [str(x).strip() for x in (st.get("organization_ids") or ()) if str(x).strip()]
+        if any(_op_applies(op, "story", sid_key, org_targets) for op in (deletions or ())):
+            continue
         c_src = st.get("canonical_source") if isinstance(st.get("canonical_source"), Mapping) else {}
         src_id = str(c_src.get("source_id") or st.get("story_id") or f"story-{idx}").strip()
         raw_sha = str(c_src.get("raw_sha256") or st.get("raw_sha256") or "").strip().lower()
-        vis = _doc_visibility(st)
+        src_url = str(c_src.get("url") or "").strip()
         src_kind = str(c_src.get("source_kind") or "").strip()
-        if vis == "internal_full":
+        publisher = str(c_src.get("publisher") or "").strip()
+
+        mcp_revoked = any(
+            "mcp_public" in (op.get("channels") or ())
+            and _op_applies(op, "story", sid_key, org_targets)
+            for op in (revocations or ())
+        )
+        vis = _doc_visibility(st)
+        if mcp_revoked:
+            vis = "club_media" if vis == "club_media" else "internal_full"
+
+        input_ep = _extract_input_epistemic(st, c_src)
+        if input_ep in _BLOCKED_PUBLIC_EPISTEMIC:
+            ep_status = input_ep
+        elif vis == "internal_full":
             ep_status = "INTERNAL_CLUE"
+        elif input_ep:
+            ep_status = input_ep
         elif src_kind.lower() in ("official_press_release", "club_official", "league_official"):
             ep_status = "CLUB_OFFICIAL"
         else:
             ep_status = "ATTRIBUTED_STATEMENT"
+
+        # Verify cryptographic original hash when present; never trust unverified digests
+        anchor_shas = [
+            str(qa.get("raw_sha256") or "").strip().lower()
+            for qa in (st.get("quote_anchors") or ())
+            if isinstance(qa, Mapping) and qa.get("raw_sha256")
+        ]
+        if raw_sha:
+            orig_verified = _sha_is_verified(raw_sha, st)
+        elif anchor_shas:
+            orig_verified = any(_sha_is_verified(qsha, st) for qsha in anchor_shas)
+        else:
+            orig_verified = bool(
+                (src_url or publisher)
+                and src_kind.lower() not in _BLOCKED_PUBLIC_KINDS
+            )
 
         paragraphs: List[str] = []
         if raw_sha and raw_sha in ev_by_sha:
@@ -160,21 +299,32 @@ def build_evidence_corpus_records(
             if not paragraphs:
                 paragraphs = [p for p in cand_paras if p]
 
+        pub_allowed = bool(
+            vis == "public_safe"
+            and not mcp_revoked
+            and orig_verified
+            and ep_status not in _BLOCKED_PUBLIC_EPISTEMIC
+            and src_kind.lower() not in _BLOCKED_PUBLIC_KINDS
+        )
+
         docs_by_id[src_id] = {
             "schema": "cba-kb.evidence-doc.v1",
             "source_id": src_id,
             "story_id": st.get("story_id"),
             "title": str(c_src.get("title") or st.get("title") or src_id).strip(),
             "published_at": str(st.get("published_at") or st.get("occurred_date") or "").strip() or None,
-            "occurred_at": str(st.get("occurred_at") or st.get("occurred_date") or "").strip() or None,
+            "occurred_at": str(st.get("occurred_at") or st.get("effective_at") or st.get("occurred_date") or "").strip() or None,
             "ingested_at": str(st.get("ingested_at") or "").strip() or None,
-            "source_url": str(c_src.get("url") or "").strip() or None,
+            "source_url": src_url or None,
             "source_kind": src_kind or None,
-            "publisher": str(c_src.get("publisher") or "").strip() or None,
+            "publisher": publisher or None,
             "raw_sha256": raw_sha or None,
+            "original_verified": orig_verified,
+            "public_export_allowed": pub_allowed,
+            "revoked": mcp_revoked,
             "visibility": vis,
             "epistemic_status": ep_status,
-            "organization_ids": [str(x).strip() for x in (st.get("organization_ids") or ()) if str(x).strip()],
+            "organization_ids": org_targets,
             "person_uids": [
                 str(p.get("person_uid")).strip()
                 for p in (st.get("participants") or ())
@@ -190,32 +340,71 @@ def build_evidence_corpus_records(
         rev = str(ev_row.get("revision_id") or "1").strip()
         if not eid:
             continue
+        org_targets = [str(x).strip() for x in (ev_row.get("organization_ids") or ()) if str(x).strip()]
+        if any(_op_applies(op, "official_event", eid, org_targets) for op in (deletions or ())):
+            continue
+        mcp_revoked = any(
+            "mcp_public" in (op.get("channels") or ())
+            and _op_applies(op, "official_event", eid, org_targets)
+            for op in (revocations or ())
+        )
         src_id = f"event:{eid}:{rev}"
         raw_sha = str(ev_row.get("raw_sha256") or "").strip().lower()
+        src_url = str(ev_row.get("source_url") or "").strip()
+        parsed_u = urlsplit(src_url) if src_url else None
+        valid_https_url = bool(parsed_u and parsed_u.scheme == "https" and parsed_u.hostname)
+        orig_verified = bool(
+            valid_https_url
+            and (
+                _sha_is_verified(raw_sha, ev_row)
+                or (files_map and evidence_verified(files_map, ev_row, "raw_sha256", validated_rows))
+            )
+        )
         vis = _doc_visibility(ev_row)
+        if mcp_revoked:
+            vis = "internal_full"
+        input_ep = _extract_input_epistemic(ev_row)
+        if input_ep in _BLOCKED_PUBLIC_EPISTEMIC:
+            ep_status = input_ep
+        elif str(ev_row.get("status") or "ACTIVE").strip().upper() == "WITHDRAWN":
+            ep_status = "INTERNAL_CLUE" if vis == "internal_full" else (input_ep or "FACT")
+        else:
+            ep_status = input_ep or ("FACT" if vis == "public_safe" else "INTERNAL_CLUE")
+
         paras: List[str] = []
         if raw_sha and raw_sha in ev_by_sha:
             seen_shas.add(raw_sha)
             paras = _split_paragraphs(ev_by_sha[raw_sha])
         if not paras:
             paras = [str(x).strip() for x in (ev_row.get("title"), ev_row.get("summary"), ev_row.get("details")) if x and str(x).strip()]
+
+        pub_allowed = bool(
+            vis == "public_safe"
+            and not mcp_revoked
+            and orig_verified
+            and ep_status not in _BLOCKED_PUBLIC_EPISTEMIC
+        )
         docs_by_id[src_id] = {
             "schema": "cba-kb.evidence-doc.v1",
             "source_id": src_id,
+            "event_id": eid,
             "title": str(ev_row.get("title") or ev_row.get("summary") or src_id).strip(),
             "published_at": str(ev_row.get("occurred_date") or "").strip() or None,
-            "occurred_at": str(ev_row.get("occurred_date") or "").strip() or None,
-            "source_url": str(ev_row.get("source_url") or "").strip() or None,
+            "occurred_at": str(ev_row.get("occurred_at") or ev_row.get("effective_at") or ev_row.get("occurred_date") or "").strip() or None,
+            "source_url": src_url or None,
             "source_kind": "official_event",
             "raw_sha256": raw_sha or None,
+            "original_verified": orig_verified,
+            "public_export_allowed": pub_allowed,
+            "revoked": mcp_revoked,
             "visibility": vis,
-            "epistemic_status": "FACT" if vis == "public_safe" else "INTERNAL_CLUE",
-            "organization_ids": [str(x).strip() for x in (ev_row.get("organization_ids") or ()) if str(x).strip()],
+            "epistemic_status": ep_status,
+            "organization_ids": org_targets,
             "person_uids": [str(x).strip() for x in (ev_row.get("person_uids") or ()) if str(x).strip()],
             "paragraphs": paras,
         }
 
-    # Honors summaries (public_safe when source_url present)
+    # Honors summaries (public_safe ONLY when HTTPS source_url and verified SHA/no failed SHA)
     if isinstance(club_honors, Mapping):
         clubs_map = club_honors.get("clubs") if isinstance(club_honors.get("clubs"), Mapping) else {}
         for oid, centry in clubs_map.items():
@@ -233,12 +422,19 @@ def build_evidence_corpus_records(
                 src_id = f"honor:{oid}:{idx_h}"
                 if src_id in docs_by_id:
                     continue
+                parsed_h = urlsplit(s_url) if s_url else None
+                valid_h_url = bool(parsed_h and parsed_h.scheme == "https" and parsed_h.hostname)
+                orig_verified = bool(
+                    valid_h_url
+                    and (_sha_is_verified(r_sha, item) if r_sha else bool(valid_h_url))
+                )
                 txt = " ".join(
                     str(item.get(k) or "").strip()
                     for k in ("season", "season_team_name", "award_name", "player_name", "team_name", "finals_mvp")
                     if item.get(k)
                 )
                 if txt:
+                    vis = "public_safe" if (valid_h_url and orig_verified) else "internal_full"
                     docs_by_id[src_id] = {
                         "schema": "cba-kb.evidence-doc.v1",
                         "source_id": src_id,
@@ -247,8 +443,10 @@ def build_evidence_corpus_records(
                         "source_url": s_url or None,
                         "source_kind": "official_record",
                         "raw_sha256": r_sha or None,
-                        "visibility": "public_safe" if s_url else "internal_full",
-                        "epistemic_status": "FACT",
+                        "original_verified": orig_verified,
+                        "public_export_allowed": bool(vis == "public_safe"),
+                        "visibility": vis,
+                        "epistemic_status": "FACT" if vis == "public_safe" else "INTERNAL_CLUE",
                         "organization_ids": [str(oid)],
                         "person_uids": [],
                         "paragraphs": [txt],
@@ -269,6 +467,8 @@ def build_evidence_corpus_records(
                 "source_url": None,
                 "source_kind": "archived_raw",
                 "raw_sha256": sha,
+                "original_verified": True,
+                "public_export_allowed": False,
                 "visibility": "internal_full",
                 "epistemic_status": "INTERNAL_CLUE",
                 "organization_ids": [],
@@ -323,17 +523,67 @@ def _build_domain_vocab(
     if isinstance(pinyin_lookup, Mapping):
         for section in ("clubs", "persons"):
             sec_map = pinyin_lookup.get(section)
-            if isinstance(sec_map, Mapping):
-                for term, info in sec_map.items():
-                    t_clean = str(term or "").strip()
-                    if t_clean:
-                        entities.add(t_clean)
-                        if isinstance(info, Mapping) and info.get("organization_id"):
-                            oid = str(info["organization_id"]).strip()
-                            cand = club_registry.get_candidate(oid)
-                            if cand is not None:
-                                grp = synonym_groups.get(cand.canonical_name.casefold(), set())
-                                synonym_groups.setdefault(t_clean.casefold(), set()).update(grp)
+            if not isinstance(sec_map, Mapping):
+                continue
+            for term, info in sec_map.items():
+                t_clean = str(term or "").strip()
+                if not t_clean:
+                    continue
+                entities.add(t_clean)
+                t_cf = t_clean.casefold()
+                if isinstance(info, Mapping):
+                    # Legacy club organization_id shortcut if provided
+                    if info.get("organization_id"):
+                        oid = str(info["organization_id"]).strip()
+                        cand = club_registry.get_candidate(oid)
+                        if cand is not None:
+                            grp = synonym_groups.get(cand.canonical_name.casefold(), set())
+                            synonym_groups.setdefault(t_cf, set()).update(grp)
+
+                    # Production pinyin_lookup.json contract: full_pinyin, initials, syllables
+                    py_tokens: Set[str] = set()
+                    fp_raw = str(info.get("full_pinyin") or "").strip().casefold()
+                    if fp_raw:
+                        fp_spaced = " ".join(fp_raw.split())
+                        fp_compact = re.sub(r"[^a-z0-9]+", "", fp_raw)
+                        if len(fp_spaced) >= 2:
+                            py_tokens.add(fp_spaced)
+                        if len(fp_compact) >= 2:
+                            py_tokens.add(fp_compact)
+                    ini_raw = re.sub(r"[^a-z0-9]+", "", str(info.get("initials") or "").strip().casefold())
+                    if len(ini_raw) >= 2:
+                        py_tokens.add(ini_raw)
+                    syll_raw = info.get("syllables")
+                    if isinstance(syll_raw, Sequence) and not isinstance(syll_raw, (str, bytes)):
+                        syll_list = [re.sub(r"[^a-z0-9]+", "", str(s or "").casefold()) for s in syll_raw]
+                        syll_list = [s for s in syll_list if s]
+                        if syll_list:
+                            syll_spaced = " ".join(syll_list)
+                            syll_compact = "".join(syll_list)
+                            if len(syll_spaced) >= 2:
+                                py_tokens.add(syll_spaced)
+                            if len(syll_compact) >= 2:
+                                py_tokens.add(syll_compact)
+                    elif isinstance(syll_raw, str) and syll_raw.strip():
+                        s_spaced = " ".join(syll_raw.casefold().split())
+                        s_compact = re.sub(r"[^a-z0-9]+", "", syll_raw.casefold())
+                        if len(s_spaced) >= 2:
+                            py_tokens.add(s_spaced)
+                        if len(s_compact) >= 2:
+                            py_tokens.add(s_compact)
+
+                    if py_tokens:
+                        entities.update(py_tokens)
+                        # Bidirectional mapping preserving homophones across all persons/clubs sharing pinyin
+                        synonym_groups.setdefault(t_cf, set()).add(t_clean)
+                        synonym_groups[t_cf].update(py_tokens)
+                        for pt in py_tokens:
+                            grp_pt = synonym_groups.setdefault(pt, set())
+                            grp_pt.add(t_clean)
+                            grp_pt.update(py_tokens)
+                            # Propagate club synonyms onto club pinyin entries too
+                            if t_cf in synonym_groups:
+                                grp_pt.update(synonym_groups[t_cf])
 
     sorted_entities = sorted(entities, key=len, reverse=True)
     return sorted_entities, synonym_groups
@@ -414,9 +664,31 @@ def expand_query_terms(
     synonym_groups: Mapping[str, Set[str]],
 ) -> List[List[str]]:
     """Expand a user query into CNF clauses (AND across clauses, OR within synonym groups)."""
-    parts = [p.strip() for p in re.split(r"[\s,，、;；]+", query.strip()) if p.strip()]
-    if not parts:
+    raw_parts = [p.strip() for p in re.split(r"[\s,，、;；]+", query.strip()) if p.strip()]
+    if not raw_parts:
         return []
+
+    # Merge contiguous ASCII pinyin runs (e.g., "ding jia rui" -> "dingjiarui") when matching synonym_groups
+    parts: List[str] = []
+    idx_p = 0
+    while idx_p < len(raw_parts):
+        merged_found = False
+        if raw_parts[idx_p].isascii():
+            max_span = min(len(raw_parts), idx_p + 6)
+            for end_p in range(max_span, idx_p + 1, -1):
+                seg = raw_parts[idx_p:end_p]
+                if not all(x.isascii() for x in seg):
+                    continue
+                spaced = " ".join(x.casefold() for x in seg)
+                compact = re.sub(r"[^a-z0-9]+", "", spaced)
+                if spaced in synonym_groups or compact in synonym_groups:
+                    parts.append(compact if compact in synonym_groups else spaced)
+                    idx_p = end_p
+                    merged_found = True
+                    break
+        if not merged_found:
+            parts.append(raw_parts[idx_p])
+            idx_p += 1
 
     term_groups: List[List[str]] = []
     for part in parts:
@@ -718,25 +990,59 @@ def _parse_iso_day(val: Any) -> Optional[date]:
         return None
 
 
+def _parse_iso_instant(val: Any) -> Optional[Tuple[datetime, bool]]:
+    """Return `(utc_datetime, has_time)` for ISO date or datetime strings."""
+    if not val:
+        return None
+    s = str(val).strip()
+    if "T" in s or " " in s:
+        norm = s[:-1] + "+00:00" if s.endswith("Z") else s
+        try:
+            dt = datetime.fromisoformat(norm)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            return dt, True
+        except ValueError:
+            pass
+    d = _parse_iso_day(s)
+    if d is not None:
+        return datetime(d.year, d.month, d.day, tzinfo=timezone.utc), False
+    return None
+
+
+def _record_digest(row: Mapping[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(row, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    ).hexdigest()
+
+
 def _classify_change_temporal(
     *,
     occurred_raw: Any,
-    published_raw: Any,
     ingested_raw: Any,
     prev_observed_until: Optional[str],
     cur_observed_until: Optional[str],
 ) -> str:
-    """Four-time classification: strictly separate NEWLY_OCCURRED from HISTORICAL_BACKFILL."""
-    occ_day = _parse_iso_day(occurred_raw) or _parse_iso_day(published_raw)
-    cur_obs = _parse_iso_day(cur_observed_until)
-    prev_obs = _parse_iso_day(prev_observed_until)
-    ing_day = _parse_iso_day(ingested_raw)
+    """Four-time classification: NEVER substitute published_at for missing occurred_at/effective_at."""
+    occ_parsed = _parse_iso_instant(occurred_raw)
+    if occ_parsed is None:
+        return "HISTORICAL_BACKFILL"
+    occ_dt, occ_has_time = occ_parsed
+    occ_day = occ_dt.date()
 
-    if occ_day is None:
-        # Undated records MUST never masquerade as newly occurred breaking news
-        return "HISTORICAL_BACKFILL"
-    if prev_obs is not None and occ_day < prev_obs:
-        return "HISTORICAL_BACKFILL"
+    prev_parsed = _parse_iso_instant(prev_observed_until)
+    if prev_parsed is not None:
+        prev_dt, prev_has_time = prev_parsed
+        if occ_has_time and prev_has_time:
+            if occ_dt <= prev_dt:
+                return "HISTORICAL_BACKFILL"
+        elif occ_day <= prev_dt.date():
+            return "HISTORICAL_BACKFILL"
+
+    cur_obs = _parse_iso_day(cur_observed_until)
+    ing_day = _parse_iso_day(ingested_raw)
     anchor = cur_obs or ing_day
     if anchor is not None and (anchor - occ_day).days > 45:
         return "HISTORICAL_BACKFILL"
@@ -752,6 +1058,7 @@ def build_changes_ledger(
     current_official_events: Sequence[Mapping[str, Any]],
     current_observed_until: str,
     current_public_rights_generation: Optional[str],
+    current_season_stats: Sequence[Mapping[str, Any]] = (),
     revocations: Sequence[Mapping[str, Any]] = (),
     deletions: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
@@ -761,10 +1068,25 @@ def build_changes_ledger(
     prior_rights_gen: Optional[str] = None
     prev_ledger: Optional[Mapping[str, Any]] = None
     revoked_generations: List[str] = []
-    prior_story_ids: Set[str] = set()
-    prior_master_keys: Set[str] = set()
-    prior_foreign_keys: Set[str] = set()
-    prior_event_keys: Set[Tuple[str, str]] = set()
+    generation_edges: List[Dict[str, Any]] = []
+    prior_story_hashes: Dict[str, str] = {}
+    prior_master_hashes: Dict[str, str] = {}
+    prior_foreign_hashes: Dict[str, str] = {}
+    prior_event_revs: Dict[str, Dict[str, str]] = {}
+    prior_stat_hashes: Dict[str, str] = {}
+
+    def _stat_item_key(row: Mapping[str, Any]) -> str:
+        rk = str(row.get("record_id") or row.get("record_key") or "").strip()
+        if rk:
+            return rk
+        return "|".join(
+            [
+                str(row.get("person_uid") or row.get("player_name") or "").strip(),
+                str(row.get("organization_id") or row.get("club") or row.get("team_name") or "").strip(),
+                str(row.get("season") or "").strip(),
+                str(row.get("phase") or row.get("match_type") or "").strip(),
+            ]
+        )
 
     if previous_dir is not None and previous_dir.is_dir():
         prev_manifest_path = previous_dir / "shards" / "shard_manifest.json"
@@ -790,6 +1112,24 @@ def build_changes_ledger(
                     for rg in prev_ledger.get("revoked_generations") or ():
                         if isinstance(rg, str) and rg not in revoked_generations:
                             revoked_generations.append(rg)
+                    for edge in prev_ledger.get("generation_edges") or ():
+                        if isinstance(edge, Mapping):
+                            generation_edges.append(dict(edge))
+                    prev_latest = prev_ledger.get("latest_edge")
+                    if (
+                        isinstance(prev_latest, Mapping)
+                        and prev_latest.get("from_generation_id")
+                        and prior_generation_id
+                        and prev_latest.get("from_generation_id") != prior_generation_id
+                    ):
+                        archived = dict(prev_latest)
+                        archived["to_generation_id"] = prior_generation_id
+                        if not any(
+                            e.get("from_generation_id") == archived.get("from_generation_id")
+                            and e.get("to_generation_id") == archived.get("to_generation_id")
+                            for e in generation_edges
+                        ):
+                            generation_edges.append(archived)
             except (OSError, ValueError):
                 pass
         else:
@@ -812,16 +1152,34 @@ def build_changes_ledger(
 
         for st in _read_prev_jsonl("story_records.jsonl"):
             if st.get("story_id"):
-                prior_story_ids.add(str(st["story_id"]))
+                prior_story_hashes[str(st["story_id"])] = _record_digest(st)
         for mr in _read_prev_jsonl("master_rows.jsonl"):
             if mr.get("record_key"):
-                prior_master_keys.add(str(mr["record_key"]))
+                prior_master_hashes[str(mr["record_key"])] = _record_digest(mr)
         for fr in _read_prev_jsonl("foreign_rows.jsonl"):
             if fr.get("record_key"):
-                prior_foreign_keys.add(str(fr["record_key"]))
+                prior_foreign_hashes[str(fr["record_key"])] = _record_digest(fr)
         for ev in _read_prev_jsonl("official_events.jsonl"):
-            if ev.get("event_id"):
-                prior_event_keys.add((str(ev["event_id"]), str(ev.get("revision_id") or "")))
+            eid_p = str(ev.get("event_id") or "").strip()
+            if eid_p:
+                rev_p = str(ev.get("revision_id") or "").strip()
+                prior_event_revs.setdefault(eid_p, {})[rev_p] = _record_digest(ev)
+        for sr in _read_prev_jsonl("season_stats.jsonl"):
+            sk_p = _stat_item_key(sr)
+            if sk_p:
+                prior_stat_hashes[sk_p] = _record_digest(sr)
+        if not prior_stat_hashes:
+            prev_cs = previous_dir / "staging" / "career_stats.json"
+            if prev_cs.is_file():
+                try:
+                    cs_obj = json.loads(prev_cs.read_text(encoding="utf-8"))
+                    for sr in (cs_obj.get("season_stats") or ()) if isinstance(cs_obj, Mapping) else ():
+                        if isinstance(sr, Mapping):
+                            sk_p = _stat_item_key(sr)
+                            if sk_p:
+                                prior_stat_hashes[sk_p] = _record_digest(sr)
+                except (OSError, ValueError):
+                    pass
 
     revoked_since_prior = bool(
         revocations
@@ -845,28 +1203,36 @@ def build_changes_ledger(
             if not isinstance(st, Mapping):
                 continue
             sid = str(st.get("story_id") or "").strip()
-            if not sid or sid in prior_story_ids:
+            if not sid:
                 continue
-            occ = st.get("occurred_at") or st.get("occurred_date")
-            pub = st.get("published_at")
+            cur_digest = _record_digest(st)
+            prev_digest = prior_story_hashes.get(sid)
+            if prev_digest == cur_digest:
+                continue
+            is_correction = prev_digest is not None
+            occ = st.get("occurred_at") or st.get("effective_at") or st.get("occurred_date")
             ing = st.get("ingested_at")
-            ck = _classify_change_temporal(
-                occurred_raw=occ,
-                published_raw=pub,
-                ingested_raw=ing,
-                prev_observed_until=prior_observed_until,
-                cur_observed_until=current_observed_until,
+            ck = (
+                "HISTORICAL_BACKFILL"
+                if is_correction
+                else _classify_change_temporal(
+                    occurred_raw=occ,
+                    ingested_raw=ing,
+                    prev_observed_until=prior_observed_until,
+                    cur_observed_until=current_observed_until,
+                )
             )
             _append_change(
                 {
-                    "change_id": f"story:{sid}",
+                    "change_id": f"story:{sid}" + (":correction" if is_correction else ""),
                     "domain": "stories",
                     "item_id": sid,
                     "title": st.get("title"),
                     "organization_ids": list(st.get("organization_ids") or ()),
-                    "occurred_at": occ or pub,
+                    "occurred_at": occ,
                     "ingested_at": ing,
                     "visibility": _doc_visibility(st),
+                    "change_type": "CORRECTION" if is_correction else "ADDED",
                     "change_kind": ck,
                     "classification": ck,
                     "since_generation_id": prior_generation_id,
@@ -878,16 +1244,24 @@ def build_changes_ledger(
                 continue
             eid = str(ev.get("event_id") or "").strip()
             rev = str(ev.get("revision_id") or "").strip()
-            if not eid or (eid, rev) in prior_event_keys:
+            if not eid:
                 continue
-            occ = ev.get("occurred_date")
+            cur_digest = _record_digest(ev)
+            prev_revs = prior_event_revs.get(eid) or {}
+            if rev in prev_revs and prev_revs[rev] == cur_digest:
+                continue
+            is_correction = bool(prev_revs)
+            occ = ev.get("occurred_at") or ev.get("effective_at") or ev.get("occurred_date")
             ing = ev.get("known_time") or ev.get("ingested_at")
-            ck = _classify_change_temporal(
-                occurred_raw=occ,
-                published_raw=occ,
-                ingested_raw=ing,
-                prev_observed_until=prior_observed_until,
-                cur_observed_until=current_observed_until,
+            ck = (
+                "HISTORICAL_BACKFILL"
+                if is_correction
+                else _classify_change_temporal(
+                    occurred_raw=occ,
+                    ingested_raw=ing,
+                    prev_observed_until=prior_observed_until,
+                    cur_observed_until=current_observed_until,
+                )
             )
             _append_change(
                 {
@@ -899,35 +1273,44 @@ def build_changes_ledger(
                     "occurred_at": occ,
                     "ingested_at": ing,
                     "visibility": _doc_visibility(ev),
+                    "change_type": "CORRECTION" if is_correction else "ADDED",
                     "change_kind": ck,
                     "classification": ck,
                     "since_generation_id": prior_generation_id,
                 }
             )
 
-        for dom_name, rows, prev_keys in (
-            ("domestic_registrations", current_master_rows, prior_master_keys),
-            ("foreign_registrations", current_foreign_rows, prior_foreign_keys),
+        for dom_name, rows, prev_hashes in (
+            ("domestic_registrations", current_master_rows, prior_master_hashes),
+            ("foreign_registrations", current_foreign_rows, prior_foreign_hashes),
         ):
             for r in rows:
                 if not isinstance(r, Mapping):
                     continue
                 rk = str(r.get("record_key") or "").strip()
-                if not rk or rk in prev_keys:
+                if not rk:
                     continue
-                occ = r.get("occurred_at") or r.get("effective_at") or r.get("published_at")
+                cur_digest = _record_digest(r)
+                prev_digest = prev_hashes.get(rk)
+                if prev_digest == cur_digest:
+                    continue
+                is_correction = prev_digest is not None
+                occ = r.get("occurred_at") or r.get("effective_at")
                 ing = r.get("ingested_at")
-                ck = _classify_change_temporal(
-                    occurred_raw=occ,
-                    published_raw=r.get("published_at"),
-                    ingested_raw=ing,
-                    prev_observed_until=prior_observed_until,
-                    cur_observed_until=current_observed_until,
+                ck = (
+                    "HISTORICAL_BACKFILL"
+                    if is_correction
+                    else _classify_change_temporal(
+                        occurred_raw=occ,
+                        ingested_raw=ing,
+                        prev_observed_until=prior_observed_until,
+                        cur_observed_until=current_observed_until,
+                    )
                 )
                 oid = str(r.get("organization_id") or "").strip()
                 _append_change(
                     {
-                        "change_id": f"{dom_name}:{rk}",
+                        "change_id": f"{dom_name}:{rk}" + (":correction" if is_correction else ""),
                         "domain": dom_name,
                         "item_id": rk,
                         "title": str(r.get("player_zh") or r.get("player") or r.get("canonical_name") or rk),
@@ -935,11 +1318,60 @@ def build_changes_ledger(
                         "occurred_at": occ,
                         "ingested_at": ing,
                         "visibility": "public_safe",
+                        "change_type": "CORRECTION" if is_correction else "ADDED",
                         "change_kind": ck,
                         "classification": ck,
                         "since_generation_id": prior_generation_id,
                     }
                 )
+
+        club_reg_stats = ClubRegistry.builtin()
+        for sr in current_season_stats or ():
+            if not isinstance(sr, Mapping):
+                continue
+            sk_s = _stat_item_key(sr)
+            if not sk_s:
+                continue
+            cur_digest = _record_digest(sr)
+            prev_digest = prior_stat_hashes.get(sk_s)
+            if prev_digest == cur_digest:
+                continue
+            is_correction = prev_digest is not None
+            occ = sr.get("occurred_at") or sr.get("effective_at")
+            ing = sr.get("ingested_at")
+            ck = (
+                "HISTORICAL_BACKFILL"
+                if is_correction
+                else _classify_change_temporal(
+                    occurred_raw=occ,
+                    ingested_raw=ing,
+                    prev_observed_until=prior_observed_until,
+                    cur_observed_until=current_observed_until,
+                )
+            )
+            oid_s = str(sr.get("organization_id") or "").strip()
+            if not oid_s:
+                c_tok = str(sr.get("club") or sr.get("team_name") or "").strip()
+                if c_tok:
+                    r_club = club_reg_stats.resolve_strict(c_tok, season=str(sr.get("season") or "") or None)
+                    if r_club.is_resolved and r_club.organization_id:
+                        oid_s = r_club.organization_id
+            _append_change(
+                {
+                    "change_id": f"season_stats:{sk_s}" + (":correction" if is_correction else ""),
+                    "domain": "season_stats",
+                    "item_id": sk_s,
+                    "title": f"{sr.get('player_name') or sr.get('person_uid') or sk_s} ({sr.get('season') or ''})".strip(),
+                    "organization_ids": [oid_s] if oid_s else [],
+                    "occurred_at": occ,
+                    "ingested_at": ing,
+                    "visibility": _stat_visibility(sr),
+                    "change_type": "CORRECTION" if is_correction else "ADDED",
+                    "change_kind": ck,
+                    "classification": ck,
+                    "since_generation_id": prior_generation_id,
+                }
+            )
 
     if (
         previous_dir is not None
@@ -952,6 +1384,16 @@ def build_changes_ledger(
     ):
         return dict(prev_ledger)
 
+    generation_edges = generation_edges[-31:]
+    latest_edge = {
+        "from_generation_id": prior_generation_id,
+        "to_generation_id": None,
+        "prior_observed_until": prior_observed_until,
+        "current_observed_until": current_observed_until,
+        "newly_occurred_changes": newly_occurred,
+        "historical_backfills_and_corrections": historical_backfills,
+    }
+
     return {
         "schema": "cba-kb.changes-ledger.v1",
         "prior_generation_id": prior_generation_id,
@@ -961,6 +1403,8 @@ def build_changes_ledger(
         "current_public_rights_generation": current_public_rights_generation,
         "revoked_since_prior": revoked_since_prior,
         "revoked_generations": revoked_generations,
+        "generation_edges": generation_edges,
+        "latest_edge": latest_edge,
         "newly_occurred_changes": newly_occurred,
         "historical_backfills_and_corrections": historical_backfills,
     }
@@ -978,7 +1422,7 @@ def query_changes_ledger(
     limit: int = 50,
     cursor: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Filter and paginate changes_ledger by tier, domain, club, and since_generation_id."""
+    """Filter and paginate changes_ledger by tier, domain, club, and validated since_generation_id."""
     allowed_vis = _VISIBLE_TIERS_MAP.get(tier, ("public_safe",))
     target_oid: Optional[str] = None
     if club:
@@ -994,9 +1438,6 @@ def query_changes_ledger(
             return False
         return True
 
-    newly = [dict(x) for x in (ledger.get("newly_occurred_changes") or ()) if isinstance(x, Mapping) and _keep(x)]
-    backfills = [dict(x) for x in (ledger.get("historical_backfills_and_corrections") or ()) if isinstance(x, Mapping) and _keep(x)]
-
     lim = max(1, min(200, int(limit or 50)))
     off = 0
     if cursor:
@@ -1005,19 +1446,75 @@ def query_changes_ledger(
         except ValueError:
             raise ValueError("INVALID_CHANGES_CURSOR") from None
 
-    newly_page = newly[off : off + lim]
-    backfill_page = backfills[off : off + lim]
-    has_more = (off + lim) < max(len(newly), len(backfills))
+    edges: List[Dict[str, Any]] = [
+        dict(e) for e in (ledger.get("generation_edges") or ()) if isinstance(e, Mapping)
+    ]
+    latest_edge_raw = ledger.get("latest_edge")
+    if isinstance(latest_edge_raw, Mapping):
+        latest_edge = dict(latest_edge_raw)
+    else:
+        latest_edge = {
+            "from_generation_id": ledger.get("prior_generation_id"),
+            "to_generation_id": current_generation_id,
+            "prior_observed_until": ledger.get("prior_observed_until"),
+            "current_observed_until": ledger.get("current_observed_until"),
+            "newly_occurred_changes": list(ledger.get("newly_occurred_changes") or ()),
+            "historical_backfills_and_corrections": list(ledger.get("historical_backfills_and_corrections") or ()),
+        }
+    latest_edge["to_generation_id"] = current_generation_id
+    all_edges = [*edges, latest_edge]
+
+    raw_since = str(since_generation_id or "").strip() or None
+    effective_since = raw_since or ledger.get("prior_generation_id")
+    effective_prior_obs = ledger.get("prior_observed_until")
+
+    if raw_since and raw_since == current_generation_id:
+        selected_newly: List[Dict[str, Any]] = []
+        selected_backfills: List[Dict[str, Any]] = []
+        effective_prior_obs = ledger.get("current_observed_until") or ledger.get("prior_observed_until")
+    elif raw_since is not None:
+        match_idx = next(
+            (i for i, e in enumerate(all_edges) if str(e.get("from_generation_id") or "") == raw_since),
+            None,
+        )
+        if match_idx is None:
+            raise ValueError(f"UNKNOWN_SINCE_GENERATION_ID:{raw_since}")
+        effective_prior_obs = all_edges[match_idx].get("prior_observed_until") or ledger.get("prior_observed_until")
+        selected_newly = []
+        selected_backfills = []
+        seen_cids: Set[str] = set()
+        for edge in all_edges[match_idx:]:
+            for x in edge.get("newly_occurred_changes") or ():
+                if isinstance(x, Mapping) and _keep(x):
+                    cid = str(x.get("change_id") or "")
+                    if not cid or cid not in seen_cids:
+                        if cid:
+                            seen_cids.add(cid)
+                        selected_newly.append(dict(x))
+            for x in edge.get("historical_backfills_and_corrections") or ():
+                if isinstance(x, Mapping) and _keep(x):
+                    cid = str(x.get("change_id") or "")
+                    if not cid or cid not in seen_cids:
+                        if cid:
+                            seen_cids.add(cid)
+                        selected_backfills.append(dict(x))
+    else:
+        selected_newly = [dict(x) for x in (ledger.get("newly_occurred_changes") or ()) if isinstance(x, Mapping) and _keep(x)]
+        selected_backfills = [dict(x) for x in (ledger.get("historical_backfills_and_corrections") or ()) if isinstance(x, Mapping) and _keep(x)]
+
+    newly_page = selected_newly[off : off + lim]
+    backfill_page = selected_backfills[off : off + lim]
+    has_more = (off + lim) < max(len(selected_newly), len(selected_backfills))
     next_cursor = str(off + lim) if has_more else None
 
     return {
-        "since_generation_id": since_generation_id or ledger.get("prior_generation_id"),
+        "since_generation_id": effective_since,
         "current_generation_id": current_generation_id,
-        "prior_observed_until": ledger.get("prior_observed_until"),
+        "prior_observed_until": effective_prior_obs,
         "newly_occurred_changes": newly_page,
         "historical_backfills_and_corrections": backfill_page,
-        "total_newly_occurred": len(newly),
-        "total_historical_backfills": len(backfills),
+        "total_newly_occurred": len(selected_newly),
+        "total_historical_backfills": len(selected_backfills),
         "next_cursor": next_cursor,
         "truncated": has_more,
     }

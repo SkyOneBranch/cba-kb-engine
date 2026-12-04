@@ -686,11 +686,28 @@ def build_club_panorama_card(
     ]
     club_standings_chrono = sorted(club_standings, key=lambda x: str(x.get("season") or ""))
 
+    def _standing_url(item: Mapping[str, Any]) -> str:
+        for uk in ("regular_source_url", "playoff_source_url", "source_url", "url"):
+            u = str(item.get(uk) or "").strip()
+            if u.startswith("https://"):
+                return u
+        return ""
+
+    def _standing_sha(item: Mapping[str, Any]) -> str:
+        for sk in ("regular_raw_sha256", "playoff_raw_sha256", "raw_sha256", "evidence_sha256"):
+            s = str(item.get(sk) or "").strip().lower()
+            if len(s) == 64 and all(c in "0123456789abcdef" for c in s):
+                return s
+        return ""
+
+    def _has_verifiable_standing_evidence(sr: Mapping[str, Any]) -> bool:
+        return bool(_standing_sha(sr) or _standing_url(sr))
+
     # Build 5-slot Infobox metadata (tri-slot separation: legal_full vs current_team_name vs short_disp)
     legal_full = (_spec_b1.legal_names[0] if (_spec_b1 and _spec_b1.legal_names) else club_name)
     _standings_curr_name = ""
     for _sr_cur in reversed(club_standings_chrono):
-        if str(_sr_cur.get("season") or "").strip() == to_season:
+        if str(_sr_cur.get("season") or "").strip() == to_season and _has_verifiable_standing_evidence(_sr_cur):
             _standings_curr_name = str(
                 _sr_cur.get("season_team_name") or _sr_cur.get("team_name") or ""
             ).strip()
@@ -762,15 +779,15 @@ def build_club_panorama_card(
         items: Sequence[Mapping[str, Any]],
         *,
         default_label: str,
-        fallback_url: str = official_club_url,
     ) -> str:
         ref_indices: List[int] = []
         for item in items:
             if not isinstance(item, Mapping):
                 continue
-            raw_u = str(item.get("source_url") or item.get("url") or "").strip()
-            raw_sha = str(
+            raw_u = _standing_url(item) or str(item.get("source_url") or item.get("url") or "").strip()
+            raw_sha = _standing_sha(item) or str(
                 item.get("regular_raw_sha256")
+                or item.get("playoff_raw_sha256")
                 or item.get("raw_sha256")
                 or item.get("evidence_sha256")
                 or ""
@@ -788,14 +805,6 @@ def build_club_panorama_card(
                 ref_indices.append(idx)
             if len(ref_indices) >= 4:
                 break
-        if not ref_indices and fallback_url:
-            idx = cit_reg.register(
-                label=default_label,
-                url=fallback_url,
-                source_kind="official_record",
-            )
-            if idx is not None:
-                ref_indices.append(idx)
         return "".join(cit_reg.format_ref(i) for i in ref_indices)
     if is_wiki_v241:
         lines: List[str] = [f"# {club_name}"]
@@ -1017,24 +1026,29 @@ def build_club_panorama_card(
         lines.extend(["", f"## {to_season} 最新阵容"])
         if _latest_roster_refs:
             lines.append(f"来源：CBA 官方赛季注册公示与阶段外援名单{_latest_roster_refs}。")
+        else:
+            lines.append("来源：当前快照未附带可核验原件链接（待补充核验）。")
         _append_season_roster_tables(to_season, include_bio=True)
 
         # --- Name History & Sponsor Evolution Dual Tables (Club Wiki 2.0) ---
         _standings_team_spans: List[Tuple[str, str, str]] = []
         _standings_ev_rows: List[Mapping[str, Any]] = []
+        _unsourced_standings_seen = False
         for _sr in club_standings_chrono:
             _ss = str(_sr.get("season") or "").strip()
             _stm = str(_sr.get("season_team_name") or _sr.get("team_name") or "").strip()
             if _ss and _stm:
-                if _standings_team_spans and _standings_team_spans[-1][2] == _stm:
-                    _prev_s, _, _ = _standings_team_spans[-1]
-                    _standings_team_spans[-1] = (_prev_s, _ss, _stm)
-                else:
-                    _standings_team_spans.append((_ss, _ss, _stm))
-                if _sr.get("regular_raw_sha256") or _sr.get("source_url"):
+                if _has_verifiable_standing_evidence(_sr):
+                    if _standings_team_spans and _standings_team_spans[-1][2] == _stm:
+                        _prev_s, _, _ = _standings_team_spans[-1]
+                        _standings_team_spans[-1] = (_prev_s, _ss, _stm)
+                    else:
+                        _standings_team_spans.append((_ss, _ss, _stm))
                     _standings_ev_rows.append(_sr)
+                else:
+                    _unsourced_standings_seen = True
 
-        if (_spec_b1 is not None and (_spec_b1.name_history or _spec_b1.sponsors)) or _standings_team_spans:
+        if (_spec_b1 is not None and (_spec_b1.name_history or _spec_b1.sponsors)) or _standings_team_spans or _unsourced_standings_seen:
             _hist_refs = _register_section_refs(
                 _standings_ev_rows,
                 default_label=f"CBA 官方 {current_team_name} 球队档案与参赛队名沿革",
@@ -1042,6 +1056,10 @@ def build_club_panorama_card(
             lines.extend(["", "## 球队名称与冠名沿革"])
             if _hist_refs:
                 lines.append(f"来源：CBA 官方球队档案与赛季注册/战绩统计{_hist_refs}。")
+            elif _unsourced_standings_seen:
+                lines.append("来源：当前快照战绩记录缺乏可核验原件（sha256/url），缺证沿革按规范列为未知/待核实，不以官网首页兜底。")
+            else:
+                lines.append("来源：CBA 俱乐部静态名录档案（待补充逐条原件引用）。")
             if _standings_team_spans:
                 lines.extend([
                     "",
@@ -1113,10 +1131,15 @@ def build_club_panorama_card(
                 notable_stat_sources,
                 default_label=f"CBA 官方常规赛技术统计（{current_team_name} 长期效力人物汇总）",
             )
+            _notable_src_line = (
+                f"注：以下由系统基于库内已收录 CBA 常规赛官方技术统计自动汇总（筛选条件：代表本队常规赛出战 ≥ 5 个赛季或 ≥ 150 场；不含季后赛，统计范围受当前入库赛季约束）{_notable_refs}。"
+                if _notable_refs
+                else "注：以下由系统基于库内已收录 CBA 常规赛官方技术统计自动汇总（筛选条件：代表本队常规赛出战 ≥ 5 个赛季或 ≥ 150 场；不含季后赛；当前快照未附带可核验原件链接，待补充核验）。"
+            )
             lines.extend([
                 "",
                 "## 队史长期效力与代表性在档人物",
-                f"注：以下由系统基于库内已收录 CBA 常规赛官方技术统计自动汇总（筛选条件：代表本队常规赛出战 ≥ 5 个赛季或 ≥ 150 场；不含季后赛，统计范围受当前入库赛季约束）{_notable_refs}。",
+                _notable_src_line,
             ])
             for _, _, n_name, basis in notable_rows[:25]:
                 n_disp = _sanitize_public_free_text(n_name, fallback="-") if is_public else n_name
@@ -1167,7 +1190,11 @@ def build_club_panorama_card(
             lines.extend([
                 "",
                 "## 历年成绩",
-                f"来源：CBA 官方赛季战绩与季后赛记录{_standings_refs}。",
+                (
+                    f"来源：CBA 官方赛季战绩与季后赛记录{_standings_refs}。"
+                    if _standings_refs
+                    else "来源：当前快照未附带可核验原件链接（待补充核验）。"
+                ),
                 "| 赛季 | 参赛队名 | 胜 | 负 | 胜率 | 排名 | 季后赛成绩 |",
                 "| --- | --- | --- | --- | --- | --- | --- |",
             ])
@@ -1207,7 +1234,11 @@ def build_club_panorama_card(
             lines.extend([
                 "",
                 "## 队史荣誉与官方奖项",
-                f"来源：CBA 官方队史荣誉与奖项记录{_honor_refs}。",
+                (
+                    f"来源：CBA 官方队史荣誉与奖项记录{_honor_refs}。"
+                    if _honor_refs
+                    else "来源：当前快照未附带可核验原件链接（待补充核验）。"
+                ),
             ])
             if _championships_list:
                 lines.extend([
@@ -1267,7 +1298,15 @@ def build_club_panorama_card(
                 current_staff_facets,
                 default_label=f"CBA 官方注册与俱乐部教练组公示（{current_team_name}）",
             )
-            lines.extend(["", "## 教练组与治理角色", f"来源：官方注册名单与俱乐部公告{_staff_refs}。"])
+            lines.extend([
+                "",
+                "## 教练组与治理角色",
+                (
+                    f"来源：官方注册名单与俱乐部公告{_staff_refs}。"
+                    if _staff_refs
+                    else "来源：当前快照未附带可核验原件链接（待补充核验）。"
+                ),
+            ])
             _render_staff_facet_lines(current_staff_facets)
 
         lines.extend([

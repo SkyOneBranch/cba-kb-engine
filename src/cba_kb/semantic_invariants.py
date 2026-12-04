@@ -909,9 +909,55 @@ def run_semantic_invariants(
         _ch_txt = _ch_path.read_text(encoding="utf-8")
         _ch_label = _ch_path.name if _ch_path.parent.name == "clubs" else f"{_ch_path.parent.name}/{_ch_path.name}"
 
-        # INV-14a: Unsourced hardcoded 湖北新世纪
+        # INV-14a: Unsourced hardcoded 湖北新世纪 + general unsourced standings team-name evolution check
         if "湖北新世纪" in _ch_txt:
             _add_violation("INV-14", f"{_ch_label}:unsourced_hubei_xinshiji")
+        _oid_m_ch = re.search(r"(org-cba-[a-z0-9_-]+)", _ch_label.lower())
+        if _oid_m_ch:
+            _ch_oid_norm = _oid_m_ch.group(1).upper()
+        else:
+            _slug_tok = _ch_path.parent.name if _ch_path.name == "index.html" else _ch_path.stem
+            _ch_oid_norm = str(club_oid_by_name.get(_slug_tok.casefold()) or "").strip().upper()
+            if not _ch_oid_norm:
+                _cand_oid = f"ORG-CBA-{_slug_tok.upper()}"
+                if _builtin_reg.get_spec(_cand_oid) is not None:
+                    _ch_oid_norm = _cand_oid
+                else:
+                    _res_slug = _builtin_reg.resolve_strict(_slug_tok)
+                    if _res_slug.is_resolved and _res_slug.organization_id:
+                        _ch_oid_norm = _res_slug.organization_id.upper()
+        _verified_standing_names: Set[str] = set()
+        for _sr_chk in getattr(ds, "club_season_standings", ()) or ():
+            if not isinstance(_sr_chk, Mapping):
+                continue
+            _sr_oid = str(_sr_chk.get("organization_id") or "").strip().upper()
+            if not _ch_oid_norm or _sr_oid != _ch_oid_norm:
+                continue
+            _has_sha = any(
+                len(str(_sr_chk.get(sk) or "").strip()) == 64
+                for sk in ("regular_raw_sha256", "playoff_raw_sha256", "raw_sha256", "evidence_sha256")
+            )
+            _has_url = any(
+                str(_sr_chk.get(uk) or "").strip().startswith("https://")
+                for uk in ("regular_source_url", "playoff_source_url", "source_url", "url")
+            )
+            if _has_sha or _has_url:
+                for _nk in ("season_team_name", "team_name"):
+                    _nv = str(_sr_chk.get(_nk) or "").strip()
+                    if _nv:
+                        _verified_standing_names.add(_nv)
+        _m_evo_tbl = re.search(
+            r"<h3[^>]*>[^<]*历年 CBA 官方参赛队名沿革</h3>\s*<table[^>]*>(.*?)</table>",
+            _ch_txt,
+            flags=re.S,
+        )
+        if _m_evo_tbl:
+            for _tr_e in re.findall(r"<tr\b[^>]*>(.*?)</tr>", _m_evo_tbl.group(1), flags=re.S):
+                _tds_e = re.findall(r"<td[^>]*>(.*?)</td>", _tr_e, flags=re.S)
+                if len(_tds_e) >= 2:
+                    _evo_tm = _html.unescape(re.sub(r"<[^>]+>", "", _tds_e[1])).strip()
+                    if _evo_tm and _evo_tm not in _verified_standing_names:
+                        _add_violation("INV-14", f"{_ch_label}:unsourced_evolution_team_name:{_evo_tm}")
 
         # INV-14b: Deck duplicate wording & historical-dissolved present-tense guard
         _m_cdeck = re.search(r'<p class="deck">(.*?)</p>', _ch_txt, flags=re.S)
@@ -955,15 +1001,102 @@ def run_semantic_invariants(
                     if _han_re.search(_en_plain):
                         _add_violation("INV-14", f"{_ch_label}:han_in_foreign_en:{_en_plain}")
 
-        # INV-15: Every rendered core club section must contain at least one #fn- citation link
+        # INV-15: Real #fn- anchor + footnote target verification & anti-placeholder check (F6)
+        _fn_targets_by_id: Dict[str, str] = {}
+        _m_footnotes_sec = re.search(r'<section[^>]*id="footnotes"[^>]*>(.*?)</section>', _ch_txt, flags=re.S)
+        if _m_footnotes_sec:
+            for _fn_id_m, _fn_li_body in re.findall(
+                r'<li[^>]*id="(fn-\d+)"[^>]*>(.*?)</li>',
+                _m_footnotes_sec.group(1),
+                flags=re.S,
+            ):
+                _fn_targets_by_id[_fn_id_m] = _fn_li_body
+
+        def _fn_li_has_real_source(li_body: str) -> bool:
+            for _href_m in re.findall(r'href="([^"]+)"', li_body):
+                if _href_m.startswith("#fnref-"):
+                    continue
+                if ("sources/" in _href_m) and _href_m.endswith(".html"):
+                    return True
+                if _href_m.startswith("https://") and _href_m.rstrip("/") not in (
+                    "https://www.cbaleague.com",
+                    "https://www.cbaleague.com/data/#",
+                ):
+                    return True
+            return False
+
+        _target_ss_inv = str(ds.operational_checkpoint.get("target_season") or "2026-2027").strip()
+        _ch_has_sourced_roster = any(
+            isinstance(_r, Mapping)
+            and bool(_ch_oid_norm)
+            and str(_r.get("organization_id") or "").strip().upper() == _ch_oid_norm
+            and (not str(_r.get("season") or "").strip() or str(_r.get("season") or "").strip() == _target_ss_inv)
+            and (
+                str(_r.get("source_url") or "").strip().startswith("https://")
+                or str(_r.get("raw_sha256") or _r.get("evidence_sha256") or "").strip()
+            )
+            for _r in [*ds.master_rows, *ds.foreign_rows, *ds.roster_ledger]
+        )
+        _ch_has_sourced_standings = bool(_verified_standing_names)
+        _ch_honor_entry = (ds.club_honors.get("clubs") or {}).get(_ch_oid_norm) if isinstance(ds.club_honors, Mapping) and isinstance(ds.club_honors.get("clubs"), Mapping) else {}
+        _ch_has_sourced_honors = any(
+            isinstance(_h, Mapping)
+            and (
+                str(_h.get("source_url") or "").strip().startswith("https://")
+                or str(_h.get("raw_sha256") or "").strip()
+            )
+            for _h in [
+                *(_ch_honor_entry.get("championships") or () if isinstance(_ch_honor_entry, Mapping) else ()),
+                *(_ch_honor_entry.get("major_individual_awards") or () if isinstance(_ch_honor_entry, Mapping) else ()),
+            ]
+        )
+        _ch_has_sourced_stats = any(
+            isinstance(_s, Mapping)
+            and bool(_ch_oid_norm)
+            and str(_s.get("organization_id") or "").strip().upper() == _ch_oid_norm
+            and (
+                str(_s.get("source_url") or "").strip().startswith("https://")
+                or str(_s.get("raw_sha256") or "").strip()
+            )
+            for _s in getattr(ds, "_raw_season_stats", ()) or ()
+        )
+
         for _sec_block in re.split(r"(?=<h2[^>]*>)", _ch_txt):
             _m_h2 = re.match(r"<h2[^>]*>(.*?)</h2>", _sec_block, flags=re.S)
             if not _m_h2:
                 continue
             _h2_plain = _html.unescape(re.sub(r"<[^>]+>", "", _m_h2.group(1))).strip()
-            if any(_ckw in _h2_plain for _ckw in _core_citation_sections):
-                if "#fn-" not in _sec_block:
-                    _add_violation("INV-15", f"{_ch_label}:missing_fn_citation:{_h2_plain}")
+            if not any(_ckw in _h2_plain for _ckw in _core_citation_sections):
+                continue
+
+            # Reject fake placeholder #fn- strings in non-anchor HTML or dangling #fn- text
+            if "#fn-placeholder" in _sec_block:
+                _add_violation("INV-15", f"{_ch_label}:placeholder_fn:{_h2_plain}")
+                continue
+
+            _anchor_fn_ids = re.findall(r'<a\b[^>]*href="#(fn-\d+)"[^>]*>\[\d+\]</a>', _sec_block)
+            # If text contains #fn- without valid <a href="#fn-N">[N]</a> anchor -> reject tampering
+            if "#fn-" in _sec_block and not _anchor_fn_ids:
+                _add_violation("INV-15", f"{_ch_label}:invalid_fn_anchor:{_h2_plain}")
+                continue
+
+            _sec_requires_fn = (
+                ("最新阵容" in _h2_plain and _ch_has_sourced_roster)
+                or ("球队名称与冠名沿革" in _h2_plain and _ch_has_sourced_standings)
+                or ("历年成绩" in _h2_plain and _ch_has_sourced_standings)
+                or ("队史荣誉" in _h2_plain and _ch_has_sourced_honors)
+                or ("长期效力" in _h2_plain and _ch_has_sourced_stats)
+                or ("缺证沿革按规范列为未知" not in _sec_block and "未附带可核验原件链接" not in _sec_block and "待补充逐条原件引用" not in _sec_block)
+            )
+            if _sec_requires_fn and not _anchor_fn_ids:
+                _add_violation("INV-15", f"{_ch_label}:missing_fn_citation:{_h2_plain}")
+                continue
+
+            for _fn_id in _anchor_fn_ids:
+                if _fn_id not in _fn_targets_by_id:
+                    _add_violation("INV-15", f"{_ch_label}:dangling_fn_target:{_fn_id}:{_h2_plain}")
+                elif not _fn_li_has_real_source(_fn_targets_by_id[_fn_id]):
+                    _add_violation("INV-15", f"{_ch_label}:unsourced_fn_target:{_fn_id}:{_h2_plain}")
 
     # INV-13 (MCP active_roster uniqueness across clubs/seasons)
     for _org in ds.organizations:
