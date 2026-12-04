@@ -299,7 +299,23 @@ def test_req265_1_no_false_registration_conflict_from_unmanifested_shared_core_o
     ds = KnowledgeDataset.from_sharded_dir(out_dir / "shards")
     roster = ds.call_tool("get_club_roster", {"club": SZ_ORG, "season": SEASON_2627}, auth_context=OWNER_AUTH)
     assert len(roster["active_roster"]["foreign"]) == 4
-    assert PRODUCTION_COUNTER_BASELINES.get("active_20_clubs_registered_total") == 240
+    expected_floors = {
+        "enabled_invariants": 15,
+        "ppv_persons_count": 330,
+        "html_persons_count": 400,
+        "active_20_clubs_registered_total": 250,
+        "total_club_hyperlinks": 7300,
+        "coach_discrepancy_count": 1,
+        "overseas_tenures_count": 22,
+        "pages_with_lead_stats_summary": 300,
+        "html_career_stats_persons": 300,
+        "mcp_sharded_career_stats_persons": 300,
+        "pre2025_bound_registration_rows": 1050,
+        "bio_positions_count": 300,
+        "bio_int_heights_count": 300,
+    }
+    for k_floor, v_floor in expected_floors.items():
+        assert PRODUCTION_COUNTER_BASELINES.get(k_floor) == v_floor, (k_floor, PRODUCTION_COUNTER_BASELINES.get(k_floor))
 
 
 # ---------------------------------------------------------------------------
@@ -399,12 +415,97 @@ def test_req265_1_club_deck_never_escaped_and_inv14_catches_literal_p_tags(tmp_p
     assert sz_html.count('<p class="deck">') == 1
 
     # Negative tamper test: injecting '&lt;p class=&quot;deck&quot;&gt;' must fail INV-14
-    (out_dir / "public_site" / "clubs" / SZ_ORG.lower() / "index.html").write_text(
+    club_index = out_dir / "public_site" / "clubs" / SZ_ORG.lower() / "index.html"
+    club_index.write_text(
         sz_html.replace("</header>", '</header><p>&lt;p class=&quot;deck&quot;&gt;leak&lt;/p&gt;'),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="INV-14"):
         run_semantic_invariants(out_dir, fail_closed=True)
+
+    # Restore & test '&lt;div&gt;', '&lt;span&gt;', body '<p class="deck">', and index '当季在册 0 人'
+    club_index.write_text(
+        sz_html.replace("</header>", "</header><p>&lt;div&gt;leak&lt;/div&gt;</p>"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="INV-14"):
+        run_semantic_invariants(out_dir, fail_closed=True)
+
+    club_index.write_text(
+        sz_html.replace("</header>", "</header><p>&lt;span&gt;leak&lt;/span&gt;</p>"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="INV-14"):
+        run_semantic_invariants(out_dir, fail_closed=True)
+
+    club_index.write_text(
+        sz_html.replace("</header>", '</header><p class="deck">body leak</p>'),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="INV-14"):
+        run_semantic_invariants(out_dir, fail_closed=True)
+
+    club_index.write_text(sz_html, encoding="utf-8")
+
+    # Root index checks: Bayi historical dissolved label & active zero-roster guard in INV-14
+    root_index = out_dir / "public_site" / "index.html"
+    root_html = root_index.read_text(encoding="utf-8")
+    assert "历史解散球队 · 历年在档" in root_html
+    assert 'clubs/org-cba-bayi/index.html' in root_html
+    assert 'org-cba-bayi/index.html">八一富邦</a>（当季在册 0 人）' not in root_html
+    assert re.search(r'clubs/org-cba-shenzhen/index\.html">[^<]+</a>（当季在册 1 人）', root_html)
+
+    tampered_root = re.sub(
+        r'(href="clubs/org-cba-shenzhen/index\.html">[^<]+</a>)（当季在册 \d+ 人）',
+        r"\1（当季在册 0 人）",
+        root_html,
+    )
+    assert "当季在册 0 人" in tampered_root
+    root_index.write_text(tampered_root, encoding="utf-8")
+    with pytest.raises(ValueError, match="INV-14"):
+        run_semantic_invariants(out_dir, fail_closed=True)
+
+
+def test_req265_1_foreign_roster_cross_season_inheritance() -> None:
+    card = build_club_panorama_card(
+        "深圳新世纪",
+        seasons=[SEASON_2526, SEASON_2627],
+        organization_profile={"organization_id": SZ_ORG, "canonical_name": "深圳新世纪烈豹篮球俱乐部", "short_name": "深圳", "status": "ACTIVE"},
+        master_rows=[],
+        foreign_rows=[
+            {
+                "record_key": "FOR-2526-PARK",
+                "person_uid": "PERS-a265100000000010",
+                "player_zh": "贾巴里·帕克",
+                "player_en": "JABARI PARKER",
+                "position": "前锋",
+                "jersey_number": "1",
+                "nationality": "美国",
+                "height_cm": 203,
+                "birth_year": 1995,
+                "organization_id": GD_ORG,
+                "season": SEASON_2526,
+                "registration_status": "REGISTERED",
+                "source_url": f"{SOURCE_URL_BASE}/gd/for-2526",
+            },
+            {
+                "record_key": "FOR-2627-PARK",
+                "person_uid": "PERS-a265100000000010",
+                "player_zh": "贾巴里·帕克",
+                "player_en": "JABARI PARKER",
+                "position": "-",
+                "jersey_number": "",
+                "organization_id": SZ_ORG,
+                "season": SEASON_2627,
+                "registration_status": "REGISTERED",
+                "source_url": f"{SOURCE_URL_BASE}/sz/for-2627",
+            },
+        ],
+        person_bio_profiles={"profiles": []},
+        card_style="wiki_v241",
+    )
+    md = card["markdown"]
+    assert "| 贾巴里·帕克 | JABARI PARKER | 前锋 | 1 | 美国 | 203cm | 1995 |" in md, md
 
 
 # ---------------------------------------------------------------------------

@@ -27,11 +27,18 @@ INVARIANT_REPORT_SCHEMA = "cba-kb.semantic-invariant-report.v1"
 
 PRODUCTION_COUNTER_BASELINES: Dict[str, int] = {
     "enabled_invariants": 15,
-    "pre2025_bound_registration_rows": 1050,
-    "bio_positions_count": 52,
-    "bio_int_heights_count": 280,
-    "active_20_clubs_registered_total": 240,
+    "ppv_persons_count": 330,
+    "html_persons_count": 400,
+    "active_20_clubs_registered_total": 250,
+    "total_club_hyperlinks": 7300,
     "coach_discrepancy_count": 1,
+    "overseas_tenures_count": 22,
+    "pages_with_lead_stats_summary": 300,
+    "html_career_stats_persons": 300,
+    "mcp_sharded_career_stats_persons": 300,
+    "pre2025_bound_registration_rows": 1050,
+    "bio_positions_count": 300,
+    "bio_int_heights_count": 300,
 }
 
 _BARE_ENUM_RE = re.compile(
@@ -876,11 +883,16 @@ def run_semantic_invariants(
 
     broken_links_total = 0
     site_root_res = site_dir.resolve()
-    _escaped_html_tag_re = re.compile(r"&lt;\s*/?p(?:\s+[^&]*)?&gt;", flags=re.I)
+    _escaped_html_tag_re = re.compile(r"&lt;\s*/?(?:p|div|span)(?:\s+[^&]*)?&gt;", flags=re.I)
+    _masthead_re = re.compile(r'<header\s+class="masthead">.*?</header>', flags=re.S)
+    _body_deck_leak_re = re.compile(r'<p\s+class="deck"', flags=re.I)
     for _hf in sorted(site_dir.rglob("*.html")):
         _htxt = _hf.read_text(encoding="utf-8")
         if _escaped_html_tag_re.search(_htxt):
             _add_violation("INV-14", f"{_hf.relative_to(site_dir).as_posix()}:escaped_html_tag_literal")
+        _htxt_no_masthead = _masthead_re.sub("", _htxt)
+        if _body_deck_leak_re.search(_htxt_no_masthead):
+            _add_violation("INV-14", f"{_hf.relative_to(site_dir).as_posix()}:body_deck_tag_leak")
         for _raw_href in re.findall(r'href="([^"]+)"', _htxt):
             _href_u = _html.unescape(_raw_href).strip()
             if not _href_u or _href_u.startswith("#"):
@@ -896,6 +908,47 @@ def run_semantic_invariants(
                 broken_links_total += 1
             elif not _target.exists():
                 broken_links_total += 1
+
+    # INV-14 (index & active-20 roster non-zero guard)
+    from .club_registry import _CLUB_SPECS as _INV_CLUB_SPECS
+
+    _require_all_20_active = bool(
+        counter_baselines and int(counter_baselines.get("active_20_clubs_registered_total") or 0) >= 20
+    )
+    _index_html_path = site_dir / "index.html"
+    if _index_html_path.is_file():
+        _index_txt = _index_html_path.read_text(encoding="utf-8")
+        for _m_li in re.finditer(
+            r'<li>\s*<a\s+href="clubs/([^"/]+)/index\.html"[^>]*>.*?</a>\s*（([^）]+)）\s*</li>',
+            _index_txt,
+            flags=re.S,
+        ):
+            _slug_li = _m_li.group(1).strip().lower()
+            _badge_li = _m_li.group(2).strip()
+            _oid_guess = _slug_li.upper()
+            _spec_li = _builtin_reg.get_spec(_oid_guess)
+            if _spec_li is not None and _spec_li.status == "HISTORICAL_DISSOLVED":
+                continue
+            if re.search(r"当季在册\s*0\s*人", _badge_li):
+                _club_sig_gt0 = False
+                _club_html_li = site_dir / "clubs" / _slug_li / "index.html"
+                if _club_html_li.is_file():
+                    _m_sig_li = re.search(
+                        r'当季在册</div><div class="signal-val">(\d+)</div>',
+                        _club_html_li.read_text(encoding="utf-8"),
+                    )
+                    if _m_sig_li and int(_m_sig_li.group(1)) > 0:
+                        _club_sig_gt0 = True
+                if _require_all_20_active or _club_sig_gt0:
+                    _add_violation("INV-14", f"index.html:active_club_zero_roster:{_slug_li}")
+
+    if _require_all_20_active:
+        for _spec_act in _INV_CLUB_SPECS:
+            if _spec_act.status == "HISTORICAL_DISSOLVED":
+                continue
+            _cc_act = club_cards_by_org.get(_spec_act.organization_id)
+            if not (isinstance(_cc_act, Mapping) and _cc_act.get("active_person_uids")):
+                _add_violation("INV-14", f"active_club_zero_roster:{_spec_act.organization_id}")
 
     # INV-13..15: Single-table entity uniqueness, alphabet/deck/unsourced-history hygiene, core section citations
     _han_re = re.compile(r"[\u4e00-\u9fff]")
