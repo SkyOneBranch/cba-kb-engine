@@ -934,7 +934,12 @@ def registration_rows(source, people, orgs, quarantine, *, uid_remap=None):
             owner_by_id[str(pid)].add(uid)
     remap = uid_remap or {}
     output = []
-    files_map = source.expanded_files() if hasattr(source, "expanded_files") else source.files
+    # Un-manifested history/seed dirs must not expand shared_core.tar.gz for registration_roster.jsonl,
+    # otherwise unverified historical copies conflict with verified source rows (REQ-265-1).
+    if getattr(source, "manifest_sha", None) is None:
+        files_map = source.files
+    else:
+        files_map = source.expanded_files() if hasattr(source, "expanded_files") else source.files
     for row in json_objects(files_map.get("registration_roster.jsonl"), "REGISTRATION_INPUT_INVALID"):
         raw_uid, org = row.get("person_uid"), row.get("organization_id")
         uid = remap.get(raw_uid, raw_uid) if isinstance(raw_uid, str) else raw_uid
@@ -997,7 +1002,7 @@ def registration_rows(source, people, orgs, quarantine, *, uid_remap=None):
             source_priority = int(raw_prio) if raw_prio is not None else 100
         except (TypeError, ValueError):
             source_priority = 100
-        output.append(dict(
+        row_dict = dict(
             person_uid=uid, organization_id=org, season=season, role=role, registration_type=kind,
             canonical_name=name.strip(), source_url=url if _url_host(url) else None,
             effective_at=effective, published_at=published, valid_to=valid_to, status=status,
@@ -1016,7 +1021,12 @@ def registration_rows(source, people, orgs, quarantine, *, uid_remap=None):
             public=public, producer_player_id=str(pid) if isinstance(pid, (str, int)) and pid else None,
             evidence_sha256=row.get("raw_sha256") if evidenced else None,
             record_id=row.get("record_id") if _valid_id(row.get("record_id")) else None,
-        ))
+        )
+        for opt_k in ("player_en", "position", "jersey_number", "nationality", "birth_year"):
+            ov = row.get(opt_k)
+            if ov is not None and str(ov).strip():
+                row_dict[opt_k] = ov.strip() if isinstance(ov, str) else ov
+        output.append(row_dict)
     return output
 
 
@@ -1138,6 +1148,13 @@ def registration_projection(
                 }
                 blocked[key] = next(iter(reasons)) if len(reasons) == 1 else "REGISTRATION_CANCELLED"
             continue
+        if len({row["canonical_name"] for row in allowed}) != 1:
+            quarantine["REGISTRATION_CONFLICT"] += 1
+            blocked[key] = "REGISTRATION_CONFLICT"
+            continue
+        public_allowed = [row for row in allowed if row["public"]]
+        if public_allowed and len(public_allowed) != len(allowed):
+            allowed = public_allowed
         if len({(row["canonical_name"], row["public"]) for row in allowed}) != 1:
             quarantine["REGISTRATION_CONFLICT"] += 1
             blocked[key] = "REGISTRATION_CONFLICT"

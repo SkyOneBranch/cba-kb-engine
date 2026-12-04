@@ -394,6 +394,7 @@ def _markdown_to_html(
     max_citation_index: int = 0,
     seen_fnrefs: Optional[set[int]] = None,
     strip_references_section: bool = False,
+    strip_deck: bool = False,
     citation_index_map: Optional[Mapping[int, int]] = None,
 ) -> str:
     lines = markdown.splitlines()
@@ -402,6 +403,7 @@ def _markdown_to_html(
     in_table = False
     skipping_refs = False
     fnref_tracker = seen_fnrefs if seen_fnrefs is not None else set()
+    _deck_line_re = re.compile(r'^<p\s+class="deck">(.*?)</p>$', flags=re.S)
 
     def _close_open() -> None:
         nonlocal in_list, in_table
@@ -450,6 +452,12 @@ def _markdown_to_html(
         if stripped == "</details>":
             _close_open()
             blocks.append("</details>")
+            continue
+        deck_match = _deck_line_re.fullmatch(stripped)
+        if deck_match:
+            _close_open()
+            if not strip_deck:
+                blocks.append(f'<p class="deck">{_fmt(deck_match.group(1).strip())}</p>')
             continue
         sum_match = _SUMMARY_LINE_RE.fullmatch(stripped)
         if sum_match:
@@ -2079,6 +2087,7 @@ def build_multi_club_public_site(
             max_citation_index=len(c_info["club_citations"]),
             seen_fnrefs=c_seen_fnrefs,
             strip_references_section=bool(c_dedup_cites and c_info["club_is_wiki_v241"]),
+            strip_deck=True,
             citation_index_map=c_cite_map,
         )
         c_ref_bar, c_footnotes_html = _render_footnotes_section(

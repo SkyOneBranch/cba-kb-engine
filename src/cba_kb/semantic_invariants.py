@@ -16,7 +16,7 @@ import re
 from collections import defaultdict
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlsplit
 
 from .club_registry import ClubRegistry
@@ -30,6 +30,8 @@ PRODUCTION_COUNTER_BASELINES: Dict[str, int] = {
     "pre2025_bound_registration_rows": 1050,
     "bio_positions_count": 52,
     "bio_int_heights_count": 280,
+    "active_20_clubs_registered_total": 240,
+    "coach_discrepancy_count": 1,
 }
 
 _BARE_ENUM_RE = re.compile(
@@ -188,6 +190,7 @@ def _verified_reduction_reasons(
         "total_club_hyperlinks": {"registration", "person", "master_rows", "*"},
         "veteran_tenure_span_years": {"registration", "person", "master_rows", "*"},
         "overseas_tenures_count": {"overseas_tenures", "person", "*"},
+        "coach_discrepancy_count": {"coach_role_facets", "staff", "person", "*"},
         "coach_discrepancy_and_overseas_total": {"overseas_tenures", "person", "*"},
         "unique_evidence_urls_total": {"official_events", "story", "season_stats", "registration", "person", "*"},
     }
@@ -873,8 +876,11 @@ def run_semantic_invariants(
 
     broken_links_total = 0
     site_root_res = site_dir.resolve()
+    _escaped_html_tag_re = re.compile(r"&lt;\s*/?p(?:\s+[^&]*)?&gt;", flags=re.I)
     for _hf in sorted(site_dir.rglob("*.html")):
         _htxt = _hf.read_text(encoding="utf-8")
+        if _escaped_html_tag_re.search(_htxt):
+            _add_violation("INV-14", f"{_hf.relative_to(site_dir).as_posix()}:escaped_html_tag_literal")
         for _raw_href in re.findall(r'href="([^"]+)"', _htxt):
             _href_u = _html.unescape(_raw_href).strip()
             if not _href_u or _href_u.startswith("#"):
@@ -1147,9 +1153,28 @@ def run_semantic_invariants(
         if isinstance(_b_h, int) and not isinstance(_b_h, bool) and _b_h > 0:
             bio_int_heights_count += 1
 
-    coach_discrepancy_count = sum(
-        1 for f in ds.coach_role_facets if isinstance(f, Mapping) and f.get("has_institutional_discrepancy")
-    )
+    _coach_disc_keys: Set[Tuple[str, str, str]] = set()
+
+    def _collect_coach_discrepancies(container: Any, fallback_oid: str = "") -> None:
+        if isinstance(container, Sequence) and not isinstance(container, (str, bytes)):
+            for item in container:
+                if isinstance(item, Mapping) and item.get("has_institutional_discrepancy"):
+                    _oid_c = str(item.get("organization_id") or fallback_oid).strip().upper()
+                    _ss_c = str(item.get("season") or "").strip()
+                    _nm_c = str(item.get("person_uid") or item.get("person_name") or item.get("name") or "").strip().casefold()
+                    _coach_disc_keys.add((_oid_c, _ss_c, _nm_c))
+        elif isinstance(container, Mapping):
+            _def_oid = str(container.get("organization_id") or fallback_oid).strip().upper()
+            for _fk_c in ("facets", "coach_role_facets", "staff"):
+                if container.get(_fk_c):
+                    _collect_coach_discrepancies(container[_fk_c], fallback_oid=_def_oid)
+            if isinstance(container.get("clubs"), Mapping):
+                for _ck_c, _cv_c in container["clubs"].items():
+                    _collect_coach_discrepancies(_cv_c, fallback_oid=str(_ck_c))
+
+    _collect_coach_discrepancies(getattr(ds, "coach_role_facets", None))
+    _collect_coach_discrepancies(getattr(ds, "shenzhen_pilot_context", None))
+    coach_discrepancy_count = len(_coach_disc_keys)
     overseas_tenures_count = len(ds.overseas_tenures)
     counter_metrics: Dict[str, int] = {
         "ppv_persons_count": len(ppv_persons_list),
