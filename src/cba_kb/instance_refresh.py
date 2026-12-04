@@ -11,6 +11,7 @@ media/tracking audits, and emits a redacted `refresh_receipt.json`.
 from __future__ import annotations
 
 import csv
+from datetime import datetime, timezone
 import fcntl
 import gzip
 import hashlib
@@ -76,11 +77,14 @@ _TRACKING_PATTERNS = ("xsec_token=", "utm_", "share_id=", "sec_uid=")
 _BARE_PLAYER_RE = re.compile(r"(?:>|\s)PLAYER(?:<|\s|$)")
 
 
-def _should_skip_source_rel(rel: str) -> bool:
-    parts = PurePosixPath(rel.replace("\\", "/")).parts
+def _should_skip_source_rel(rel: str | Path) -> bool:
+    parts = PurePosixPath(str(rel).replace("\\", "/")).parts
     for p in parts[:-1]:
         low = p.lower()
-        if "freeze" in low or low.startswith("req") or low in (".git", "__pycache__", ".credentials", "inbox", "raw"):
+        if "freeze" in low or low.startswith("req") or low in (
+            ".git", "__pycache__", ".credentials", "inbox", "raw",
+            "briefing", "briefing_state", "research_agent",
+        ):
             return True
     name_low = parts[-1].lower()
     if any(name_low.endswith(ext) for ext in _FORBIDDEN_MEDIA_EXTS):
@@ -695,11 +699,131 @@ def _anchor_ten_year_registrations(
     return newly_bound
 
 
+def _parse_iso_epoch(value: Any) -> Optional[float]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _is_valid_ledger_dir(candidate: Path, out_resolved: Path) -> Optional[tuple[Path, Mapping[str, Any], float]]:
+    if candidate.is_symlink() or not candidate.is_dir():
+        return None
+    try:
+        cand_res = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if cand_res == out_resolved or cand_res.is_relative_to(out_resolved) or out_resolved.is_relative_to(cand_res):
+        return None
+
+    staging_dir = cand_res / "staging"
+    shards_dir = cand_res / "shards"
+    if staging_dir.is_symlink() or shards_dir.is_symlink() or not staging_dir.is_dir() or not shards_dir.is_dir():
+        return None
+    try:
+        staging_res = staging_dir.resolve(strict=True)
+        shards_res = shards_dir.resolve(strict=True)
+    except OSError:
+        return None
+    if not staging_res.is_relative_to(cand_res) or not shards_res.is_relative_to(cand_res):
+        return None
+
+    cp_path = staging_res / "operational_checkpoint.json"
+    man_path = shards_res / "shard_manifest.json"
+    if cp_path.is_symlink() or man_path.is_symlink() or not cp_path.is_file() or not man_path.is_file():
+        return None
+    try:
+        if not cp_path.resolve(strict=True).is_relative_to(cand_res) or not man_path.resolve(strict=True).is_relative_to(cand_res):
+            return None
+    except OSError:
+        return None
+
+    for opt_name in (
+        "changes_ledger.json",
+        "story_records.jsonl",
+        "master_rows.jsonl",
+        "foreign_rows.jsonl",
+        "official_events.jsonl",
+        "season_stats.jsonl",
+        "career_stats.json",
+    ):
+        opt_path = staging_res / opt_name
+        if opt_path.exists() or opt_path.is_symlink():
+            if opt_path.is_symlink() or not opt_path.is_file():
+                return None
+            try:
+                if not opt_path.resolve(strict=True).is_relative_to(cand_res):
+                    return None
+            except OSError:
+                return None
+
+    try:
+        cp_obj = json.loads(cp_path.read_text(encoding="utf-8"))
+        man_obj = json.loads(man_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cp_obj, Mapping) or not isinstance(man_obj, Mapping):
+        return None
+    try:
+        mtime = max(cand_res.stat().st_mtime, cp_path.stat().st_mtime, man_path.stat().st_mtime)
+    except OSError:
+        mtime = 0.0
+    return cand_res, cp_obj, mtime
+
+
+def _resolve_ledger_previous_dir(
+    out: Path,
+    tx_previous: Path,
+    explicit_previous_dir: Optional[Path | str],
+) -> Optional[Path]:
+    if tx_previous.is_dir() and not tx_previous.is_symlink():
+        return tx_previous
+    out_resolved = out.resolve(strict=False)
+    if explicit_previous_dir is not None:
+        exp = Path(explicit_previous_dir)
+        if exp.is_symlink():
+            return None
+        tx_dir = exp / ".Transactions"
+        probes: List[Path] = []
+        if not tx_dir.is_symlink():
+            probes.append(tx_dir / "previous")
+        probes.append(exp)
+        for probe in probes:
+            valid = _is_valid_ledger_dir(probe, out_resolved)
+            if valid is not None:
+                return valid[0]
+        return None
+    if not out.parent.is_dir():
+        return None
+    candidates: List[tuple[tuple[float, float, str], Path]] = []
+    for entry in out.parent.iterdir():
+        if not (entry.name.startswith("v2") and entry.name.endswith("_refresh_out")):
+            continue
+        valid = _is_valid_ledger_dir(entry, out_resolved)
+        if valid is None:
+            continue
+        cand_res, cp_obj, mtime = valid
+        freshness = cp_obj.get("freshness") if isinstance(cp_obj.get("freshness"), Mapping) else {}
+        parsed_ts = _parse_iso_epoch(cp_obj.get("refreshed_at") or freshness.get("checked_at"))
+        primary_ts = parsed_ts if parsed_ts is not None else mtime
+        candidates.append(((primary_ts, mtime, entry.name), cand_res))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
 def refresh_instance_shards(
     instance_dir: Path | str,
     output_dir: Path | str,
     *,
     history_dirs: Sequence[Path | str] = (),
+    previous_output_dir: Optional[Path | str] = None,
     reject_synthetic_stubs: bool = True,
     build_single_bundle: bool = True,
     reference_year: int = 2026,
@@ -735,12 +859,13 @@ def refresh_instance_shards(
                 observed_until=source_observed_horizon,
             )
             previous = transaction.previous()
+            ledger_previous = _resolve_ledger_previous_dir(out, previous, previous_output_dir)
             with TemporaryDirectory(prefix=f".{out.name}.candidate-", dir=out.parent) as scratch:
                 candidate = Path(scratch)
                 files = assemble_business_files(source, [item.files for item in history], [_old_business(previous)])
                 key = refresh_attestation_key(out, create=True)
                 result, rows, tier_checks = _build_refresh_output(
-                    source, files, candidate, previous=previous, history=history,
+                    source, files, candidate, previous=previous, ledger_previous=ledger_previous, history=history,
                     public_rights_generation=local_public_rights_generation(out), revocations=revocations, deletions=deletions, reject_synthetic_stubs=reject_synthetic_stubs,
                     build_single_bundle=build_single_bundle, reference_year=reference_year, attestation_key=key,
                     local_archive_viewer=local_archive_viewer,
@@ -2391,6 +2516,7 @@ def _apply_noop_heartbeat_short_circuit(
         "operational_freshness_digest": operational_freshness_digest,
         "unsupported_domains": list(contract_admission.get("unsupported_domains") or ()),
         "import_stages": import_stages,
+        "changes_ledger_prior_generation_id": prior_receipt.get("changes_ledger_prior_generation_id"),
     }
     if source.manifest_sha is not None:
         receipt["source_manifest_sha256"] = source.manifest_sha
@@ -2403,6 +2529,7 @@ def _build_refresh_output(
     out: Path,
     *,
     previous: Path,
+    ledger_previous: Optional[Path] = None,
     history,
     public_rights_generation,
     revocations,
@@ -4237,8 +4364,13 @@ def _build_refresh_output(
         deletions=deletions,
     )
     atomic(staging / "evidence_corpus.jsonl", jsonl_bytes(_evidence_docs))
+    _effective_ledger_prev = (
+        ledger_previous
+        if (ledger_previous is not None and ledger_previous.is_dir())
+        else (previous if previous.is_dir() else None)
+    )
     _changes_ledger = build_changes_ledger(
-        previous_dir=previous if previous.is_dir() else None,
+        previous_dir=_effective_ledger_prev,
         current_stories=shard_stories,
         current_master_rows=master_rows,
         current_foreign_rows=foreign_rows,
@@ -4465,6 +4597,7 @@ def _build_refresh_output(
         "operational_freshness_digest": operational_freshness_digest,
         "unsupported_domains": list(contract_admission.get("unsupported_domains") or ()),
         "import_stages": import_stages,
+        "changes_ledger_prior_generation_id": _changes_ledger.get("prior_generation_id"),
     }
     if source_manifest is not None:
         receipt["source_manifest_sha256"] = source_manifest
