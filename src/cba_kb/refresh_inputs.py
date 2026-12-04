@@ -437,7 +437,7 @@ _SKIP_ADMISSION_FILES = {
 
 
 def unpack_shared_core_tar(tar_bytes: bytes | None) -> dict[str, bytes]:
-    """Safely unpack regular files from shared_core.tar.gz into an in-memory map."""
+    """Safely stream and unpack regular files from shared_core.tar.gz into an in-memory map."""
     if not tar_bytes:
         return {}
     unpacked: dict[str, bytes] = {}
@@ -445,29 +445,45 @@ def unpack_shared_core_tar(tar_bytes: bytes | None) -> dict[str, bytes]:
     member_count = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
-            for member in tf.getmembers():
-                if member.isdir():
-                    continue
-                if not member.isreg() or member.issym() or member.islnk():
-                    raise ValueError("INVALID_SHARED_CORE_MEMBER")
+            for member in tf:
                 member_count += 1
                 if member_count > MAX_SHARED_CORE_MEMBERS:
                     raise ValueError("SHARED_CORE_MEMBER_LIMIT_EXCEEDED")
-                if member.size < 0 or member.size > MAX_SHARED_CORE_MEMBER_BYTES:
-                    raise ValueError("SHARED_CORE_MEMBER_TOO_LARGE")
-                total_bytes += member.size
-                if total_bytes > MAX_SHARED_CORE_TOTAL_BYTES:
-                    raise ValueError("SHARED_CORE_ARCHIVE_TOO_LARGE")
                 raw_name = member.name
                 if "\\" in raw_name or "\x00" in raw_name or ":" in raw_name or raw_name.startswith("/"):
                     raise ValueError("INVALID_SHARED_CORE_PATH")
-                norm = raw_name.lstrip("./")
-                parts = PurePosixPath(norm).parts
-                if not parts or any(p in ("", ".", "..") for p in parts):
+                raw_parts = raw_name.split("/")
+                if member.isdir() and len(raw_parts) > 1 and raw_parts[-1] == "":
+                    raw_parts = raw_parts[:-1]
+                if raw_parts and raw_parts[0] == ".":
+                    raw_parts = raw_parts[1:]
+                    if not raw_parts:
+                        if member.isdir():
+                            total_bytes += 512
+                            if total_bytes > MAX_SHARED_CORE_TOTAL_BYTES:
+                                raise ValueError("SHARED_CORE_ARCHIVE_TOO_LARGE")
+                            continue
+                        raise ValueError("INVALID_SHARED_CORE_PATH")
+                if not raw_parts or any(p in ("", ".", "..") for p in raw_parts):
                     raise ValueError("INVALID_SHARED_CORE_PATH")
-                rel = norm.removeprefix("data/") if norm.startswith("data/") else norm
+                if member.isdir():
+                    total_bytes += 512
+                    if total_bytes > MAX_SHARED_CORE_TOTAL_BYTES:
+                        raise ValueError("SHARED_CORE_ARCHIVE_TOO_LARGE")
+                    continue
+                if not member.isreg() or member.issym() or member.islnk():
+                    raise ValueError("INVALID_SHARED_CORE_MEMBER")
+                if member.size < 0 or member.size > MAX_SHARED_CORE_MEMBER_BYTES:
+                    raise ValueError("SHARED_CORE_MEMBER_TOO_LARGE")
+                total_bytes += 512 + member.size
+                if total_bytes > MAX_SHARED_CORE_TOTAL_BYTES:
+                    raise ValueError("SHARED_CORE_ARCHIVE_TOO_LARGE")
+                norm = "/".join(raw_parts)
+                rel = norm[5:] if norm.startswith("data/") else norm
                 if not rel or rel in _SKIP_ADMISSION_FILES:
                     continue
+                if rel in unpacked:
+                    raise ValueError("DUPLICATE_SHARED_CORE_MEMBER")
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     raise ValueError("INVALID_SHARED_CORE_MEMBER")
@@ -551,6 +567,68 @@ def read_input(root):
     )
 
 
+def _validate_admitted_contract(rel: str, blob: bytes, contract_key: str) -> None:
+    """Verify admitted domain payload structure and declared required_fields."""
+    if contract_key == "demand_receipts.jsonl":
+        # Demand receipts use line-tolerant diagnostic parsing in downstream quarantine.
+        return
+    contract = CONSUMABLE_DOMAIN_CONTRACTS.get(contract_key)
+    if not contract:
+        return
+    p = PurePosixPath(rel)
+    fname = p.name
+    required = tuple(contract.get("required_fields") or ())
+    if p.suffix == ".json":
+        try:
+            parsed = json.loads(blob.decode("utf-8"))
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}") from exc
+        if fname in {"club_pack.json", "club_context.json"}:
+            if not isinstance(parsed, dict):
+                raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+            return
+        if required:
+            if not isinstance(parsed, dict):
+                raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+            for req_field in required:
+                if req_field not in parsed or parsed[req_field] is None:
+                    raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+                if isinstance(parsed[req_field], str) and not parsed[req_field].strip():
+                    raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+            array_field = contract.get("array_field")
+            if array_field and array_field in required and not isinstance(parsed[array_field], list):
+                raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+            if "scopes" in required and not isinstance(parsed.get("scopes"), list):
+                raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+            if "clubs" in required and not isinstance(parsed.get("clubs"), (dict, list)):
+                raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+        elif not isinstance(parsed, (dict, list)):
+            raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+    elif p.suffix == ".jsonl":
+        err = "REGISTRATION_INPUT_INVALID" if contract_key == "registration_roster.jsonl" else f"CONTRACT_VALIDATION_FAILED:{rel}"
+        try:
+            text = blob.decode("utf-8")
+        except UnicodeError as exc:
+            raise ValueError(err) from exc
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise ValueError(err) from exc
+            if not isinstance(row, dict):
+                raise ValueError(err)
+            for req_field in required:
+                val = row.get(req_field)
+                if req_field not in row or val is None:
+                    raise ValueError(err)
+                if isinstance(val, str) and not val.strip():
+                    raise ValueError(err)
+                if isinstance(val, (list, dict)) and not val:
+                    raise ValueError(err)
+
+
 def inspect_domain_admission(source: RefreshInput) -> dict[str, Any]:
     """Classify admitted vs unsupported domains against CONSUMABLE_DOMAIN_CONTRACTS."""
     expanded = source.expanded_files()
@@ -559,7 +637,9 @@ def inspect_domain_admission(source: RefreshInput) -> dict[str, Any]:
     for rel in sorted(expanded):
         if rel in _SKIP_ADMISSION_FILES or rel.startswith(("evidence/", "inbox/", "shards/")):
             continue
-        if match_domain_contract(rel) is not None:
+        contract_key = match_domain_contract(rel)
+        if contract_key is not None:
+            _validate_admitted_contract(rel, expanded[rel], contract_key)
             admitted.append(rel)
         else:
             unsupported.append(rel)

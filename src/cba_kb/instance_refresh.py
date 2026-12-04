@@ -57,7 +57,7 @@ from .mcp_tools import (
 from .refresh_inputs import (
     COLLECTOR_ROWS, CONTROLS, OPERATIONAL_METADATA_FILES, _url_host, assemble_business_files, collector_accounts,
     deduplicate_stats, inspect_domain_admission, json_objects, read_input, registration_key, registration_projection,
-    registration_rows, resolve_identity_merges, rewrite_rows_uid, tree_hash, trusted_controls,
+    registration_rows, resolve_identity_merges, rewrite_rows_uid, tree_hash, trusted_controls, verified_evidence,
 )
 from .refresh_publish import (
     INVENTORY, RECEIPT, REGISTRATIONS, RefreshPublication, applies, audit_content, digest_tree, identifier_hash,
@@ -876,13 +876,16 @@ def _normalize_role_tenures(person, *, organizations: Optional[Sequence[Mapping[
                     combined["evidence_refs"] = merged_refs
                 non_season[key] = combined
 
-    # Absorb any residual ORG-UNKNOWN tenures when a concrete ORG-* tenure covers the same (role, interval)
+    # Absorb residual ORG-UNKNOWN tenures ONLY when club name strictly resolves to c_oid or matches c_name cleanly
     placeholder_keys = [k for k in grouped if k[0].upper() in _PLACEHOLDER_OIDS]
     for p_key in placeholder_keys:
         p_oid, p_role = p_key
         remaining_items: list[tuple[int, int, dict]] = []
         for y_start, y_end, p_row in grouped[p_key]:
-            p_name = str(p_row.get("organization_name") or p_row.get("club") or "").strip().casefold()
+            p_raw_name = str(p_row.get("organization_name") or p_row.get("club") or "").strip()
+            p_name = p_raw_name.casefold()
+            p_season_hint = str(p_row.get("season_start") or p_row.get("season") or "").strip() or None
+            p_resolved_oid = _resolve_token(p_raw_name, p_season_hint) if p_raw_name else ""
             absorbed = False
             for (c_oid, c_role), c_items in grouped.items():
                 if c_oid.upper() in _PLACEHOLDER_OIDS or c_role != p_role:
@@ -890,7 +893,11 @@ def _normalize_role_tenures(person, *, organizations: Optional[Sequence[Mapping[
                 for idx_c, (cy_start, cy_end, c_row) in enumerate(c_items):
                     if cy_start <= y_end and y_start <= cy_end:
                         c_name = str(c_row.get("organization_name") or c_row.get("club") or "").strip().casefold()
-                        if not p_name or not c_name or p_name == c_name or p_name in c_name or c_name in p_name:
+                        matches_concrete = bool(
+                            (p_resolved_oid and p_resolved_oid == c_oid)
+                            or (p_name and c_name and p_name == c_name)
+                        )
+                        if matches_concrete:
                             c_items[idx_c] = (
                                 min(cy_start, y_start),
                                 max(cy_end, y_end),
@@ -1555,11 +1562,16 @@ def _run_wiki_ratchet_gates(
             if "近期单场数据" not in p_html or "<details" not in p_html:
                 raise ValueError(f"RATCHET_GATE3_MISSING_GAME_LOGS_DETAILS:{uid}")
     if prev_stat_rows:
-        revoked_ids = {str(op.get("record_id") or "") for op in [*revocations, *deletions]}
+        revoked_ids = {
+            str(op.get("record_id") or "")
+            for op in [*revocations, *deletions]
+            if str(op.get("domain") or "").strip().lower() in ("season_stats", "career_stats", "person", "*")
+        }
         revoked_orgs_star = {
             str(op.get("organization_id") or "")
             for op in [*revocations, *deletions]
-            if str(op.get("record_id") or "") == "*" and op.get("domain") in ("season_stats", "*")
+            if str(op.get("record_id") or "") == "*"
+            and str(op.get("domain") or "").strip().lower() in ("season_stats", "career_stats", "person", "*")
         }
         prev_active_stat_uids = {
             str(r.get("person_uid") or "")
@@ -1957,20 +1969,32 @@ def _compute_refresh_digests(
                 continue
             upstream_business_hashes[f"{prefix}{name}"] = hashlib.sha256(blob).hexdigest()
 
-    # Include unmerge rows + revocations + deletions + coverage_scope strictly in control_operations_digest
-    expanded_src = source.expanded_files() if hasattr(source, "expanded_files") else getattr(source, "files", {})
+    # Include unmerge rows + revocations + deletions + coverage_scope across BOTH history and source
+    control_file_names = set(CONTROLS) | {"identity_unmerge_ledger.jsonl"}
+    item_control_file_hashes: Dict[str, str] = {}
     unmerge_records: List[Any] = []
     for cand in (previous / "staging" / "identity_unmerge_ledger.jsonl",):
         if cand.is_file():
             unmerge_records.extend(jsonl_rows(cand.read_bytes()))
-    if "identity_unmerge_ledger.jsonl" in expanded_src:
-        unmerge_records.extend(jsonl_rows(expanded_src["identity_unmerge_ledger.jsonl"]))
-    for il_name in ("identity_links.jsonl",):
-        if il_name in expanded_src:
-            for r in jsonl_rows(expanded_src[il_name]):
-                if isinstance(r, Mapping) and (r.get("status") in ("UNMERGED", "REVOKED") or "operated_at" in r):
-                    unmerge_records.append(r)
+    for item_idx, item in enumerate([*history, source]):
+        item_files = item.expanded_files() if hasattr(item, "expanded_files") else getattr(item, "files", {})
+        prefix = f"h{item_idx}:" if item is not source else "src:"
+        for name, blob in sorted(item_files.items()):
+            fname = Path(name).name
+            if fname in control_file_names:
+                item_control_file_hashes[f"{prefix}{name}"] = hashlib.sha256(blob).hexdigest()
+            if fname == "identity_unmerge_ledger.jsonl":
+                unmerge_records.extend(jsonl_rows(blob))
+            elif fname == "identity_links.jsonl":
+                unmerge_rows_in_links = []
+                for r in jsonl_rows(blob):
+                    if isinstance(r, Mapping) and (r.get("status") in ("UNMERGED", "REVOKED") or "operated_at" in r):
+                        unmerge_records.append(r)
+                        unmerge_rows_in_links.append(evidence_row_fingerprint(r))
+                if unmerge_rows_in_links:
+                    item_control_file_hashes[f"{prefix}{name}#unmerge"] = tree_hash(sorted(unmerge_rows_in_links))
 
+    expanded_src = source.expanded_files() if hasattr(source, "expanded_files") else getattr(source, "files", {})
     control_payload = {
         "revocations": sorted(
             (dict(r) for r in revocations if isinstance(r, Mapping)),
@@ -1980,9 +2004,10 @@ def _compute_refresh_digests(
             (dict(d) for d in deletions if isinstance(d, Mapping)),
             key=lambda x: str(x.get("operation_id") or ""),
         ),
-        "unmerge_fingerprints": sorted(
+        "unmerge_fingerprints": sorted({
             evidence_row_fingerprint(r) for r in unmerge_records if isinstance(r, Mapping)
-        ),
+        }),
+        "item_control_file_hashes": item_control_file_hashes,
         "source_revocations_sha": (
             hashlib.sha256(expanded_src["public_rights_revocations.jsonl"]).hexdigest()
             if "public_rights_revocations.jsonl" in expanded_src else None
@@ -2022,6 +2047,7 @@ def _compute_operational_freshness_digest(source: Any) -> tuple[bool, str]:
 def _can_short_circuit_noop(
     previous: Path,
     source: Any,
+    history: Sequence[Any],
     business_digest: str,
     control_digest: str,
     admission_digest: str,
@@ -2053,11 +2079,22 @@ def _can_short_circuit_noop(
     if bool(prior_receipt.get("local_archive_viewer", True)) != bool(local_archive_viewer):
         return False
 
-    # Security non-bypass: never short-circuit if incoming source carries control/unmerge files
+    # Security non-bypass: never short-circuit if incoming source carries control/unmerge files (at any path)
+    # or if history introduces unmerge/control rows.
+    blocking_ctrl = {"public_rights_revocations.jsonl", "source_deletions.jsonl", "identity_unmerge_ledger.jsonl"}
     expanded_src = source.expanded_files() if hasattr(source, "expanded_files") else getattr(source, "files", {})
-    for ctrl_name in ("public_rights_revocations.jsonl", "source_deletions.jsonl", "identity_unmerge_ledger.jsonl"):
-        if ctrl_name in expanded_src and expanded_src[ctrl_name].strip():
+    for name, blob in expanded_src.items():
+        fname = Path(name).name
+        if fname in blocking_ctrl and blob.strip():
             return False
+        if fname == "identity_links.jsonl":
+            for r in jsonl_rows(blob):
+                if isinstance(r, Mapping) and (r.get("status") in ("UNMERGED", "REVOKED") or "operated_at" in r):
+                    return False
+    # If previous has coverage_scope or no coverage_scope, any change was caught by control_digest,
+    # and explicitly ensure non-empty control files in history weren't introduced silently either.
+    if history and not prior_receipt.get("control_operations_digest"):
+        return False
 
     required_paths = (
         previous / "published_projection_view.json",
@@ -2256,6 +2293,7 @@ def _build_refresh_output(
     if _can_short_circuit_noop(
         previous,
         source,
+        history,
         business_digest,
         control_digest,
         admission_digest,
@@ -2501,6 +2539,8 @@ def _build_refresh_output(
     ten_year_lineage_inputs: List[Dict[str, Any]] = []
     undecided_by_org: Dict[str, List[Dict[str, Any]]] = {}
     verified_ten_year_rows: List[Dict[str, Any]] = []
+    all_csv_rows: List[Dict[str, Any]] = []
+    blocked_ten_year_targets: Set[str] = set()
     raw_domestic_csv_paths = sorted(
         {*staging.glob("*注册权威总表*.csv"), *staging.glob("*domestic*registration*.csv")}
     )
@@ -2520,8 +2560,18 @@ def _build_refresh_output(
                         break
                 if id_reg_doc is not None:
                     break
-        all_csv_rows: List[Dict[str, Any]] = []
         csv_sha = ""
+        verified_unmerge_rows = [
+            u for u in unmerge_rows
+            if isinstance(u, Mapping)
+            and any(
+                verified_evidence(item, str(u.get(pk) or "").strip().lower())
+                for pk in ("authority_proof_sha256", "raw_sha256", "evidence_sha256")
+                if str(u.get(pk) or "").strip()
+                for item in (source, *history)
+                if getattr(item, "manifest_sha", None) is not None
+            )
+        ]
         for csv_p in raw_domestic_csv_paths:
             raw_bytes = csv_p.read_bytes()
             csv_sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -2533,6 +2583,36 @@ def _build_refresh_output(
                 all_csv_rows, id_reg_doc, persons, organizations, source_sha256=csv_sha,
                 unmerge_rows=unmerge_rows, revocations=revocations,
             )
+            verified_rk_set = {str(r.get("record_key") or "").strip() for r in verified_ten_year_rows if r.get("record_key")}
+            all_csv_rks = {
+                str(r.get("record_key") or f"{str(r.get('season') or '').strip()}|{str(r.get('club_id') or '').strip().lower()}|{idx}|{str(r.get('player') or '').strip()}").strip()
+                for idx, r in enumerate(all_csv_rows)
+                if isinstance(r, Mapping)
+            }
+            reg_known_refs: Set[str] = set()
+            if isinstance(id_reg_doc, Mapping):
+                for pl in id_reg_doc.get("players") or ():
+                    if isinstance(pl, Mapping):
+                        for rk_f in ("player_uid", "cba_player_id"):
+                            rv = str(pl.get(rk_f) or "").strip()
+                            if rv:
+                                reg_known_refs.add(rv)
+                for lnk in id_reg_doc.get("record_links") or ():
+                    if isinstance(lnk, Mapping):
+                        rv = str(lnk.get("record_key") or "").strip()
+                        if rv:
+                            reg_known_refs.add(rv)
+            known_csv_or_reg = all_csv_rks | reg_known_refs
+            for op_u in [*verified_unmerge_rows, *revocations]:
+                if not isinstance(op_u, Mapping):
+                    continue
+                vals = [
+                    str(op_u.get(k) or "").strip()
+                    for k in ("record_key", "record_id", "link_id", "player_uid", "cba_player_id", "external_id", "target_id", "person_uid")
+                    if str(op_u.get(k) or "").strip()
+                ]
+                if any(v in known_csv_or_reg and v not in verified_rk_set for v in vals):
+                    blocked_ten_year_targets.update(vals)
             for p in persons:
                 if isinstance(p, dict):
                     _normalize_role_tenures(p, organizations=organizations)
@@ -3985,6 +4065,29 @@ def _build_refresh_output(
         for _k, _v in counter_baselines.items():
             if isinstance(_v, int):
                 _auto_baselines[_k] = max(_auto_baselines.get(_k, 0), _v)
+    prior_person_uids: Set[str] = set()
+    if previous.is_dir():
+        prev_ppv = _read_json_if_exists(previous / "published_projection_view.json", {})
+        if isinstance(prev_ppv, Mapping):
+            for pp in prev_ppv.get("persons") or ():
+                if isinstance(pp, Mapping) and pp.get("person_uid"):
+                    prior_person_uids.add(str(pp["person_uid"]).strip())
+        prev_reg = _read_json_if_exists(previous / "staging" / "person_registry.json", {})
+        if isinstance(prev_reg, Mapping):
+            for pp in prev_reg.get("persons") or ():
+                if isinstance(pp, Mapping) and pp.get("person_uid"):
+                    prior_person_uids.add(str(pp["person_uid"]).strip())
+    verified_unmerge_credit_rows = [
+        u for u in unmerge_rows
+        if isinstance(u, Mapping)
+        and any(
+            verified_evidence(item, str(u.get(pk) or "").strip().lower())
+            for pk in ("authority_proof_sha256", "raw_sha256", "evidence_sha256")
+            if str(u.get(pk) or "").strip()
+            for item in (source, *history)
+            if getattr(item, "manifest_sha", None) is not None
+        )
+    ]
     invariant_report = run_semantic_invariants(
         out,
         counter_baselines=_auto_baselines,
@@ -3992,8 +4095,11 @@ def _build_refresh_output(
         attestation_key=attestation_key,
         revocations=revocations,
         deletions=deletions,
-        unmerge_rows=unmerge_rows,
+        unmerge_rows=verified_unmerge_credit_rows,
         registration_transitions=registration_transitions,
+        prior_dir=previous if previous.is_dir() else None,
+        prior_person_uids=prior_person_uids if prior_person_uids else None,
+        blocked_unmerge_targets=blocked_ten_year_targets if all_csv_rows else set(),
     )
 
     import_stages = {
