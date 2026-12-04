@@ -1177,15 +1177,18 @@ def build_changes_ledger(
         if prev_manifest_path.is_file():
             try:
                 blob = prev_manifest_path.read_bytes()
-                prior_generation_id = f"gen-{hashlib.sha256(blob).hexdigest()[:12]}"
                 p_man = json.loads(blob.decode("utf-8"))
-                prior_rights_gen = p_man.get("public_rights_generation")
+                if isinstance(p_man, Mapping):
+                    prior_generation_id = f"gen-{hashlib.sha256(blob).hexdigest()[:12]}"
+                    prior_rights_gen = p_man.get("public_rights_generation")
             except (OSError, ValueError):
                 pass
         prev_cp = previous_dir / "staging" / "operational_checkpoint.json"
         if prev_cp.is_file():
             try:
-                prior_observed_until = str(json.loads(prev_cp.read_text(encoding="utf-8")).get("observed_until") or "").strip() or None
+                cp_loaded = json.loads(prev_cp.read_text(encoding="utf-8"))
+                if isinstance(cp_loaded, Mapping):
+                    prior_observed_until = str(cp_loaded.get("observed_until") or "").strip() or None
             except (OSError, ValueError):
                 pass
         prev_cl = previous_dir / "staging" / "changes_ledger.json"

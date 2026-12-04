@@ -11,6 +11,7 @@ media/tracking audits, and emits a redacted `refresh_receipt.json`.
 from __future__ import annotations
 
 import csv
+from datetime import datetime, timezone
 import fcntl
 import gzip
 import hashlib
@@ -698,26 +699,81 @@ def _anchor_ten_year_registrations(
     return newly_bound
 
 
-def _is_valid_ledger_dir(candidate: Path, out_resolved: Path) -> Optional[tuple[Path, Mapping[str, Any]]]:
+def _parse_iso_epoch(value: Any) -> Optional[float]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _is_valid_ledger_dir(candidate: Path, out_resolved: Path) -> Optional[tuple[Path, Mapping[str, Any], float]]:
     if candidate.is_symlink() or not candidate.is_dir():
         return None
     try:
         cand_res = candidate.resolve(strict=True)
     except OSError:
         return None
-    if cand_res == out_resolved:
+    if cand_res == out_resolved or cand_res.is_relative_to(out_resolved) or out_resolved.is_relative_to(cand_res):
         return None
-    cp_path = cand_res / "staging" / "operational_checkpoint.json"
-    man_path = cand_res / "shards" / "shard_manifest.json"
+
+    staging_dir = cand_res / "staging"
+    shards_dir = cand_res / "shards"
+    if staging_dir.is_symlink() or shards_dir.is_symlink() or not staging_dir.is_dir() or not shards_dir.is_dir():
+        return None
+    try:
+        staging_res = staging_dir.resolve(strict=True)
+        shards_res = shards_dir.resolve(strict=True)
+    except OSError:
+        return None
+    if not staging_res.is_relative_to(cand_res) or not shards_res.is_relative_to(cand_res):
+        return None
+
+    cp_path = staging_res / "operational_checkpoint.json"
+    man_path = shards_res / "shard_manifest.json"
     if cp_path.is_symlink() or man_path.is_symlink() or not cp_path.is_file() or not man_path.is_file():
         return None
     try:
+        if not cp_path.resolve(strict=True).is_relative_to(cand_res) or not man_path.resolve(strict=True).is_relative_to(cand_res):
+            return None
+    except OSError:
+        return None
+
+    for opt_name in (
+        "changes_ledger.json",
+        "story_records.jsonl",
+        "master_rows.jsonl",
+        "foreign_rows.jsonl",
+        "official_events.jsonl",
+        "season_stats.jsonl",
+        "career_stats.json",
+    ):
+        opt_path = staging_res / opt_name
+        if opt_path.exists() or opt_path.is_symlink():
+            if opt_path.is_symlink() or not opt_path.is_file():
+                return None
+            try:
+                if not opt_path.resolve(strict=True).is_relative_to(cand_res):
+                    return None
+            except OSError:
+                return None
+
+    try:
         cp_obj = json.loads(cp_path.read_text(encoding="utf-8"))
+        man_obj = json.loads(man_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(cp_obj, Mapping):
+    if not isinstance(cp_obj, Mapping) or not isinstance(man_obj, Mapping):
         return None
-    return cand_res, cp_obj
+    try:
+        mtime = max(cand_res.stat().st_mtime, cp_path.stat().st_mtime, man_path.stat().st_mtime)
+    except OSError:
+        mtime = 0.0
+    return cand_res, cp_obj, mtime
 
 
 def _resolve_ledger_previous_dir(
@@ -732,28 +788,30 @@ def _resolve_ledger_previous_dir(
         exp = Path(explicit_previous_dir)
         if exp.is_symlink():
             return None
-        for probe in (exp / ".Transactions" / "previous", exp):
+        tx_dir = exp / ".Transactions"
+        probes: List[Path] = []
+        if not tx_dir.is_symlink():
+            probes.append(tx_dir / "previous")
+        probes.append(exp)
+        for probe in probes:
             valid = _is_valid_ledger_dir(probe, out_resolved)
             if valid is not None:
                 return valid[0]
         return None
     if not out.parent.is_dir():
         return None
-    candidates: List[tuple[tuple[str, str, float], Path]] = []
+    candidates: List[tuple[tuple[float, float, str], Path]] = []
     for entry in out.parent.iterdir():
         if not (entry.name.startswith("v2") and entry.name.endswith("_refresh_out")):
             continue
         valid = _is_valid_ledger_dir(entry, out_resolved)
         if valid is None:
             continue
-        cand_res, cp_obj = valid
+        cand_res, cp_obj, mtime = valid
         freshness = cp_obj.get("freshness") if isinstance(cp_obj.get("freshness"), Mapping) else {}
-        ts_key = str(cp_obj.get("refreshed_at") or freshness.get("checked_at") or "")
-        try:
-            mtime = cand_res.stat().st_mtime
-        except OSError:
-            mtime = 0.0
-        candidates.append(((ts_key, entry.name, mtime), cand_res))
+        parsed_ts = _parse_iso_epoch(cp_obj.get("refreshed_at") or freshness.get("checked_at"))
+        primary_ts = parsed_ts if parsed_ts is not None else mtime
+        candidates.append(((primary_ts, mtime, entry.name), cand_res))
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0], reverse=True)
