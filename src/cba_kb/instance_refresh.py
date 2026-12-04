@@ -1010,6 +1010,8 @@ def _apply_collector_projection(
             f_rec_id = f_row.get("record_id") or registration_record_id(f_org, f_season, f_kind, f_uid)
             is_revoked_or_deleted = any(
                 applies(op, "registration", f_rec_id, (f_org,))
+                or applies(op, "person", f_uid, (f_org,))
+                or (str(op.get("domain") or "").lower() == "persons" and str(op.get("record_id") or "") == f_uid)
                 for op in [*revocations, *deletions]
             )
             is_public_fact = bool(f_row.get("public")) and not is_revoked_or_deleted
@@ -1100,7 +1102,12 @@ def _apply_collector_projection(
         for key, row in effective.items():
             uid = row["person_uid"]
             record_id = row.get("record_id") or registration_record_id(key[0], key[1], key[3], uid)
-            if any(applies(op, "registration", record_id, (key[0],)) for op in [*revocations, *deletions]):
+            if any(
+                applies(op, "registration", record_id, (key[0],))
+                or applies(op, "person", uid, (key[0],))
+                or (str(op.get("domain") or "").lower() == "persons" and str(op.get("record_id") or "") == uid)
+                for op in [*revocations, *deletions]
+            ):
                 transitions.append(dict(domain="registration",
                                         record_id=registration_record_id(key[0], key[1], key[3], uid),
                                         organization_id=key[0], reason="REGISTRATION_RESTRICTED_OR_DELETED"))
@@ -1343,8 +1350,13 @@ def _project_stats(
         def record_key(row):
             return row.get("record_id") or identifier_hash(row)
 
-        def disposition(kind, key, reason, target=None):
-            audit.append(dict(domain=domain, disposition=kind, source_keys=[key], target_key=target, reason=reason))
+        def disposition(kind, key, reason, target=None, *, person_uid=None, organization_id=None):
+            entry = dict(domain=domain, disposition=kind, source_keys=[key], target_key=target, reason=reason)
+            if person_uid:
+                entry["person_uid"] = person_uid
+            if organization_id:
+                entry["organization_id"] = organization_id
+            audit.append(entry)
 
         admitted = []
         for row in candidates:
@@ -1358,8 +1370,13 @@ def _project_stats(
             ]
             if operations:
                 restricted = any("channels" in op for op in operations)
-                disposition("RESTRICTED" if restricted else "WITHDRAWN", identifier,
-                            "PUBLIC_RIGHTS_REVOKED" if restricted else "SOURCE_DELETED")
+                disposition(
+                    "RESTRICTED" if restricted else "WITHDRAWN",
+                    identifier,
+                    "PUBLIC_RIGHTS_REVOKED" if restricted else "SOURCE_DELETED",
+                    person_uid=str(puid or "").strip() or None,
+                    organization_id=next((str(o) for o in orgs if o), None),
+                )
             else:
                 admitted.append(row)
 
@@ -2447,6 +2464,24 @@ def _build_refresh_output(
     persons, uid_remap, identity_merges, _filtered_reg_rows, unresolved_registrations = resolve_identity_merges(
         persons, raw_reg_rows, organizations, identity_links, unmerge_rows, seed_uids=seed_uids,
     )
+    pre_revocation_person_orgs: Dict[str, Set[str]] = {}
+    for p in persons:
+        if not isinstance(p, Mapping) or not p.get("person_uid"):
+            continue
+        p_uid = str(p["person_uid"]).strip()
+        p_orgs = pre_revocation_person_orgs.setdefault(p_uid, set())
+        for fk in ("organization_id", "primary_organization_id"):
+            fv = str(p.get(fk) or "").strip()
+            if fv:
+                p_orgs.add(fv)
+        for t in p.get("role_tenures") or ():
+            if isinstance(t, Mapping) and t.get("organization_id"):
+                p_orgs.add(str(t["organization_id"]).strip())
+    for rr in raw_reg_rows:
+        if isinstance(rr, Mapping) and rr.get("person_uid") and rr.get("organization_id"):
+            pre_revocation_person_orgs.setdefault(str(rr["person_uid"]).strip(), set()).add(
+                str(rr["organization_id"]).strip()
+            )
     isolated_uids = {
         str(r.get("person_uid") or "")
         for r in unresolved_registrations
@@ -2456,11 +2491,18 @@ def _build_refresh_output(
         str(p.get("person_uid") or "")
         for p in persons
         if isinstance(p, Mapping) and p.get("person_uid")
+        and (
+            _p_uid := str(p.get("person_uid") or "").strip()
+        )
+        and (
+            _p_orgs := tuple(pre_revocation_person_orgs.get(_p_uid, ()))
+        ) is not None
         and any(
-            applies(op, "person", str(p.get("person_uid") or ""), ())
+            applies(op, "person", _p_uid, _p_orgs)
             or (
-                str(op.get("domain") or "").lower() == "persons"
-                and str(op.get("record_id") or "") == str(p.get("person_uid") or "")
+                str(op.get("domain") or "").lower() in ("person", "persons")
+                and str(op.get("record_id") or "") == _p_uid
+                and (not _p_orgs or str(op.get("organization_id") or "") in _p_orgs)
             )
             for op in [*revocations, *deletions]
         )
@@ -2579,40 +2621,34 @@ def _build_refresh_output(
                 parsed_row["_source_sha256"] = csv_sha
                 all_csv_rows.append(parsed_row)
         if all_csv_rows:
+            import copy as _copy
             verified_ten_year_rows, undecided_by_org, ten_year_lineage_inputs = ingest_ten_year_domestic_corpus(
                 all_csv_rows, id_reg_doc, persons, organizations, source_sha256=csv_sha,
                 unmerge_rows=unmerge_rows, revocations=revocations,
             )
-            verified_rk_set = {str(r.get("record_key") or "").strip() for r in verified_ten_year_rows if r.get("record_key")}
-            all_csv_rks = {
-                str(r.get("record_key") or f"{str(r.get('season') or '').strip()}|{str(r.get('club_id') or '').strip().lower()}|{idx}|{str(r.get('player') or '').strip()}").strip()
-                for idx, r in enumerate(all_csv_rows)
-                if isinstance(r, Mapping)
-            }
-            reg_known_refs: Set[str] = set()
-            if isinstance(id_reg_doc, Mapping):
-                for pl in id_reg_doc.get("players") or ():
-                    if isinstance(pl, Mapping):
-                        for rk_f in ("player_uid", "cba_player_id"):
-                            rv = str(pl.get(rk_f) or "").strip()
-                            if rv:
-                                reg_known_refs.add(rv)
-                for lnk in id_reg_doc.get("record_links") or ():
-                    if isinstance(lnk, Mapping):
-                        rv = str(lnk.get("record_key") or "").strip()
-                        if rv:
-                            reg_known_refs.add(rv)
-            known_csv_or_reg = all_csv_rks | reg_known_refs
-            for op_u in [*verified_unmerge_rows, *revocations]:
-                if not isinstance(op_u, Mapping):
-                    continue
-                vals = [
-                    str(op_u.get(k) or "").strip()
-                    for k in ("record_key", "record_id", "link_id", "player_uid", "cba_player_id", "external_id", "target_id", "person_uid")
-                    if str(op_u.get(k) or "").strip()
-                ]
-                if any(v in known_csv_or_reg and v not in verified_rk_set for v in vals):
-                    blocked_ten_year_targets.update(vals)
+
+            def _pre2025_bound_rks(rows: Sequence[Mapping[str, Any]]) -> Set[str]:
+                rks: Set[str] = set()
+                for row in rows:
+                    if not isinstance(row, Mapping):
+                        continue
+                    rk = str(row.get("record_key") or "").strip()
+                    uid = str(row.get("person_uid") or "").strip()
+                    ms = str(row.get("season") or "").strip()
+                    if rk and uid.startswith("PERS-") and len(ms) >= 4 and ms[:4].isdigit() and 2017 <= int(ms[:4]) <= 2024:
+                        rks.add(rk)
+                return rks
+
+            if verified_unmerge_rows or revocations:
+                _baseline_rows, _, _ = ingest_ten_year_domestic_corpus(
+                    all_csv_rows, id_reg_doc, _copy.deepcopy(persons), _copy.deepcopy(organizations),
+                    source_sha256=csv_sha, unmerge_rows=(), revocations=(),
+                )
+                _verified_ctrl_rows, _, _ = ingest_ten_year_domestic_corpus(
+                    all_csv_rows, id_reg_doc, _copy.deepcopy(persons), _copy.deepcopy(organizations),
+                    source_sha256=csv_sha, unmerge_rows=verified_unmerge_rows, revocations=revocations,
+                )
+                blocked_ten_year_targets = _pre2025_bound_rks(_baseline_rows) - _pre2025_bound_rks(_verified_ctrl_rows)
             for p in persons:
                 if isinstance(p, dict):
                     _normalize_role_tenures(p, organizations=organizations)
@@ -4065,18 +4101,48 @@ def _build_refresh_output(
         for _k, _v in counter_baselines.items():
             if isinstance(_v, int):
                 _auto_baselines[_k] = max(_auto_baselines.get(_k, 0), _v)
-    prior_person_uids: Set[str] = set()
+    prior_person_orgs: Dict[str, Set[str]] = {
+        uid: set(orgs) for uid, orgs in pre_revocation_person_orgs.items()
+    }
+    for s_uid in seed_uids:
+        prior_person_orgs.setdefault(s_uid, set())
     if previous.is_dir():
         prev_ppv = _read_json_if_exists(previous / "published_projection_view.json", {})
         if isinstance(prev_ppv, Mapping):
             for pp in prev_ppv.get("persons") or ():
                 if isinstance(pp, Mapping) and pp.get("person_uid"):
-                    prior_person_uids.add(str(pp["person_uid"]).strip())
+                    uid_p = str(pp["person_uid"]).strip()
+                    p_orgs = prior_person_orgs.setdefault(uid_p, set())
+                    for fk in ("organization_id", "primary_organization_id"):
+                        if pp.get(fk):
+                            p_orgs.add(str(pp[fk]).strip())
+                    for t in pp.get("role_tenures") or ():
+                        if isinstance(t, Mapping) and t.get("organization_id"):
+                            p_orgs.add(str(t["organization_id"]).strip())
         prev_reg = _read_json_if_exists(previous / "staging" / "person_registry.json", {})
         if isinstance(prev_reg, Mapping):
             for pp in prev_reg.get("persons") or ():
                 if isinstance(pp, Mapping) and pp.get("person_uid"):
-                    prior_person_uids.add(str(pp["person_uid"]).strip())
+                    uid_p = str(pp["person_uid"]).strip()
+                    p_orgs = prior_person_orgs.setdefault(uid_p, set())
+                    for fk in ("organization_id", "primary_organization_id"):
+                        if pp.get(fk):
+                            p_orgs.add(str(pp[fk]).strip())
+                    for t in pp.get("role_tenures") or ():
+                        if isinstance(t, Mapping) and t.get("organization_id"):
+                            p_orgs.add(str(t["organization_id"]).strip())
+    prior_stat_orgs: Dict[str, Set[str]] = {}
+    for sd in stats_dispositions:
+        if (
+            isinstance(sd, Mapping)
+            and sd.get("domain") == "season_stats"
+            and sd.get("disposition") in ("RESTRICTED", "WITHDRAWN")
+            and sd.get("person_uid")
+        ):
+            st_uid = str(sd["person_uid"]).strip()
+            s_orgs = prior_stat_orgs.setdefault(st_uid, set())
+            if sd.get("organization_id"):
+                s_orgs.add(str(sd["organization_id"]).strip())
     verified_unmerge_credit_rows = [
         u for u in unmerge_rows
         if isinstance(u, Mapping)
@@ -4098,8 +4164,10 @@ def _build_refresh_output(
         unmerge_rows=verified_unmerge_credit_rows,
         registration_transitions=registration_transitions,
         prior_dir=previous if previous.is_dir() else None,
-        prior_person_uids=prior_person_uids if prior_person_uids else None,
-        blocked_unmerge_targets=blocked_ten_year_targets if all_csv_rows else set(),
+        prior_person_uids=set(prior_person_orgs) if prior_person_orgs else None,
+        prior_person_orgs=prior_person_orgs,
+        prior_stat_orgs=prior_stat_orgs,
+        blocked_unmerge_targets=blocked_ten_year_targets,
     )
 
     import_stages = {

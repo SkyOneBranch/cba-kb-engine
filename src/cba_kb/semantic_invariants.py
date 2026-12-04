@@ -143,8 +143,12 @@ def _verified_reduction_reasons(
     current_person_uids: Optional[Set[str]] = None,
     current_org_ids: Optional[Set[str]] = None,
     current_stat_uids: Optional[Set[str]] = None,
-    prev_person_uids: Optional[Set[str]] = None,
+    removed_person_uids: Optional[Set[str]] = None,
+    prior_person_orgs: Optional[Mapping[str, Set[str]]] = None,
+    removed_stat_uids: Optional[Set[str]] = None,
+    prior_stat_orgs: Optional[Mapping[str, Set[str]]] = None,
     removed_bound_targets: Optional[Set[str]] = None,
+    removed_overseas_ids: Optional[Set[str]] = None,
 ) -> List[Dict[str, str]]:
     """Compute entity-bound, deduplicated verified reduction credits for a metric."""
     reasons: List[Dict[str, str]] = []
@@ -189,8 +193,13 @@ def _verified_reduction_reasons(
     if not allowed_domains:
         return reasons
 
-    has_prior_persons = bool(prev_person_uids)
     cur_persons = current_person_uids if current_person_uids is not None else set()
+    actual_removed_persons = set(removed_person_uids) if removed_person_uids is not None else set()
+    person_orgs = prior_person_orgs or {}
+    actual_removed_stats = set(removed_stat_uids) if removed_stat_uids is not None else set()
+    stat_orgs = prior_stat_orgs or {}
+    actual_removed_bound = set(removed_bound_targets) if removed_bound_targets is not None else set()
+    actual_removed_overseas = set(removed_overseas_ids) if removed_overseas_ids is not None else set()
 
     for kind_label, ops in (("revocation", revocations), ("deletion", deletions)):
         for op in ops:
@@ -206,31 +215,32 @@ def _verified_reduction_reasons(
             if current_org_ids is not None and current_org_ids and org_id and org_id not in current_org_ids:
                 continue
             if metric_key in {"ppv_persons_count", "html_persons_count"}:
-                if rec_id != "*":
-                    if not rec_id.startswith("PERS-") or rec_id in cur_persons:
-                        continue
-                    if has_prior_persons and rec_id not in (prev_person_uids or set()):
-                        continue
-                elif has_prior_persons and not ((prev_person_uids or set()) - cur_persons):
-                    continue
-                _add(kind_label, op_id, dom, rec_id, proof, target_key=f"person:{rec_id if rec_id != '*' else org_id}")
+                if rec_id == "*":
+                    for uid in sorted(actual_removed_persons):
+                        if org_id and org_id in person_orgs.get(uid, set()):
+                            _add(kind_label, op_id, dom, uid, proof, target_key=f"person:{uid}")
+                elif rec_id.startswith("PERS-") and rec_id not in cur_persons and rec_id in actual_removed_persons:
+                    _add(kind_label, op_id, dom, rec_id, proof, target_key=f"person:{rec_id}")
             elif metric_key in {
                 "html_career_stats_persons",
                 "mcp_sharded_career_stats_persons",
                 "pages_with_lead_stats_summary",
             }:
-                if rec_id != "*":
-                    if current_stat_uids is not None and rec_id in current_stat_uids:
-                        continue
-                    if has_prior_persons and rec_id.startswith("PERS-") and rec_id not in (prev_person_uids or set()):
-                        continue
-                _add(kind_label, op_id, dom, rec_id, proof, target_key=f"stat:{rec_id if rec_id != '*' else org_id}")
+                if rec_id == "*":
+                    for uid in sorted(actual_removed_stats):
+                        if org_id and org_id in stat_orgs.get(uid, set()):
+                            _add(kind_label, op_id, dom, uid, proof, target_key=f"stat:{uid}")
+                elif (current_stat_uids is None or rec_id not in current_stat_uids) and rec_id in actual_removed_stats:
+                    _add(kind_label, op_id, dom, rec_id, proof, target_key=f"stat:{rec_id}")
             elif metric_key == "pre2025_bound_registration_rows":
-                if removed_bound_targets is not None and rec_id not in removed_bound_targets:
-                    continue
-                _add(kind_label, op_id, dom, rec_id, proof, target_key=f"bound:{rec_id}")
+                if rec_id != "*" and rec_id in actual_removed_bound:
+                    _add(kind_label, op_id, dom, rec_id, proof, target_key=f"bound:{rec_id}")
+            elif metric_key in {"overseas_tenures_count", "coach_discrepancy_and_overseas_total"}:
+                if rec_id != "*" and rec_id in actual_removed_overseas:
+                    _add(kind_label, op_id, dom, rec_id, proof, target_key=f"overseas:{rec_id}")
             else:
-                _add(kind_label, op_id, dom, rec_id, proof, target_key=f"{dom}:{rec_id}")
+                if rec_id != "*" and rec_id in actual_removed_persons:
+                    _add(kind_label, op_id, dom, rec_id, proof, target_key=f"{dom}:{rec_id}")
 
     if metric_key == "pre2025_bound_registration_rows":
         for row in unmerge_rows:
@@ -238,20 +248,16 @@ def _verified_reduction_reasons(
                 continue
             proof = _proof(row)
             op_id = str(row.get("operation_id") or "").strip()
-            target_ref = str(
-                row.get("record_key") or row.get("external_id") or row.get("person_uid") or ""
-            ).strip()
-            if not (proof and op_id and target_ref):
+            explicit_rk = str(row.get("record_key") or "").strip()
+            if not (proof and op_id):
                 continue
-            if removed_bound_targets is not None:
-                candidate_refs = {
-                    str(row.get(k) or "").strip()
-                    for k in ("record_key", "record_id", "link_id", "external_id", "player_uid", "cba_player_id", "target_id", "person_uid")
-                    if str(row.get(k) or "").strip()
-                }
-                if not (candidate_refs & removed_bound_targets):
-                    continue
-            _add("identity_unmerge", op_id, "identity_unmerge", target_ref, proof, target_key=f"bound:{target_ref}")
+            if explicit_rk:
+                if explicit_rk in actual_removed_bound:
+                    _add("identity_unmerge", op_id, "identity_unmerge", explicit_rk, proof, target_key=f"bound:{explicit_rk}")
+            else:
+                fallback_rk = str(row.get("record_id") or row.get("link_id") or "").strip()
+                if fallback_rk and fallback_rk in actual_removed_bound:
+                    _add("identity_unmerge", op_id, "identity_unmerge", fallback_rk, proof, target_key=f"bound:{fallback_rk}")
 
     if metric_key in {
         "active_20_clubs_registered_total",
@@ -288,6 +294,8 @@ def run_semantic_invariants(
     registration_transitions: Sequence[Mapping[str, Any]] = (),
     prior_dir: Optional[Path | str] = None,
     prior_person_uids: Optional[Set[str]] = None,
+    prior_person_orgs: Optional[Mapping[str, Set[str]]] = None,
+    prior_stat_orgs: Optional[Mapping[str, Set[str]]] = None,
     blocked_unmerge_targets: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """Run INV-01..INV-10 full-corpus checks and Anti-Goodhart counter-metric locks."""
@@ -924,7 +932,24 @@ def run_semantic_invariants(
             for s in (getattr(ds, "season_stats", ()) or ())
             if isinstance(s, Mapping) and stat_visible_to_tier(s, "public") and s.get("person_uid")
         }
-        resolved_prior_person_uids: Set[str] = set(prior_person_uids or ())
+        resolved_prior_person_orgs: Dict[str, Set[str]] = {
+            str(uid).strip(): set(orgs)
+            for uid, orgs in (prior_person_orgs or {}).items()
+            if str(uid).strip()
+        }
+        for uid in prior_person_uids or ():
+            resolved_prior_person_orgs.setdefault(str(uid).strip(), set())
+        resolved_prior_stat_orgs: Dict[str, Set[str]] = {
+            str(uid).strip(): set(orgs)
+            for uid, orgs in (prior_stat_orgs or {}).items()
+            if str(uid).strip()
+        }
+        current_overseas_ids: Set[str] = {
+            str(_ot.get("person_uid") or _ot.get("record_id") or "").strip()
+            for _ot in ds.overseas_tenures
+            if isinstance(_ot, Mapping) and (_ot.get("person_uid") or _ot.get("record_id"))
+        }
+        prev_overseas_ids: Set[str] = set()
         current_bound_master_keys: Set[str] = {
             str(_mr.get("record_key") or "").strip()
             for _mr in ds.master_rows
@@ -943,13 +968,36 @@ def run_semantic_invariants(
                     prior_ppv = json.loads(prior_ppv_path.read_text(encoding="utf-8"))
                     for pp in (prior_ppv.get("persons") or ()) if isinstance(prior_ppv, Mapping) else ():
                         if isinstance(pp, Mapping) and pp.get("person_uid"):
-                            resolved_prior_person_uids.add(str(pp["person_uid"]).strip())
+                            uid_p = str(pp["person_uid"]).strip()
+                            p_orgs = resolved_prior_person_orgs.setdefault(uid_p, set())
+                            for fk in ("organization_id", "primary_organization_id"):
+                                if pp.get(fk):
+                                    p_orgs.add(str(pp[fk]).strip())
+                            for t in pp.get("role_tenures") or ():
+                                if isinstance(t, Mapping) and t.get("organization_id"):
+                                    p_orgs.add(str(t["organization_id"]).strip())
                 except (OSError, ValueError):
                     pass
             prior_shards_dir = prior_path / "shards"
             if (prior_shards_dir / "shard_manifest.json").is_file():
                 try:
                     prev_ds = KnowledgeDataset.from_sharded_dir(prior_shards_dir)
+                    for pp in prev_ds.persons:
+                        if isinstance(pp, Mapping) and pp.get("person_uid"):
+                            uid_p = str(pp["person_uid"]).strip()
+                            p_orgs = resolved_prior_person_orgs.setdefault(uid_p, set())
+                            for t in pp.get("role_tenures") or ():
+                                if isinstance(t, Mapping) and t.get("organization_id"):
+                                    p_orgs.add(str(t["organization_id"]).strip())
+                    for ps in (getattr(prev_ds, "season_stats", ()) or ()):
+                        if isinstance(ps, Mapping) and stat_visible_to_tier(ps, "public") and ps.get("person_uid"):
+                            st_uid = str(ps["person_uid"]).strip()
+                            s_orgs = resolved_prior_stat_orgs.setdefault(st_uid, set())
+                            if ps.get("organization_id"):
+                                s_orgs.add(str(ps["organization_id"]).strip())
+                    for pot in prev_ds.overseas_tenures:
+                        if isinstance(pot, Mapping) and (pot.get("person_uid") or pot.get("record_id")):
+                            prev_overseas_ids.add(str(pot.get("person_uid") or pot.get("record_id") or "").strip())
                     for pmr in prev_ds.master_rows:
                         if not isinstance(pmr, Mapping):
                             continue
@@ -962,13 +1010,13 @@ def run_semantic_invariants(
                                     prev_bound_master_keys.add(rk)
                 except (OSError, ValueError):
                     pass
-        if blocked_unmerge_targets is not None or prev_bound_master_keys:
-            removed_bound_targets: Optional[Set[str]] = (
-                set(blocked_unmerge_targets or ())
-                | (prev_bound_master_keys - current_bound_master_keys)
-            )
-        else:
-            removed_bound_targets = None
+        removed_person_uids = set(resolved_prior_person_orgs) - current_person_uids
+        removed_stat_uids = set(resolved_prior_stat_orgs) - current_stat_uids
+        removed_bound_targets = (
+            set(blocked_unmerge_targets or ())
+            | (prev_bound_master_keys - current_bound_master_keys)
+        ) - current_bound_master_keys
+        removed_overseas_ids = prev_overseas_ids - current_overseas_ids
         for k, min_val in counter_baselines.items():
             if not isinstance(min_val, int):
                 continue
@@ -982,8 +1030,12 @@ def run_semantic_invariants(
                 current_person_uids=current_person_uids,
                 current_org_ids=current_org_ids,
                 current_stat_uids=current_stat_uids,
-                prev_person_uids=resolved_prior_person_uids if resolved_prior_person_uids else None,
+                removed_person_uids=removed_person_uids,
+                prior_person_orgs=resolved_prior_person_orgs,
+                removed_stat_uids=removed_stat_uids,
+                prior_stat_orgs=resolved_prior_stat_orgs,
                 removed_bound_targets=removed_bound_targets,
+                removed_overseas_ids=removed_overseas_ids,
             )
             verified_reduction_count = len(reasons)
             effective_total = actual + verified_reduction_count

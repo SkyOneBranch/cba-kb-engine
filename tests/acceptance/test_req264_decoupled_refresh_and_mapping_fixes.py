@@ -1099,7 +1099,7 @@ def test_ac264_d1_explainable_ratchet_and_fail_closed(tmp_path: Path) -> None:
     # Verified reduction: 1 valid revocation + 1 valid unmerge explains actual=2 vs floor=3
     b_valid = tmp_path / "batch_d1_valid"
     out_valid = tmp_path / "out_d1_valid"
-    _build_d1_batch(b_valid, include_person_b=False, with_valid_reductions=True)
+    _build_d1_batch(b_valid, include_person_b=True, with_valid_reductions=True)
     refresh_instance_shards(b_valid, out_valid, build_single_bundle=False, counter_baselines=strict_baselines)
     report_valid = _read_artifact_json(out_valid, "semantic_invariant_report.json")
     assert report_valid is not None and report_valid.get("passed") is True
