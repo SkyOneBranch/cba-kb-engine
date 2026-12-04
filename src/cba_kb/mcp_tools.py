@@ -1227,7 +1227,7 @@ class KnowledgeDataset:
             for k, b in files.items()
             if k.startswith("evidence/") and original_digest(k) and hashlib.sha256(b).hexdigest() == original_digest(k)
         }
-        if evidence_docs is None and ("official_events.jsonl" in files or any(k.startswith("evidence/") for k in files)):
+        if not audited_shards or evidence_docs is None:
             from .evidence_search import build_evidence_corpus_records
 
             ev_rows = _parse_json_or_jsonl_bytes(files["official_events.jsonl"]) if "official_events.jsonl" in files else []
@@ -1239,41 +1239,6 @@ class KnowledgeDataset:
                 verified_shas=v_shas,
                 validated_rows=verified,
             )
-        elif evidence_docs is not None and not audited_shards:
-            # Unaudited dir/file map (F2): never trust pre-supplied original_verified without on-disk SHA proof
-            story_by_id_map: Dict[str, Mapping[str, Any]] = {
-                str(st.get("story_id")): st
-                for st in stories
-                if isinstance(st, Mapping) and st.get("story_id")
-            }
-            for doc in evidence_docs:
-                if not isinstance(doc, dict):
-                    continue
-                if doc.get("source_kind") == "archived_raw":
-                    r_sha_raw = str(doc.get("raw_sha256") or "").strip().lower()
-                    if not (HEX_DIGEST.fullmatch(r_sha_raw) and r_sha_raw in v_shas):
-                        doc["original_verified"] = False
-                        doc["public_export_allowed"] = False
-                    continue
-                cand_shas: List[str] = []
-                r_sha = str(doc.get("raw_sha256") or "").strip().lower()
-                if HEX_DIGEST.fullmatch(r_sha):
-                    cand_shas.append(r_sha)
-                st_id = str(doc.get("story_id") or "").strip()
-                st_row = story_by_id_map.get(st_id)
-                if isinstance(st_row, Mapping):
-                    c_src = st_row.get("canonical_source") if isinstance(st_row.get("canonical_source"), Mapping) else {}
-                    s_sha = str(c_src.get("raw_sha256") or st_row.get("raw_sha256") or "").strip().lower()
-                    if HEX_DIGEST.fullmatch(s_sha):
-                        cand_shas.append(s_sha)
-                    for qa in st_row.get("quote_anchors") or ():
-                        if isinstance(qa, Mapping) and qa.get("raw_sha256"):
-                            q_sha = str(qa.get("raw_sha256") or "").strip().lower()
-                            if HEX_DIGEST.fullmatch(q_sha):
-                                cand_shas.append(q_sha)
-                if not any(s in v_shas or s in verified for s in cand_shas):
-                    doc["original_verified"] = False
-                    doc["public_export_allowed"] = False
 
         dataset = cls(
             persons=persons,
