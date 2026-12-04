@@ -654,18 +654,12 @@ def compose_wiki_lead_paragraph(
     birth_zh = _format_birth_date_zh(bio.get("birth_date"))
     nationality = _clean_wiki_field(bio.get("nationality") or for_reg.get("nationality"))
     birth_place = _clean_wiki_field(bio.get("birth_place"))
+    from .common import coerce_int_metric
+
     height_cm = bio.get("height_cm")
     weight_kg = bio.get("weight_kg")
-    valid_height = (
-        height_cm
-        if isinstance(height_cm, int) and not isinstance(height_cm, bool) and height_cm > 0
-        else None
-    )
-    valid_weight = (
-        weight_kg
-        if isinstance(weight_kg, int) and not isinstance(weight_kg, bool) and weight_kg > 0
-        else None
-    )
+    valid_height = coerce_int_metric(height_cm, suffix="cm")
+    valid_weight = coerce_int_metric(weight_kg, suffix="kg")
     position = _clean_wiki_field(bio.get("position") or reg.get("position") or for_reg.get("position"))
     jersey = _clean_wiki_field(bio.get("jersey_number") or reg.get("jersey_number") or for_reg.get("jersey_number"))
     raw_club = _clean_wiki_field(

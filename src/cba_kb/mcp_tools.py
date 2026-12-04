@@ -290,18 +290,78 @@ _HISTORICAL_TOOLS = frozenset({
 for definition in TIERED_TOOL_DEFINITIONS:
     if definition["name"] in _HISTORICAL_TOOLS:
         definition["inputSchema"]["properties"]["as_of"] = {"type": "string"}
-TIERED_TOOL_DEFINITIONS.append({
-    "name": "query_official_events",
-    "description": "查询带出处、修订记录和公开权利校验的官方事件。",
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            **{field: {"type": "string"} for field in (*FILTERS, "as_of", "cursor")},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+TIERED_TOOL_DEFINITIONS.extend([
+    {
+        "name": "query_official_events",
+        "description": "查询带出处、修订记录和公开权利校验的官方事件。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **{field: {"type": "string"} for field in (*FILTERS, "as_of", "cursor")},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            "additionalProperties": False,
         },
-        "additionalProperties": False,
     },
-})
+    {
+        "name": "search_evidence",
+        "description": (
+            "基于中文篮球专名增强与 ClubRegistry 同义词扩展的全文检索（SQLite FTS5/BM25），"
+            "在候选评分前即严格按权限过滤，返回 source_id、snippet、epistemic_status、paragraph_index 与分页游标。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "检索关键词（支持球队别名、历史冠名、球员与事件词）。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+                "cursor": {"type": "string", "description": "分页游标（由上一页 next_cursor 返回）。"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "read_evidence",
+        "description": (
+            "按 source_id 与 paragraph_index（或 page_number）及 context_window 展开阅读原文相邻完整段落、"
+            "epistemic_status 与原始出处 URL；严格校验权限。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_id": {"type": "string", "description": "证据文档唯一标识符（由 search_evidence 返回）。"},
+                "paragraph_index": {"type": "integer", "minimum": 0, "description": "目标自然段下标（从 0 开始）。"},
+                "page_number": {"type": "integer", "minimum": 1, "description": "目标页码/段落序号（从 1 开始）。"},
+                "context_window": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1, "description": "前后展开段落数（0~5，默认 1）。"},
+            },
+            "required": ["source_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_changes",
+        "description": (
+            "对比跨代次增量变化并基于四时间模型严格拆分为 newly_occurred_changes（近期新发事件）"
+            "与 historical_backfills_and_corrections（历史补档与勘误）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since_generation_id": {"type": "string", "description": "基线代次 generation_id。"},
+                "domain": {"type": "string", "description": "可选领域过滤（stories/official_events/domestic_registrations/foreign_registrations）。"},
+                "club": {"type": "string", "description": "可选俱乐部过滤（名称、简称或 organization_id）。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "cursor": {"type": "string", "description": "分页游标。"},
+            },
+            "additionalProperties": False,
+        },
+    },
+])
+for definition in TIERED_TOOL_DEFINITIONS:
+    definition["inputSchema"].setdefault("properties", {})["expected_generation_id"] = {
+        "type": "string",
+        "description": "可选：多跳会话代次锁定，传入预期 generation_id；若发生撤权更新则立即报错。",
+    }
 
 
 def _is_forbidden_bundle_path(rel_path: str) -> bool:
@@ -725,6 +785,14 @@ def _normalize_and_bridge_stats_records(
     return norm_season, norm_games
 
 
+class _ActiveRosterDict(dict):
+    """Dict preserving {'domestic': [...], 'foreign': [...]} indexing and iterating over player rows."""
+
+    def __iter__(self):
+        yield from self.get("domestic") or ()
+        yield from self.get("foreign") or ()
+
+
 class KnowledgeDataset:
     """In-memory read-only CBA-KB snapshot backing the 6 atomic MCP tools."""
 
@@ -761,6 +829,8 @@ class KnowledgeDataset:
         active_status_reconcile_signals: Optional[Mapping[str, Any]] = None,
         club_season_standings: Optional[List[Dict[str, Any]]] = None,
         club_honors: Optional[Mapping[str, Any]] = None,
+        evidence_docs: Optional[List[Dict[str, Any]]] = None,
+        changes_ledger: Optional[Mapping[str, Any]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -853,6 +923,16 @@ class KnowledgeDataset:
         self._cutoff: HistoricalCutoff | None = None
         self._raw_season_stats = season_stats
         self._raw_game_logs = game_logs
+        self.changes_ledger: Dict[str, Any] = dict(changes_ledger) if isinstance(changes_ledger, Mapping) else {}
+        if evidence_docs is not None:
+            self.evidence_docs: List[Dict[str, Any]] = [dict(d) for d in evidence_docs if isinstance(d, Mapping)]
+        else:
+            from .evidence_search import build_evidence_corpus_records
+
+            self.evidence_docs = build_evidence_corpus_records(
+                stories=self.stories,
+                club_honors=self.club_honors,
+            )
 
     def _build_person_pinyin_indexes(self) -> None:
         """Cross-index v0.7.9 `pinyin_lookup.json['persons']` against registered PERS-* identities."""
@@ -931,6 +1011,27 @@ class KnowledgeDataset:
     def entity_count(self) -> int:
         return len(self.persons) + len(self.organizations)
 
+    @property
+    def generation_id(self) -> str:
+        if self.shard_manifest_sha256:
+            return f"gen-{self.shard_manifest_sha256[:12]}"
+        digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "release_id": self.release_id,
+                    "observed_until": self.observed_until,
+                    "persons": len(self.persons),
+                    "stories": len(self.stories),
+                    "master_rows": len(self.master_rows),
+                    "foreign_rows": len(self.foreign_rows),
+                    "season_stats": len(self.season_stats),
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        return f"gen-{digest[:12]}"
+
     @classmethod
     def _from_file_map(
         cls,
@@ -962,6 +1063,8 @@ class KnowledgeDataset:
         active_status_reconcile_signals: Dict[str, Any] = {}
         club_season_standings: List[Dict[str, Any]] = []
         club_honors: Dict[str, Any] = {}
+        evidence_docs: Optional[List[Dict[str, Any]]] = None
+        changes_ledger: Optional[Dict[str, Any]] = None
 
         for rel_path in sorted(files.keys()):
             data = files[rel_path]
@@ -1065,6 +1168,15 @@ class KnowledgeDataset:
                         club_honors = parsed
                 except (ValueError, UnicodeDecodeError):
                     club_honors = {}
+            elif fname_low in ("evidence_corpus.jsonl", "evidence_corpus.json"):
+                evidence_docs = _parse_json_or_jsonl_bytes(data)
+            elif fname_low == "changes_ledger.json":
+                try:
+                    parsed = _parse_json_bytes(data)
+                    if isinstance(parsed, dict):
+                        changes_ledger = parsed
+                except (ValueError, UnicodeDecodeError):
+                    changes_ledger = {}
             elif fname_low == "active_status_reconcile_signals.json":
                 try:
                     parsed = _parse_json_bytes(data)
@@ -1079,6 +1191,17 @@ class KnowledgeDataset:
             if not isinstance(entries, list) or not all(isinstance(entry, str) and HEX_DIGEST.fullmatch(entry) for entry in entries):
                 raise ValueError("INVALID_ORIGINALS_RECEIPT")
             verified = frozenset(entries)
+        if evidence_docs is None and ("official_events.jsonl" in files or any(k.startswith("evidence/") for k in files)):
+            from .evidence_search import build_evidence_corpus_records
+
+            ev_rows = _parse_json_or_jsonl_bytes(files["official_events.jsonl"]) if "official_events.jsonl" in files else []
+            evidence_docs = build_evidence_corpus_records(
+                stories=stories,
+                official_events_rows=ev_rows,
+                evidence_files=files,
+                club_honors=club_honors,
+            )
+
         dataset = cls(
             persons=persons,
             bio_profiles=bio_profiles,
@@ -1089,6 +1212,8 @@ class KnowledgeDataset:
             active_status_reconcile_signals=active_status_reconcile_signals or None,
             club_season_standings=club_season_standings,
             club_honors=club_honors,
+            evidence_docs=evidence_docs,
+            changes_ledger=changes_ledger,
             season_stats=season_stats,
             game_logs=game_logs,
             stories=stories,
@@ -2160,6 +2285,8 @@ class KnowledgeDataset:
         # Supplement from master_rows / foreign_rows (using pre-built index when available)
         if not active_domestic:
             for row in master_source:
+                if row.get("is_current_active") is False:
+                    continue
                 if not record_visible_to_tier(row, tier):
                     continue
                 if indexed_rows is None:
@@ -2212,6 +2339,37 @@ class KnowledgeDataset:
                 existing_foreign_names.add(fn)
             clean_frow = {k: v for k, v in frow.items() if k != "_index_source"}
             active_foreign.append(copy.deepcopy(clean_frow))
+
+        # Deduplicate active_domestic & active_foreign by (person_uid / name) within active_roster (INV-13)
+        def _dedup_active_list(rows_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            seen_u: set[str] = set()
+            seen_n: set[str] = set()
+            out_list: List[Dict[str, Any]] = []
+            ordered = sorted(
+                rows_list,
+                key=lambda r: (
+                    1 if r.get("is_current_active") is not False else 0,
+                    0 if "PRE_REGISTERED" in str(r.get("registration_status") or "").upper() else 1,
+                    1 if str(r.get("contract_category") or "").strip() else 0,
+                ),
+                reverse=True,
+            )
+            for r in ordered:
+                ru = str(r.get("person_uid") or r.get("player_uid") or "").strip().casefold()
+                rnames = _entry_names(r)
+                if ru and ru in seen_u:
+                    continue
+                if any(rn in seen_n for rn in rnames):
+                    continue
+                if ru:
+                    seen_u.add(ru)
+                for rn in rnames:
+                    seen_n.add(rn)
+                out_list.append(r)
+            return out_list
+
+        active_domestic = _dedup_active_list(active_domestic)
+        active_foreign = _dedup_active_list(active_foreign)
 
         # 3-facet coaching staff view
         coaching_staff: Optional[Dict[str, Any]] = None
@@ -2307,7 +2465,10 @@ class KnowledgeDataset:
             result["official_events"], result["official_event_gap_count"] = self.official_events.select(
                 event_filter, tier, self._cutoff,
             )
-        return _sanitize_value_for_tier(result, tier)
+        sanitized = _sanitize_value_for_tier(result, tier)
+        if isinstance(sanitized, dict) and isinstance(sanitized.get("active_roster"), dict):
+            sanitized["active_roster"] = _ActiveRosterDict(sanitized["active_roster"])
+        return sanitized
 
     # ------------------------------------------------------------------
     # Tool 5: query_stats_and_games
@@ -3102,6 +3263,133 @@ class KnowledgeDataset:
         result = self.official_events.query(args, auth_context.effective_tier, self.release_id, cutoff)
         return _sanitize_value_for_tier(result, auth_context.effective_tier)
 
+    def tool_search_evidence(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
+        from .evidence_search import search_evidence_corpus
+
+        return search_evidence_corpus(
+            self.evidence_docs,
+            str(args.get("query") or ""),
+            tier=auth_context.effective_tier,
+            club_registry=self.club_registry,
+            persons=self.persons,
+            pinyin_lookup=self.pinyin_lookup,
+            limit=int(args.get("limit") or 10),
+            cursor=args.get("cursor"),
+        )
+
+    def tool_read_evidence(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
+        from .evidence_search import read_evidence_paragraphs
+
+        return read_evidence_paragraphs(
+            self.evidence_docs,
+            source_id=str(args.get("source_id") or ""),
+            tier=auth_context.effective_tier,
+            paragraph_index=args.get("paragraph_index"),
+            page_number=args.get("page_number"),
+            context_window=int(args.get("context_window") if args.get("context_window") is not None else 1),
+        )
+
+    def tool_list_changes(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
+        from .evidence_search import query_changes_ledger
+
+        return query_changes_ledger(
+            self.changes_ledger,
+            tier=auth_context.effective_tier,
+            current_generation_id=self.generation_id,
+            club_registry=self.club_registry,
+            since_generation_id=args.get("since_generation_id"),
+            domain=args.get("domain"),
+            club=args.get("club"),
+            limit=int(args.get("limit") or 50),
+            cursor=args.get("cursor"),
+        )
+
+    def list_evidence_resources(self, auth_context: AuthContext) -> List[Dict[str, Any]]:
+        from .evidence_search import tier_can_access_doc
+
+        resources: List[Dict[str, Any]] = []
+        for doc in self.evidence_docs:
+            if not tier_can_access_doc(doc, auth_context.effective_tier):
+                continue
+            sid = str(doc.get("source_id") or "").strip()
+            if not sid:
+                continue
+            resources.append(
+                {
+                    "uri": f"cba-kb://evidence/{sid}",
+                    "name": str(doc.get("title") or sid),
+                    "mimeType": "text/plain",
+                    "description": f"{doc.get('epistemic_status') or 'ATTRIBUTED_STATEMENT'}",
+                }
+            )
+        return resources
+
+    def read_evidence_resource(self, uri: str, auth_context: AuthContext) -> Dict[str, Any]:
+        from .evidence_search import tier_can_access_doc
+
+        prefix = "cba-kb://evidence/"
+        raw_uri = str(uri or "").strip()
+        if not raw_uri.startswith(prefix):
+            raise ValueError(f"INVALID_RESOURCE_URI:{raw_uri}")
+        sid = raw_uri[len(prefix) :].strip()
+        for doc in self.evidence_docs:
+            if str(doc.get("source_id") or "").strip() == sid:
+                if not tier_can_access_doc(doc, auth_context.effective_tier):
+                    raise PermissionError(f"RESOURCE_ACCESS_DENIED:{sid}")
+                paras = [str(p) for p in (doc.get("paragraphs") or ()) if str(p).strip()]
+                text = "\n\n".join(paras) if paras else str(doc.get("title") or "")
+                return {
+                    "uri": raw_uri,
+                    "mimeType": "text/plain",
+                    "text": text,
+                }
+        raise ValueError(f"RESOURCE_NOT_FOUND:{sid}")
+
+    def _attach_mcp_envelope(self, result: Dict[str, Any], tool_name: str) -> Dict[str, Any]:
+        out = dict(result)
+        out.setdefault("generation_id", self.generation_id)
+        out.setdefault("observed_until", self.observed_until)
+        cov_status = str(
+            out.get("coverage_status")
+            or self.coverage_ledger.get("coverage_status")
+            or self.operational_checkpoint.get("coverage_status")
+            or "OBSERVED_UNTIL_HORIZON"
+        )
+        out["coverage_status"] = cov_status
+        default_ep = {
+            "kb_status": "FACT",
+            "resolve_entity": "FACT",
+            "get_person_dossier": "MIXED_FACT_AND_STATEMENT",
+            "get_club_roster": "FACT",
+            "query_stats_and_games": "FACT",
+            "verify_statement": "STATEMENT_VERIFICATION",
+            "query_official_events": "FACT",
+            "search_evidence": "ATTRIBUTED_STATEMENT",
+            "read_evidence": "ATTRIBUTED_STATEMENT",
+            "list_changes": "FACT",
+        }.get(tool_name, "FACT")
+        out.setdefault("epistemic_status", default_ep)
+        out.setdefault("truncated", bool(out.get("next_cursor") is not None))
+        out.setdefault("next_cursor", None)
+        if "next_read_hints" not in out:
+            hints: List[Dict[str, Any]] = []
+            if tool_name == "search_evidence" and (out.get("matches") or []):
+                first = out["matches"][0]
+                hints.append(
+                    {
+                        "tool": "read_evidence",
+                        "arguments": {
+                            "source_id": first.get("source_id"),
+                            "paragraph_index": first.get("paragraph_index", 0),
+                            "context_window": 1,
+                        },
+                    }
+                )
+            elif tool_name == "kb_status":
+                hints.append({"tool": "list_changes", "arguments": {"since_generation_id": self.generation_id}})
+            out["next_read_hints"] = hints
+        return out
+
     def call_tool(
         self,
         tool_name: str,
@@ -3117,6 +3405,9 @@ class KnowledgeDataset:
             "query_stats_and_games": self.tool_query_stats_and_games,
             "verify_statement": self.tool_verify_statement,
             "query_official_events": self.tool_query_official_events,
+            "search_evidence": self.tool_search_evidence,
+            "read_evidence": self.tool_read_evidence,
+            "list_changes": self.tool_list_changes,
         }
         handler = dispatch.get(tool_name)
         if handler is None or (tool_name == "query_official_events" and not self.supports_official_events):
@@ -3129,9 +3420,24 @@ class KnowledgeDataset:
         if extra_keys:
             raise ValueError(f"Unexpected arguments for {tool_name}: {sorted(extra_keys)}")
 
-        if "as_of" in arguments and tool_name in _HISTORICAL_TOOLS:
-            cutoff = parse_as_of(arguments["as_of"])
-            view, gaps = self._historical_view(cutoff, tool_name, arguments, auth_context.effective_tier)
-            result = getattr(view, handler.__name__)(arguments, auth_context)
-            return {**result, "effective_as_of": cutoff.label, "gap_count": gaps}
-        return handler(arguments, auth_context)
+        exp_gen = arguments.get("expected_generation_id")
+        if exp_gen is not None and str(exp_gen).strip():
+            exp_clean = str(exp_gen).strip()
+            if exp_clean != self.generation_id:
+                revoked_gens = set(self.changes_ledger.get("revoked_generations") or ())
+                if (
+                    exp_clean in revoked_gens
+                    or bool(self.changes_ledger.get("revoked_since_prior"))
+                    or not self.public_rights_current()
+                ):
+                    raise ValueError("GENERATION_REVOKED_RESTART_REQUIRED")
+                raise ValueError("GENERATION_MISMATCH_RELOAD_DETECTED")
+
+        call_args = {k: v for k, v in arguments.items() if k != "expected_generation_id"}
+
+        if "as_of" in call_args and tool_name in _HISTORICAL_TOOLS:
+            cutoff = parse_as_of(call_args["as_of"])
+            view, gaps = self._historical_view(cutoff, tool_name, call_args, auth_context.effective_tier)
+            result = getattr(view, handler.__name__)(call_args, auth_context)
+            return self._attach_mcp_envelope({**result, "effective_as_of": cutoff.label, "gap_count": gaps}, tool_name)
+        return self._attach_mcp_envelope(handler(call_args, auth_context), tool_name)

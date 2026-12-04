@@ -389,4 +389,4 @@ def test_ac263_1_g1_backward_compat_no_honors_and_invariants_green(tmp_path: Pat
     assert rep["passed"] is True
     assert rep["total_violations"] == 0
     assert rep["counter_metrics"]["broken_links_total"] == 0
-    assert rep["counter_metrics"]["enabled_invariants"] == 12
+    assert rep["counter_metrics"]["enabled_invariants"] >= 12

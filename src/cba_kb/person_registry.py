@@ -502,6 +502,13 @@ def unify_player_and_coach_profile(
 def _clean_positive_optional_int(value: Any, label: str) -> Optional[int]:
     if value is None:
         return None
+    if isinstance(value, str):
+        from .common import coerce_int_metric
+
+        suf = "cm" if "HEIGHT" in label else ("kg" if "WEIGHT" in label else "")
+        coerced = coerce_int_metric(value, suffix=suf)
+        if coerced is not None:
+            return coerced
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise PersonRegistryError(f"{label}_POSITIVE_INT_REQUIRED")
     return value

@@ -12,7 +12,8 @@ import hashlib
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from .common import atomic
+from .canonical_projection import clean_foreign_english_name
+from .common import atomic, coerce_int_metric
 from .consumer_surface import scrub_raw_drive_ids_for_consumer
 from .kc_render import (
     CitationRegistry,
@@ -258,6 +259,8 @@ def build_club_panorama_card(
     for row in master_rows or ():
         if not isinstance(row, Mapping):
             continue
+        if row.get("is_current_active") is False:
+            continue
         if not _row_matches_club(row, club_tokens):
             continue
         row_season = str(row.get("season") or "").strip()
@@ -317,6 +320,75 @@ def build_club_panorama_card(
             sup.setdefault("player_zh", p_nm)
             sup.setdefault("player_name", p_nm)
         roster_by_season[row_season][bucket].append(sup)
+
+    # Deduplicate each single-season roster table so each player appears at most once per season (INV-13)
+    def _dom_row_score(r: Mapping[str, Any]) -> tuple[int, int, int, int]:
+        not_superseded = 1 if r.get("is_current_active") is not False else 0
+        st_txt = f"{r.get('registration_status') or ''} {r.get('display_status') or ''}".upper()
+        not_pre = 0 if ("PRE_REGISTERED" in st_txt or "预注册" in st_txt) else 1
+        is_completed = 1 if ("注册完成" in st_txt or "REGISTERED" in st_txt or "ACTIVE" in st_txt) else 0
+        filled = sum(
+            1
+            for k in ("contract_category", "display_contract_category", "contract_expires_on", "registration_method", "former_club_raw", "source_url")
+            if str(r.get(k) or "").strip() not in ("", "未记录", "None", "—")
+        )
+        return (not_superseded, not_pre, is_completed, filled)
+
+    def _for_row_score(r: Mapping[str, Any]) -> tuple[int, int, int]:
+        not_superseded = 1 if r.get("is_current_active") is not False else 0
+        has_en = 1 if clean_foreign_english_name(r.get("player_en") or r.get("player_name_en"), zh_name=r.get("player_zh")) else 0
+        filled = sum(
+            1
+            for k in ("jersey_number", "position", "nationality", "source_url")
+            if str(r.get(k) or "").strip() not in ("", "-", "—", "未记录")
+        )
+        return (not_superseded, has_en, filled)
+
+    for _s_lbl, _buckets in roster_by_season.items():
+        for _bname, _score_fn in (("domestic", _dom_row_score), ("foreign", _for_row_score)):
+            _orig_rows = _buckets[_bname]
+            if len(_orig_rows) <= 1:
+                continue
+            _grouped: Dict[str, List[Dict[str, Any]]] = {}
+            _group_order: List[str] = []
+            for _rw in _orig_rows:
+                _uid_k = str(_rw.get("person_uid") or _rw.get("player_uid") or "").strip().casefold()
+                _nm_k = str(_rw.get("player_zh") or _rw.get("player") or _rw.get("canonical_name") or _rw.get("player_name") or "").strip().casefold()
+                _gk = f"uid:{_uid_k}" if _uid_k else (f"nm:{_nm_k}" if _nm_k else str(id(_rw)))
+                if _gk not in _grouped:
+                    # Also merge by name if an un-linked row shares the exact player name with a UID-linked group
+                    _alt_k = f"nm:{_nm_k}"
+                    if _uid_k and _alt_k in _grouped:
+                        _grouped[_gk] = _grouped.pop(_alt_k)
+                        _group_order[_group_order.index(_alt_k)] = _gk
+                    elif not _uid_k and _nm_k:
+                        _matched_uid_k = next(
+                            (k for k in _group_order if k.startswith("uid:") and any(
+                                str(x.get("player_zh") or x.get("player") or x.get("canonical_name") or x.get("player_name") or "").strip().casefold() == _nm_k
+                                for x in _grouped[k]
+                            )),
+                            None,
+                        )
+                        if _matched_uid_k is not None:
+                            _gk = _matched_uid_k
+                if _gk not in _grouped:
+                    _grouped[_gk] = []
+                    _group_order.append(_gk)
+                _grouped[_gk].append(_rw)
+            _deduped_rows: List[Dict[str, Any]] = []
+            for _gk in _group_order:
+                _grp = _grouped[_gk]
+                if len(_grp) == 1:
+                    _deduped_rows.append(_grp[0])
+                    continue
+                _ranked = sorted(_grp, key=_score_fn, reverse=True)
+                _win = dict(_ranked[0])
+                for _oth in _ranked[1:]:
+                    for _fk in ("person_uid", "player_uid", "player_en", "player_name_en", "jersey_number", "position", "nationality", "contract_category", "contract_expires_on", "registration_method", "source_url"):
+                        if not str(_win.get(_fk) or "").strip() and str(_oth.get(_fk) or "").strip():
+                            _win[_fk] = _oth[_fk]
+                _deduped_rows.append(_win)
+            _buckets[_bname] = _deduped_rows
 
     # 2. 3-facet coaching staff aggregation
     normalized_facets: List[Dict[str, Any]] = []
@@ -602,15 +674,38 @@ def build_club_panorama_card(
     _retired_list = list(_club_honor_entry.get("retired_jerseys") or ()) if isinstance(_club_honor_entry, Mapping) else []
     _champ_count = int(_champ_count_raw) if isinstance(_champ_count_raw, int) else len(_championships_list)
 
-    # Build 5-slot Infobox metadata
+    # Collect club standings early so current_team_name & team-name history share one source
+    club_standings = [
+        dict(sr)
+        for sr in (club_season_standings or ())
+        if isinstance(sr, Mapping)
+        and (
+            str(sr.get("organization_id") or "").strip().upper() == organization_id
+            or _norm_token(sr.get("club") or sr.get("club_name") or sr.get("team_name")) in club_tokens
+        )
+    ]
+    club_standings_chrono = sorted(club_standings, key=lambda x: str(x.get("season") or ""))
+
+    # Build 5-slot Infobox metadata (tri-slot separation: legal_full vs current_team_name vs short_disp)
     legal_full = (_spec_b1.legal_names[0] if (_spec_b1 and _spec_b1.legal_names) else club_name)
+    _standings_curr_name = ""
+    for _sr_cur in reversed(club_standings_chrono):
+        if str(_sr_cur.get("season") or "").strip() == to_season:
+            _standings_curr_name = str(
+                _sr_cur.get("season_team_name") or _sr_cur.get("team_name") or ""
+            ).strip()
+            if _standings_curr_name:
+                break
+    current_team_name = _standings_curr_name or (_spec_b1.canonical_name if _spec_b1 else club_name)
+    club_name = current_team_name
     short_disp = (" / ".join(_spec_b1.short_names[:2]) if (_spec_b1 and _spec_b1.short_names) else short_name)
+    short_main = (_spec_b1.short_name if _spec_b1 else short_name)
     mascot_disp = (_spec_b1.mascots[0] if (_spec_b1 and _spec_b1.mascots) else "未记录")
     youth_disp = (_spec_b1.youth_affiliate if (_spec_b1 and _spec_b1.youth_affiliate) else "")
     city_disp = str(org.get("city") or (_spec_b1.name_history[-1][2] if (_spec_b1 and _spec_b1.name_history) else "")).strip()
     club_infobox_rows: List[Tuple[str, str]] = [
         ("法定俱乐部全称", legal_full),
-        ("当前参赛队名（冠名）", club_name),
+        ("当前参赛队名（冠名）", current_team_name),
         ("常用简称", short_disp),
         ("队标与吉祥物", mascot_disp),
     ]
@@ -622,14 +717,86 @@ def build_club_panorama_card(
     if city_disp:
         club_infobox_rows.append(("所在城市", city_disp))
 
-    club_deck = (
-        f"{legal_full}（现参赛队名：{club_name}，简称{short_name}）"
-        f"是中国男子篮球职业联赛（{org.get('league') or 'CBA'}）参赛俱乐部"
-        + (f"，主场位于{city_disp}" if city_disp else "")
-        + "。"
-    )
+    club_status = str(org.get("status") or (_spec_b1.status if _spec_b1 else "ACTIVE")).strip().upper()
+    league_label = str(org.get("league") or "CBA")
+    if club_status == "HISTORICAL_DISSOLVED":
+        former_list: List[str] = []
+        if _spec_b1:
+            for sp_n, _, _ in _spec_b1.sponsors:
+                if sp_n and sp_n not in former_list and sp_n != short_main:
+                    former_list.append(sp_n)
+        former_disp = " / ".join(former_list[:2]) or current_team_name
+        exit_clause = "，于 2020 年 10 月退出联赛" if organization_id == "ORG-CBA-BAYI" else "，现已退出联赛"
+        club_deck = (
+            f"{legal_full}（曾用参赛队名：{former_disp}，简称{short_main}）"
+            f"曾是中国男子篮球职业联赛（{league_label}）参赛俱乐部{exit_clause}。"
+        )
+    else:
+        distinct_short = ""
+        for s_cand in (short_main, *(_spec_b1.short_names if _spec_b1 else ())):
+            sc = str(s_cand or "").strip()
+            if sc and sc.casefold() != current_team_name.casefold():
+                distinct_short = sc
+                break
+        paren_desc = (
+            f"现参赛队名：{current_team_name}，简称{distinct_short}"
+            if distinct_short
+            else f"现参赛队名：{current_team_name}"
+        )
+        club_deck = (
+            f"{legal_full}（{paren_desc}）"
+            f"是中国男子篮球职业联赛（{league_label}）参赛俱乐部"
+            + (f"，主场位于{city_disp}" if city_disp else "")
+            + "。"
+        )
 
     cit_reg = CitationRegistry(visibility=vis)
+    cba_tid_global = str(org.get("cba_team_id") or "").strip()
+    official_club_url = (
+        f"https://www.cbaleague.com/data/#/team?teamId={cba_tid_global}"
+        if cba_tid_global
+        else "https://www.cbaleague.com/"
+    )
+
+    def _register_section_refs(
+        items: Sequence[Mapping[str, Any]],
+        *,
+        default_label: str,
+        fallback_url: str = official_club_url,
+    ) -> str:
+        ref_indices: List[int] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            raw_u = str(item.get("source_url") or item.get("url") or "").strip()
+            raw_sha = str(
+                item.get("regular_raw_sha256")
+                or item.get("raw_sha256")
+                or item.get("evidence_sha256")
+                or ""
+            ).strip()
+            if not raw_u and not raw_sha:
+                continue
+            idx = cit_reg.register(
+                label=str(item.get("source_title") or item.get("title") or default_label),
+                url=raw_u or None,
+                source_kind=str(item.get("source_kind") or "official_record"),
+                published_at=str(item.get("published_at") or "") or None,
+                evidence_sha256=raw_sha or None,
+            )
+            if idx is not None and idx not in ref_indices:
+                ref_indices.append(idx)
+            if len(ref_indices) >= 4:
+                break
+        if not ref_indices and fallback_url:
+            idx = cit_reg.register(
+                label=default_label,
+                url=fallback_url,
+                source_kind="official_record",
+            )
+            if idx is not None:
+                ref_indices.append(idx)
+        return "".join(cit_reg.format_ref(i) for i in ref_indices)
     if is_wiki_v241:
         lines: List[str] = [f"# {club_name}"]
         lines.extend(["", f'<p class="deck">{club_deck}</p>'])
@@ -662,8 +829,8 @@ def build_club_panorama_card(
                     bio_m = _resolve_roster_bio(p_uid, p_disp)
                     jersey_v = str(r.get("jersey_number") or bio_m.get("jersey_number") or "—").strip() or "—"
                     pos_v = str(r.get("position") or bio_m.get("position") or "—").strip() or "—"
-                    h_raw = bio_m.get("height_cm")
-                    height_v = f"{h_raw}cm" if isinstance(h_raw, int) and h_raw > 0 else "—"
+                    h_raw = coerce_int_metric(bio_m.get("height_cm"), suffix="cm")
+                    height_v = f"{h_raw}cm" if h_raw is not None else "—"
                     by_raw = bio_m.get("birth_year")
                     if not by_raw and isinstance(bio_m.get("birth_date"), str) and len(bio_m["birth_date"]) >= 4:
                         by_raw = bio_m["birth_date"][:4]
@@ -714,14 +881,17 @@ def build_club_panorama_card(
                     ])
                 for r in for_rows:
                     p_zh = str(r.get("player_zh") or r.get("canonical_name") or r.get("player_name") or "-").strip()
-                    p_en = str(r.get("player_en") or r.get("player_name_en") or r.get("player") or "-").strip()
+                    p_en_raw = r.get("player_en") or r.get("player_name_en") or (
+                        r.get("player") if str(r.get("player") or "").strip() != p_zh else None
+                    )
+                    p_en = clean_foreign_english_name(p_en_raw, zh_name=p_zh) or "—"
                     p_uid = str(r.get("person_uid") or r.get("player_uid") or "").strip()
                     bio_m = _resolve_roster_bio(p_uid, p_zh)
                     pos = str(r.get("position") or bio_m.get("position") or "-").strip()
                     jersey = str(r.get("jersey_number") or bio_m.get("jersey_number") or "-").strip()
                     nat = str(r.get("nationality") or bio_m.get("nationality") or "—").strip()
-                    h_raw = bio_m.get("height_cm")
-                    height_v = f"{h_raw}cm" if isinstance(h_raw, int) and h_raw > 0 else "—"
+                    h_raw = coerce_int_metric(bio_m.get("height_cm"), suffix="cm")
+                    height_v = f"{h_raw}cm" if h_raw is not None else "—"
                     by_raw = bio_m.get("birth_year")
                     birth_v = str(by_raw or "—").strip() or "—"
                     if is_public:
@@ -840,13 +1010,49 @@ def build_club_panorama_card(
                 historical_staff_by_season.setdefault(cs, []).append(fd)
 
         # --- Top Core Area: Latest Season Roster + Current Staff + Offseason Diff + Stories + Social ---
+        _latest_roster_refs = _register_section_refs(
+            [*roster_by_season[to_season]["domestic"], *roster_by_season[to_season]["foreign"]],
+            default_label=f"CBA 官方 {to_season} 赛季 {current_team_name} 球员注册公示",
+        )
         lines.extend(["", f"## {to_season} 最新阵容"])
+        if _latest_roster_refs:
+            lines.append(f"来源：CBA 官方赛季注册公示与阶段外援名单{_latest_roster_refs}。")
         _append_season_roster_tables(to_season, include_bio=True)
 
         # --- Name History & Sponsor Evolution Dual Tables (Club Wiki 2.0) ---
-        if _spec_b1 is not None and (_spec_b1.name_history or _spec_b1.sponsors):
+        _standings_team_spans: List[Tuple[str, str, str]] = []
+        _standings_ev_rows: List[Mapping[str, Any]] = []
+        for _sr in club_standings_chrono:
+            _ss = str(_sr.get("season") or "").strip()
+            _stm = str(_sr.get("season_team_name") or _sr.get("team_name") or "").strip()
+            if _ss and _stm:
+                if _standings_team_spans and _standings_team_spans[-1][2] == _stm:
+                    _prev_s, _, _ = _standings_team_spans[-1]
+                    _standings_team_spans[-1] = (_prev_s, _ss, _stm)
+                else:
+                    _standings_team_spans.append((_ss, _ss, _stm))
+                if _sr.get("regular_raw_sha256") or _sr.get("source_url"):
+                    _standings_ev_rows.append(_sr)
+
+        if (_spec_b1 is not None and (_spec_b1.name_history or _spec_b1.sponsors)) or _standings_team_spans:
+            _hist_refs = _register_section_refs(
+                _standings_ev_rows,
+                default_label=f"CBA 官方 {current_team_name} 球队档案与参赛队名沿革",
+            )
             lines.extend(["", "## 球队名称与冠名沿革"])
-            if _spec_b1.name_history:
+            if _hist_refs:
+                lines.append(f"来源：CBA 官方球队档案与赛季注册/战绩统计{_hist_refs}。")
+            if _standings_team_spans:
+                lines.extend([
+                    "",
+                    "### 历年 CBA 官方参赛队名沿革",
+                    "| 赛季区间 | 官方参赛队名 |",
+                    "| --- | --- |",
+                ])
+                for _s_start, _s_end, _s_tm in _standings_team_spans:
+                    _span_lbl = _s_start if _s_start == _s_end else f"{_s_start} ～ {_s_end}"
+                    lines.append(f"| {_span_lbl} | {_s_tm} |")
+            if _spec_b1 is not None and _spec_b1.name_history:
                 lines.extend([
                     "",
                     "### 俱乐部主体与主场沿革",
@@ -855,7 +1061,7 @@ def build_club_panorama_card(
                 ])
                 for era, nh_name, nh_city, nh_note in _spec_b1.name_history:
                     lines.append(f"| {era} | {nh_name} | {nh_city} | {nh_note} |")
-            if _spec_b1.sponsors:
+            if _spec_b1 is not None and _spec_b1.sponsors:
                 lines.extend([
                     "",
                     "### 历年联赛商业冠名",
@@ -868,6 +1074,7 @@ def build_club_panorama_card(
 
         # --- Objective Notable / Long-Serving Players ---
         notable_rows: List[Tuple[int, int, str, str]] = []
+        notable_stat_sources: List[Mapping[str, Any]] = []
         if career_stats or isinstance(person_registry, Mapping):
             stats_by_person: Dict[str, Dict[str, Any]] = {}
             for st in career_stats or ():
@@ -885,6 +1092,8 @@ def build_club_panorama_card(
                 p_nm = str(st.get("player_name") or p_uid).strip()
                 if not p_uid and not p_nm:
                     continue
+                if st.get("source_url") or st.get("raw_sha256"):
+                    notable_stat_sources.append(st)
                 key_p = p_uid or p_nm
                 bucket = stats_by_person.setdefault(key_p, {"name": p_nm, "seasons": set(), "games": 0})
                 if st.get("season"):
@@ -900,21 +1109,20 @@ def build_club_panorama_card(
                     notable_rows.append((n_seasons, n_games, bucket["name"], basis))
         if notable_rows:
             notable_rows.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-            lines.extend(["", "## 队史长期效力与代表性在档人物"])
+            _notable_refs = _register_section_refs(
+                notable_stat_sources,
+                default_label=f"CBA 官方常规赛技术统计（{current_team_name} 长期效力人物汇总）",
+            )
+            lines.extend([
+                "",
+                "## 队史长期效力与代表性在档人物",
+                f"注：以下由系统基于库内已收录 CBA 常规赛官方技术统计自动汇总（筛选条件：代表本队常规赛出战 ≥ 5 个赛季或 ≥ 150 场；不含季后赛，统计范围受当前入库赛季约束）{_notable_refs}。",
+            ])
             for _, _, n_name, basis in notable_rows[:25]:
                 n_disp = _sanitize_public_free_text(n_name, fallback="-") if is_public else n_name
                 lines.append(f"- {n_disp}：{basis}")
 
         # --- Optional Season Standings Slot (render ONLY when data exists) ---
-        club_standings = [
-            dict(sr)
-            for sr in (club_season_standings or ())
-            if isinstance(sr, Mapping)
-            and (
-                str(sr.get("organization_id") or "").strip().upper() == organization_id
-                or _norm_token(sr.get("club") or sr.get("club_name") or sr.get("team_name")) in club_tokens
-            )
-        ]
         if club_standings:
             def _first_not_none(*vals: Any) -> Any:
                 for v in vals:
@@ -952,9 +1160,14 @@ def build_club_panorama_card(
                 return po_base
 
             club_standings.sort(key=lambda x: str(x.get("season") or ""), reverse=True)
+            _standings_refs = _register_section_refs(
+                club_standings,
+                default_label=f"CBA 官方历年赛季战绩统计（{current_team_name}）",
+            )
             lines.extend([
                 "",
                 "## 历年成绩",
+                f"来源：CBA 官方赛季战绩与季后赛记录{_standings_refs}。",
                 "| 赛季 | 参赛队名 | 胜 | 负 | 胜率 | 排名 | 季后赛成绩 |",
                 "| --- | --- | --- | --- | --- | --- | --- |",
             ])
@@ -980,7 +1193,22 @@ def build_club_panorama_card(
 
         # --- Optional Club Honors & Official Awards Slot (render ONLY when data exists; Unknown != 0) ---
         if _championships_list or _awards_list or _retired_list:
-            lines.extend(["", "## 队史荣誉与官方奖项"])
+            _honor_ev_items: List[Mapping[str, Any]] = [
+                *[x for x in _championships_list if isinstance(x, Mapping)],
+                *[x for x in _awards_list if isinstance(x, Mapping)],
+                *[x for x in _retired_list if isinstance(x, Mapping)],
+            ]
+            if isinstance(_club_honor_entry, Mapping):
+                _honor_ev_items.append(_club_honor_entry)
+            _honor_refs = _register_section_refs(
+                _honor_ev_items,
+                default_label=f"CBA 官方队史荣誉与官方奖项记录（{current_team_name}）",
+            )
+            lines.extend([
+                "",
+                "## 队史荣誉与官方奖项",
+                f"来源：CBA 官方队史荣誉与奖项记录{_honor_refs}。",
+            ])
             if _championships_list:
                 lines.extend([
                     "",
@@ -1035,7 +1263,11 @@ def build_club_panorama_card(
                     lines.append(f"| {rj.get('jersey_number') or '—'} | {rj.get('player_name') or '—'} | {rj.get('note') or '—'} |")
 
         if current_staff_facets:
-            lines.extend(["", "## 教练组与治理角色"])
+            _staff_refs = _register_section_refs(
+                current_staff_facets,
+                default_label=f"CBA 官方注册与俱乐部教练组公示（{current_team_name}）",
+            )
+            lines.extend(["", "## 教练组与治理角色", f"来源：官方注册名单与俱乐部公告{_staff_refs}。"])
             _render_staff_facet_lines(current_staff_facets)
 
         lines.extend([

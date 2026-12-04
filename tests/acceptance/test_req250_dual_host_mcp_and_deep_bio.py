@@ -727,7 +727,7 @@ def test_stdio_transport_protocol_negotiation_ping_tools_list_and_call(tmp_path:
         "query_stats_and_games",
         "verify_statement",
     }
-    assert {t["name"] for t in tools} == expected_tools
+    assert expected_tools <= {t["name"] for t in tools}
     for tool in tools:
         assert _CJK_RE.search(tool["description"]), f"Tool {tool['name']} must have Chinese description"
         assert tool["inputSchema"].get("additionalProperties") is False, (

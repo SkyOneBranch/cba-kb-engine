@@ -317,7 +317,7 @@ class TieredKnowledgeMCPServer:
                 "id": msg_id,
                 "result": {
                     "protocolVersion": negotiated,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "resources": {}},
                     "serverInfo": {
                         "name": self.server_name,
                         "version": self.server_version,
@@ -364,6 +364,51 @@ class TieredKnowledgeMCPServer:
                     return _jsonrpc_error(msg_id, -32001, exc.message)
 
             return self._call_tool(msg_id, tool_name, arguments, ctx)
+
+        if method == "resources/list":
+            ctx = auth_context
+            if ctx is None:
+                from .mcp_auth import MCPAuthError, authenticate_stdio_env
+
+                try:
+                    ctx = authenticate_stdio_env(self.acl)
+                except MCPAuthError as exc:
+                    return _jsonrpc_error(msg_id, -32001, exc.message)
+            rights_current = getattr(self.dataset, "public_rights_current", None)
+            if callable(rights_current) and not rights_current():
+                return _jsonrpc_error(msg_id, -32003, "PUBLIC_SCOPE_BLOCKED")
+            resources = self.dataset.list_evidence_resources(ctx)
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"resources": resources},
+            }
+
+        if method == "resources/read":
+            if not isinstance(params, Mapping) or not isinstance(params.get("uri"), str):
+                return _jsonrpc_error(msg_id, -32602, "Invalid params: missing uri")
+            ctx = auth_context
+            if ctx is None:
+                from .mcp_auth import MCPAuthError, authenticate_stdio_env
+
+                try:
+                    ctx = authenticate_stdio_env(self.acl)
+                except MCPAuthError as exc:
+                    return _jsonrpc_error(msg_id, -32001, exc.message)
+            rights_current = getattr(self.dataset, "public_rights_current", None)
+            if callable(rights_current) and not rights_current():
+                return _jsonrpc_error(msg_id, -32003, "PUBLIC_SCOPE_BLOCKED")
+            try:
+                content = self.dataset.read_evidence_resource(params["uri"], ctx)
+            except PermissionError as exc:
+                return _jsonrpc_error(msg_id, -32003, str(exc))
+            except ValueError as exc:
+                return _jsonrpc_error(msg_id, -32602, str(exc))
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {"contents": [content]},
+            }
 
         return _jsonrpc_error(msg_id, -32601, f"Method not found: {method}")
 

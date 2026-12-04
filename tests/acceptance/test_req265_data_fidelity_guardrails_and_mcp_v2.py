@@ -173,7 +173,7 @@ def _extract_club_html(out_dir: Path, slug: str) -> str:
 
 def _extract_foreign_tables(html_text: str) -> List[List[List[str]]]:
     tables: List[List[List[str]]] = []
-    for _, tbl_body in re.findall(r"<h3[^>]*>[^<]*外籍球员名单</h3>\s*<table[^>]*>(.*?)</table>", html_text, re.S):
+    for tbl_body in re.findall(r"<h3[^>]*>[^<]*外籍球员名单</h3>\s*<table[^>]*>(.*?)</table>", html_text, re.S):
         tbody_m = re.search(r"<tbody>(.*?)</tbody>", tbl_body, re.S)
         body = tbody_m.group(1) if tbody_m else tbl_body
         rows: List[List[str]] = []
@@ -384,6 +384,7 @@ def test_ac265_m1_2_foreign_dedup_han_guard_and_bj_gs_aliases(tmp_path: Path) ->
                 "registration_status_raw": "注册完成",
                 "published_at": "2026-11-30",
                 "source_url": f"{SOURCE_URL_BASE}/unres-bj",
+                "raw_sha256": ev_unres,
                 "evidence_sha256": ev_unres,
             },
             {
@@ -398,6 +399,7 @@ def test_ac265_m1_2_foreign_dedup_han_guard_and_bj_gs_aliases(tmp_path: Path) ->
                 "registration_status_raw": "注册完成",
                 "published_at": "2026-11-30",
                 "source_url": f"{SOURCE_URL_BASE}/unres-gs",
+                "raw_sha256": ev_unres,
                 "evidence_sha256": ev_unres,
             },
             {
@@ -412,6 +414,7 @@ def test_ac265_m1_2_foreign_dedup_han_guard_and_bj_gs_aliases(tmp_path: Path) ->
                 "registration_status_raw": "注册完成",
                 "published_at": "2026-11-30",
                 "source_url": f"{SOURCE_URL_BASE}/unres-gs-2",
+                "raw_sha256": ev_unres,
                 "evidence_sha256": ev_unres,
             },
         ],
@@ -438,7 +441,7 @@ def test_ac265_m1_2_foreign_dedup_han_guard_and_bj_gs_aliases(tmp_path: Path) ->
         assert not re.search(r"[\u4e00-\u9fff]", row[1]), f"Han character leaked into English name column: {row}"
 
     ds = KnowledgeDataset.from_sharded_dir(out_dir / "shards")
-    bj_mcp = ds.call_tool("get_club_roster", {"club": "北京", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    bj_mcp = ds.call_tool("get_club_roster", {"club": "北京首钢", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
     gs_mcp = ds.call_tool("get_club_roster", {"club": "广厦", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
     bj_active_names = [str(r.get("player_zh") or r.get("canonical_name") or r.get("player_name") or "") for r in bj_mcp.get("active_roster", [])]
     gs_active_names = [str(r.get("player_zh") or r.get("canonical_name") or r.get("player_name") or "") for r in gs_mcp.get("active_roster", [])]
@@ -461,6 +464,29 @@ def test_ac265_m1_3_club_trislot_names_deck_hygiene_and_standings_history(tmp_pa
     ev_reg = _write_evidence(batch_no, "synthetic roster evidence for m1_3")
     _write_json(batch_no / "operational_checkpoint.json", {"release_id": "batch-265-m1-3a", "observed_until": "2026-12-03", "target_season": SEASON_2627})
     _write_json(batch_no / "domain_coverage.json", _domain_coverage_payload("2026-12-03T06:00:00Z"))
+    _write_json(
+        batch_no / "person_registry.json",
+        {
+            "persons": [
+                {
+                    "person_uid": "PERS-SYN-265-M13",
+                    "canonical_name": "合成沿革球员",
+                    "entity_role": "PLAYER",
+                    "roles": ["PLAYER"],
+                    "current_club": "深圳马可波罗",
+                    "role_tenures": [
+                        {
+                            "organization_id": SZ_ORG,
+                            "organization_name": "深圳马可波罗",
+                            "season_start": SEASON_2627,
+                            "season_end": SEASON_2627,
+                            "role": "PLAYER",
+                        }
+                    ],
+                }
+            ]
+        },
+    )
     _write_jsonl(
         batch_no / "club_season_roster_ledger.jsonl",
         [
@@ -723,8 +749,12 @@ def test_ac265_m1_4_section_citations_long_serving_note_and_inv_13_to_15(tmp_pat
             assert "常规赛" in m_sec.group(1) and "150" in m_sec.group(1) and "不含季后赛" in m_sec.group(1)
 
     # Adversarial Fail-Closed tampering checks for INV-13, INV-14, INV-15
+    _tamper_seq = 0
+
     def _tamper_and_expect_fail(tamper_fn: Any, expected_inv: str) -> None:
-        t_dir = tmp_path / f"tamper_{expected_inv}_{hash(str(tamper_fn)) % 10000}"
+        nonlocal _tamper_seq
+        _tamper_seq += 1
+        t_dir = tmp_path / f"tamper_{expected_inv}_{_tamper_seq}"
         shutil.copytree(out_dir, t_dir)
         club_file = t_dir / "public_site" / "clubs" / "org-cba-shenzhen.html"
         club_file.write_text(tamper_fn(club_file.read_text(encoding="utf-8")), encoding="utf-8")
@@ -733,12 +763,12 @@ def test_ac265_m1_4_section_citations_long_serving_note_and_inv_13_to_15(tmp_pat
 
     # 1) INV-13: duplicate foreign player row in HTML
     _tamper_and_expect_fail(
-        lambda h: h.replace("<td>合成外援丁</td>\n<td>Marcus</td>", "<td>合成外援丁</td>\n<td>Marcus</td></tr><tr><td>合成外援丁</td>\n<td>Marcus</td>", 1),
+        lambda h: re.sub(r"(<tr>\s*<td>(?:<a[^>]*>)?合成外援丁(?:</a>)?</td>.*?</tr>)", r"\1\n\1", h, count=1, flags=re.S),
         "INV-13",
     )
     # 2) INV-14: Han character in foreign English name column
     _tamper_and_expect_fail(
-        lambda h: h.replace("<td>Marcus</td>", "<td>合成外援丁</td>", 1),
+        lambda h: re.sub(r"(<td>)(?:<a[^>]*>)?Marcus(?:</a>)?(</td>)", r"\1合成外援丁\2", h, count=1),
         "INV-14",
     )
     # 3) INV-14: duplicate deck wording
@@ -807,54 +837,62 @@ def test_ac265_m2_1_search_evidence_synonyms_and_prescoring_tier_gate(tmp_path: 
         [
             {
                 "schema": "cba-kb.story-record.v1",
-                "story_id": "story_pub_m21_1",
+                "story_id": "story_265000000000000000000001",
                 "title": "东莞马可波罗经典防守战",
                 "occurred_season": SEASON_1415,
                 "occurred_date": "2015-01-12",
                 "published_at": "2015-01-13",
                 "canonical_source": {"source_id": "src-pub-m21-1", "title": "经典防守战报道", "url": f"{SOURCE_URL_BASE}/pub-1", "raw_sha256": ev_pub1},
+                "deduped_reprints": [],
+                "participants": [{"person_uid": "PERS-SYN-265-M21", "display_name": "合成内线甲", "role": "SUBJECT_INTERVIEWEE", "internal_verbatim_or_note": None, "public_perspective_summary": "关键封盖表现"}],
                 "organization_ids": [SZ_ORG],
                 "organization_summary": "东莞马可波罗队内合成内线甲贡献关键封盖。",
                 "visibility": "public_safe",
                 "visibility_policy": {"public_export_allowed": True},
-                "quote_anchors": [{"quote_span": "东莞马可波罗队内合成内线甲在常规赛完成关键封盖。", "canonical_url": f"{SOURCE_URL_BASE}/pub-1", "raw_sha256": ev_pub1}],
+                "quote_anchors": [{"quote_span": "东莞马可波罗队内合成内线甲在常规赛完成关键封盖。", "author_or_outlet": "合成媒体", "canonical_url": f"{SOURCE_URL_BASE}/pub-1", "raw_sha256": ev_pub1}],
             },
             {
                 "schema": "cba-kb.story-record.v1",
-                "story_id": "story_pub_m21_2",
+                "story_id": "story_265000000000000000000002",
                 "title": "深圳烈豹梯队采访",
                 "occurred_season": SEASON_2627,
                 "occurred_date": "2026-11-20",
                 "published_at": "2026-11-21",
                 "canonical_source": {"source_id": "src-pub-m21-2", "title": "梯队建设专访", "url": f"{SOURCE_URL_BASE}/pub-2", "raw_sha256": ev_pub2},
+                "deduped_reprints": [],
+                "participants": [{"person_uid": "PERS-SYN-265-M21", "display_name": "合成内线甲", "role": "SUBJECT_INTERVIEWEE", "internal_verbatim_or_note": None, "public_perspective_summary": "梯队成长专访"}],
                 "organization_ids": [SZ_ORG],
                 "organization_summary": "深圳烈豹青训与合成内线甲专访。",
                 "visibility": "public_safe",
                 "visibility_policy": {"public_export_allowed": True},
-                "quote_anchors": [{"quote_span": "深圳烈豹青年队梯队建设与合成内线甲成长轨迹。", "canonical_url": f"{SOURCE_URL_BASE}/pub-2", "raw_sha256": ev_pub2}],
+                "quote_anchors": [{"quote_span": "深圳烈豹青年队梯队建设与合成内线甲成长轨迹。", "author_or_outlet": "合成媒体", "canonical_url": f"{SOURCE_URL_BASE}/pub-2", "raw_sha256": ev_pub2}],
             },
             {
                 "schema": "cba-kb.story-record.v1",
-                "story_id": "story_media_m21",
+                "story_id": "story_265000000000000000000003",
                 "title": "俱乐部媒体闭门通气会",
                 "occurred_season": SEASON_2627,
                 "occurred_date": "2026-12-01",
                 "published_at": "2026-12-01",
                 "canonical_source": {"source_id": "src-media-m21", "title": "媒体通气会纪要", "url": f"{SOURCE_URL_BASE}/media-1", "raw_sha256": ev_media},
+                "deduped_reprints": [],
+                "participants": [{"person_uid": "PERS-SYN-265-M21", "display_name": "合成内线甲", "role": "SUBJECT_INTERVIEWEE", "internal_verbatim_or_note": None, "public_perspective_summary": "轮换方案说明"}],
                 "organization_ids": [SZ_ORG],
                 "organization_summary": "媒体专享暗号X99 涉及深圳马可波罗轮换方案。",
                 "visibility": "club_media",
                 "visibility_policy": {"public_export_allowed": False},
-                "quote_anchors": [{"quote_span": "媒体专享暗号X99 涉及深圳马可波罗轮换方案。", "canonical_url": f"{SOURCE_URL_BASE}/media-1", "raw_sha256": ev_media}],
+                "quote_anchors": [{"quote_span": "媒体专享暗号X99 涉及深圳马可波罗轮换方案。", "author_or_outlet": "合成媒体", "canonical_url": f"{SOURCE_URL_BASE}/media-1", "raw_sha256": ev_media}],
             },
             {
                 "schema": "cba-kb.story-record.v1",
-                "story_id": "story_int_m21",
+                "story_id": "story_265000000000000000000004",
                 "title": "内部球探周报",
                 "occurred_season": SEASON_2627,
                 "occurred_date": "2026-12-02",
                 "published_at": "2026-12-02",
                 "canonical_source": {"source_id": "src-int-m21", "title": "内部球探备忘", "url": f"{SOURCE_URL_BASE}/int-1", "raw_sha256": ev_int},
+                "deduped_reprints": [],
+                "participants": [{"person_uid": "PERS-SYN-265-M21", "display_name": "合成内线甲", "role": "SUBJECT_INTERVIEWEE", "internal_verbatim_or_note": None, "public_perspective_summary": "试训评估记录"}],
                 "organization_ids": [SZ_ORG],
                 "organization_summary": "内部球探绝密线索Z88 评估深圳烈豹外援试训。",
                 "visibility": "internal_full",
@@ -934,24 +972,28 @@ def test_ac265_m2_2_read_evidence_and_mcp_resources_protocol(tmp_path: Path) -> 
         [
             {
                 "schema": "cba-kb.story-record.v1",
-                "story_id": "story_read_pub",
+                "story_id": "story_265000000000000000000005",
                 "title": "联防战术复盘",
                 "occurred_season": SEASON_2627,
                 "occurred_date": "2026-12-01",
                 "published_at": "2026-12-01",
                 "canonical_source": {"source_id": "src-read-pub", "title": "联防复盘原文", "url": f"{SOURCE_URL_BASE}/read-pub", "raw_sha256": ev_pub},
+                "deduped_reprints": [],
+                "participants": [{"person_uid": "PERS-SYN-265-M22", "display_name": "合成球员丙", "role": "SUBJECT_INTERVIEWEE", "internal_verbatim_or_note": None, "public_perspective_summary": "联防复盘"}],
                 "organization_ids": [SZ_ORG],
                 "visibility": "public_safe",
                 "visibility_policy": {"public_export_allowed": True},
             },
             {
                 "schema": "cba-kb.story-record.v1",
-                "story_id": "story_read_int",
+                "story_id": "story_265000000000000000000006",
                 "title": "内部保密纪要",
                 "occurred_season": SEASON_2627,
                 "occurred_date": "2026-12-02",
                 "published_at": "2026-12-02",
                 "canonical_source": {"source_id": "src-read-int", "title": "内部保密原文", "url": f"{SOURCE_URL_BASE}/read-int", "raw_sha256": ev_int},
+                "deduped_reprints": [],
+                "participants": [{"person_uid": "PERS-SYN-265-M22", "display_name": "合成球员丙", "role": "SUBJECT_INTERVIEWEE", "internal_verbatim_or_note": None, "public_perspective_summary": "训练评估"}],
                 "organization_ids": [SZ_ORG],
                 "visibility": "internal_full",
                 "visibility_policy": {"public_export_allowed": False},
@@ -1026,13 +1068,15 @@ def test_ac265_m2_3_list_changes_separates_newly_occurred_from_historical_backfi
         [
             {
                 "schema": "cba-kb.story-record.v1",
-                "story_id": "story_gen_a_base",
+                "story_id": "story_2650000000000000000000a1",
                 "title": "基线赛季故事",
                 "occurred_season": SEASON_2627,
                 "occurred_date": "2026-12-01",
                 "published_at": "2026-12-01",
                 "ingested_at": "2026-12-02T08:00:00Z",
                 "canonical_source": {"source_id": "src-gen-a", "title": "基线稿件", "url": f"{SOURCE_URL_BASE}/gen-a", "raw_sha256": ev_a},
+                "deduped_reprints": [],
+                "participants": [{"person_uid": "PERS-SYN-265-M23", "display_name": "合成球员丁", "role": "SUBJECT_INTERVIEWEE", "internal_verbatim_or_note": None, "public_perspective_summary": "基线赛季故事"}],
                 "organization_ids": [SZ_ORG],
                 "visibility": "public_safe",
                 "visibility_policy": {"public_export_allowed": True},
@@ -1057,20 +1101,22 @@ def test_ac265_m2_3_list_changes_separates_newly_occurred_from_historical_backfi
         [
             {
                 "schema": "cba-kb.story-record.v1",
-                "story_id": "story_gen_a_base",
+                "story_id": "story_2650000000000000000000a1",
                 "title": "基线赛季故事",
                 "occurred_season": SEASON_2627,
                 "occurred_date": "2026-12-01",
                 "published_at": "2026-12-01",
                 "ingested_at": "2026-12-02T08:00:00Z",
                 "canonical_source": {"source_id": "src-gen-a", "title": "基线稿件", "url": f"{SOURCE_URL_BASE}/gen-a", "raw_sha256": ev_a},
+                "deduped_reprints": [],
+                "participants": [{"person_uid": "PERS-SYN-265-M23", "display_name": "合成球员丁", "role": "SUBJECT_INTERVIEWEE", "internal_verbatim_or_note": None, "public_perspective_summary": "基线赛季故事"}],
                 "organization_ids": [SZ_ORG],
                 "visibility": "public_safe",
                 "visibility_policy": {"public_export_allowed": True},
             },
             {
                 "schema": "cba-kb.story-record.v1",
-                "story_id": "story_gen_b_recent",
+                "story_id": "story_2650000000000000000000b1",
                 "title": "2026-12-03 近期新发生注册公告",
                 "occurred_season": SEASON_2627,
                 "occurred_at": "2026-12-03",
@@ -1078,13 +1124,15 @@ def test_ac265_m2_3_list_changes_separates_newly_occurred_from_historical_backfi
                 "published_at": "2026-12-03",
                 "ingested_at": "2026-12-04T08:00:00Z",
                 "canonical_source": {"source_id": "src-gen-b-new", "title": "近期新注册公告", "url": f"{SOURCE_URL_BASE}/gen-b-new", "raw_sha256": ev_new},
+                "deduped_reprints": [],
+                "participants": [{"person_uid": "PERS-SYN-265-M23", "display_name": "合成球员丁", "role": "SUBJECT_INTERVIEWEE", "internal_verbatim_or_note": None, "public_perspective_summary": "近期注册公告"}],
                 "organization_ids": [SZ_ORG],
                 "visibility": "public_safe",
                 "visibility_policy": {"public_export_allowed": True},
             },
             {
                 "schema": "cba-kb.story-record.v1",
-                "story_id": "story_gen_b_backfill_2018",
+                "story_id": "story_2650000000000000000000b2",
                 "title": "2018-05-10 历史专访补档",
                 "occurred_season": SEASON_1718,
                 "occurred_at": "2018-05-10",
@@ -1092,6 +1140,8 @@ def test_ac265_m2_3_list_changes_separates_newly_occurred_from_historical_backfi
                 "published_at": "2018-05-10",
                 "ingested_at": "2026-12-04T08:00:00Z",
                 "canonical_source": {"source_id": "src-gen-b-old", "title": "2018历史旧专访", "url": f"{SOURCE_URL_BASE}/gen-b-old", "raw_sha256": ev_old},
+                "deduped_reprints": [],
+                "participants": [{"person_uid": "PERS-SYN-265-M23", "display_name": "合成球员丁", "role": "SUBJECT_INTERVIEWEE", "internal_verbatim_or_note": None, "public_perspective_summary": "2018历史专访"}],
                 "organization_ids": [SZ_ORG],
                 "visibility": "public_safe",
                 "visibility_policy": {"public_export_allowed": True},
@@ -1108,9 +1158,9 @@ def test_ac265_m2_3_list_changes_separates_newly_occurred_from_historical_backfi
 
     newly_blob = json.dumps(newly, ensure_ascii=False)
     backfill_blob = json.dumps(backfills, ensure_ascii=False)
-    assert "story_gen_b_recent" in newly_blob or "2026-12-03" in newly_blob
-    assert "story_gen_b_backfill_2018" not in newly_blob, "2018 historical backfill must NEVER enter newly_occurred_changes"
-    assert "story_gen_b_backfill_2018" in backfill_blob or "2018-05-10" in backfill_blob
+    assert "story_2650000000000000000000b1" in newly_blob or "2026-12-03" in newly_blob
+    assert "story_2650000000000000000000b2" not in newly_blob, "2018 historical backfill must NEVER enter newly_occurred_changes"
+    assert "story_2650000000000000000000b2" in backfill_blob or "2018-05-10" in backfill_blob
     assert any(str(item.get("change_kind") or item.get("classification") or "") == "HISTORICAL_BACKFILL" for item in backfills)
 
 

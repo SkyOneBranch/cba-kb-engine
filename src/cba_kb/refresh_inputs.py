@@ -21,7 +21,14 @@ from .canonical_projection import (
     resolve_atomic_contract_rows,
     validate_iso_date_or_none,
 )
-from .common import atomic, canonical_json_bytes
+from .common import (
+    _coerce_int_metric,
+    atomic,
+    canonical_json_bytes,
+    coerce_int_metric,
+    is_empty_bio_value,
+    merge_non_empty_bio_fields,
+)
 from .file_handoff import CONTRACT_VERSION_02X, original_digest, read_member, snapshot_paths, verified_snapshot
 from .identity_links import jsonl_bytes
 from .mcp_tools import _parse_json_or_jsonl_bytes
@@ -799,17 +806,21 @@ def _history_key(name, row, field):
 def _merge_array(name, old, new):
     field, key = _HISTORY_ARRAYS[name]
     rows = {}
+    is_bio = name in ("person_bio_profiles.json", "bio_profiles.json")
     for doc in (json.loads(old), json.loads(new)):
         for row in _array_values(doc, field):
             if not isinstance(row, dict):
                 continue
             identifier = _history_key(name, row, key)
             previous = rows.get(identifier, {})
-            merged = {**previous, **row}
-            for histories in ("record_links", "role_tenures", "aliases", "provider_player_ids", "linked_player_uids"):
-                if histories in previous and histories in row:
-                    members = {canonical_json_bytes(x): x for x in previous[histories] + row[histories]}
-                    merged[histories] = list(members.values())
+            if is_bio:
+                merged = merge_non_empty_bio_fields(previous, row)
+            else:
+                merged = {**previous, **row}
+                for histories in ("record_links", "role_tenures", "aliases", "provider_player_ids", "linked_player_uids"):
+                    if histories in previous and histories in row:
+                        members = {canonical_json_bytes(x): x for x in previous[histories] + row[histories]}
+                        merged[histories] = list(members.values())
             rows[identifier] = merged
     doc = json.loads(new)
     return canonical_json_bytes({**(doc if isinstance(doc, dict) else {}), field: list(rows.values())})

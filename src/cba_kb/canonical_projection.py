@@ -1887,6 +1887,22 @@ def deduplicate_cross_source_domestic_rows(
     return deduped, absorbed_inputs, conflicts
 
 
+_HAN_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def clean_foreign_english_name(value: Any, *, zh_name: Any = None) -> Optional[str]:
+    """Enforce alphabet domain guard on foreign player English name: reject Han chars or Chinese copies."""
+    cleaned = _clean_display_field(value)
+    if not cleaned:
+        return None
+    if _HAN_CHAR_RE.search(cleaned):
+        return None
+    zh_clean = _clean_display_field(zh_name)
+    if zh_clean and cleaned.casefold() == zh_clean.casefold():
+        return None
+    return cleaned
+
+
 def deduplicate_cross_source_foreign_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -1906,9 +1922,19 @@ def deduplicate_cross_source_foreign_rows(
             continue
         row = dict(raw)
         org_k = _normalize_org_key_for_dedup(row)
+        if org_k.startswith("ORG-CBA-") and not str(row.get("organization_id") or "").strip():
+            row["organization_id"] = org_k
+        pzh_raw = str(row.get("player_zh") or row.get("canonical_name") or row.get("player_name") or "").strip()
+        for en_key in ("player_en", "player_name_en"):
+            if en_key in row:
+                row[en_key] = clean_foreign_english_name(row.get(en_key), zh_name=pzh_raw)
+        if row.get("player") and clean_foreign_english_name(row.get("player"), zh_name=pzh_raw) is None:
+            if not pzh_raw:
+                pzh_raw = str(row["player"]).strip()
+                row["player_zh"] = pzh_raw
         season = str(row.get("season") or "").strip()
-        pzh = str(row.get("player_zh") or row.get("canonical_name") or row.get("player_name") or "").strip().casefold()
-        pen = str(row.get("player_en") or row.get("player_name_en") or row.get("player") or "").strip().casefold()
+        pzh = pzh_raw.casefold()
+        pen = str(clean_foreign_english_name(row.get("player_en") or row.get("player_name_en") or row.get("player"), zh_name=pzh_raw) or "").casefold()
         name_k = pzh or pen
         if not (org_k and season and name_k):
             passthrough.append(row)
@@ -1927,6 +1953,7 @@ def deduplicate_cross_source_foreign_rows(
             1
             for k in ("player_en", "player_name_en", "position", "jersey_number", "nationality")
             if _clean_display_field(r.get(k))
+            and (k not in ("player_en", "player_name_en") or clean_foreign_english_name(r.get(k)) is not None)
         )
         has_pers = 1 if str(r.get("person_uid") or r.get("player_uid") or "").startswith("PERS-") else 0
         is_coll = 1 if r.get("collector_registration") else 0
@@ -1941,6 +1968,7 @@ def deduplicate_cross_source_foreign_rows(
         winner = dict(ranked[0])
         for idx_other, other in enumerate(ranked[1:], 1):
             for ek in (
+                "organization_id",
                 "person_uid",
                 "player_uid",
                 "player_zh",
@@ -1954,7 +1982,12 @@ def deduplicate_cross_source_foreign_rows(
                 "effective_at",
                 "source_url",
             ):
-                if not _clean_display_field(winner.get(ek)) and _clean_display_field(other.get(ek)):
+                if ek in ("player_en", "player_name_en"):
+                    win_en = clean_foreign_english_name(winner.get(ek), zh_name=winner.get("player_zh"))
+                    oth_en = clean_foreign_english_name(other.get(ek), zh_name=winner.get("player_zh") or other.get("player_zh"))
+                    if win_en is None and oth_en is not None:
+                        winner[ek] = oth_en
+                elif not _clean_display_field(winner.get(ek)) and _clean_display_field(other.get(ek)):
                     winner[ek] = other[ek]
             sha = str(other.get("_source_sha256") or fallback_sha256 or "").strip()
             absorbed_inputs.append(

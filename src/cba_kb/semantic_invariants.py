@@ -26,8 +26,10 @@ from .mcp_tools import KnowledgeDataset, stat_visible_to_tier
 INVARIANT_REPORT_SCHEMA = "cba-kb.semantic-invariant-report.v1"
 
 PRODUCTION_COUNTER_BASELINES: Dict[str, int] = {
-    "enabled_invariants": 12,
+    "enabled_invariants": 15,
     "pre2025_bound_registration_rows": 1050,
+    "bio_positions_count": 52,
+    "bio_int_heights_count": 280,
 }
 
 _BARE_ENUM_RE = re.compile(
@@ -326,7 +328,7 @@ def run_semantic_invariants(
 
     invariants: Dict[str, Dict[str, Any]] = {
         f"INV-{i:02d}": {"violations": 0, "samples": []}
-        for i in range(1, 13)
+        for i in range(1, 16)
     }
 
     def _add_violation(inv_id: str, detail: str) -> None:
@@ -889,6 +891,129 @@ def run_semantic_invariants(
             elif not _target.exists():
                 broken_links_total += 1
 
+    # INV-13..15: Single-table entity uniqueness, alphabet/deck/unsourced-history hygiene, core section citations
+    _han_re = re.compile(r"[\u4e00-\u9fff]")
+    _club_scan_files: List[Path] = []
+    if (site_dir / "clubs").is_dir():
+        _club_scan_files.extend(sorted((site_dir / "clubs").glob("org-cba-*.html")))
+        _club_scan_files.extend(sorted((site_dir / "clubs").glob("*/index.html")))
+
+    _core_citation_sections = (
+        "最新阵容",
+        "球队名称与冠名沿革",
+        "队史长期效力与代表性在档人物",
+        "历年成绩",
+        "队史荣誉与官方奖项",
+    )
+    for _ch_path in _club_scan_files:
+        _ch_txt = _ch_path.read_text(encoding="utf-8")
+        _ch_label = _ch_path.name if _ch_path.parent.name == "clubs" else f"{_ch_path.parent.name}/{_ch_path.name}"
+
+        # INV-14a: Unsourced hardcoded 湖北新世纪
+        if "湖北新世纪" in _ch_txt:
+            _add_violation("INV-14", f"{_ch_label}:unsourced_hubei_xinshiji")
+
+        # INV-14b: Deck duplicate wording & historical-dissolved present-tense guard
+        _m_cdeck = re.search(r'<p class="deck">(.*?)</p>', _ch_txt, flags=re.S)
+        if _m_cdeck:
+            _cdeck_txt = _html.unescape(re.sub(r"<[^>]+>", "", _m_cdeck.group(1))).strip()
+            _m_dup = re.search(r"现参赛队名：([^，]+)，简称([^）]+)", _cdeck_txt)
+            if _m_dup and _m_dup.group(1).strip() == _m_dup.group(2).strip():
+                _add_violation("INV-14", f"{_ch_label}:dup_deck_term:{_m_dup.group(1).strip()}")
+            if "org-cba-bayi" in _ch_label.lower() and "现参赛" in _cdeck_txt:
+                _add_violation("INV-14", f"{_ch_label}:dissolved_present_tense_deck")
+
+        # INV-13 & INV-14c: Roster table uniqueness & foreign English-name Han exclusion
+        for _tbl_kind, _tbl_body in re.findall(
+            r"<h3[^>]*>[^<]*(国内球员名单|外籍球员名单)</h3>\s*<table[^>]*>(.*?)</table>",
+            _ch_txt,
+            flags=re.S,
+        ):
+            _tb_m = re.search(r"<tbody>(.*?)</tbody>", _tbl_body, flags=re.S)
+            _tb_inner = _tb_m.group(1) if _tb_m else _tbl_body
+            _seen_names: Dict[str, Set[str]] = {}
+            for _tr in re.findall(r"<tr\b[^>]*>(.*?)</tr>", _tb_inner, flags=re.S):
+                _tds = re.findall(r"<td[^>]*>(.*?)</td>", _tr, flags=re.S)
+                if not _tds:
+                    continue
+                _first_plain = _html.unescape(re.sub(r"<[^>]+>", "", _tds[0])).strip()
+                if not _first_plain or _first_plain == "-":
+                    continue
+                _uid_m = re.search(r"persons/(pers-[a-z0-9_-]+)\.html", _tds[0], flags=re.I)
+                _uid_tok = _uid_m.group(1).lower() if _uid_m else ""
+                _name_cf = _first_plain.casefold()
+                if _name_cf in _seen_names:
+                    # Only allow same name if both rows carry distinct confirmed PERS-* UIDs
+                    if not _uid_tok or _uid_tok in _seen_names[_name_cf] or "" in _seen_names[_name_cf]:
+                        _add_violation("INV-13", f"{_ch_label}:{_tbl_kind}:dup_player:{_first_plain}")
+                    _seen_names[_name_cf].add(_uid_tok)
+                else:
+                    _seen_names[_name_cf] = {_uid_tok}
+
+                if _tbl_kind == "外籍球员名单" and len(_tds) >= 2:
+                    _en_plain = _html.unescape(re.sub(r"<[^>]+>", "", _tds[1])).strip()
+                    if _han_re.search(_en_plain):
+                        _add_violation("INV-14", f"{_ch_label}:han_in_foreign_en:{_en_plain}")
+
+        # INV-15: Every rendered core club section must contain at least one #fn- citation link
+        for _sec_block in re.split(r"(?=<h2[^>]*>)", _ch_txt):
+            _m_h2 = re.match(r"<h2[^>]*>(.*?)</h2>", _sec_block, flags=re.S)
+            if not _m_h2:
+                continue
+            _h2_plain = _html.unescape(re.sub(r"<[^>]+>", "", _m_h2.group(1))).strip()
+            if any(_ckw in _h2_plain for _ckw in _core_citation_sections):
+                if "#fn-" not in _sec_block:
+                    _add_violation("INV-15", f"{_ch_label}:missing_fn_citation:{_h2_plain}")
+
+    # INV-13 (MCP active_roster uniqueness across clubs/seasons)
+    for _org in ds.organizations:
+        if not isinstance(_org, Mapping):
+            continue
+        _oid = str(_org.get("organization_id") or "").strip()
+        if not _oid:
+            continue
+        _org_seasons = [str(s).strip() for s in (_org.get("seasons") or ()) if str(s).strip()]
+        if not _org_seasons:
+            _org_seasons = [str(ds.operational_checkpoint.get("target_season") or "2026-2027")]
+        for _ss in _org_seasons:
+            _mcp_r = ds.tool_get_club_roster({"club": _oid, "season": _ss}, auth)
+            _ar = _mcp_r.get("active_roster")
+            if not isinstance(_ar, Mapping):
+                continue
+            for _rk_kind in ("domestic", "foreign"):
+                _seen_mcp: Dict[str, Set[str]] = {}
+                for _ar_row in _ar.get(_rk_kind) or ():
+                    if not isinstance(_ar_row, Mapping):
+                        continue
+                    _ar_nm = str(
+                        _ar_row.get("player_zh")
+                        or _ar_row.get("player")
+                        or _ar_row.get("canonical_name")
+                        or _ar_row.get("player_name")
+                        or ""
+                    ).strip().casefold()
+                    _ar_uid = str(_ar_row.get("person_uid") or _ar_row.get("player_uid") or "").strip().casefold()
+                    if not _ar_nm:
+                        continue
+                    if _ar_nm in _seen_mcp:
+                        if not _ar_uid or _ar_uid in _seen_mcp[_ar_nm] or "" in _seen_mcp[_ar_nm]:
+                            _add_violation("INV-13", f"mcp:{_oid}:{_ss}:{_rk_kind}:dup:{_ar_nm}")
+                        _seen_mcp[_ar_nm].add(_ar_uid)
+                    else:
+                        _seen_mcp[_ar_nm] = {_ar_uid}
+
+    bio_positions_count = 0
+    bio_int_heights_count = 0
+    for _bp in ds.bio_profiles.values():
+        if not isinstance(_bp, Mapping):
+            continue
+        _b_pos = str(_bp.get("position") or "").strip()
+        if _b_pos and _b_pos.upper() not in {"—", "-", "UNKNOWN", "NONE", "NULL", "N/A"}:
+            bio_positions_count += 1
+        _b_h = _bp.get("height_cm")
+        if isinstance(_b_h, int) and not isinstance(_b_h, bool) and _b_h > 0:
+            bio_int_heights_count += 1
+
     coach_discrepancy_count = sum(
         1 for f in ds.coach_role_facets if isinstance(f, Mapping) and f.get("has_institutional_discrepancy")
     )
@@ -908,6 +1033,8 @@ def run_semantic_invariants(
         "mcp_sharded_career_stats_persons": mcp_sharded_career_stats_persons,
         "unique_evidence_urls_total": len(unique_evidence_urls),
         "pre2025_bound_registration_rows": pre2025_bound_registration_rows,
+        "bio_positions_count": bio_positions_count,
+        "bio_int_heights_count": bio_int_heights_count,
         "broken_links_total": broken_links_total,
         "enabled_invariants": len(invariants),
     }
