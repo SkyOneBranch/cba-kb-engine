@@ -432,6 +432,13 @@ def test_req265_1_club_deck_never_escaped_and_inv14_catches_literal_p_tags(tmp_p
         run_semantic_invariants(out_dir, fail_closed=True)
 
     club_index.write_text(
+        sz_html.replace("</header>", "</header><p>&lt;div class=&quot;x&quot;&gt;leak</p>"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="INV-14"):
+        run_semantic_invariants(out_dir, fail_closed=True)
+
+    club_index.write_text(
         sz_html.replace("</header>", "</header><p>&lt;span&gt;leak&lt;/span&gt;</p>"),
         encoding="utf-8",
     )
@@ -440,6 +447,13 @@ def test_req265_1_club_deck_never_escaped_and_inv14_catches_literal_p_tags(tmp_p
 
     club_index.write_text(
         sz_html.replace("</header>", '</header><p class="deck">body leak</p>'),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="INV-14"):
+        run_semantic_invariants(out_dir, fail_closed=True)
+
+    club_index.write_text(
+        sz_html.replace("</header>", "</header><p class='deck'>single-quote leak</p>"),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="INV-14"):
@@ -495,6 +509,7 @@ def test_req265_1_foreign_roster_cross_season_inheritance() -> None:
                 "player_en": "JABARI PARKER",
                 "position": "-",
                 "jersey_number": "",
+                "height_cm": "-",
                 "organization_id": SZ_ORG,
                 "season": SEASON_2627,
                 "registration_status": "REGISTERED",
@@ -653,3 +668,56 @@ def test_req265_1_zheng_yonggang_club_appointed_general_coach_preserved(tmp_path
     assert "俱乐部任命 总教练" in plain_sz, "Missing '俱乐部任命 总教练' in rendered SZ HTML"
     assert "制度口径差异" in plain_sz, "Missing institutional discrepancy explanation in rendered SZ HTML"
     assert PRODUCTION_COUNTER_BASELINES.get("coach_discrepancy_count") == 1
+
+
+def test_req265_1_apply_staff_projection_never_coalesces_distinct_confirmed_uids(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from cba_kb.instance_refresh import _apply_staff_projection
+
+    staging = tmp_path / "staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        staging / "coach_role_facets.json",
+        {
+            "clubs": {
+                SZ_ORG: {
+                    "staff": [
+                        {
+                            "person_uid": "PERS-a265100000000101",
+                            "person_name": "同名教练",
+                            "organization_id": SZ_ORG,
+                            "season": SEASON_2627,
+                            "league_listed_role": "助理教练",
+                            "club_appointed_role": "总教练",
+                            "has_institutional_discrepancy": True,
+                            "discrepancy_code": "LEAGUE_VS_CLUB_ROLE_DISCREPANCY",
+                        }
+                    ]
+                }
+            }
+        },
+    )
+    _apply_staff_projection(
+        staging,
+        _all_21_orgs(),
+        [
+            {
+                "organization_id": SZ_ORG,
+                "season": SEASON_2627,
+                "person_uid": "PERS-a265100000000102",
+                "person_name": "同名教练",
+                "role": "ASSISTANT_COACH",
+                "listed_role_raw": "助理教练",
+                "source_url": f"{SOURCE_URL_BASE}/sz/distinct-uid",
+            }
+        ],
+        extra_inputs=(SimpleNamespace(files={}),),
+    )
+    out_facets = json.loads((staging / "coach_role_facets.json").read_text(encoding="utf-8"))
+    sz_staff = out_facets["clubs"][SZ_ORG]["staff"]
+    assert len(sz_staff) == 2
+    by_uid = {row["person_uid"]: row for row in sz_staff}
+    assert by_uid["PERS-a265100000000101"]["club_appointed_role"] == "总教练"
+    assert by_uid["PERS-a265100000000101"]["has_institutional_discrepancy"] is True
+    assert str(by_uid["PERS-a265100000000102"].get("club_appointed_role") or "") in ("", "OBSERVED_EMPTY")
+    assert not by_uid["PERS-a265100000000102"].get("has_institutional_discrepancy")

@@ -986,10 +986,11 @@ def build_club_panorama_card(
                         or _clean_foreign_attr(bio_m.get("nationality"))
                         or "—"
                     )
-                    h_raw = coerce_int_metric(
-                        r.get("height_cm") or cross_m.get("height_cm") or bio_m.get("height_cm"),
-                        suffix="cm",
-                    )
+                    h_raw = None
+                    for _h_cand in (r.get("height_cm"), cross_m.get("height_cm"), bio_m.get("height_cm")):
+                        h_raw = coerce_int_metric(_h_cand, suffix="cm")
+                        if h_raw is not None:
+                            break
                     height_v = f"{h_raw}cm" if h_raw is not None else "—"
                     by_raw = (
                         _clean_foreign_attr(r.get("birth_year"))

@@ -1287,6 +1287,10 @@ def _apply_staff_projection(staging, clubs, snapshots, *, extra_inputs=()):
         return bool(s) and s.upper() != "OBSERVED_EMPTY"
 
     def _merge_facet_entry(base_row: Mapping[str, Any], incoming_row: Mapping[str, Any]) -> Dict[str, Any]:
+        b_uid = str(base_row.get("person_uid") or "").strip()
+        i_uid = str(incoming_row.get("person_uid") or "").strip()
+        if b_uid and i_uid and b_uid != i_uid:
+            raise ValueError(f"CONFLICTING_STAFF_PERSON_UID:{b_uid}!={i_uid}")
         merged = dict(base_row)
         for k, v in incoming_row.items():
             if v is not None and (not isinstance(v, str) or _non_empty_val(v)):
@@ -1371,12 +1375,20 @@ def _apply_staff_projection(staging, clubs, snapshots, *, extra_inputs=()):
                 staff[key] = _merge_facet_entry(staff[key], row)
             else:
                 nm_tok = str(row.get("person_name") or "").strip().casefold()
+                row_uid = str(row.get("person_uid") or "").strip()
                 alt_keys = by_name_season.get((org_id, row.get("season"), nm_tok), [])
                 matched_alt = next(
                     (
                         ak for ak in alt_keys
-                        if ak[3] == key[3]
-                        or (not _non_empty_val(staff[ak].get("league_listed_role")) and not _non_empty_val(staff[ak].get("listed_role_raw")))
+                        if not (
+                            row_uid
+                            and str(staff[ak].get("person_uid") or "").strip()
+                            and str(staff[ak].get("person_uid") or "").strip() != row_uid
+                        )
+                        and (
+                            ak[3] == key[3]
+                            or (not _non_empty_val(staff[ak].get("league_listed_role")) and not _non_empty_val(staff[ak].get("listed_role_raw")))
+                        )
                     ),
                     None,
                 )

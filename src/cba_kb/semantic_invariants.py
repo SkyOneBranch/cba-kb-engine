@@ -57,22 +57,55 @@ _PREDECESSOR_LINK_TARGETS = (
 
 class _DOMInspector(HTMLParser):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(convert_charrefs=True)
         self.in_a = 0
         self.text_outside_a: List[str] = []
         self.all_text: List[str] = []
         self.links: List[Tuple[str, str]] = []
         self._cur_href: Optional[str] = None
         self._cur_a_text: List[str] = []
+        self._header_stack: List[bool] = []
+        self._masthead_depth = 0
+        self._rawtext_depth = 0
+        self._text_buf: List[str] = []
+        self.text_segments: List[str] = []
+        self.body_deck_leak = False
+
+    def _flush_text(self) -> None:
+        if self._text_buf:
+            self.text_segments.append("".join(self._text_buf))
+            self._text_buf.clear()
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
-        if tag == "a":
+        self._flush_text()
+        tag_l = tag.lower()
+        attr_map = {str(k).lower(): (v or "") for k, v in attrs}
+        if tag_l in ("script", "style"):
+            self._rawtext_depth += 1
+        elif tag_l == "header":
+            cls_tokens = attr_map.get("class", "").split()
+            is_masthead = "masthead" in cls_tokens
+            self._header_stack.append(is_masthead)
+            if is_masthead:
+                self._masthead_depth += 1
+        elif tag_l == "p":
+            cls_tokens = attr_map.get("class", "").split()
+            if "deck" in cls_tokens and self._masthead_depth == 0:
+                self.body_deck_leak = True
+        if tag_l == "a":
             self.in_a += 1
-            self._cur_href = dict(attrs).get("href") or ""
+            self._cur_href = attr_map.get("href", "")
             self._cur_a_text = []
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "a" and self.in_a > 0:
+        self._flush_text()
+        tag_l = tag.lower()
+        if tag_l in ("script", "style") and self._rawtext_depth > 0:
+            self._rawtext_depth -= 1
+        elif tag_l == "header" and self._header_stack:
+            if self._header_stack.pop():
+                self._masthead_depth -= 1
+        if tag_l == "a" and self.in_a > 0:
             self.in_a -= 1
             if self.in_a == 0 and self._cur_href is not None:
                 self.links.append((self._cur_href, "".join(self._cur_a_text).strip()))
@@ -80,11 +113,17 @@ class _DOMInspector(HTMLParser):
                 self._cur_a_text = []
 
     def handle_data(self, data: str) -> None:
+        if self._rawtext_depth == 0:
+            self._text_buf.append(data)
         self.all_text.append(data)
         if self.in_a == 0:
             self.text_outside_a.append(data)
         else:
             self._cur_a_text.append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._flush_text()
 
 
 def _season_years(val: Any) -> Optional[Tuple[int, int]]:
@@ -883,15 +922,15 @@ def run_semantic_invariants(
 
     broken_links_total = 0
     site_root_res = site_dir.resolve()
-    _escaped_html_tag_re = re.compile(r"&lt;\s*/?(?:p|div|span)(?:\s+[^&]*)?&gt;", flags=re.I)
-    _masthead_re = re.compile(r'<header\s+class="masthead">.*?</header>', flags=re.S)
-    _body_deck_leak_re = re.compile(r'<p\s+class="deck"', flags=re.I)
+    _escaped_html_tag_re = re.compile(r"<\s*/?(?:p|div|span)\b[^>]*>", flags=re.I)
     for _hf in sorted(site_dir.rglob("*.html")):
         _htxt = _hf.read_text(encoding="utf-8")
-        if _escaped_html_tag_re.search(_htxt):
+        _hygiene_dom = _DOMInspector()
+        _hygiene_dom.feed(_htxt)
+        _hygiene_dom.close()
+        if any(_escaped_html_tag_re.search(_seg) for _seg in _hygiene_dom.text_segments):
             _add_violation("INV-14", f"{_hf.relative_to(site_dir).as_posix()}:escaped_html_tag_literal")
-        _htxt_no_masthead = _masthead_re.sub("", _htxt)
-        if _body_deck_leak_re.search(_htxt_no_masthead):
+        if _hygiene_dom.body_deck_leak:
             _add_violation("INV-14", f"{_hf.relative_to(site_dir).as_posix()}:body_deck_tag_leak")
         for _raw_href in re.findall(r'href="([^"]+)"', _htxt):
             _href_u = _html.unescape(_raw_href).strip()
