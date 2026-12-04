@@ -291,7 +291,7 @@ def test_req265_1_no_false_registration_conflict_from_unmanifested_shared_core_o
     quarantined = receipt.get("input_rows_quarantined") or {}
     assert quarantined.get("REGISTRATION_CONFLICT", 0) == 0, f"False REGISTRATION_CONFLICT wipeout: {quarantined}"
 
-    sz_html = (out_dir / "public_site" / "clubs" / SZ_ORG / "index.html").read_text(encoding="utf-8")
+    sz_html = (out_dir / "public_site" / "clubs" / SZ_ORG.lower() / "index.html").read_text(encoding="utf-8")
     for _, zh, en, _ in foreign_specs:
         assert zh in sz_html and en in sz_html, f"Missing SZ foreign player {zh}/{en} in club HTML"
     assert "当季在册</div><div class=\"signal-val\">5</div>" in sz_html
@@ -394,12 +394,12 @@ def test_req265_1_club_deck_never_escaped_and_inv14_catches_literal_p_tags(tmp_p
         reject_synthetic_stubs=False,
         enforce_production_floors=False,
     )
-    sz_html = (out_dir / "public_site" / "clubs" / SZ_ORG / "index.html").read_text(encoding="utf-8")
+    sz_html = (out_dir / "public_site" / "clubs" / SZ_ORG.lower() / "index.html").read_text(encoding="utf-8")
     assert '&lt;p class=' not in sz_html and '&lt;/p&gt;' not in sz_html
     assert sz_html.count('<p class="deck">') == 1
 
     # Negative tamper test: injecting '&lt;p class=&quot;deck&quot;&gt;' must fail INV-14
-    (out_dir / "public_site" / "clubs" / SZ_ORG / "index.html").write_text(
+    (out_dir / "public_site" / "clubs" / SZ_ORG.lower() / "index.html").write_text(
         sz_html.replace("</header>", '</header><p>&lt;p class=&quot;deck&quot;&gt;leak&lt;/p&gt;'),
         encoding="utf-8",
     )
@@ -546,7 +546,7 @@ def test_req265_1_zheng_yonggang_club_appointed_general_coach_preserved(tmp_path
     )
     inv = json.loads((out_dir / "semantic_invariant_report.json").read_text(encoding="utf-8"))
     assert inv["counter_metrics"]["coach_discrepancy_count"] >= 1
-    sz_html = (out_dir / "public_site" / "clubs" / SZ_ORG / "index.html").read_text(encoding="utf-8")
+    sz_html = (out_dir / "public_site" / "clubs" / SZ_ORG.lower() / "index.html").read_text(encoding="utf-8")
     plain_sz = re.sub(r"<[^>]+>|`", " ", sz_html)
     plain_sz = re.sub(r"\s+", " ", plain_sz)
     assert "俱乐部任命 总教练" in plain_sz, "Missing '俱乐部任命 总教练' in rendered SZ HTML"
