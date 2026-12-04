@@ -220,9 +220,19 @@ def portal_inventory(club_entries, person_cards, roster, notices, pages):
             url = ref.get("url")
             if not url:
                 continue
-            # Story links are accounted for by the underlying story key.
+            # Story, roster registration, and notice links are accounted for by their underlying domain keys.
             if any((story.get("canonical_source") or {}).get("url") == url
                    for story in card.get("projected_stories", []) if isinstance(story.get("canonical_source"), dict)):
+                continue
+            if any(
+                row.get("source_url") == url
+                for kinds in (card.get("roster_by_season") or {}).values()
+                for rows in kinds.values()
+                for row in rows
+                if isinstance(row, dict)
+            ):
+                continue
+            if any(notice.get("source_url") == url for notice in notices):
                 continue
             add(path, "reference", identifier_hash(url), {org}, links=[url])
 

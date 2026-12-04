@@ -2695,25 +2695,62 @@ def _build_refresh_output(
         staging, ("foreign_rows.json", "foreign_rows.jsonl"), ("*外籍球员注册*.csv", "foreign_rows.csv")
     ) if record_visible_to_tier(row, "public")]
     identity_registry = _read_json_if_exists(staging / "identity_registry.json", None)
+    from .common import coerce_int_metric, merge_non_empty_bio_fields
+
+    def _normalize_bio_profiles_doc(raw_doc: Any) -> Any:
+        if not isinstance(raw_doc, Mapping):
+            return raw_doc
+        if isinstance(raw_doc.get("profiles"), Mapping):
+            merged_map: Dict[str, Dict[str, Any]] = {}
+            for k, v in raw_doc["profiles"].items():
+                if not isinstance(v, Mapping):
+                    continue
+                n_uid = str(uid_remap.get(k, k) if uid_remap else (v.get("person_uid") or k)).strip()
+                row_v = dict(v)
+                if n_uid:
+                    row_v["person_uid"] = n_uid
+                prev_v = merged_map.get(n_uid)
+                merged_map[n_uid] = merge_non_empty_bio_fields(prev_v, row_v) if prev_v else merge_non_empty_bio_fields({}, row_v)
+            return {**raw_doc, "profiles": merged_map}
+        if isinstance(raw_doc.get("profiles"), list):
+            raw_rows = rewrite_rows_uid(raw_doc["profiles"], uid_remap) if uid_remap else raw_doc["profiles"]
+            merged_by_uid: Dict[str, Dict[str, Any]] = {}
+            passthrough_bio: List[Any] = []
+            for row in raw_rows:
+                if not isinstance(row, Mapping):
+                    passthrough_bio.append(row)
+                    continue
+                b_uid = str(row.get("person_uid") or "").strip()
+                if not b_uid:
+                    passthrough_bio.append(merge_non_empty_bio_fields({}, row))
+                    continue
+                prev_v = merged_by_uid.get(b_uid)
+                merged_by_uid[b_uid] = merge_non_empty_bio_fields(prev_v, row) if prev_v else merge_non_empty_bio_fields({}, row)
+            return {**raw_doc, "profiles": [*merged_by_uid.values(), *passthrough_bio]}
+        remapped_flat: Dict[str, Any] = {}
+        for k, v in raw_doc.items():
+            nk = uid_remap.get(k, k) if uid_remap else k
+            if isinstance(v, Mapping):
+                prev_v = remapped_flat.get(nk)
+                remapped_flat[nk] = merge_non_empty_bio_fields(prev_v, v) if isinstance(prev_v, Mapping) else merge_non_empty_bio_fields({}, v)
+            else:
+                remapped_flat[nk] = v
+        return remapped_flat
+
     bio_profiles = _read_json_if_exists(staging / "person_bio_profiles.json", None) or _read_json_if_exists(staging / "bio_profiles.json", None)
     if bio_profiles is None and (staging / "person_bio_profiles.jsonl").is_file():
         bio_rows = rewrite_rows_uid(_parse_json_or_jsonl_bytes((staging / "person_bio_profiles.jsonl").read_bytes()), uid_remap)
-        by_uid_bio = {
-            row["person_uid"]: row
-            for row in bio_rows
-            if isinstance(row, Mapping) and row.get("person_uid")
-        }
+        by_uid_bio: Dict[str, Dict[str, Any]] = {}
+        for row in bio_rows:
+            if isinstance(row, Mapping) and row.get("person_uid"):
+                b_uid = str(row["person_uid"]).strip()
+                prev_v = by_uid_bio.get(b_uid)
+                by_uid_bio[b_uid] = merge_non_empty_bio_fields(prev_v, row) if prev_v else merge_non_empty_bio_fields({}, row)
         if by_uid_bio:
             bio_profiles = {"profiles": list(by_uid_bio.values())}
             write_json(staging / "person_bio_profiles.json", bio_profiles)
-    elif isinstance(bio_profiles, Mapping) and uid_remap:
-        if isinstance(bio_profiles.get("profiles"), Mapping):
-            remapped = {uid_remap.get(k, k): v for k, v in bio_profiles["profiles"].items()}
-            bio_profiles = {**bio_profiles, "profiles": remapped}
-        elif isinstance(bio_profiles.get("profiles"), list):
-            bio_profiles = {**bio_profiles, "profiles": rewrite_rows_uid(bio_profiles["profiles"], uid_remap)}
-        else:
-            bio_profiles = {uid_remap.get(k, k): v for k, v in bio_profiles.items()}
+    elif isinstance(bio_profiles, Mapping):
+        bio_profiles = _normalize_bio_profiles_doc(bio_profiles)
         write_json(staging / "person_bio_profiles.json", bio_profiles)
     raw_person_overseas = _load_table_rows(staging, ("person_overseas_tenures.json", "person_overseas_tenures.jsonl"), ())
     raw_overseas = _load_table_rows(staging, ("overseas_tenures.json", "overseas_tenures.jsonl"), ())
@@ -2993,6 +3030,11 @@ def _build_refresh_output(
                 }
             if _buid in _person_state_by_uid:
                 _b["current_club"] = _person_state_by_uid[_buid].get("current_club")
+            for _mk, _msuf in (("height_cm", "cm"), ("weight_kg", "kg")):
+                if _mk in _b:
+                    _coerced_m = coerce_int_metric(_b.get(_mk), suffix=_msuf)
+                    if _coerced_m is not None:
+                        _b[_mk] = _coerced_m
             if isinstance(_b.get("evidence_refs"), list):
                 _dedup_bio_refs: list[Any] = []
                 _seen_bio_keys: set[Any] = set()
@@ -3013,6 +3055,7 @@ def _build_refresh_output(
     # REQ-261 A5: Ingest sibling unresolved_registrations.jsonl (UNDECIDED plain-text track, 0 guessed PERS-*)
     from .club_registry import ClubRegistry
     from .canonical_projection import (
+        clean_foreign_english_name,
         deduplicate_cross_source_domestic_rows,
         deduplicate_cross_source_foreign_rows,
         normalize_coach_role_code,
@@ -3124,6 +3167,10 @@ def _build_refresh_output(
                 }
             )
         elif _u_reg_type == "FOREIGN":
+            _u_en_clean = clean_foreign_english_name(
+                _u_row.get("player_en") or _u_row.get("player_name_en"),
+                zh_name=_u_name,
+            )
             foreign_rows.append(
                 {
                     "record_key": _u_rk,
@@ -3134,8 +3181,7 @@ def _build_refresh_output(
                     "player_uid": None,
                     "person_uid": None,
                     "player_zh": _u_name,
-                    "player_en": _u_name,
-                    "player": _u_name,
+                    "player_en": _u_en_clean,
                     "registration_type": "FOREIGN",
                     "status_code": _u_st_code,
                     "registration_status": _u_st_code,
@@ -3197,6 +3243,29 @@ def _build_refresh_output(
 
     if staff_snapshots or (staging / "team_staff_snapshots.jsonl").exists():
         _apply_staff_projection(staging, clubs, staff_snapshots)
+    # REQ-265 M1-2: Enforce FK organization_id normalization on master_rows & foreign_rows before dedup
+    for _row_list in (master_rows, foreign_rows):
+        for _r in _row_list:
+            if not isinstance(_r, dict):
+                continue
+            _cur_oid = str(_r.get("organization_id") or "").strip().upper()
+            if not _cur_oid.startswith("ORG-CBA-"):
+                _r_season = str(_r.get("season") or "").strip() or None
+                for _ck in ("organization_id", "club_official", "organization_name", "club"):
+                    _cval = str(_r.get(_ck) or "").strip()
+                    if not _cval:
+                        continue
+                    _cres = _club_reg_a5.resolve_strict(_cval, season=_r_season)
+                    if _cres.is_resolved and _cres.organization_id:
+                        _r["organization_id"] = _cres.organization_id
+                        break
+    for _fr in foreign_rows:
+        if isinstance(_fr, dict):
+            _f_zh = str(_fr.get("player_zh") or _fr.get("canonical_name") or _fr.get("player_name") or "").strip()
+            for _enk in ("player_en", "player_name_en"):
+                if _enk in _fr:
+                    _fr[_enk] = clean_foreign_english_name(_fr.get(_enk), zh_name=_f_zh)
+
     # REQ-260-2 / REQ-261: Cross-source same-season domestic & foreign deduplication + ABSORBED_SAME_EVENT accounting
     _dedup_fallback_sha = str(source.manifest_sha or hashlib.sha256(b"cross-source-dedup").hexdigest())
     _absorbed_rks: set[str] = set()
@@ -4010,6 +4079,57 @@ def _build_refresh_output(
     write_json(out / "lineage_accounting_ledger.json", lineage_ledger)
     write_json(staging / "lineage_accounting_ledger.json", lineage_ledger)
 
+    # 5c. REQ-265 Module 2: Build paragraph-indexed evidence corpus & four-time changes ledger for shards
+    from .evidence_search import build_changes_ledger, build_evidence_corpus_records
+
+    _raw_event_rows: List[Mapping[str, Any]] = []
+    _ev_jsonl_path = staging / "official_events.jsonl"
+    if _ev_jsonl_path.is_file():
+        _raw_event_rows = [
+            r for r in _parse_json_or_jsonl_bytes(_ev_jsonl_path.read_bytes()) if isinstance(r, Mapping)
+        ]
+    _verified_ev_shas: set[str] = set()
+    for _fk, _fblob in files.items():
+        if isinstance(_fk, str) and _fk.startswith("evidence/") and isinstance(_fblob, (bytes, bytearray)):
+            _edig = Path(_fk).stem.lower()
+            if len(_edig) == 64 and hashlib.sha256(_fblob).hexdigest() == _edig:
+                _verified_ev_shas.add(_edig)
+    _validated_ev_fps: set[str] = set()
+    _ev_rec_path = staging / EVIDENCE_RECEIPT
+    if _ev_rec_path.is_file():
+        try:
+            _validated_ev_fps = {
+                str(x).strip().lower()
+                for x in json.loads(_ev_rec_path.read_bytes())
+                if isinstance(x, str)
+            }
+        except (OSError, ValueError):
+            _validated_ev_fps = set()
+    _evidence_docs = build_evidence_corpus_records(
+        stories=shard_stories,
+        official_events_rows=_raw_event_rows,
+        evidence_files=files,
+        club_honors=_club_honors_doc,
+        verified_shas=_verified_ev_shas,
+        validated_rows=frozenset(_validated_ev_fps),
+        revocations=revocations,
+        deletions=deletions,
+    )
+    atomic(staging / "evidence_corpus.jsonl", jsonl_bytes(_evidence_docs))
+    _changes_ledger = build_changes_ledger(
+        previous_dir=previous if previous.is_dir() else None,
+        current_stories=shard_stories,
+        current_master_rows=master_rows,
+        current_foreign_rows=foreign_rows,
+        current_official_events=_raw_event_rows,
+        current_season_stats=norm_season,
+        current_observed_until=observed_until,
+        current_public_rights_generation=public_rights_generation,
+        revocations=revocations,
+        deletions=deletions,
+    )
+    write_json(staging / "changes_ledger.json", _changes_ledger)
+
     # 6. Build sharded bundle + optional single tarball
     shards_dir = out / "shards"
     build_sharded_bundle(
@@ -4095,7 +4215,7 @@ def _build_refresh_output(
         "html_career_stats_persons": len(_public_stat_uids_html),
         "mcp_sharded_career_stats_persons": len(_public_stat_uids_html),
         "overseas_tenures_count": len(overseas_tenures),
-        "enabled_invariants": 12,
+        "enabled_invariants": 15,
     }
     if enforce_production_floors:
         for _k, _v in PRODUCTION_COUNTER_BASELINES.items():

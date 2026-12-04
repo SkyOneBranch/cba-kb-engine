@@ -3,8 +3,102 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
+from typing import Any, Mapping, Optional
+
+
+_METRIC_STR_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:cm|kg|厘米|公斤)?\s*$", re.IGNORECASE)
+_EMPTY_BIO_SENTINELS = frozenset({"", "—", "-", "N/A", "NA", "NONE", "NULL", "UNKNOWN", "未记录", "待核实"})
+_PROTECTED_BIO_STATIC_FIELDS = frozenset(
+    {
+        "position",
+        "height_cm",
+        "weight_kg",
+        "birth_date",
+        "birth_year",
+        "birth_place",
+        "nationality",
+        "english_name",
+        "jersey_number",
+        "draft_or_youth_origin",
+        "canonical_name",
+        "alma_mater",
+    }
+)
+
+
+def coerce_int_metric(value: Any, *, suffix: str = "") -> Optional[int]:
+    """Coerce numeric or unit-suffixed strings (e.g. '192cm', '95.0kg') to a positive int."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        rounded = int(round(value))
+        return rounded if rounded > 0 else None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if suffix and cleaned.casefold().endswith(suffix.casefold()):
+            cleaned = cleaned[: -len(suffix)].strip()
+        m = _METRIC_STR_RE.fullmatch(cleaned)
+        if not m:
+            return None
+        rounded = int(round(float(m.group(1))))
+        return rounded if rounded > 0 else None
+    return None
+
+
+_coerce_int_metric = coerce_int_metric
+
+
+def is_empty_bio_value(value: Any) -> bool:
+    """Return True if a bio attribute is empty, placeholder, or unknown."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().upper() in _EMPTY_BIO_SENTINELS
+    if isinstance(value, (list, tuple, dict, set)):
+        return len(value) == 0
+    return False
+
+
+def merge_non_empty_bio_fields(base: Mapping[str, Any], incoming: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge bio profiles while protecting non-empty static attributes from null/empty overwrites."""
+    merged = dict(base)
+    for k, v in incoming.items():
+        if k in ("height_cm", "weight_kg"):
+            suf = "cm" if k == "height_cm" else "kg"
+            in_num = coerce_int_metric(v, suffix=suf)
+            base_num = coerce_int_metric(merged.get(k), suffix=suf)
+            if in_num is not None:
+                merged[k] = in_num
+            elif base_num is not None:
+                merged[k] = base_num
+            elif k not in merged:
+                merged[k] = v
+        elif k in _PROTECTED_BIO_STATIC_FIELDS:
+            if not is_empty_bio_value(v):
+                merged[k] = v
+            elif k not in merged or is_empty_bio_value(merged.get(k)):
+                merged.setdefault(k, v)
+        elif k == "evidence_refs":
+            prev_refs = merged.get("evidence_refs") if isinstance(merged.get("evidence_refs"), list) else []
+            new_refs = v if isinstance(v, list) else []
+            members = {canonical_json_bytes(x): x for x in [*prev_refs, *new_refs]}
+            merged["evidence_refs"] = list(members.values())
+        else:
+            if v is not None or k not in merged:
+                merged[k] = v
+    for mk, suf in (("height_cm", "cm"), ("weight_kg", "kg")):
+        if mk in merged:
+            coerced = coerce_int_metric(merged[mk], suffix=suf)
+            if coerced is not None:
+                merged[mk] = coerced
+    return merged
 
 
 def digest(data):

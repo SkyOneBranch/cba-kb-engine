@@ -940,11 +940,13 @@ def _render_wiki_infobox(
         _add("出生日期", bio_map.get("birth_date"))
         _add("出生地", bio_map.get("birth_place"))
         _add("国籍", bio_map.get("nationality"))
-        h_cm = bio_map.get("height_cm")
-        if isinstance(h_cm, int) and not isinstance(h_cm, bool) and h_cm > 0:
+        from .common import coerce_int_metric
+
+        h_cm = coerce_int_metric(bio_map.get("height_cm"), suffix="cm")
+        if h_cm is not None:
             rows.append(("身高", f"{h_cm} cm"))
-        w_kg = bio_map.get("weight_kg")
-        if isinstance(w_kg, int) and not isinstance(w_kg, bool) and w_kg > 0:
+        w_kg = coerce_int_metric(bio_map.get("weight_kg"), suffix="kg")
+        if w_kg is not None:
             rows.append(("体重", f"{w_kg} kg"))
         _add("位置", bio_map.get("position") or reg_map.get("position"))
         _add("球衣号码", bio_map.get("jersey_number") or reg_map.get("jersey_number"))
@@ -1640,15 +1642,17 @@ def build_public_site(
         birth_date = str(bio_map.get("birth_date") or "").strip()
         if _is_displayable_infobox_value(birth_date):
             person_json_ld["birthDate"] = birth_date
-        h_cm = bio_map.get("height_cm")
-        if isinstance(h_cm, int) and not isinstance(h_cm, bool) and h_cm > 0:
+        from .common import coerce_int_metric
+
+        h_cm = coerce_int_metric(bio_map.get("height_cm"), suffix="cm")
+        if h_cm is not None:
             person_json_ld["height"] = {
                 "@type": "QuantitativeValue",
                 "value": h_cm,
                 "unitCode": "CMT",
             }
-        w_kg = bio_map.get("weight_kg")
-        if isinstance(w_kg, int) and not isinstance(w_kg, bool) and w_kg > 0:
+        w_kg = coerce_int_metric(bio_map.get("weight_kg"), suffix="kg")
+        if w_kg is not None:
             person_json_ld["weight"] = {
                 "@type": "QuantitativeValue",
                 "value": w_kg,
