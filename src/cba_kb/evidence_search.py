@@ -149,30 +149,39 @@ def _extract_input_epistemic(row: Mapping[str, Any], *nested: Mapping[str, Any])
 
 
 def tier_can_access_doc(doc: Mapping[str, Any], tier: str) -> bool:
-    """Pre-scoring tier admissibility check for evidence documents."""
+    """Pre-scoring tier admissibility check for evidence documents (channel-scoped revocation)."""
     if tier not in TIER_RANK:
         return False
+    if doc.get("deleted") is True or doc.get("revoked") is True:
+        return False
+    rev_channels = {
+        str(ch).strip()
+        for ch in (doc.get("revoked_channels") or ())
+        if str(ch).strip()
+    }
     vis = str(doc.get("visibility") or "internal_full").strip().lower()
     allowed_vis = _VISIBLE_TIERS_MAP.get(tier, ("public_safe",))
     if vis not in allowed_vis:
-        return False
-    if doc.get("revoked") is True or doc.get("deleted") is True:
         return False
     explicit_allowed = _explicit_public_export_flag(doc)
     ep = str(doc.get("epistemic_status") or "").strip().upper()
     sk = str(doc.get("source_kind") or "").strip().lower()
     if tier == "public":
+        if "mcp_public" in rev_channels:
+            return False
         if explicit_allowed is False:
             return False
         if doc.get("schema") == "cba-kb.evidence-doc.v1" and explicit_allowed is not True:
             return False
-        if doc.get("original_verified") is False:
+        if doc.get("original_verified") is not True:
             return False
         if ep in _BLOCKED_PUBLIC_EPISTEMIC:
             return False
         if sk in _BLOCKED_PUBLIC_KINDS:
             return False
     elif tier == "club_media":
+        if "club_media" in rev_channels:
+            return False
         if ep in ("INTERNAL_CLUE", "NEEDS_SOURCE"):
             return False
         if doc.get("original_verified") is False:
@@ -232,14 +241,19 @@ def build_evidence_corpus_records(
         src_kind = str(c_src.get("source_kind") or "").strip()
         publisher = str(c_src.get("publisher") or "").strip()
 
-        mcp_revoked = any(
-            "mcp_public" in (op.get("channels") or ())
-            and _op_applies(op, "story", sid_key, org_targets)
+        revoked_chs = sorted({
+            str(ch).strip()
             for op in (revocations or ())
-        )
+            if _op_applies(op, "story", sid_key, org_targets)
+            for ch in (op.get("channels") or ())
+            if str(ch).strip()
+        })
+        mcp_revoked = "mcp_public" in revoked_chs
+        raw_st_vis = str(st.get("visibility") or "").strip().lower()
         vis = _doc_visibility(st)
-        if mcp_revoked:
-            vis = "club_media" if vis == "club_media" else "internal_full"
+        # Preserve authorized non-public tier visibility when only mcp_public was revoked (F1)
+        if mcp_revoked and vis == "internal_full" and raw_st_vis in ("public_safe", "club_media"):
+            vis = raw_st_vis
 
         input_ep = _extract_input_epistemic(st, c_src)
         if input_ep in _BLOCKED_PUBLIC_EPISTEMIC:
@@ -253,7 +267,7 @@ def build_evidence_corpus_records(
         else:
             ep_status = "ATTRIBUTED_STATEMENT"
 
-        # Verify cryptographic original hash when present; never trust unverified digests
+        # Strict F2 original verification: NEVER promote bare URL/publisher without verified SHA or trusted receipt
         anchor_shas = [
             str(qa.get("raw_sha256") or "").strip().lower()
             for qa in (st.get("quote_anchors") or ())
@@ -264,10 +278,7 @@ def build_evidence_corpus_records(
         elif anchor_shas:
             orig_verified = any(_sha_is_verified(qsha, st) for qsha in anchor_shas)
         else:
-            orig_verified = bool(
-                (src_url or publisher)
-                and src_kind.lower() not in _BLOCKED_PUBLIC_KINDS
-            )
+            orig_verified = _sha_is_verified("", st)
 
         paragraphs: List[str] = []
         if raw_sha and raw_sha in ev_by_sha:
@@ -321,7 +332,7 @@ def build_evidence_corpus_records(
             "raw_sha256": raw_sha or None,
             "original_verified": orig_verified,
             "public_export_allowed": pub_allowed,
-            "revoked": mcp_revoked,
+            "revoked_channels": revoked_chs,
             "visibility": vis,
             "epistemic_status": ep_status,
             "organization_ids": org_targets,
@@ -343,11 +354,14 @@ def build_evidence_corpus_records(
         org_targets = [str(x).strip() for x in (ev_row.get("organization_ids") or ()) if str(x).strip()]
         if any(_op_applies(op, "official_event", eid, org_targets) for op in (deletions or ())):
             continue
-        mcp_revoked = any(
-            "mcp_public" in (op.get("channels") or ())
-            and _op_applies(op, "official_event", eid, org_targets)
+        ev_revoked_chs = sorted({
+            str(ch).strip()
             for op in (revocations or ())
-        )
+            if _op_applies(op, "official_event", eid, org_targets)
+            for ch in (op.get("channels") or ())
+            if str(ch).strip()
+        })
+        mcp_revoked = "mcp_public" in ev_revoked_chs
         src_id = f"event:{eid}:{rev}"
         raw_sha = str(ev_row.get("raw_sha256") or "").strip().lower()
         src_url = str(ev_row.get("source_url") or "").strip()
@@ -360,9 +374,10 @@ def build_evidence_corpus_records(
                 or (files_map and evidence_verified(files_map, ev_row, "raw_sha256", validated_rows))
             )
         )
+        raw_ev_vis = str(ev_row.get("visibility") or "").strip().lower()
         vis = _doc_visibility(ev_row)
-        if mcp_revoked:
-            vis = "internal_full"
+        if mcp_revoked and vis == "internal_full" and raw_ev_vis in ("public_safe", "club_media"):
+            vis = raw_ev_vis
         input_ep = _extract_input_epistemic(ev_row)
         if input_ep in _BLOCKED_PUBLIC_EPISTEMIC:
             ep_status = input_ep
@@ -396,7 +411,7 @@ def build_evidence_corpus_records(
             "raw_sha256": raw_sha or None,
             "original_verified": orig_verified,
             "public_export_allowed": pub_allowed,
-            "revoked": mcp_revoked,
+            "revoked_channels": ev_revoked_chs,
             "visibility": vis,
             "epistemic_status": ep_status,
             "organization_ids": org_targets,
@@ -426,7 +441,7 @@ def build_evidence_corpus_records(
                 valid_h_url = bool(parsed_h and parsed_h.scheme == "https" and parsed_h.hostname)
                 orig_verified = bool(
                     valid_h_url
-                    and (_sha_is_verified(r_sha, item) if r_sha else bool(valid_h_url))
+                    and _sha_is_verified(r_sha, item)
                 )
                 txt = " ".join(
                     str(item.get(k) or "").strip()
@@ -1041,8 +1056,29 @@ def _classify_change_temporal(
         elif occ_day <= prev_dt.date():
             return "HISTORICAL_BACKFILL"
 
-    cur_obs = _parse_iso_day(cur_observed_until)
-    ing_day = _parse_iso_day(ingested_raw)
+    cur_parsed = _parse_iso_instant(cur_observed_until)
+    cur_obs = cur_parsed[0].date() if cur_parsed is not None else _parse_iso_day(cur_observed_until)
+    ing_parsed = _parse_iso_instant(ingested_raw)
+    ing_day = ing_parsed[0].date() if ing_parsed is not None else _parse_iso_day(ingested_raw)
+    if cur_parsed is not None:
+        cur_dt, cur_has_time = cur_parsed
+        if occ_has_time and cur_has_time:
+            if occ_dt > cur_dt:
+                return "HISTORICAL_BACKFILL"
+        elif occ_day > cur_dt.date():
+            return "HISTORICAL_BACKFILL"
+    elif cur_obs is not None and occ_day > cur_obs:
+        return "HISTORICAL_BACKFILL"
+    elif ing_parsed is not None:
+        ing_dt, ing_has_time = ing_parsed
+        if occ_has_time and ing_has_time:
+            if occ_dt > ing_dt:
+                return "HISTORICAL_BACKFILL"
+        elif occ_day > ing_dt.date():
+            return "HISTORICAL_BACKFILL"
+    elif ing_day is not None and occ_day > ing_day:
+        return "HISTORICAL_BACKFILL"
+
     anchor = cur_obs or ing_day
     if anchor is not None and (anchor - occ_day).days > 45:
         return "HISTORICAL_BACKFILL"
@@ -1069,6 +1105,21 @@ def build_changes_ledger(
     prev_ledger: Optional[Mapping[str, Any]] = None
     revoked_generations: List[str] = []
     generation_edges: List[Dict[str, Any]] = []
+    rev_domain_map = {
+        "story": "stories",
+        "stories": "stories",
+        "official_event": "official_events",
+        "official_events": "official_events",
+        "domestic_registration": "domestic_registrations",
+        "domestic_registrations": "domestic_registrations",
+        "foreign_registration": "foreign_registrations",
+        "foreign_registrations": "foreign_registrations",
+        "season_stat": "season_stats",
+        "season_stats": "season_stats",
+    }
+    current_revoked_channels: Dict[str, Set[str]] = {}
+    current_deleted_keys: Set[str] = set()
+    current_item_visibility: Dict[str, str] = {}
     prior_story_hashes: Dict[str, str] = {}
     prior_master_hashes: Dict[str, str] = {}
     prior_foreign_hashes: Dict[str, str] = {}
@@ -1109,6 +1160,15 @@ def build_changes_ledger(
             try:
                 prev_ledger = json.loads(prev_cl.read_text(encoding="utf-8"))
                 if isinstance(prev_ledger, Mapping):
+                    for k, chs in (prev_ledger.get("current_revoked_channels") or {}).items():
+                        if isinstance(k, str) and isinstance(chs, (list, tuple, set)):
+                            current_revoked_channels[k] = {str(ch).strip() for ch in chs if str(ch).strip()}
+                    for k in prev_ledger.get("current_deleted_keys") or ():
+                        if isinstance(k, str) and k.strip():
+                            current_deleted_keys.add(k.strip())
+                    for k, v in (prev_ledger.get("current_item_visibility") or {}).items():
+                        if isinstance(k, str) and isinstance(v, str):
+                            current_item_visibility[k] = v.strip().lower()
                     for rg in prev_ledger.get("revoked_generations") or ():
                         if isinstance(rg, str) and rg not in revoked_generations:
                             revoked_generations.append(rg)
@@ -1181,9 +1241,127 @@ def build_changes_ledger(
                 except (OSError, ValueError):
                     pass
 
+    prior_deleted_snapshot = set(current_deleted_keys)
+    prior_revoked_snapshot = {k: set(v) for k, v in current_revoked_channels.items()}
+
+    # Cumulative current revocation/deletion/visibility state (F7: survives historical edge queries)
+    cur_story_ids: Set[str] = set()
+    for st in current_stories:
+        if not isinstance(st, Mapping):
+            continue
+        sid = str(st.get("story_id") or "").strip()
+        if not sid:
+            continue
+        cur_story_ids.add(sid)
+        s_key = f"stories:{sid}"
+        current_deleted_keys.discard(s_key)
+        st_orgs = [str(x).strip() for x in (st.get("organization_ids") or ()) if str(x).strip()]
+        st_rev_chs = {
+            str(ch).strip()
+            for op in (revocations or ())
+            if _op_applies(op, "story", sid, st_orgs)
+            for ch in (op.get("channels") or ("mcp_public", "public_site"))
+            if str(ch).strip()
+        }
+        vp = st.get("visibility_policy")
+        if isinstance(vp, Mapping) and vp.get("public_export_allowed") is False:
+            st_rev_chs.add("mcp_public")
+        if st_rev_chs:
+            current_revoked_channels.setdefault(s_key, set()).update(st_rev_chs)
+        raw_st_vis = str(st.get("visibility") or "").strip().lower()
+        st_vis = _doc_visibility(st)
+        if "mcp_public" in st_rev_chs and st_vis == "internal_full" and raw_st_vis in ("public_safe", "club_media"):
+            st_vis = raw_st_vis
+        current_item_visibility[s_key] = st_vis
+
+    cur_event_ids: Set[str] = set()
+    for ev in current_official_events:
+        if not isinstance(ev, Mapping):
+            continue
+        eid = str(ev.get("event_id") or "").strip()
+        if not eid:
+            continue
+        cur_event_ids.add(eid)
+        e_key = f"official_events:{eid}"
+        current_deleted_keys.discard(e_key)
+        ev_orgs = [str(x).strip() for x in (ev.get("organization_ids") or ()) if str(x).strip()]
+        ev_rev_chs = {
+            str(ch).strip()
+            for op in (revocations or ())
+            if _op_applies(op, "official_event", eid, ev_orgs)
+            for ch in (op.get("channels") or ("mcp_public", "public_site"))
+            if str(ch).strip()
+        }
+        if ev_rev_chs:
+            current_revoked_channels.setdefault(e_key, set()).update(ev_rev_chs)
+        raw_ev_vis = str(ev.get("visibility") or "").strip().lower()
+        ev_vis = _doc_visibility(ev)
+        if "mcp_public" in ev_rev_chs and ev_vis == "internal_full" and raw_ev_vis in ("public_safe", "club_media"):
+            ev_vis = raw_ev_vis
+        current_item_visibility[e_key] = ev_vis
+
+    cur_master_keys: Set[str] = {
+        str(r.get("record_key") or "").strip()
+        for r in current_master_rows
+        if isinstance(r, Mapping) and str(r.get("record_key") or "").strip()
+    }
+    cur_foreign_keys: Set[str] = {
+        str(r.get("record_key") or "").strip()
+        for r in current_foreign_rows
+        if isinstance(r, Mapping) and str(r.get("record_key") or "").strip()
+    }
+    cur_stat_keys: Set[str] = set()
+    for sr in current_season_stats or ():
+        if not isinstance(sr, Mapping):
+            continue
+        sk_cur = _stat_item_key(sr)
+        if sk_cur:
+            cur_stat_keys.add(sk_cur)
+            current_deleted_keys.discard(f"season_stats:{sk_cur}")
+            current_item_visibility[f"season_stats:{sk_cur}"] = _stat_visibility(sr)
+
+    if prior_generation_id is not None:
+        for gone in prior_story_hashes.keys() - cur_story_ids:
+            current_deleted_keys.add(f"stories:{gone}")
+        for gone in prior_event_revs.keys() - cur_event_ids:
+            current_deleted_keys.add(f"official_events:{gone}")
+        for gone in prior_master_hashes.keys() - cur_master_keys:
+            current_deleted_keys.add(f"domestic_registrations:{gone}")
+        for gone in prior_foreign_hashes.keys() - cur_foreign_keys:
+            current_deleted_keys.add(f"foreign_registrations:{gone}")
+        for gone in prior_stat_hashes.keys() - cur_stat_keys:
+            current_deleted_keys.add(f"season_stats:{gone}")
+
+    for op in revocations or ():
+        if not isinstance(op, Mapping):
+            continue
+        op_dom_raw = str(op.get("domain") or "").strip()
+        op_dom = rev_domain_map.get(op_dom_raw, op_dom_raw)
+        op_rec = str(op.get("record_id") or "").strip()
+        op_oid = str(op.get("organization_id") or "").strip()
+        chs = {str(c).strip() for c in (op.get("channels") or ()) if str(c).strip()} or {"mcp_public", "public_site"}
+        if op_rec:
+            current_revoked_channels.setdefault(f"{op_dom}:{op_rec}", set()).update(chs)
+        elif op_oid:
+            current_revoked_channels.setdefault(f"org:{op_dom}:{op_oid}", set()).update(chs)
+
+    for op in deletions or ():
+        if not isinstance(op, Mapping):
+            continue
+        op_dom_raw = str(op.get("domain") or "").strip()
+        op_dom = rev_domain_map.get(op_dom_raw, op_dom_raw)
+        op_rec = str(op.get("record_id") or "").strip()
+        op_oid = str(op.get("organization_id") or "").strip()
+        if op_rec:
+            current_deleted_keys.add(f"{op_dom}:{op_rec}")
+        elif op_oid:
+            current_deleted_keys.add(f"org:{op_dom}:{op_oid}")
+
     revoked_since_prior = bool(
         revocations
         or deletions
+        or current_deleted_keys != prior_deleted_snapshot
+        or current_revoked_channels != prior_revoked_snapshot
         or (prior_generation_id and prior_rights_gen != current_public_rights_generation)
     )
     if prior_generation_id and revoked_since_prior and prior_generation_id not in revoked_generations:
@@ -1205,6 +1383,10 @@ def build_changes_ledger(
             sid = str(st.get("story_id") or "").strip()
             if not sid:
                 continue
+            s_key = f"stories:{sid}"
+            st_orgs = [str(x).strip() for x in (st.get("organization_ids") or ()) if str(x).strip()]
+            if s_key in current_deleted_keys or any(f"org:stories:{o}" in current_deleted_keys for o in st_orgs):
+                continue
             cur_digest = _record_digest(st)
             prev_digest = prior_story_hashes.get(sid)
             if prev_digest == cur_digest:
@@ -1224,14 +1406,14 @@ def build_changes_ledger(
             )
             _append_change(
                 {
-                    "change_id": f"story:{sid}" + (":correction" if is_correction else ""),
+                    "change_id": f"story:{sid}" + (f":correction:{cur_digest[:8]}" if is_correction else ""),
                     "domain": "stories",
                     "item_id": sid,
                     "title": st.get("title"),
-                    "organization_ids": list(st.get("organization_ids") or ()),
+                    "organization_ids": st_orgs,
                     "occurred_at": occ,
                     "ingested_at": ing,
-                    "visibility": _doc_visibility(st),
+                    "visibility": current_item_visibility.get(s_key, _doc_visibility(st)),
                     "change_type": "CORRECTION" if is_correction else "ADDED",
                     "change_kind": ck,
                     "classification": ck,
@@ -1245,6 +1427,10 @@ def build_changes_ledger(
             eid = str(ev.get("event_id") or "").strip()
             rev = str(ev.get("revision_id") or "").strip()
             if not eid:
+                continue
+            e_key = f"official_events:{eid}"
+            ev_orgs = [str(x).strip() for x in (ev.get("organization_ids") or ()) if str(x).strip()]
+            if e_key in current_deleted_keys or any(f"org:official_events:{o}" in current_deleted_keys for o in ev_orgs):
                 continue
             cur_digest = _record_digest(ev)
             prev_revs = prior_event_revs.get(eid) or {}
@@ -1265,14 +1451,14 @@ def build_changes_ledger(
             )
             _append_change(
                 {
-                    "change_id": f"event:{eid}:{rev}",
+                    "change_id": f"event:{eid}:{rev}" + (f":{cur_digest[:8]}" if is_correction else ""),
                     "domain": "official_events",
                     "item_id": eid,
                     "title": ev.get("title") or ev.get("summary"),
-                    "organization_ids": list(ev.get("organization_ids") or ()),
+                    "organization_ids": ev_orgs,
                     "occurred_at": occ,
                     "ingested_at": ing,
-                    "visibility": _doc_visibility(ev),
+                    "visibility": current_item_visibility.get(e_key, _doc_visibility(ev)),
                     "change_type": "CORRECTION" if is_correction else "ADDED",
                     "change_kind": ck,
                     "classification": ck,
@@ -1289,6 +1475,10 @@ def build_changes_ledger(
                     continue
                 rk = str(r.get("record_key") or "").strip()
                 if not rk:
+                    continue
+                r_key = f"{dom_name}:{rk}"
+                oid = str(r.get("organization_id") or "").strip()
+                if r_key in current_deleted_keys or (oid and f"org:{dom_name}:{oid}" in current_deleted_keys):
                     continue
                 cur_digest = _record_digest(r)
                 prev_digest = prev_hashes.get(rk)
@@ -1307,10 +1497,9 @@ def build_changes_ledger(
                         cur_observed_until=current_observed_until,
                     )
                 )
-                oid = str(r.get("organization_id") or "").strip()
                 _append_change(
                     {
-                        "change_id": f"{dom_name}:{rk}" + (":correction" if is_correction else ""),
+                        "change_id": f"{dom_name}:{rk}" + (f":correction:{cur_digest[:8]}" if is_correction else ""),
                         "domain": dom_name,
                         "item_id": rk,
                         "title": str(r.get("player_zh") or r.get("player") or r.get("canonical_name") or rk),
@@ -1331,6 +1520,9 @@ def build_changes_ledger(
                 continue
             sk_s = _stat_item_key(sr)
             if not sk_s:
+                continue
+            s_stat_key = f"season_stats:{sk_s}"
+            if s_stat_key in current_deleted_keys:
                 continue
             cur_digest = _record_digest(sr)
             prev_digest = prior_stat_hashes.get(sk_s)
@@ -1358,7 +1550,7 @@ def build_changes_ledger(
                         oid_s = r_club.organization_id
             _append_change(
                 {
-                    "change_id": f"season_stats:{sk_s}" + (":correction" if is_correction else ""),
+                    "change_id": f"season_stats:{sk_s}" + (f":correction:{cur_digest[:8]}" if is_correction else ""),
                     "domain": "season_stats",
                     "item_id": sk_s,
                     "title": f"{sr.get('player_name') or sr.get('person_uid') or sk_s} ({sr.get('season') or ''})".strip(),
@@ -1381,6 +1573,8 @@ def build_changes_ledger(
         and not revoked_since_prior
         and prior_observed_until == current_observed_until
         and prior_rights_gen == current_public_rights_generation
+        and not current_deleted_keys
+        and not current_revoked_channels
     ):
         return dict(prev_ledger)
 
@@ -1403,6 +1597,9 @@ def build_changes_ledger(
         "current_public_rights_generation": current_public_rights_generation,
         "revoked_since_prior": revoked_since_prior,
         "revoked_generations": revoked_generations,
+        "current_revoked_channels": {k: sorted(v) for k, v in sorted(current_revoked_channels.items()) if v},
+        "current_deleted_keys": sorted(current_deleted_keys),
+        "current_item_visibility": dict(sorted(current_item_visibility.items())),
         "generation_edges": generation_edges,
         "latest_edge": latest_edge,
         "newly_occurred_changes": newly_occurred,
@@ -1421,6 +1618,9 @@ def query_changes_ledger(
     club: Optional[str] = None,
     limit: int = 50,
     cursor: Optional[str] = None,
+    revoked_channels_override: Mapping[str, Iterable[str]] | None = None,
+    visibility_override: Mapping[str, str] | None = None,
+    deleted_keys_override: Iterable[str] = (),
 ) -> Dict[str, Any]:
     """Filter and paginate changes_ledger by tier, domain, club, and validated since_generation_id."""
     allowed_vis = _VISIBLE_TIERS_MAP.get(tier, ("public_safe",))
@@ -1429,12 +1629,46 @@ def query_changes_ledger(
         res = club_registry.resolve_search(str(club).strip())
         target_oid = res.organization_id
 
+    deleted_keys: Set[str] = {
+        str(k).strip() for k in (ledger.get("current_deleted_keys") or ()) if str(k).strip()
+    } | {str(k).strip() for k in (deleted_keys_override or ()) if str(k).strip()}
+
+    ledger_revoked: Dict[str, Set[str]] = {}
+    for k, chs in (ledger.get("current_revoked_channels") or {}).items():
+        if isinstance(k, str) and isinstance(chs, (list, tuple, set)):
+            ledger_revoked[k] = {str(c).strip() for c in chs if str(c).strip()}
+    for k, chs in (revoked_channels_override or {}).items():
+        if isinstance(k, str):
+            ledger_revoked.setdefault(k, set()).update(str(c).strip() for c in chs if str(c).strip())
+
+    ledger_vis: Dict[str, str] = {}
+    for k, v in (ledger.get("current_item_visibility") or {}).items():
+        if isinstance(k, str) and isinstance(v, str) and v.strip():
+            ledger_vis[k] = v.strip().lower()
+    for k, v in (visibility_override or {}).items():
+        if isinstance(k, str) and isinstance(v, str) and v.strip():
+            ledger_vis[k] = v.strip().lower()
+
     def _keep(item: Mapping[str, Any]) -> bool:
-        if str(item.get("visibility") or "internal_full").lower() not in allowed_vis:
+        i_dom = str(item.get("domain") or "").strip()
+        i_id = str(item.get("item_id") or "").strip()
+        i_key = f"{i_dom}:{i_id}"
+        i_orgs = [str(o).strip() for o in (item.get("organization_ids") or ()) if str(o).strip()]
+        if i_key in deleted_keys or any(f"org:{i_dom}:{o}" in deleted_keys for o in i_orgs):
             return False
-        if domain and str(item.get("domain") or "") != str(domain).strip():
+        rev_chs: Set[str] = set(ledger_revoked.get(i_key, ()))
+        for o in i_orgs:
+            rev_chs.update(ledger_revoked.get(f"org:{i_dom}:{o}", ()))
+        if tier == "public" and "mcp_public" in rev_chs:
             return False
-        if target_oid and target_oid not in (item.get("organization_ids") or ()):
+        if tier == "club_media" and "club_media" in rev_chs:
+            return False
+        eff_vis = ledger_vis.get(i_key) or str(item.get("visibility") or "internal_full").lower()
+        if eff_vis not in allowed_vis:
+            return False
+        if domain and i_dom != str(domain).strip():
+            return False
+        if target_oid and target_oid not in i_orgs:
             return False
         return True
 
@@ -1482,22 +1716,26 @@ def query_changes_ledger(
         effective_prior_obs = all_edges[match_idx].get("prior_observed_until") or ledger.get("prior_observed_until")
         selected_newly = []
         selected_backfills = []
-        seen_cids: Set[str] = set()
+        merged_by_entity: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for edge in all_edges[match_idx:]:
-            for x in edge.get("newly_occurred_changes") or ():
-                if isinstance(x, Mapping) and _keep(x):
-                    cid = str(x.get("change_id") or "")
-                    if not cid or cid not in seen_cids:
-                        if cid:
-                            seen_cids.add(cid)
-                        selected_newly.append(dict(x))
-            for x in edge.get("historical_backfills_and_corrections") or ():
-                if isinstance(x, Mapping) and _keep(x):
-                    cid = str(x.get("change_id") or "")
-                    if not cid or cid not in seen_cids:
-                        if cid:
-                            seen_cids.add(cid)
-                        selected_backfills.append(dict(x))
+            for x in (
+                *(edge.get("newly_occurred_changes") or ()),
+                *(edge.get("historical_backfills_and_corrections") or ()),
+            ):
+                if not isinstance(x, Mapping):
+                    continue
+                ekey = (
+                    str(x.get("domain") or "").strip(),
+                    str(x.get("item_id") or x.get("change_id") or "").strip(),
+                )
+                merged_by_entity[ekey] = dict(x)
+        for x in merged_by_entity.values():
+            if not _keep(x):
+                continue
+            if str(x.get("change_kind") or "") == "NEWLY_OCCURRED":
+                selected_newly.append(x)
+            else:
+                selected_backfills.append(x)
     else:
         selected_newly = [dict(x) for x in (ledger.get("newly_occurred_changes") or ()) if isinstance(x, Mapping) and _keep(x)]
         selected_backfills = [dict(x) for x in (ledger.get("historical_backfills_and_corrections") or ()) if isinstance(x, Mapping) and _keep(x)]

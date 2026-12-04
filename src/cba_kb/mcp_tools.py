@@ -934,6 +934,7 @@ class KnowledgeDataset:
                 club_honors=self.club_honors,
             )
         # Re-enforce story/event public_export_allowed revocation state onto evidence_docs
+        # without stripping authorized non-public tier access when only mcp_public was revoked (F1)
         if self.evidence_docs and self.stories:
             story_by_id: Dict[str, Mapping[str, Any]] = {
                 str(st.get("story_id")): st
@@ -944,14 +945,23 @@ class KnowledgeDataset:
                 st_id = str(doc.get("story_id") or "").strip()
                 if st_id and st_id in story_by_id:
                     st_row = story_by_id[st_id]
+                    st_vis = str(st_row.get("visibility") or "").strip().lower()
                     vp = st_row.get("visibility_policy")
+                    if st_vis == "internal_full":
+                        doc["visibility"] = "internal_full"
+                        doc["public_export_allowed"] = False
+                    elif st_vis == "club_media" and str(doc.get("visibility") or "").lower() == "public_safe":
+                        doc["visibility"] = "club_media"
+                        doc["public_export_allowed"] = False
                     if (
                         not record_visible_to_tier(st_row, "public")
                         or (isinstance(vp, Mapping) and vp.get("public_export_allowed") is False)
                     ):
                         doc["public_export_allowed"] = False
-                        if str(doc.get("visibility") or "").lower() == "public_safe":
-                            doc["visibility"] = "internal_full"
+                        rev_chs = [str(c).strip() for c in (doc.get("revoked_channels") or ()) if str(c).strip()]
+                        if "mcp_public" not in rev_chs:
+                            rev_chs.append("mcp_public")
+                        doc["revoked_channels"] = rev_chs
 
     def _build_person_pinyin_indexes(self) -> None:
         """Cross-index v0.7.9 `pinyin_lookup.json['persons']` against registered PERS-* identities."""
@@ -1204,22 +1214,23 @@ class KnowledgeDataset:
                 except (ValueError, UnicodeDecodeError):
                     active_status_reconcile_signals = {}
 
+        from .file_handoff import original_digest
+
         verified = frozenset()
         if audited_shards and EVIDENCE_RECEIPT in files:
             entries = json.loads(files[EVIDENCE_RECEIPT])
             if not isinstance(entries, list) or not all(isinstance(entry, str) and HEX_DIGEST.fullmatch(entry) for entry in entries):
                 raise ValueError("INVALID_ORIGINALS_RECEIPT")
             verified = frozenset(entries)
+        v_shas = {
+            original_digest(k)
+            for k, b in files.items()
+            if k.startswith("evidence/") and original_digest(k) and hashlib.sha256(b).hexdigest() == original_digest(k)
+        }
         if evidence_docs is None and ("official_events.jsonl" in files or any(k.startswith("evidence/") for k in files)):
             from .evidence_search import build_evidence_corpus_records
-            from .file_handoff import original_digest
 
             ev_rows = _parse_json_or_jsonl_bytes(files["official_events.jsonl"]) if "official_events.jsonl" in files else []
-            v_shas = {
-                original_digest(k)
-                for k, b in files.items()
-                if k.startswith("evidence/") and original_digest(k) and hashlib.sha256(b).hexdigest() == original_digest(k)
-            }
             evidence_docs = build_evidence_corpus_records(
                 stories=stories,
                 official_events_rows=ev_rows,
@@ -1228,6 +1239,41 @@ class KnowledgeDataset:
                 verified_shas=v_shas,
                 validated_rows=verified,
             )
+        elif evidence_docs is not None and not audited_shards:
+            # Unaudited dir/file map (F2): never trust pre-supplied original_verified without on-disk SHA proof
+            story_by_id_map: Dict[str, Mapping[str, Any]] = {
+                str(st.get("story_id")): st
+                for st in stories
+                if isinstance(st, Mapping) and st.get("story_id")
+            }
+            for doc in evidence_docs:
+                if not isinstance(doc, dict):
+                    continue
+                if doc.get("source_kind") == "archived_raw":
+                    r_sha_raw = str(doc.get("raw_sha256") or "").strip().lower()
+                    if not (HEX_DIGEST.fullmatch(r_sha_raw) and r_sha_raw in v_shas):
+                        doc["original_verified"] = False
+                        doc["public_export_allowed"] = False
+                    continue
+                cand_shas: List[str] = []
+                r_sha = str(doc.get("raw_sha256") or "").strip().lower()
+                if HEX_DIGEST.fullmatch(r_sha):
+                    cand_shas.append(r_sha)
+                st_id = str(doc.get("story_id") or "").strip()
+                st_row = story_by_id_map.get(st_id)
+                if isinstance(st_row, Mapping):
+                    c_src = st_row.get("canonical_source") if isinstance(st_row.get("canonical_source"), Mapping) else {}
+                    s_sha = str(c_src.get("raw_sha256") or st_row.get("raw_sha256") or "").strip().lower()
+                    if HEX_DIGEST.fullmatch(s_sha):
+                        cand_shas.append(s_sha)
+                    for qa in st_row.get("quote_anchors") or ():
+                        if isinstance(qa, Mapping) and qa.get("raw_sha256"):
+                            q_sha = str(qa.get("raw_sha256") or "").strip().lower()
+                            if HEX_DIGEST.fullmatch(q_sha):
+                                cand_shas.append(q_sha)
+                if not any(s in v_shas or s in verified for s in cand_shas):
+                    doc["original_verified"] = False
+                    doc["public_export_allowed"] = False
 
         dataset = cls(
             persons=persons,
@@ -2327,14 +2373,6 @@ class KnowledgeDataset:
                 clean_row = {k: v for k, v in row.items() if k != "_index_source"}
                 active_domestic.append(copy.deepcopy(clean_row))
 
-        existing_foreign_uids = {
-            str(r.get("person_uid") or r.get("player_uid") or "").strip()
-            for r in active_foreign
-            if str(r.get("person_uid") or r.get("player_uid") or "").strip()
-        }
-        existing_foreign_names = {
-            en for r in active_foreign for en in _entry_names(r)
-        }
         for frow in foreign_source:
             if not record_visible_to_tier(frow, tier):
                 continue
@@ -2352,18 +2390,8 @@ class KnowledgeDataset:
                     continue
                 if season and str(frow.get("season") or "").strip() != season:
                     continue
-            f_uid = str(frow.get("person_uid") or frow.get("player_uid") or "").strip()
-            f_names = _entry_names(frow)
-            if f_uid and f_uid in existing_foreign_uids:
-                continue
-            if any(fn in existing_foreign_names for fn in f_names):
-                continue
             if _superseded_by_inactive(frow, inactive_foreign_ts_by_uid, inactive_foreign_ts_by_name):
                 continue
-            if f_uid:
-                existing_foreign_uids.add(f_uid)
-            for fn in f_names:
-                existing_foreign_names.add(fn)
             clean_frow = {k: v for k, v in frow.items() if k != "_index_source"}
             active_foreign.append(copy.deepcopy(clean_frow))
 
@@ -3321,6 +3349,47 @@ class KnowledgeDataset:
     def tool_list_changes(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
         from .evidence_search import query_changes_ledger
 
+        revoked_override: Dict[str, set[str]] = {}
+        vis_override: Dict[str, str] = {}
+        del_override: set[str] = set()
+        vis_rank = {"internal_full": 0, "club_media": 1, "public_safe": 2}
+
+        def _set_stricter_vis(key: str, raw_vis: Any) -> None:
+            v = str(raw_vis or "").strip().lower()
+            if v not in vis_rank:
+                return
+            if key not in vis_override or vis_rank[v] < vis_rank[vis_override[key]]:
+                vis_override[key] = v
+
+        for doc in self.evidence_docs or ():
+            if not isinstance(doc, Mapping):
+                continue
+            if doc.get("story_id"):
+                dkey = f"stories:{str(doc['story_id']).strip()}"
+            elif doc.get("event_id"):
+                dkey = f"official_events:{str(doc['event_id']).strip()}"
+            else:
+                continue
+            if doc.get("deleted") is True:
+                del_override.add(dkey)
+            chs = {str(c).strip() for c in (doc.get("revoked_channels") or ()) if str(c).strip()}
+            if doc.get("revoked") is True:
+                chs.update({"mcp_public", "club_media", "public_site"})
+            if doc.get("public_export_allowed") is False:
+                chs.add("mcp_public")
+            if chs:
+                revoked_override.setdefault(dkey, set()).update(chs)
+            _set_stricter_vis(dkey, doc.get("visibility"))
+
+        for st in self.stories or ():
+            if not isinstance(st, Mapping) or not st.get("story_id"):
+                continue
+            skey = f"stories:{str(st['story_id']).strip()}"
+            vp = st.get("visibility_policy")
+            if isinstance(vp, Mapping) and vp.get("public_export_allowed") is False:
+                revoked_override.setdefault(skey, set()).add("mcp_public")
+            _set_stricter_vis(skey, st.get("visibility"))
+
         return query_changes_ledger(
             self.changes_ledger,
             tier=auth_context.effective_tier,
@@ -3331,6 +3400,9 @@ class KnowledgeDataset:
             club=args.get("club"),
             limit=int(args.get("limit") or 50),
             cursor=args.get("cursor"),
+            revoked_channels_override=revoked_override,
+            visibility_override=vis_override,
+            deleted_keys_override=del_override,
         )
 
     def list_evidence_resources(self, auth_context: AuthContext) -> List[Dict[str, Any]]:
