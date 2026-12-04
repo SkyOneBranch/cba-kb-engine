@@ -1164,7 +1164,17 @@ def _apply_collector_projection(
                 role_zh = display_role_zh(role)
                 staff.append(dict(data, person_name=row["canonical_name"], role=role, listed_role_raw=role_zh))
             elif kind == "FOREIGN":
-                foreign.append(dict(data, player_zh=row["canonical_name"]))
+                f_row_proj = dict(data, player_zh=row["canonical_name"])
+                for _fk_opt in ("player_en", "position", "jersey_number", "nationality", "birth_year"):
+                    if row.get(_fk_opt) is not None and str(row.get(_fk_opt)).strip():
+                        f_row_proj[_fk_opt] = row[_fk_opt]
+                if "player_en" in f_row_proj:
+                    from .canonical_projection import clean_foreign_english_name
+
+                    f_row_proj["player_en"] = clean_foreign_english_name(
+                        f_row_proj["player_en"], zh_name=row["canonical_name"]
+                    )
+                foreign.append(f_row_proj)
                 foreign_dirty = True
             else:
                 master.append(dict(data, player=row["canonical_name"]))
@@ -1245,7 +1255,7 @@ def _apply_collector_projection(
     return managed, transitions
 
 
-def _apply_staff_projection(staging, clubs, snapshots):
+def _apply_staff_projection(staging, clubs, snapshots, *, extra_inputs=()):
     org_ids = {str(org.get("cba_team_id")): org["organization_id"] for org in clubs if org.get("cba_team_id")}
     normalized = {}
     for row in snapshots + _load_table_rows(staging, ("team_staff_snapshots.jsonl",), ()):
@@ -1271,18 +1281,121 @@ def _apply_staff_projection(staging, clubs, snapshots):
     if not isinstance(facets, dict):
         facets = {}
     by_club = facets.setdefault("clubs", {})
-    for org_id in {key[0] for key in normalized}:
+
+    def _non_empty_val(v: Any) -> bool:
+        s = str(v or "").strip()
+        return bool(s) and s.upper() != "OBSERVED_EMPTY"
+
+    def _merge_facet_entry(base_row: Mapping[str, Any], incoming_row: Mapping[str, Any]) -> Dict[str, Any]:
+        b_uid = str(base_row.get("person_uid") or "").strip()
+        i_uid = str(incoming_row.get("person_uid") or "").strip()
+        if b_uid and i_uid and b_uid != i_uid:
+            raise ValueError(f"CONFLICTING_STAFF_PERSON_UID:{b_uid}!={i_uid}")
+        merged = dict(base_row)
+        for k, v in incoming_row.items():
+            if v is not None and (not isinstance(v, str) or _non_empty_val(v)):
+                merged[k] = v
+        # Never let an incoming projection wipe out institutional discrepancy or club appointment fields
+        for keep_k in (
+            "person_uid",
+            "league_listed_role",
+            "club_appointed_role",
+            "gameday_acting_role",
+            "discrepancy_code",
+            "discrepancy_explanation",
+            "evidence_refs",
+        ):
+            if _non_empty_val(base_row.get(keep_k)) and not _non_empty_val(incoming_row.get(keep_k)):
+                merged[keep_k] = base_row[keep_k]
+        if base_row.get("has_institutional_discrepancy") or incoming_row.get("has_institutional_discrepancy"):
+            merged["has_institutional_discrepancy"] = True
+        return merged
+
+    def _ingest_external_facet_rows(doc: Any, *, default_oid: str = "") -> None:
+        if not isinstance(doc, Mapping):
+            return
+        ext_rows: List[Tuple[str, Mapping[str, Any]]] = []
+        for cf in doc.get("facets") or ():
+            if isinstance(cf, Mapping):
+                coid = str(cf.get("organization_id") or default_oid).strip()
+                if coid:
+                    ext_rows.append((coid, cf))
+        for cf in doc.get("coach_role_facets") or ():
+            if isinstance(cf, Mapping):
+                coid = str(cf.get("organization_id") or doc.get("organization_id") or default_oid).strip()
+                if coid:
+                    ext_rows.append((coid, cf))
+        if isinstance(doc.get("clubs"), Mapping):
+            for coid_k, cval in doc["clubs"].items():
+                if isinstance(cval, Mapping):
+                    for cf in cval.get("staff") or ():
+                        if isinstance(cf, Mapping):
+                            coid = str(cf.get("organization_id") or coid_k).strip()
+                            if coid:
+                                ext_rows.append((coid, cf))
+        for coid, cf in ext_rows:
+            club_entry = by_club.setdefault(coid, {})
+            staff_list = list(club_entry.get("staff") or ())
+            staff_list.append(dict(cf))
+            club_entry["staff"] = staff_list
+
+    _pilot_staged = _read_json_if_exists(staging / "shenzhen_pilot_context.json", None)
+    if _pilot_staged is not None:
+        _ingest_external_facet_rows(_pilot_staged)
+    for _item in extra_inputs or ():
+        _hfiles = _item.expanded_files() if hasattr(_item, "expanded_files") else _item.files
+        for _fname in ("coach_role_facets.json", "shenzhen_pilot_context.json"):
+            _raw_b = _hfiles.get(_fname)
+            if _raw_b:
+                try:
+                    _ingest_external_facet_rows(json.loads(_raw_b.decode("utf-8")))
+                except (ValueError, UnicodeDecodeError):
+                    pass
+
+    all_orgs = set(by_club.keys()) | {key[0] for key in normalized}
+    for org_id in sorted(all_orgs):
         club = by_club.setdefault(org_id, {})
-        staff = {}
+        staff: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        by_name_season: Dict[Tuple[str, Any, str], List[Tuple[Any, ...]]] = defaultdict(list)
         for row in club.get("staff") or ():
             if isinstance(row, dict):
                 r_code = normalize_coach_role_code(
                     row.get("listed_role_raw") or row.get("league_listed_role") or row.get("role")
                 )
-                key = (org_id, row.get("season"), row.get("person_uid") or row.get("person_name") or row.get("name"),
-                       r_code)
-                staff[key] = row
-        staff.update({key: row for key, row in normalized.items() if key[0] == org_id})
+                id_tok = row.get("person_uid") or row.get("person_name") or row.get("name")
+                key = (org_id, row.get("season"), id_tok, r_code)
+                staff[key] = _merge_facet_entry(staff[key], row) if key in staff else dict(row)
+                nm_tok = str(row.get("person_name") or row.get("name") or "").strip().casefold()
+                if nm_tok and key not in by_name_season[(org_id, row.get("season"), nm_tok)]:
+                    by_name_season[(org_id, row.get("season"), nm_tok)].append(key)
+        for key, row in normalized.items():
+            if key[0] != org_id:
+                continue
+            if key in staff:
+                staff[key] = _merge_facet_entry(staff[key], row)
+            else:
+                nm_tok = str(row.get("person_name") or "").strip().casefold()
+                row_uid = str(row.get("person_uid") or "").strip()
+                alt_keys = by_name_season.get((org_id, row.get("season"), nm_tok), [])
+                matched_alt = next(
+                    (
+                        ak for ak in alt_keys
+                        if not (
+                            row_uid
+                            and str(staff[ak].get("person_uid") or "").strip()
+                            and str(staff[ak].get("person_uid") or "").strip() != row_uid
+                        )
+                        and (
+                            ak[3] == key[3]
+                            or (not _non_empty_val(staff[ak].get("league_listed_role")) and not _non_empty_val(staff[ak].get("listed_role_raw")))
+                        )
+                    ),
+                    None,
+                )
+                if matched_alt is not None:
+                    staff[matched_alt] = _merge_facet_entry(staff[matched_alt], row)
+                else:
+                    staff[key] = dict(row)
         club["staff"] = list(staff.values())
     write_json(staging / "coach_role_facets.json", facets)
 
@@ -2461,7 +2574,10 @@ def _build_refresh_output(
 
     raw_reg_rows = []
     for item in [*history, source]:
-        item_files = item.expanded_files() if hasattr(item, "expanded_files") else item.files
+        if getattr(item, "manifest_sha", None) is None:
+            item_files = item.files
+        else:
+            item_files = item.expanded_files() if hasattr(item, "expanded_files") else item.files
         raw_reg_rows.extend(json_objects(item_files.get("registration_roster.jsonl"), "REGISTRATION_INPUT_INVALID"))
     unmerge_rows = jsonl_rows(audit_path.read_bytes()) if audit_path.is_file() else []
     persons, uid_remap, identity_merges, _filtered_reg_rows, unresolved_registrations = resolve_identity_merges(
@@ -3241,8 +3357,7 @@ def _build_refresh_output(
                 "source_sha256": _u_sha,
             }
 
-    if staff_snapshots or (staging / "team_staff_snapshots.jsonl").exists():
-        _apply_staff_projection(staging, clubs, staff_snapshots)
+    _apply_staff_projection(staging, clubs, staff_snapshots, extra_inputs=[*history, source])
     # REQ-265 M1-2: Enforce FK organization_id normalization on master_rows & foreign_rows before dedup
     for _row_list in (master_rows, foreign_rows):
         for _r in _row_list:
@@ -3564,15 +3679,21 @@ def _build_refresh_output(
                     for _cf in _cval.get("staff") or ():
                         if isinstance(_cf, Mapping) and _cf.get("has_institutional_discrepancy"):
                             facets_by_org[str(_cf.get("organization_id") or _coid_k)].append(dict(_cf))
-    _pilot_ctx = _read_json_if_exists(staging / "shenzhen_pilot_context.json", None)
-    if _pilot_ctx is None:
-        for _hitem in [*history, source]:
-            _hfiles = _hitem.expanded_files() if hasattr(_hitem, "expanded_files") else _hitem.files
-            _raw_pc = _hfiles.get("shenzhen_pilot_context.json")
-            if _raw_pc:
-                _pilot_ctx = json.loads(_raw_pc.decode("utf-8"))
-                break
-    if isinstance(_pilot_ctx, Mapping):
+    _pilot_ctxs: List[Mapping[str, Any]] = []
+    _pilot_staged_ctx = _read_json_if_exists(staging / "shenzhen_pilot_context.json", None)
+    if isinstance(_pilot_staged_ctx, Mapping):
+        _pilot_ctxs.append(_pilot_staged_ctx)
+    for _hitem in [*history, source]:
+        _hfiles = _hitem.expanded_files() if hasattr(_hitem, "expanded_files") else _hitem.files
+        _raw_pc = _hfiles.get("shenzhen_pilot_context.json")
+        if _raw_pc:
+            try:
+                _parsed_pc = json.loads(_raw_pc.decode("utf-8"))
+                if isinstance(_parsed_pc, Mapping):
+                    _pilot_ctxs.append(_parsed_pc)
+            except (ValueError, UnicodeDecodeError):
+                pass
+    for _pilot_ctx in _pilot_ctxs:
         for _cf in _pilot_ctx.get("coach_role_facets") or ():
             if isinstance(_cf, Mapping):
                 _coid = str(_cf.get("organization_id") or _pilot_ctx.get("organization_id") or "").strip()

@@ -394,6 +394,7 @@ def _markdown_to_html(
     max_citation_index: int = 0,
     seen_fnrefs: Optional[set[int]] = None,
     strip_references_section: bool = False,
+    strip_deck: bool = False,
     citation_index_map: Optional[Mapping[int, int]] = None,
 ) -> str:
     lines = markdown.splitlines()
@@ -402,6 +403,7 @@ def _markdown_to_html(
     in_table = False
     skipping_refs = False
     fnref_tracker = seen_fnrefs if seen_fnrefs is not None else set()
+    _deck_line_re = re.compile(r'^<p\s+class="deck">(.*?)</p>$', flags=re.S)
 
     def _close_open() -> None:
         nonlocal in_list, in_table
@@ -450,6 +452,12 @@ def _markdown_to_html(
         if stripped == "</details>":
             _close_open()
             blocks.append("</details>")
+            continue
+        deck_match = _deck_line_re.fullmatch(stripped)
+        if deck_match:
+            _close_open()
+            if not strip_deck:
+                blocks.append(f'<p class="deck">{_fmt(deck_match.group(1).strip())}</p>')
             continue
         sum_match = _SUMMARY_LINE_RE.fullmatch(stripped)
         if sum_match:
@@ -1954,6 +1962,8 @@ def build_multi_club_public_site(
         )
 
     # 2. Validate club entries & map club tokens -> org_slug / active navbox roster
+    from .club_registry import ClubRegistry
+    _club_reg_links = ClubRegistry.builtin()
     validated_clubs: List[Dict[str, Any]] = []
     used_org_slugs: set[str] = set()
     club_lookup_by_token: Dict[str, Dict[str, Any]] = {}
@@ -1983,10 +1993,17 @@ def build_multi_club_public_site(
             nav_members = list(roster_persons)
 
         historical = set(entry.get("historical_person_uids") or ())
+        _spec_c = _club_reg_links.get_spec(org_id) if org_id else None
+        club_status = str(
+            club_card.get("club_status")
+            or entry.get("status")
+            or (_spec_c.status if _spec_c else "ACTIVE")
+        ).strip().upper()
         c_info = {
             "organization_id": org_id,
             "club_name": club_name,
             "short_name": short_name,
+            "club_status": club_status,
             "org_slug": org_slug,
             "club_md": club_md,
             "club_citations": club_citations,
@@ -2007,8 +2024,6 @@ def build_multi_club_public_site(
                 club_lookup_by_token[tok.casefold()] = c_info
 
     # 3. Render club pages at clubs/<org_slug>/index.html
-    from .club_registry import ClubRegistry
-    _club_reg_links = ClubRegistry.builtin()
     _club_by_oid = {c_info["organization_id"]: c_info for c_info in validated_clubs if c_info.get("organization_id")}
     _all_linkable_club_names = _club_reg_links.iter_linkable_names()
     club_entity_links = _build_person_entity_links(validated_persons, href_prefix="../../persons/")
@@ -2079,6 +2094,7 @@ def build_multi_club_public_site(
             max_citation_index=len(c_info["club_citations"]),
             seen_fnrefs=c_seen_fnrefs,
             strip_references_section=bool(c_dedup_cites and c_info["club_is_wiki_v241"]),
+            strip_deck=True,
             citation_index_map=c_cite_map,
         )
         c_ref_bar, c_footnotes_html = _render_footnotes_section(
@@ -2410,7 +2426,11 @@ def build_multi_club_public_site(
     # 5. Render unified portal root index.html + local sources/*.html
     club_cards_list_html = "\n".join(
         f'    <li><a href="clubs/{html.escape(c["org_slug"], quote=True)}/index.html">{html.escape(c["club_name"])}</a>'
-        f'（当季在册 {len(c["nav_members"])} 人）</li>'
+        + (
+            f'（历史解散球队 · 历年在档 {len(c["historical_members"])} 人）</li>'
+            if c.get("club_status") == "HISTORICAL_DISSOLVED" and len(c["nav_members"]) == 0
+            else f'（当季在册 {len(c["nav_members"])} 人）</li>'
+        )
         for c in validated_clubs
     )
     person_pool_items = "\n".join(

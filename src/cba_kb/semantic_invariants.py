@@ -16,7 +16,7 @@ import re
 from collections import defaultdict
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlsplit
 
 from .club_registry import ClubRegistry
@@ -27,9 +27,18 @@ INVARIANT_REPORT_SCHEMA = "cba-kb.semantic-invariant-report.v1"
 
 PRODUCTION_COUNTER_BASELINES: Dict[str, int] = {
     "enabled_invariants": 15,
+    "ppv_persons_count": 330,
+    "html_persons_count": 400,
+    "active_20_clubs_registered_total": 250,
+    "total_club_hyperlinks": 7300,
+    "coach_discrepancy_count": 1,
+    "overseas_tenures_count": 22,
+    "pages_with_lead_stats_summary": 300,
+    "html_career_stats_persons": 300,
+    "mcp_sharded_career_stats_persons": 300,
     "pre2025_bound_registration_rows": 1050,
-    "bio_positions_count": 52,
-    "bio_int_heights_count": 280,
+    "bio_positions_count": 300,
+    "bio_int_heights_count": 300,
 }
 
 _BARE_ENUM_RE = re.compile(
@@ -48,22 +57,55 @@ _PREDECESSOR_LINK_TARGETS = (
 
 class _DOMInspector(HTMLParser):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(convert_charrefs=True)
         self.in_a = 0
         self.text_outside_a: List[str] = []
         self.all_text: List[str] = []
         self.links: List[Tuple[str, str]] = []
         self._cur_href: Optional[str] = None
         self._cur_a_text: List[str] = []
+        self._header_stack: List[bool] = []
+        self._masthead_depth = 0
+        self._rawtext_depth = 0
+        self._text_buf: List[str] = []
+        self.text_segments: List[str] = []
+        self.body_deck_leak = False
+
+    def _flush_text(self) -> None:
+        if self._text_buf:
+            self.text_segments.append("".join(self._text_buf))
+            self._text_buf.clear()
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
-        if tag == "a":
+        self._flush_text()
+        tag_l = tag.lower()
+        attr_map = {str(k).lower(): (v or "") for k, v in attrs}
+        if tag_l in ("script", "style"):
+            self._rawtext_depth += 1
+        elif tag_l == "header":
+            cls_tokens = attr_map.get("class", "").split()
+            is_masthead = "masthead" in cls_tokens
+            self._header_stack.append(is_masthead)
+            if is_masthead:
+                self._masthead_depth += 1
+        elif tag_l == "p":
+            cls_tokens = attr_map.get("class", "").split()
+            if "deck" in cls_tokens and self._masthead_depth == 0:
+                self.body_deck_leak = True
+        if tag_l == "a":
             self.in_a += 1
-            self._cur_href = dict(attrs).get("href") or ""
+            self._cur_href = attr_map.get("href", "")
             self._cur_a_text = []
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "a" and self.in_a > 0:
+        self._flush_text()
+        tag_l = tag.lower()
+        if tag_l in ("script", "style") and self._rawtext_depth > 0:
+            self._rawtext_depth -= 1
+        elif tag_l == "header" and self._header_stack:
+            if self._header_stack.pop():
+                self._masthead_depth -= 1
+        if tag_l == "a" and self.in_a > 0:
             self.in_a -= 1
             if self.in_a == 0 and self._cur_href is not None:
                 self.links.append((self._cur_href, "".join(self._cur_a_text).strip()))
@@ -71,11 +113,17 @@ class _DOMInspector(HTMLParser):
                 self._cur_a_text = []
 
     def handle_data(self, data: str) -> None:
+        if self._rawtext_depth == 0:
+            self._text_buf.append(data)
         self.all_text.append(data)
         if self.in_a == 0:
             self.text_outside_a.append(data)
         else:
             self._cur_a_text.append(data)
+
+    def close(self) -> None:
+        super().close()
+        self._flush_text()
 
 
 def _season_years(val: Any) -> Optional[Tuple[int, int]]:
@@ -188,6 +236,7 @@ def _verified_reduction_reasons(
         "total_club_hyperlinks": {"registration", "person", "master_rows", "*"},
         "veteran_tenure_span_years": {"registration", "person", "master_rows", "*"},
         "overseas_tenures_count": {"overseas_tenures", "person", "*"},
+        "coach_discrepancy_count": {"coach_role_facets", "staff", "person", "*"},
         "coach_discrepancy_and_overseas_total": {"overseas_tenures", "person", "*"},
         "unique_evidence_urls_total": {"official_events", "story", "season_stats", "registration", "person", "*"},
     }
@@ -873,8 +922,16 @@ def run_semantic_invariants(
 
     broken_links_total = 0
     site_root_res = site_dir.resolve()
+    _escaped_html_tag_re = re.compile(r"<\s*/?(?:p|div|span)\b[^>]*>", flags=re.I)
     for _hf in sorted(site_dir.rglob("*.html")):
         _htxt = _hf.read_text(encoding="utf-8")
+        _hygiene_dom = _DOMInspector()
+        _hygiene_dom.feed(_htxt)
+        _hygiene_dom.close()
+        if any(_escaped_html_tag_re.search(_seg) for _seg in _hygiene_dom.text_segments):
+            _add_violation("INV-14", f"{_hf.relative_to(site_dir).as_posix()}:escaped_html_tag_literal")
+        if _hygiene_dom.body_deck_leak:
+            _add_violation("INV-14", f"{_hf.relative_to(site_dir).as_posix()}:body_deck_tag_leak")
         for _raw_href in re.findall(r'href="([^"]+)"', _htxt):
             _href_u = _html.unescape(_raw_href).strip()
             if not _href_u or _href_u.startswith("#"):
@@ -890,6 +947,47 @@ def run_semantic_invariants(
                 broken_links_total += 1
             elif not _target.exists():
                 broken_links_total += 1
+
+    # INV-14 (index & active-20 roster non-zero guard)
+    from .club_registry import _CLUB_SPECS as _INV_CLUB_SPECS
+
+    _require_all_20_active = bool(
+        counter_baselines and int(counter_baselines.get("active_20_clubs_registered_total") or 0) >= 20
+    )
+    _index_html_path = site_dir / "index.html"
+    if _index_html_path.is_file():
+        _index_txt = _index_html_path.read_text(encoding="utf-8")
+        for _m_li in re.finditer(
+            r'<li>\s*<a\s+href="clubs/([^"/]+)/index\.html"[^>]*>.*?</a>\s*（([^）]+)）\s*</li>',
+            _index_txt,
+            flags=re.S,
+        ):
+            _slug_li = _m_li.group(1).strip().lower()
+            _badge_li = _m_li.group(2).strip()
+            _oid_guess = _slug_li.upper()
+            _spec_li = _builtin_reg.get_spec(_oid_guess)
+            if _spec_li is not None and _spec_li.status == "HISTORICAL_DISSOLVED":
+                continue
+            if re.search(r"当季在册\s*0\s*人", _badge_li):
+                _club_sig_gt0 = False
+                _club_html_li = site_dir / "clubs" / _slug_li / "index.html"
+                if _club_html_li.is_file():
+                    _m_sig_li = re.search(
+                        r'当季在册</div><div class="signal-val">(\d+)</div>',
+                        _club_html_li.read_text(encoding="utf-8"),
+                    )
+                    if _m_sig_li and int(_m_sig_li.group(1)) > 0:
+                        _club_sig_gt0 = True
+                if _require_all_20_active or _club_sig_gt0:
+                    _add_violation("INV-14", f"index.html:active_club_zero_roster:{_slug_li}")
+
+    if _require_all_20_active:
+        for _spec_act in _INV_CLUB_SPECS:
+            if _spec_act.status == "HISTORICAL_DISSOLVED":
+                continue
+            _cc_act = club_cards_by_org.get(_spec_act.organization_id)
+            if not (isinstance(_cc_act, Mapping) and _cc_act.get("active_person_uids")):
+                _add_violation("INV-14", f"active_club_zero_roster:{_spec_act.organization_id}")
 
     # INV-13..15: Single-table entity uniqueness, alphabet/deck/unsourced-history hygiene, core section citations
     _han_re = re.compile(r"[\u4e00-\u9fff]")
@@ -1147,9 +1245,28 @@ def run_semantic_invariants(
         if isinstance(_b_h, int) and not isinstance(_b_h, bool) and _b_h > 0:
             bio_int_heights_count += 1
 
-    coach_discrepancy_count = sum(
-        1 for f in ds.coach_role_facets if isinstance(f, Mapping) and f.get("has_institutional_discrepancy")
-    )
+    _coach_disc_keys: Set[Tuple[str, str, str]] = set()
+
+    def _collect_coach_discrepancies(container: Any, fallback_oid: str = "") -> None:
+        if isinstance(container, Sequence) and not isinstance(container, (str, bytes)):
+            for item in container:
+                if isinstance(item, Mapping) and item.get("has_institutional_discrepancy"):
+                    _oid_c = str(item.get("organization_id") or fallback_oid).strip().upper()
+                    _ss_c = str(item.get("season") or "").strip()
+                    _nm_c = str(item.get("person_uid") or item.get("person_name") or item.get("name") or "").strip().casefold()
+                    _coach_disc_keys.add((_oid_c, _ss_c, _nm_c))
+        elif isinstance(container, Mapping):
+            _def_oid = str(container.get("organization_id") or fallback_oid).strip().upper()
+            for _fk_c in ("facets", "coach_role_facets", "staff"):
+                if container.get(_fk_c):
+                    _collect_coach_discrepancies(container[_fk_c], fallback_oid=_def_oid)
+            if isinstance(container.get("clubs"), Mapping):
+                for _ck_c, _cv_c in container["clubs"].items():
+                    _collect_coach_discrepancies(_cv_c, fallback_oid=str(_ck_c))
+
+    _collect_coach_discrepancies(getattr(ds, "coach_role_facets", None))
+    _collect_coach_discrepancies(getattr(ds, "shenzhen_pilot_context", None))
+    coach_discrepancy_count = len(_coach_disc_keys)
     overseas_tenures_count = len(ds.overseas_tenures)
     counter_metrics: Dict[str, int] = {
         "ppv_persons_count": len(ppv_persons_list),

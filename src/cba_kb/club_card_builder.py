@@ -658,6 +658,73 @@ def build_club_panorama_card(
             return {}
         return cand
 
+    # Build cross-season foreign attribute inheritance (UID-first, unambiguous name only when UID absent)
+    def _clean_foreign_attr(val: Any) -> str:
+        if val is None or isinstance(val, bool):
+            return ""
+        s = str(val).strip()
+        return "" if s in ("", "-", "—", "NONE", "None", "null", "NULL") else s
+
+    _foreign_name_uids: Dict[str, set[str]] = {}
+    _all_foreign_candidates: List[Mapping[str, Any]] = []
+    for _ss_rev in reversed(season_list):
+        _all_foreign_candidates.extend(roster_by_season[_ss_rev]["foreign"])
+    _all_foreign_candidates.extend(
+        sorted(
+            (fr for fr in (foreign_rows or ()) if isinstance(fr, Mapping)),
+            key=lambda x: str(x.get("season") or ""),
+            reverse=True,
+        )
+    )
+    for _fr in _all_foreign_candidates:
+        _f_uid = str(_fr.get("person_uid") or _fr.get("player_uid") or "").strip()
+        _f_zh = _clean_foreign_attr(
+            _fr.get("player_zh") or _fr.get("canonical_name") or _fr.get("player_name")
+        )
+        if _f_zh and _f_uid:
+            _foreign_name_uids.setdefault(_f_zh.casefold(), set()).add(_f_uid)
+
+    foreign_cross_by_uid: Dict[str, Dict[str, Any]] = {}
+    foreign_cross_by_name: Dict[str, Dict[str, Any]] = {}
+    for _fr in _all_foreign_candidates:
+        _f_uid = str(_fr.get("person_uid") or _fr.get("player_uid") or "").strip()
+        _f_zh = _clean_foreign_attr(
+            _fr.get("player_zh") or _fr.get("canonical_name") or _fr.get("player_name")
+        )
+        _f_en_raw = _fr.get("player_en") or _fr.get("player_name_en") or (
+            _fr.get("player") if str(_fr.get("player") or "").strip() != _f_zh else None
+        )
+        _f_en = clean_foreign_english_name(_f_en_raw, zh_name=_f_zh)
+        _f_h = coerce_int_metric(_fr.get("height_cm"), suffix="cm")
+        _f_by = _clean_foreign_attr(_fr.get("birth_year"))
+        if not _f_by and isinstance(_fr.get("birth_date"), str) and len(_fr["birth_date"]) >= 4:
+            _f_by = _clean_foreign_attr(_fr["birth_date"][:4])
+        _attrs = {
+            "player_en": _f_en or "",
+            "position": _clean_foreign_attr(_fr.get("position")),
+            "jersey_number": _clean_foreign_attr(_fr.get("jersey_number")),
+            "nationality": _clean_foreign_attr(_fr.get("nationality")),
+            "height_cm": _f_h,
+            "birth_year": _f_by,
+        }
+        if _f_uid:
+            _bucket_u = foreign_cross_by_uid.setdefault(_f_uid, {})
+            for _ak, _av in _attrs.items():
+                if _av not in ("", None) and _ak not in _bucket_u:
+                    _bucket_u[_ak] = _av
+        if _f_zh and len(_foreign_name_uids.get(_f_zh.casefold(), set())) <= 1:
+            _bucket_n = foreign_cross_by_name.setdefault(_f_zh.casefold(), {})
+            for _ak, _av in _attrs.items():
+                if _av not in ("", None) and _ak not in _bucket_n:
+                    _bucket_n[_ak] = _av
+
+    def _resolve_foreign_cross(p_uid: str, p_zh: str) -> Mapping[str, Any]:
+        if p_uid:
+            return foreign_cross_by_uid.get(p_uid) or {}
+        if p_zh and p_zh not in ("-", "—"):
+            return foreign_cross_by_name.get(p_zh.casefold()) or {}
+        return {}
+
     # Extract club honors if provided (supports cba-kb.club-honors.v1 top-level or per-club mapping)
     _club_honor_entry: Mapping[str, Any] = {}
     if isinstance(club_honors, Mapping):
@@ -893,19 +960,51 @@ def build_club_panorama_card(
                     p_en_raw = r.get("player_en") or r.get("player_name_en") or (
                         r.get("player") if str(r.get("player") or "").strip() != p_zh else None
                     )
-                    p_en = clean_foreign_english_name(p_en_raw, zh_name=p_zh) or "—"
                     p_uid = str(r.get("person_uid") or r.get("player_uid") or "").strip()
+                    cross_m = _resolve_foreign_cross(p_uid, p_zh)
                     bio_m = _resolve_roster_bio(p_uid, p_zh)
-                    pos = str(r.get("position") or bio_m.get("position") or "-").strip()
-                    jersey = str(r.get("jersey_number") or bio_m.get("jersey_number") or "-").strip()
-                    nat = str(r.get("nationality") or bio_m.get("nationality") or "—").strip()
-                    h_raw = coerce_int_metric(bio_m.get("height_cm"), suffix="cm")
+                    p_en = (
+                        clean_foreign_english_name(p_en_raw, zh_name=p_zh)
+                        or _clean_foreign_attr(cross_m.get("player_en"))
+                        or "—"
+                    )
+                    pos = (
+                        _clean_foreign_attr(r.get("position"))
+                        or _clean_foreign_attr(cross_m.get("position"))
+                        or _clean_foreign_attr(bio_m.get("position"))
+                        or "—"
+                    )
+                    jersey = (
+                        _clean_foreign_attr(r.get("jersey_number"))
+                        or _clean_foreign_attr(cross_m.get("jersey_number"))
+                        or _clean_foreign_attr(bio_m.get("jersey_number"))
+                        or "—"
+                    )
+                    nat = (
+                        _clean_foreign_attr(r.get("nationality"))
+                        or _clean_foreign_attr(cross_m.get("nationality"))
+                        or _clean_foreign_attr(bio_m.get("nationality"))
+                        or "—"
+                    )
+                    h_raw = None
+                    for _h_cand in (r.get("height_cm"), cross_m.get("height_cm"), bio_m.get("height_cm")):
+                        h_raw = coerce_int_metric(_h_cand, suffix="cm")
+                        if h_raw is not None:
+                            break
                     height_v = f"{h_raw}cm" if h_raw is not None else "—"
-                    by_raw = bio_m.get("birth_year")
-                    birth_v = str(by_raw or "—").strip() or "—"
+                    by_raw = (
+                        _clean_foreign_attr(r.get("birth_year"))
+                        or _clean_foreign_attr(cross_m.get("birth_year"))
+                        or _clean_foreign_attr(bio_m.get("birth_year"))
+                    )
+                    if not by_raw and isinstance(r.get("birth_date"), str) and len(r["birth_date"]) >= 4:
+                        by_raw = _clean_foreign_attr(r["birth_date"][:4])
+                    if not by_raw and isinstance(bio_m.get("birth_date"), str) and len(bio_m["birth_date"]) >= 4:
+                        by_raw = _clean_foreign_attr(bio_m["birth_date"][:4])
+                    birth_v = by_raw or "—"
                     if is_public:
-                        p_zh = _sanitize_public_free_text(p_zh, fallback="-")
-                        p_en = _sanitize_public_free_text(p_en, fallback="-")
+                        p_zh = _sanitize_public_free_text(p_zh, fallback="—")
+                        p_en = _sanitize_public_free_text(p_en, fallback="—")
                     if include_bio:
                         lines.append(f"| {p_zh} | {p_en} | {pos} | {jersey} | {nat} | {height_v} | {birth_v} |")
                     else:
@@ -1001,6 +1100,51 @@ def build_club_panorama_card(
                         if other.get("has_institutional_discrepancy"):
                             winner["has_institutional_discrepancy"] = True
                     deduped_facets.append(winner)
+
+            # Second pass: coalesce complementary institutional facets (e.g. league_listed_role
+            # from team_staff_snapshots + club_appointed_role/discrepancy from pilot context)
+            # for the same (org, season, coach) when UIDs and non-empty roles do not conflict.
+            merged_comp: List[Dict[str, Any]] = []
+            for item in deduped_facets:
+                i_uid = str(item.get("person_uid") or "").strip()
+                i_name = str(item.get("person_name") or item.get("person_uid") or "-").strip().casefold()
+                i_season = str(item.get("season") or "").strip()
+                matched = False
+                for existing in merged_comp:
+                    e_uid = str(existing.get("person_uid") or "").strip()
+                    e_name = str(existing.get("person_name") or existing.get("person_uid") or "-").strip().casefold()
+                    e_season = str(existing.get("season") or "").strip()
+                    if (e_season, e_name) != (i_season, i_name):
+                        continue
+                    if (
+                        e_uid.startswith("PERS-")
+                        and i_uid.startswith("PERS-")
+                        and e_uid != i_uid
+                    ):
+                        continue
+                    el = normalize_coach_role_code(existing.get("league_listed_role")) if _non_empty_facet_val(existing.get("league_listed_role")) else ""
+                    il = normalize_coach_role_code(item.get("league_listed_role")) if _non_empty_facet_val(item.get("league_listed_role")) else ""
+                    ec = normalize_coach_role_code(existing.get("club_appointed_role")) if _non_empty_facet_val(existing.get("club_appointed_role")) else ""
+                    ic = normalize_coach_role_code(item.get("club_appointed_role")) if _non_empty_facet_val(item.get("club_appointed_role")) else ""
+                    if (el and il and el != il) or (ec and ic and ec != ic):
+                        continue
+                    for rk in (
+                        "person_uid",
+                        "league_listed_role",
+                        "club_appointed_role",
+                        "gameday_acting_role",
+                        "discrepancy_code",
+                        "discrepancy_explanation",
+                    ):
+                        if not _non_empty_facet_val(existing.get(rk)) and _non_empty_facet_val(item.get(rk)):
+                            existing[rk] = item[rk]
+                    if item.get("has_institutional_discrepancy"):
+                        existing["has_institutional_discrepancy"] = True
+                    matched = True
+                    break
+                if not matched:
+                    merged_comp.append(dict(item))
+            deduped_facets = merged_comp
 
         staff_seasons_present = sorted(
             {str(fd.get("season") or "").strip() for fd in deduped_facets if str(fd.get("season") or "").strip()}
@@ -1574,6 +1718,7 @@ def build_club_panorama_card(
         "organization_id": organization_id,
         "club_name": club_name,
         "short_name": short_name,
+        "club_status": club_status,
         "seasons": season_list,
         "visibility": vis,
         "card_style": style,
