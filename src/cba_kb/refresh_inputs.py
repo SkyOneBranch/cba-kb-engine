@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
 from hashlib import sha256
 import csv
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import tarfile
+from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from .canonical_projection import (
@@ -20,13 +22,388 @@ from .canonical_projection import (
     validate_iso_date_or_none,
 )
 from .common import atomic, canonical_json_bytes
-from .file_handoff import original_digest, read_member, snapshot_paths, verified_snapshot
+from .file_handoff import CONTRACT_VERSION_02X, original_digest, read_member, snapshot_paths, verified_snapshot
 from .identity_links import jsonl_bytes
 from .mcp_tools import _parse_json_or_jsonl_bytes
 from .social_workbench import clean_social_url_and_share_text
 
 CONTROLS = {"coverage_scope.json", "public_rights_revocations.jsonl", "source_deletions.jsonl"}
 COLLECTOR_ROWS = {"registration_roster.jsonl", "social_accounts.jsonl"}
+OPERATIONAL_METADATA_FILES = {
+    "domain_coverage.json",
+    "runs.jsonl",
+    "operational_checkpoint.json",
+}
+MAX_SHARED_CORE_MEMBER_BYTES = 50 * 1024 * 1024
+MAX_SHARED_CORE_TOTAL_BYTES = 256 * 1024 * 1024
+MAX_SHARED_CORE_MEMBERS = 5000
+
+CONSUMABLE_DOMAIN_CONTRACTS: dict[str, dict[str, Any]] = {
+    "organization_profiles.json": {
+        "contract_family": "0.2.x",
+        "required_fields": ("organizations",),
+        "optional_fields": ("schema",),
+        "merge_strategy": "array_by_key",
+        "array_field": "organizations",
+        "key_field": "organization_id",
+        "historical": True,
+    },
+    "person_registry.json": {
+        "contract_family": "0.2.x",
+        "required_fields": ("persons",),
+        "optional_fields": ("schema",),
+        "merge_strategy": "array_by_key",
+        "array_field": "persons",
+        "key_field": "person_uid",
+        "historical": True,
+    },
+    "person_bio_profiles.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("profiles", "schema"),
+        "merge_strategy": "array_by_key",
+        "array_field": "profiles",
+        "key_field": "person_uid",
+        "historical": True,
+    },
+    "person_bio_profiles.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": ("person_uid",),
+        "optional_fields": ("birth_date", "height_cm", "weight_kg", "evidence_refs"),
+        "merge_strategy": "table_by_key",
+        "key_field": "person_uid",
+        "historical": True,
+    },
+    "bio_profiles.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("profiles", "schema"),
+        "merge_strategy": "array_by_key",
+        "array_field": "profiles",
+        "key_field": "person_uid",
+        "historical": True,
+    },
+    "social_profiles.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("profiles", "schema"),
+        "merge_strategy": "array_by_key",
+        "array_field": "profiles",
+        "key_field": None,
+        "historical": True,
+    },
+    "club_season_roster_ledger": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("person_uid", "organization_id", "season", "registration_type", "contract_category", "status"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "master_rows": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("record_key", "person_uid", "season", "organization_id", "contract_category"),
+        "merge_strategy": "table_by_key",
+        "key_field": "record_key",
+        "historical": True,
+    },
+    "foreign_rows": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("record_key", "person_uid", "player_zh", "season", "status_code", "identity_track"),
+        "merge_strategy": "table_by_key",
+        "key_field": "record_key",
+        "historical": True,
+    },
+    "registration_time_slices": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("record_id", "person_uid", "organization_id", "season"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "registration_roster.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": ("organization_id", "season", "registration_type"),
+        "optional_fields": ("person_uid", "canonical_name", "status", "published_at", "effective_at", "contract_category", "raw_sha256", "source_url"),
+        "merge_strategy": "collector_rows",
+        "historical": False,
+    },
+    "staff_snapshots": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("organization_id", "season", "person_uid", "role"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "team_staff_snapshots": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("organization_id", "season", "person_uid", "role"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "story_records": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("story_id", "title", "source_url", "raw_sha256"),
+        "merge_strategy": "table_by_key",
+        "key_field": "story_id",
+        "historical": True,
+    },
+    "official_events": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("event_id", "revision_id", "source_url", "raw_sha256"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "social_posts": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("platform", "post_id", "person_uid", "organization_id"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "social_posts_index.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("platform", "post_id"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "social_accounts.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": ("organization_id", "platform"),
+        "optional_fields": ("profile_url", "status", "raw_sha256"),
+        "merge_strategy": "collector_rows",
+        "historical": False,
+    },
+    "social_focus.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("schema", "focus"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "social_accounts_workbench.csv": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": (),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "overseas_tenures": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("person_uid", "organization_name", "tenure_type"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "person_overseas_tenures": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("person_uid", "organization_name", "tenure_type"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "youth_national_tenures": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("person_uid", "organization_name"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "ruleset_versions": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("season", "ruleset"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "identity_links": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("link_id", "external_system", "external_id", "person_uid"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "identity_unmerge_ledger": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("operation_id", "person_uid", "target_person_uid", "record_key", "raw_sha256"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "identity_registry.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("players", "record_links", "schema"),
+        "merge_strategy": "replace",
+        "historical": True,
+    },
+    "career_stats": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("person_uid", "season", "season_stats", "game_logs"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "season_stats": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("record_id", "person_uid", "season", "points", "raw_sha256"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "game_logs": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("record_id", "person_uid", "game_date", "raw_sha256"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "coach_role_facets": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("clubs", "facets", "organization_id"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "coverage_ledger": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("records",),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "club_season_standings.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": ("organization_id", "season"),
+        "optional_fields": ("wins", "losses", "reg_rank", "playoff_finish", "playoff_finish_code"),
+        "merge_strategy": "replace",
+        "historical": True,
+    },
+    "club_honors.json": {
+        "contract_family": "0.2.x",
+        "required_fields": ("clubs",),
+        "optional_fields": ("schema", "generated_at", "summary"),
+        "merge_strategy": "replace",
+        "historical": True,
+    },
+    "retired_jerseys_sourced.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": ("organization_id", "jersey_number", "player_name", "source_url", "raw_sha256"),
+        "optional_fields": ("schema", "note", "retired_year"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "active_status_reconcile_signals.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("schema", "signals"),
+        "merge_strategy": "replace",
+        "historical": True,
+    },
+    "pinyin_lookup.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("schema", "entries"),
+        "merge_strategy": "replace",
+        "historical": True,
+    },
+    "foreigner_origins.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("person_uid", "nationality", "raw_sha256"),
+        "merge_strategy": "replace",
+        "historical": True,
+    },
+    "unresolved_registrations.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("person_uid", "organization_id", "season"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "demand_receipts.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("query", "miss_reason"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "shenzhen_pilot_context.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("organization_id", "coach_role_facets"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "coverage_scope.json": {
+        "contract_family": "0.2.x",
+        "required_fields": ("schema", "scopes"),
+        "optional_fields": (),
+        "merge_strategy": "control",
+        "historical": False,
+    },
+    "public_rights_revocations.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": ("schema", "operation_id", "domain", "record_id", "organization_id", "channels", "operated_at", "raw_sha256"),
+        "optional_fields": ("source_url",),
+        "merge_strategy": "control",
+        "historical": False,
+    },
+    "source_deletions.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": ("schema", "operation_id", "domain", "record_id", "organization_id", "operated_at", "raw_sha256"),
+        "optional_fields": ("source_url",),
+        "merge_strategy": "control",
+        "historical": False,
+    },
+    "story_candidates.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("candidate_id", "title"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "negative_receipts.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("receipt_id", "expires_at"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "trusted_seed_attestation.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("schema", "attestation"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "operational_checkpoint.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("release_id", "observed_until", "target_season", "freshness", "code_commit"),
+        "merge_strategy": "metadata",
+        "historical": False,
+    },
+    "domain_coverage.json": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("schema", "freshness"),
+        "merge_strategy": "metadata",
+        "historical": False,
+    },
+    "runs.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("checked_at", "last_success_at", "source_health"),
+        "merge_strategy": "metadata",
+        "historical": False,
+    },
+}
 _HISTORY_ARRAYS = {
     "organization_profiles.json": ("organizations", "organization_id"),
     "person_registry.json": ("persons", "person_uid"),
@@ -49,6 +426,105 @@ def tree_hash(index):
     return sha256(canonical_json_bytes(index)).hexdigest()
 
 
+_SKIP_ADMISSION_FILES = {
+    "manifest.json",
+    "shard_manifest.json",
+    "collector_shard_manifest.json",
+    ".identity-links.lock",
+    "shared_core.tar.gz",
+    "evidence_receipts.json",
+}
+
+
+def unpack_shared_core_tar(tar_bytes: bytes | None) -> dict[str, bytes]:
+    """Safely stream and unpack regular files from shared_core.tar.gz into an in-memory map."""
+    if not tar_bytes:
+        return {}
+    unpacked: dict[str, bytes] = {}
+    total_bytes = 0
+    member_count = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+            for member in tf:
+                member_count += 1
+                if member_count > MAX_SHARED_CORE_MEMBERS:
+                    raise ValueError("SHARED_CORE_MEMBER_LIMIT_EXCEEDED")
+                raw_name = member.name
+                if "\\" in raw_name or "\x00" in raw_name or ":" in raw_name or raw_name.startswith("/"):
+                    raise ValueError("INVALID_SHARED_CORE_PATH")
+                raw_parts = raw_name.split("/")
+                if member.isdir() and len(raw_parts) > 1 and raw_parts[-1] == "":
+                    raw_parts = raw_parts[:-1]
+                if raw_parts and raw_parts[0] == ".":
+                    raw_parts = raw_parts[1:]
+                    if not raw_parts:
+                        if member.isdir():
+                            total_bytes += 512
+                            if total_bytes > MAX_SHARED_CORE_TOTAL_BYTES:
+                                raise ValueError("SHARED_CORE_ARCHIVE_TOO_LARGE")
+                            continue
+                        raise ValueError("INVALID_SHARED_CORE_PATH")
+                if not raw_parts or any(p in ("", ".", "..") for p in raw_parts):
+                    raise ValueError("INVALID_SHARED_CORE_PATH")
+                if member.isdir():
+                    total_bytes += 512
+                    if total_bytes > MAX_SHARED_CORE_TOTAL_BYTES:
+                        raise ValueError("SHARED_CORE_ARCHIVE_TOO_LARGE")
+                    continue
+                if not member.isreg() or member.issym() or member.islnk():
+                    raise ValueError("INVALID_SHARED_CORE_MEMBER")
+                if member.size < 0 or member.size > MAX_SHARED_CORE_MEMBER_BYTES:
+                    raise ValueError("SHARED_CORE_MEMBER_TOO_LARGE")
+                total_bytes += 512 + member.size
+                if total_bytes > MAX_SHARED_CORE_TOTAL_BYTES:
+                    raise ValueError("SHARED_CORE_ARCHIVE_TOO_LARGE")
+                norm = "/".join(raw_parts)
+                rel = norm[5:] if norm.startswith("data/") else norm
+                if not rel or rel in _SKIP_ADMISSION_FILES:
+                    continue
+                if rel in unpacked:
+                    raise ValueError("DUPLICATE_SHARED_CORE_MEMBER")
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    raise ValueError("INVALID_SHARED_CORE_MEMBER")
+                payload = extracted.read(MAX_SHARED_CORE_MEMBER_BYTES + 1)
+                if len(payload) > MAX_SHARED_CORE_MEMBER_BYTES:
+                    raise ValueError("SHARED_CORE_MEMBER_TOO_LARGE")
+                unpacked[rel] = payload
+    except tarfile.TarError as exc:
+        raise ValueError("INVALID_SHARED_CORE_ARCHIVE") from exc
+    return unpacked
+
+
+def match_domain_contract(relative_path: str) -> str | None:
+    """Return the matching key in CONSUMABLE_DOMAIN_CONTRACTS, or None if unknown."""
+    norm = relative_path.replace("\\", "/").lstrip("./")
+    if norm in _SKIP_ADMISSION_FILES:
+        return None
+    if norm.startswith(("evidence/", "inbox/", "shards/")):
+        return None
+    p = PurePosixPath(norm)
+    fname = p.name
+    stem = p.stem
+    if norm in CONSUMABLE_DOMAIN_CONTRACTS:
+        return norm
+    if fname in CONSUMABLE_DOMAIN_CONTRACTS:
+        return fname
+    if stem in CONSUMABLE_DOMAIN_CONTRACTS:
+        return stem
+    if fname.startswith("season_stats") and p.suffix in {".json", ".jsonl"}:
+        return "season_stats"
+    if "game_logs" in p.parts[:-1] and p.suffix in {".json", ".jsonl"}:
+        return "game_logs"
+    if p.parts and p.parts[0] == "clubs" and fname in {"club_pack.json", "club_context.json"}:
+        return "organization_profiles.json"
+    if p.suffix == ".csv" and ("注册" in norm or "registration" in norm.lower() or stem in {"master", "foreign_rows", "master_rows"}):
+        return "master_rows"
+    if norm == "player_identity/identity_registry.json":
+        return "identity_registry.json"
+    return None
+
+
 @dataclass(frozen=True)
 class RefreshInput:
     path: Path
@@ -56,6 +532,15 @@ class RefreshInput:
     manifest_sha: str | None
     version: str
     batch_id: str | None
+    unpacked_files: dict[str, bytes] = field(default_factory=dict)
+
+    def expanded_files(self) -> dict[str, bytes]:
+        if self.unpacked_files:
+            return {**self.unpacked_files, **self.files}
+        tar_blob = self.files.get("shared_core.tar.gz")
+        if tar_blob:
+            return {**unpack_shared_core_tar(tar_blob), **self.files}
+        return dict(self.files)
 
     def digest(self):
         return tree_hash({name: sha256(blob).hexdigest() for name, blob in self.files.items()})
@@ -73,11 +558,99 @@ def read_input(root):
     manifest_sha, verified = verified_snapshot(root, paths)
     files = {name: verified[name] if name in verified else read_member(root, name) for name in paths}
     manifest = json.loads(files["manifest.json"]) if manifest_sha else {}
+    unpacked = unpack_shared_core_tar(files.get("shared_core.tar.gz"))
     return RefreshInput(
         root, files, manifest_sha,
         manifest.get("contract_version") or manifest.get("schema_version") or "legacy",
         manifest.get("batch_id"),
+        unpacked,
     )
+
+
+def _validate_admitted_contract(rel: str, blob: bytes, contract_key: str) -> None:
+    """Verify admitted domain payload structure and declared required_fields."""
+    if contract_key == "demand_receipts.jsonl":
+        # Demand receipts use line-tolerant diagnostic parsing in downstream quarantine.
+        return
+    contract = CONSUMABLE_DOMAIN_CONTRACTS.get(contract_key)
+    if not contract:
+        return
+    p = PurePosixPath(rel)
+    fname = p.name
+    required = tuple(contract.get("required_fields") or ())
+    if p.suffix == ".json":
+        try:
+            parsed = json.loads(blob.decode("utf-8"))
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}") from exc
+        if fname in {"club_pack.json", "club_context.json"}:
+            if not isinstance(parsed, dict):
+                raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+            return
+        if required:
+            if not isinstance(parsed, dict):
+                raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+            for req_field in required:
+                if req_field not in parsed or parsed[req_field] is None:
+                    raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+                if isinstance(parsed[req_field], str) and not parsed[req_field].strip():
+                    raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+            array_field = contract.get("array_field")
+            if array_field and array_field in required and not isinstance(parsed[array_field], list):
+                raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+            if "scopes" in required and not isinstance(parsed.get("scopes"), list):
+                raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+            if "clubs" in required and not isinstance(parsed.get("clubs"), (dict, list)):
+                raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+        elif not isinstance(parsed, (dict, list)):
+            raise ValueError(f"CONTRACT_VALIDATION_FAILED:{rel}")
+    elif p.suffix == ".jsonl":
+        err = "REGISTRATION_INPUT_INVALID" if contract_key == "registration_roster.jsonl" else f"CONTRACT_VALIDATION_FAILED:{rel}"
+        try:
+            text = blob.decode("utf-8")
+        except UnicodeError as exc:
+            raise ValueError(err) from exc
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                raise ValueError(err) from exc
+            if not isinstance(row, dict):
+                raise ValueError(err)
+            for req_field in required:
+                val = row.get(req_field)
+                if req_field not in row or val is None:
+                    raise ValueError(err)
+                if isinstance(val, str) and not val.strip():
+                    raise ValueError(err)
+                if isinstance(val, (list, dict)) and not val:
+                    raise ValueError(err)
+
+
+def inspect_domain_admission(source: RefreshInput) -> dict[str, Any]:
+    """Classify admitted vs unsupported domains against CONSUMABLE_DOMAIN_CONTRACTS."""
+    expanded = source.expanded_files()
+    admitted: list[str] = []
+    unsupported: list[str] = []
+    for rel in sorted(expanded):
+        if rel in _SKIP_ADMISSION_FILES or rel.startswith(("evidence/", "inbox/", "shards/")):
+            continue
+        contract_key = match_domain_contract(rel)
+        if contract_key is not None:
+            _validate_admitted_contract(rel, expanded[rel], contract_key)
+            admitted.append(rel)
+        else:
+            unsupported.append(rel)
+    version = str(source.version or "legacy")
+    schema_family = "0.2.x" if CONTRACT_VERSION_02X.fullmatch(version) else version
+    return {
+        "schema_family": schema_family,
+        "contract_version": version,
+        "admitted_domains": admitted,
+        "unsupported_domains": unsupported,
+    }
 
 
 def json_objects(blob, error):
@@ -163,7 +736,8 @@ def _authority(url, *, control=False):
 
 
 def trusted_controls(source, name):
-    blob = source.files.get(name)
+    files_map = source.expanded_files() if hasattr(source, "expanded_files") else source.files
+    blob = files_map.get(name)
     if blob is None or source.manifest_sha is None:
         return []
     code = "INVALID_REFRESH_CONTROL"
@@ -185,13 +759,17 @@ def trusted_controls(source, name):
 
 
 def verified_evidence(source, digest):
+    files_map = source.expanded_files() if hasattr(source, "expanded_files") else source.files
     return isinstance(digest, str) and any(
         original_digest(name) == digest and sha256(blob).hexdigest() == digest
-        for name, blob in source.files.items() if name.startswith("evidence/")
+        for name, blob in files_map.items() if name.startswith("evidence/")
     )
 
 
 def _is_historical(name):
+    contract_key = match_domain_contract(name)
+    if contract_key and CONSUMABLE_DOMAIN_CONTRACTS.get(contract_key, {}).get("historical"):
+        return True
     path = Path(name)
     return (
         name in _HISTORY_ARRAYS or path.stem in _HISTORY_TABLES
@@ -268,20 +846,47 @@ def _merge_csv(old, new):
     return stream.getvalue().encode("utf-8")
 
 
+def _expand_history_source(item) -> dict[str, bytes]:
+    if hasattr(item, "expanded_files"):
+        return item.expanded_files()
+    if isinstance(item, Mapping):
+        tar_blob = item.get("shared_core.tar.gz")
+        if tar_blob:
+            return {**unpack_shared_core_tar(tar_blob), **item}
+        return dict(item)
+    return {}
+
+
 def assemble_business_files(latest, history, previous):
     """Keep previous business inputs and merge named domains from read-only roots."""
     files = {}
-    for source in (*previous, *history, latest.files):
+    latest_files = latest.expanded_files() if hasattr(latest, "expanded_files") else dict(latest.files)
+    history_maps = [_expand_history_source(item) for item in history]
+    for source in (*previous, *history_maps, latest_files):
+        is_latest = source is latest_files
         for name, blob in source.items():
-            if source is not latest.files and not _is_historical(name):
+            if not name.startswith(("evidence/", "inbox/", "shards/")) and name not in _SKIP_ADMISSION_FILES:
+                contract_key = match_domain_contract(name)
+                if contract_key is None:
+                    continue
+            else:
+                contract_key = None
+            if not is_latest and not _is_historical(name):
                 continue
+            contract = CONSUMABLE_DOMAIN_CONTRACTS.get(contract_key or "", {})
+            strategy = contract.get("merge_strategy")
             old = files.get(name)
             if old is not None and old != blob and name in _HISTORY_ARRAYS:
                 blob = _merge_array(name, old, blob)
             elif old is not None and old != blob and _is_historical(name) and Path(name).suffix == ".csv":
                 blob = _merge_csv(old, blob)
-            elif old is not None and old != blob and _is_historical(name) and Path(name).suffix in {".json", ".jsonl"}:
-                if Path(name).name not in {"club_pack.json", "club_context.json"}:
+            elif (
+                old is not None and old != blob and _is_historical(name)
+                and strategy != "replace"
+                and Path(name).suffix in {".json", ".jsonl"}
+                and Path(name).name not in {"club_pack.json", "club_context.json"}
+            ):
+                if name.endswith(".jsonl") or (old.lstrip().startswith(b"[") and blob.lstrip().startswith(b"[")):
                     existing = {}
                     for row in _parse_json_or_jsonl_bytes(old) + _parse_json_or_jsonl_bytes(blob):
                         existing[_row_key(name, row) or canonical_json_bytes(row)] = row
@@ -318,7 +923,8 @@ def registration_rows(source, people, orgs, quarantine, *, uid_remap=None):
             owner_by_id[str(pid)].add(uid)
     remap = uid_remap or {}
     output = []
-    for row in json_objects(source.files.get("registration_roster.jsonl"), "REGISTRATION_INPUT_INVALID"):
+    files_map = source.expanded_files() if hasattr(source, "expanded_files") else source.files
+    for row in json_objects(files_map.get("registration_roster.jsonl"), "REGISTRATION_INPUT_INVALID"):
         raw_uid, org = row.get("person_uid"), row.get("organization_id")
         uid = remap.get(raw_uid, raw_uid) if isinstance(raw_uid, str) else raw_uid
         pid = row.get("provider_player_id")
@@ -569,7 +1175,8 @@ def registration_projection(
 
 def collector_accounts(source, orgs, people, quarantine, *, require_manifest: bool = True):
     profiles = []
-    for row in json_objects(source.files.get("social_accounts.jsonl"), "SOCIAL_ACCOUNTS_INPUT_INVALID"):
+    files_map = source.expanded_files() if hasattr(source, "expanded_files") else source.files
+    for row in json_objects(files_map.get("social_accounts.jsonl"), "SOCIAL_ACCOUNTS_INPUT_INVALID"):
         if row.get("status") != "VERIFIED":
             quarantine["SOCIAL_SLOT_NOT_VERIFIED"] += 1
             continue

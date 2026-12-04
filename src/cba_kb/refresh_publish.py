@@ -242,7 +242,7 @@ def portal_inventory(club_entries, person_cards, roster, notices, pages):
             for row in career.get(lane, []):
                 season = row.get("season")
                 if season:
-                    identity = identifier_hash([uid, lane, season, row.get("scope"), row.get("team_id") or row.get("team_name")])
+                    identity = row.get("record_id") or identifier_hash([uid, lane, season, row.get("scope"), row.get("team_id") or row.get("team_name")])
                     add(path, "season_stats", identity, orgs, phrases=[season])
         bio = card.get("bio_profile") or {}
         for field in ("birth_place", "nationality", "position", "current_role"):
@@ -282,7 +282,9 @@ def story_merges(raw, clustered):
 
 
 def applies(operation, domain, record_id, orgs):
-    return (operation["domain"] == domain and record_id == operation["record_id"]
+    op_domain = operation["domain"]
+    domain_matches = (op_domain == domain) or (domain == "person" and op_domain == "persons")
+    return (domain_matches and record_id == operation["record_id"]
             and operation["organization_id"] in orgs)
 
 
@@ -321,8 +323,14 @@ def audit_content(previous, inventory, pages, merges, revocations, disposals=(),
     return rows
 
 
-def persist_operations(path, source, filename):
+def persist_operations(path, source, filename, *, observed_until: str | None = None):
     data = read_json(path, {})
+    now_instant = _instant(utc_now())
+    cutoff_instant = now_instant
+    if observed_until and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(observed_until)[:10]):
+        horizon_instant = _instant(f"{str(observed_until)[:10]}T23:59:59+00:00")
+        if horizon_instant > cutoff_instant:
+            cutoff_instant = horizon_instant
     for row in trusted_controls(source, filename):
         schema = {"public_rights_revocations.jsonl": "cba-kb.public-rights-revocation.v1",
                   "source_deletions.jsonl": "cba-kb.source-deletion.v1"}[filename]
@@ -339,7 +347,7 @@ def persist_operations(path, source, filename):
             when = _instant(row["operated_at"])
         except (KeyError, ValueError):
             raise ValueError("INVALID_REFRESH_CONTROL") from None
-        if when > _instant(utc_now()):
+        if when > cutoff_instant:
             continue
         operation = {key: row[key] for key in ("operation_id", "domain", "record_id", "organization_id")}
         operation["operated_at"] = when
@@ -412,9 +420,22 @@ class RefreshPublication:
             readback = digest_tree(self.target, omit_receipt=True)
             if readback != candidate_sha:
                 raise ValueError("PUBLISH_READBACK_MISMATCH")
+            shards_dir = self.target / "shards"
+            if (shards_dir / "shard_manifest.json").is_file():
+                from .mcp_tools import KnowledgeDataset
+
+                KnowledgeDataset.from_sharded_dir(shards_dir)
             data["outputs"]["readback_tree_sha256"] = readback
             data["replacement"]["stage"] = "CONFIRMED"
             data["utc_finished"] = utc_now()
+            if isinstance(data.get("import_stages"), dict):
+                data["import_stages"]["ACTIVATED"] = {
+                    "status": "PASSED",
+                    "passed": True,
+                    "readback_verified": True,
+                    "readback_tree_sha256": readback,
+                    "shard_manifest_sha256": data.get("shard_manifest_sha256"),
+                }
             write_json(self.target / RECEIPT, data)
             self.journal.unlink()
             _fsync_parent_dir(self.journal.parent)
@@ -466,4 +487,7 @@ def receipt_fields(transaction, source, history, candidate, data, rows, tier_che
             "entered_publish": True, "stage": "PUBLISH_STARTED", "recovery": transaction.recovery,
         },
         outcomes=outcomes,
+        import_stages=data.get("import_stages"),
+        unsupported_domains=data.get("unsupported_domains", []),
+        noop_business_short_circuit=bool(data.get("noop_business_short_circuit", False)),
     )
