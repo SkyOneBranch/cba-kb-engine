@@ -189,6 +189,19 @@ def tier_can_access_doc(doc: Mapping[str, Any], tier: str) -> bool:
     return True
 
 
+def _is_generated_briefing_record(row: Mapping[str, Any], nested: Optional[Mapping[str, Any]] = None) -> bool:
+    if bool(row.get("cba_kb_generated_briefing")) is True:
+        return True
+    if str(row.get("source_kind") or "").strip().lower() == "generated_briefing":
+        return True
+    if isinstance(nested, Mapping):
+        if bool(nested.get("cba_kb_generated_briefing")) is True:
+            return True
+        if str(nested.get("source_kind") or "").strip().lower() == "generated_briefing":
+            return True
+    return False
+
+
 def build_evidence_corpus_records(
     *,
     stories: Sequence[Mapping[str, Any]] = (),
@@ -230,11 +243,20 @@ def build_evidence_corpus_records(
     for idx, st in enumerate(stories or ()):
         if not isinstance(st, Mapping):
             continue
+        c_src = st.get("canonical_source") if isinstance(st.get("canonical_source"), Mapping) else {}
+        if _is_generated_briefing_record(st, c_src):
+            for sha_val in (c_src.get("raw_sha256"), st.get("raw_sha256")):
+                s_low = str(sha_val or "").strip().lower()
+                if s_low:
+                    seen_shas.add(s_low)
+            for qa in st.get("quote_anchors") or ():
+                if isinstance(qa, Mapping) and qa.get("raw_sha256"):
+                    seen_shas.add(str(qa.get("raw_sha256")).strip().lower())
+            continue
         sid_key = str(st.get("story_id") or "").strip()
         org_targets = [str(x).strip() for x in (st.get("organization_ids") or ()) if str(x).strip()]
         if any(_op_applies(op, "story", sid_key, org_targets) for op in (deletions or ())):
             continue
-        c_src = st.get("canonical_source") if isinstance(st.get("canonical_source"), Mapping) else {}
         src_id = str(c_src.get("source_id") or st.get("story_id") or f"story-{idx}").strip()
         raw_sha = str(c_src.get("raw_sha256") or st.get("raw_sha256") or "").strip().lower()
         src_url = str(c_src.get("url") or "").strip()
@@ -346,6 +368,11 @@ def build_evidence_corpus_records(
 
     for ev_row in official_events_rows or ():
         if not isinstance(ev_row, Mapping):
+            continue
+        if _is_generated_briefing_record(ev_row):
+            raw_b_sha = str(ev_row.get("raw_sha256") or "").strip().lower()
+            if raw_b_sha:
+                seen_shas.add(raw_b_sha)
             continue
         eid = str(ev_row.get("event_id") or "").strip()
         rev = str(ev_row.get("revision_id") or "1").strip()
@@ -471,6 +498,12 @@ def build_evidence_corpus_records(
     for sha, text in sorted(ev_by_sha.items()):
         if sha in seen_shas:
             continue
+        try:
+            parsed_ev = json.loads(text)
+            if isinstance(parsed_ev, Mapping) and _is_generated_briefing_record(parsed_ev):
+                continue
+        except ValueError:
+            pass
         paras = _split_paragraphs(text)
         if paras:
             src_id = f"evidence:{sha[:16]}"

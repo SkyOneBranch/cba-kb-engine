@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cba-kb-engine"
-version = "2.6.5"
+version = "2.6.6"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
 dependencies = ["google-api-python-client", "google-auth-oauthlib", "openpyxl", "PyYAML", "lxml", "beautifulsoup4", "pypdf", "python-docx"]
