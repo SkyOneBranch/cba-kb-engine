@@ -834,9 +834,9 @@ def _normalize_role_tenures(person, *, organizations: Optional[Sequence[Mapping[
                 return res_b.organization_id
         return ""
 
-    grouped: dict[tuple[str, str], list[tuple[int, int, dict]]] = defaultdict(list)
+    grouped: dict[tuple[str, str, str], list[tuple[int, int, dict]]] = defaultdict(list)
     non_season: dict[Any, dict] = {}
-    for row in raw_tenures:
+    for row_idx, row in enumerate(raw_tenures):
         if not isinstance(row, Mapping):
             continue
         row_copy = dict(row)
@@ -861,7 +861,12 @@ def _normalize_role_tenures(person, *, organizations: Optional[Sequence[Mapping[
         if oid and p1 is not None and p2 is not None and not row_copy.get("valid_from") and not row_copy.get("valid_to"):
             y_start = p1[0]
             y_end = max(p1[1], p2[1])
-            grouped[(oid, role)].append((y_start, y_end, row_copy))
+            raw_club_tok = str(row_copy.get("organization_name") or row_copy.get("club") or "").strip().casefold()
+            if oid.upper() in _PLACEHOLDER_OIDS:
+                sub_key = raw_club_tok if raw_club_tok else f"__unnamed_{row_idx}"
+            else:
+                sub_key = ""
+            grouped[(oid, role, sub_key)].append((y_start, y_end, row_copy))
         else:
             key = _tenure_key(row_copy)
             if not all(key[:4]):
@@ -879,7 +884,7 @@ def _normalize_role_tenures(person, *, organizations: Optional[Sequence[Mapping[
     # Absorb residual ORG-UNKNOWN tenures ONLY when club name strictly resolves to c_oid or matches c_name cleanly
     placeholder_keys = [k for k in grouped if k[0].upper() in _PLACEHOLDER_OIDS]
     for p_key in placeholder_keys:
-        p_oid, p_role = p_key
+        p_oid, p_role, _ = p_key
         remaining_items: list[tuple[int, int, dict]] = []
         for y_start, y_end, p_row in grouped[p_key]:
             p_raw_name = str(p_row.get("organization_name") or p_row.get("club") or "").strip()
@@ -887,7 +892,7 @@ def _normalize_role_tenures(person, *, organizations: Optional[Sequence[Mapping[
             p_season_hint = str(p_row.get("season_start") or p_row.get("season") or "").strip() or None
             p_resolved_oid = _resolve_token(p_raw_name, p_season_hint) if p_raw_name else ""
             absorbed = False
-            for (c_oid, c_role), c_items in grouped.items():
+            for (c_oid, c_role, _), c_items in grouped.items():
                 if c_oid.upper() in _PLACEHOLDER_OIDS or c_role != p_role:
                     continue
                 for idx_c, (cy_start, cy_end, c_row) in enumerate(c_items):
@@ -922,7 +927,7 @@ def _normalize_role_tenures(person, *, organizations: Optional[Sequence[Mapping[
             del grouped[p_key]
 
     coalesced: list[dict] = []
-    for (oid, role), items in grouped.items():
+    for (oid, role, _), items in grouped.items():
         items.sort(key=lambda x: (x[0], x[1]))
         cur_start, cur_end, cur_row = items[0]
         cur_refs = list(cur_row.get("evidence_refs") or ())
@@ -2096,20 +2101,18 @@ def _can_short_circuit_noop(
     if bool(prior_receipt.get("local_archive_viewer", True)) != bool(local_archive_viewer):
         return False
 
-    # Security non-bypass: never short-circuit if incoming source carries control/unmerge files (at any path)
-    # or if history introduces unmerge/control rows.
+    # Security non-bypass: never short-circuit if source OR history carries control/unmerge files (at any path).
     blocking_ctrl = {"public_rights_revocations.jsonl", "source_deletions.jsonl", "identity_unmerge_ledger.jsonl"}
-    expanded_src = source.expanded_files() if hasattr(source, "expanded_files") else getattr(source, "files", {})
-    for name, blob in expanded_src.items():
-        fname = Path(name).name
-        if fname in blocking_ctrl and blob.strip():
-            return False
-        if fname == "identity_links.jsonl":
-            for r in jsonl_rows(blob):
-                if isinstance(r, Mapping) and (r.get("status") in ("UNMERGED", "REVOKED") or "operated_at" in r):
-                    return False
-    # If previous has coverage_scope or no coverage_scope, any change was caught by control_digest,
-    # and explicitly ensure non-empty control files in history weren't introduced silently either.
+    for item in [*history, source]:
+        item_files = item.expanded_files() if hasattr(item, "expanded_files") else getattr(item, "files", {})
+        for name, blob in item_files.items():
+            fname = Path(name).name
+            if fname in blocking_ctrl and blob.strip():
+                return False
+            if fname == "identity_links.jsonl":
+                for r in jsonl_rows(blob):
+                    if isinstance(r, Mapping) and (r.get("status") in ("UNMERGED", "REVOKED") or "operated_at" in r):
+                        return False
     if history and not prior_receipt.get("control_operations_digest"):
         return False
 

@@ -282,7 +282,9 @@ def story_merges(raw, clustered):
 
 
 def applies(operation, domain, record_id, orgs):
-    return (operation["domain"] == domain and record_id == operation["record_id"]
+    op_domain = operation["domain"]
+    domain_matches = (op_domain == domain) or (domain == "person" and op_domain == "persons")
+    return (domain_matches and record_id == operation["record_id"]
             and operation["organization_id"] in orgs)
 
 
