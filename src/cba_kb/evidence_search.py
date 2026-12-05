@@ -12,7 +12,7 @@ import math
 import re
 import sqlite3
 from collections import Counter
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
@@ -1118,6 +1118,92 @@ def _classify_change_temporal(
     return "NEWLY_OCCURRED"
 
 
+_CST_TZ = timezone(timedelta(hours=8))
+
+
+def _parse_cst_date(raw: Any) -> Optional[date]:
+    """Parse an ISO date or timestamp into its Asia/Shanghai (UTC+8) calendar date."""
+    parsed = _parse_iso_instant(raw)
+    if parsed is not None:
+        dt, has_time = parsed
+        return dt.astimezone(_CST_TZ).date() if has_time else dt.date()
+    return _parse_iso_day(raw)
+
+
+def _classify_match_result_temporal(
+    *,
+    occurred_raw: Any,
+    ingested_raw: Any,
+    prev_observed_until: Optional[str],
+    cur_observed_until: Optional[str],
+    prev_status: Optional[str],
+) -> str:
+    """Classify newly finalized match_results, preserving instant precision when present."""
+    occ_parsed = _parse_iso_instant(occurred_raw)
+    if occ_parsed is None:
+        return "HISTORICAL_BACKFILL"
+    occ_dt, occ_has_time = occ_parsed
+    occ_day = occ_dt.astimezone(_CST_TZ).date() if occ_has_time else occ_dt.date()
+
+    cur_parsed = _parse_iso_instant(cur_observed_until)
+    ing_parsed = _parse_iso_instant(ingested_raw)
+    prev_parsed = _parse_iso_instant(prev_observed_until)
+
+    cur_obs_cst = (
+        cur_parsed[0].astimezone(_CST_TZ).date()
+        if (cur_parsed is not None and cur_parsed[1])
+        else (cur_parsed[0].date() if cur_parsed is not None else _parse_iso_day(cur_observed_until))
+    )
+    ing_cst = (
+        ing_parsed[0].astimezone(_CST_TZ).date()
+        if (ing_parsed is not None and ing_parsed[1])
+        else (ing_parsed[0].date() if ing_parsed is not None else _parse_iso_day(ingested_raw))
+    )
+    prev_obs_cst = (
+        prev_parsed[0].astimezone(_CST_TZ).date()
+        if (prev_parsed is not None and prev_parsed[1])
+        else (prev_parsed[0].date() if prev_parsed is not None else _parse_iso_day(prev_observed_until))
+    )
+    anchor = cur_obs_cst or ing_cst
+
+    # 1. Reject future instants/dates against current observation boundary (or ingestion fallback).
+    if cur_parsed is not None:
+        cur_dt, cur_has_time = cur_parsed
+        if occ_has_time and cur_has_time:
+            if occ_dt > cur_dt:
+                return "HISTORICAL_BACKFILL"
+        elif cur_obs_cst is not None and occ_day > cur_obs_cst:
+            return "HISTORICAL_BACKFILL"
+    elif cur_obs_cst is not None and occ_day > cur_obs_cst:
+        return "HISTORICAL_BACKFILL"
+    elif ing_parsed is not None:
+        ing_dt, ing_has_time = ing_parsed
+        if occ_has_time and ing_has_time:
+            if occ_dt > ing_dt:
+                return "HISTORICAL_BACKFILL"
+        elif ing_cst is not None and occ_day > ing_cst:
+            return "HISTORICAL_BACKFILL"
+    elif ing_cst is not None and occ_day > ing_cst:
+        return "HISTORICAL_BACKFILL"
+
+    if anchor is not None and (anchor - occ_day).days > 45:
+        return "HISTORICAL_BACKFILL"
+
+    # 2. Recent scheduled/postponed/in-progress matches turning FINAL belong to NEWLY_OCCURRED.
+    if prev_status in {"SCHEDULED", "POSTPONED", "IN_PROGRESS"} and (
+        anchor is None or 0 <= (anchor - occ_day).days <= 7
+    ):
+        return "NEWLY_OCCURRED"
+
+    # 3. For timestamps, enforce exact prior instant; for date-only game_date, use CST day >= prev.
+    if prev_parsed is None:
+        return "NEWLY_OCCURRED" if (prev_obs_cst is None or occ_day >= prev_obs_cst) else "HISTORICAL_BACKFILL"
+    prev_dt, prev_has_time = prev_parsed
+    if occ_has_time and prev_has_time:
+        return "NEWLY_OCCURRED" if occ_dt > prev_dt else "HISTORICAL_BACKFILL"
+    return "NEWLY_OCCURRED" if (prev_obs_cst is None or occ_day >= prev_obs_cst) else "HISTORICAL_BACKFILL"
+
+
 def build_changes_ledger(
     *,
     previous_dir: Optional[Path],
@@ -1639,16 +1725,17 @@ def build_changes_ledger(
             change_type = "CORRECTION"
         if change_type is None:
             continue
-        occ = mr.get("game_date") or mr.get("occurred_at")
+        occ = mr.get("occurred_at") or mr.get("game_date")
         ing = mr.get("captured_at") or mr.get("ingested_at")
         ck = (
             "HISTORICAL_BACKFILL"
             if change_type == "CORRECTION"
-            else _classify_change_temporal(
+            else _classify_match_result_temporal(
                 occurred_raw=occ,
                 ingested_raw=ing,
                 prev_observed_until=prior_observed_until,
                 cur_observed_until=current_observed_until,
+                prev_status=prev_status,
             )
         )
         m_orgs = [
