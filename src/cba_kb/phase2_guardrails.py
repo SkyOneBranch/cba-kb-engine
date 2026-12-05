@@ -240,26 +240,26 @@ def _withhold_game_log_row(
         _withhold_metric("free_throws_made", f"free_throws_made({ftm}) > free_throws_attempted({fta})")
         _withhold_metric("free_throws_attempted", f"free_throws_made({ftm}) > free_throws_attempted({fta})")
 
-    # Shot-to-points mathematical bounds: points must not exceed max possible from attempts
-    # (2*fga + tpa + fta) and must not be less than made shots (2*fgm + ftm) when attempts/made are present.
+    # Shot-to-points mathematical identity: when made components are complete, enforce exact
+    # points == 2*fgm + tpm + ftm; otherwise fall back to attempt upper bound.
     pts = _mget("points")
     fga_id, tpa_id, fta_id = _mget("field_goals_attempted"), _mget("three_point_attempted"), _mget("free_throws_attempted")
     fgm_id, tpm_id, ftm_id = _mget("field_goals_made"), _mget("three_point_made"), _mget("free_throws_made")
-    if pts is not None and fga_id is not None and tpa_id is not None and fta_id is not None:
+    if pts is not None and fgm_id is not None and tpm_id is not None and ftm_id is not None:
+        expected_pts = 2.0 * fgm_id + tpm_id + ftm_id
+        if abs(pts - expected_pts) > 1e-6:
+            _withhold_metric(
+                "points",
+                f"points({pts}) != 2*fgm({fgm_id})+tpm({tpm_id})+ftm({ftm_id})={expected_pts}",
+                flag=FLAG_MISMATCH,
+            )
+            pts = None
+    elif pts is not None and fga_id is not None and tpa_id is not None and fta_id is not None:
         max_pts = 2.0 * fga_id + tpa_id + fta_id
         if pts > max_pts + 1e-6:
             _withhold_metric(
                 "points",
                 f"points({pts}) > max_possible_points({max_pts})",
-                flag=FLAG_MISMATCH,
-            )
-            pts = None
-    if pts is not None and fgm_id is not None and ftm_id is not None:
-        min_pts = 2.0 * fgm_id + ftm_id + (tpm_id or 0.0)
-        if pts + 1e-6 < min_pts:
-            _withhold_metric(
-                "points",
-                f"points({pts}) < min_made_points({min_pts})",
                 flag=FLAG_MISMATCH,
             )
             pts = None

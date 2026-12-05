@@ -220,11 +220,11 @@ def _game_log_row(
     blocks: int = 0,
     turnovers: int = 2,
     fga: int = 12,
-    fgm: int = 7,
+    fgm: int | None = None,
     tpa: int = 4,
-    tpm: int = 2,
+    tpm: int | None = None,
     fta: int = 4,
-    ftm: int = 2,
+    ftm: int | None = None,
     minutes_played: float = 30.0,
     did_not_play: bool = False,
     captured_at: str = "2026-12-03T15:00:00Z",
@@ -234,6 +234,22 @@ def _game_log_row(
     public_rights_revoked: bool = False,
     provider_player_id: str | None = None,
 ) -> Dict[str, Any]:
+    if fgm is None and tpm is None and ftm is None:
+        if points is None:
+            fgm, tpm, ftm = 0, 0, 0
+        else:
+            tpm = 2 if points >= 6 else 0
+            ftm = 2 if points >= 2 else 0
+            rem = points - tpm - ftm
+            if rem % 2 != 0:
+                ftm += 1
+                rem -= 1
+            fgm = max(0, rem // 2)
+            fga = max(fga, fgm)
+    else:
+        fgm = 7 if fgm is None else fgm
+        tpm = 2 if tpm is None else tpm
+        ftm = 2 if ftm is None else ftm
     row: Dict[str, Any] = {
         "schema": "cba-kb.player-game-stats.v1",
         "semantic_grain": "PLAYER_GAME_STATS",
@@ -881,9 +897,9 @@ def test_req267_s1_d_changes_ledger_match_and_stat_revisions_plus_deterministic_
             _game_log_row(record_id="s1d-g1-top-v2", game_id="G-267-S1D-01", game_date="2026-12-01", person_uid=uid_top, player_name="合成效率王", team_id=SZ_ORG, opponent_team_id=GD_ORG, ev_sha=ev2, points=22, rebounds=10, assists=4, supersedes_record_id="s1d-g1-top"),
             _game_log_row(record_id="s1d-g2-top", game_id="G-267-S1D-02", game_date="2026-12-03", person_uid=uid_top, player_name="合成效率王", team_id=SZ_ORG, opponent_team_id=GD_ORG, ev_sha=ev2, points=32, rebounds=11, assists=5, steals=2, blocks=1, turnovers=2, fga=18, fgm=12, fta=8, ftm=6),
             _game_log_row(record_id="s1d-g2-tie-a", game_id="G-267-S1D-02", game_date="2026-12-03", person_uid=uid_tie_a, player_name="合成并列甲", team_id=SZ_ORG, opponent_team_id=GD_ORG, ev_sha=ev2, points=22, rebounds=4, assists=6, steals=0, blocks=0, turnovers=2, fga=10, fgm=8, fta=4, ftm=4),
-            _game_log_row(record_id="s1d-g2-tie-b", game_id="G-267-S1D-02", game_date="2026-12-03", person_uid=uid_tie_b, player_name="合成并列乙", team_id=SZ_ORG, opponent_team_id=GD_ORG, ev_sha=ev2, points=20, rebounds=8, assists=4, steals=0, blocks=0, turnovers=2, fga=10, fgm=8, fta=4, ftm=4),
+            _game_log_row(record_id="s1d-g2-tie-b", game_id="G-267-S1D-02", game_date="2026-12-03", person_uid=uid_tie_b, player_name="合成并列乙", team_id=SZ_ORG, opponent_team_id=GD_ORG, ev_sha=ev2, points=20, rebounds=8, assists=4, steals=0, blocks=0, turnovers=2, fga=10, fgm=8, tpm=0, fta=4, ftm=4),
             _game_log_row(record_id="s1d-g2-dnp", game_id="G-267-S1D-02", game_date="2026-12-03", person_uid=uid_dnp, player_name="合成未出场", team_id=SZ_ORG, opponent_team_id=GD_ORG, ev_sha=ev2, points=None, rebounds=None, assists=None, did_not_play=True),
-            _game_log_row(record_id="s1d-g2-away", game_id="G-267-S1D-02", game_date="2026-12-03", person_uid=uid_away, player_name="合成客队核", team_id=GD_ORG, opponent_team_id=SZ_ORG, ev_sha=ev2, points=28, rebounds=5, assists=7, steals=1, blocks=0, turnovers=1, fga=15, fgm=10, fta=6, ftm=5),
+            _game_log_row(record_id="s1d-g2-away", game_id="G-267-S1D-02", game_date="2026-12-03", person_uid=uid_away, player_name="合成客队核", team_id=GD_ORG, opponent_team_id=SZ_ORG, ev_sha=ev2, points=28, rebounds=5, assists=7, steals=1, blocks=0, turnovers=1, fga=15, fgm=10, tpm=3, fta=6, ftm=5),
         ],
     )
     _write_manifest(b2)

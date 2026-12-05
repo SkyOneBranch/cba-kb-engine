@@ -1356,11 +1356,15 @@ class KnowledgeDataset:
             resolver_decisions=resolver_decisions,
             unmerge_rows=unmerge_rows,
             withheld_anomalies=withheld_anomalies,
-            verified_evidence_shas=v_shas | {
-                str(s).strip().lower()
-                for s in (operational_checkpoint.get("verified_evidence_shas") or ())
-                if isinstance(s, str) and len(s.strip()) == 64
-            },
+            verified_evidence_shas=(
+                v_shas | {
+                    str(s).strip().lower()
+                    for s in (operational_checkpoint.get("verified_evidence_shas") or ())
+                    if isinstance(s, str) and len(s.strip()) == 64
+                }
+                if audited_shards
+                else v_shas
+            ),
             published_projection_view=(
                 json.loads(files["published_projection_view.json"].decode("utf-8"))
                 if "published_projection_view.json" in files
@@ -3449,12 +3453,17 @@ class KnowledgeDataset:
             if not isinstance(mr, Mapping):
                 continue
             kt = mr.get("known_time") or mr.get("captured_at") or mr.get("game_date")
-            if kt is not None:
-                kt_s = str(kt).strip()
-                if len(kt_s) == 10 and kt_s[4] == "-":
-                    kt_s = f"{kt_s}T00:00:00Z"
-                if not cutoff.includes(kt_s):
-                    continue
+            if kt is None or not str(kt).strip():
+                if "match_results" in relevant:
+                    gaps += 1
+                continue
+            kt_s = str(kt).strip()
+            if len(kt_s) == 10 and kt_s[4] == "-":
+                kt_s = f"{kt_s}T00:00:00Z"
+            if known_instant(kt_s) is None or not cutoff.includes(kt_s):
+                if "match_results" in relevant:
+                    gaps += 1
+                continue
             cutoff_matches.append(mr)
         dedup_hist_matches = deduplicate_match_results(cutoff_matches, organizations=view.organizations)
         pub_hist_games = [g for g in view.game_logs if stat_visible_to_tier(g, "public")]

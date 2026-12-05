@@ -2838,13 +2838,38 @@ def _build_refresh_output(
         match_results_list.append(_mr)
 
     raw_combine_rows = _load_table_rows(staging, ("physical_combine_metrics.jsonl", "physical_combine_metrics.json"), ())
+    filtered_combine_rows: List[Dict[str, Any]] = []
+    for _cm in raw_combine_rows:
+        if not isinstance(_cm, Mapping):
+            continue
+        _cm_rid = str(_cm.get("record_id") or "").strip()
+        _cm_uid = str(_cm.get("person_uid") or "").strip()
+        _cm_orgs = {
+            str(_cm.get(k) or "").strip()
+            for k in ("organization_id", "team_id", "club")
+            if str(_cm.get(k) or "").strip()
+        }
+        _cm_ops = [
+            op for op in [*deletions, *revocations]
+            if any(
+                applies(op, "physical_combine_metrics", mid, _cm_orgs)
+                for mid in (_cm_rid, _cm_uid, "*")
+                if mid
+            )
+        ]
+        if any("channels" not in op for op in _cm_ops):
+            continue
+        if _cm_ops:
+            _cm = {**_cm, "public_rights_revoked": True}
+        filtered_combine_rows.append(dict(_cm))
+
     raw_rel_rows = _load_table_rows(staging, ("person_relationships.jsonl", "person_relationships.json"), ())
     sourced_relationships = filter_sourced_relationships(raw_rel_rows)
     if (staging / "person_relationships.jsonl").is_file() or sourced_relationships:
         atomic(staging / "person_relationships.jsonl", jsonl_bytes(sourced_relationships))
 
     _, clean_combine_rows, norm_games, _stats_anomalies = withhold_and_flag_implausible_official_numbers(
-        {}, raw_combine_rows, norm_games
+        {}, filtered_combine_rows, norm_games
     )
     withheld_anomalies_all: List[Dict[str, Any]] = list(_stats_anomalies)
     if (staging / "physical_combine_metrics.jsonl").is_file() or clean_combine_rows:
@@ -4217,6 +4242,7 @@ def _build_refresh_output(
     _cp_doc["code_commit"] = _resolved_commit or "unknown"
     _cp_doc["observed_until"] = str(_freshness_summary.get("as_of") or _cp_doc.get("observed_until") or observed_until)
     _cp_doc["freshness"] = _freshness_summary
+    _cp_doc.pop("verified_evidence_shas", None)
     _cp_verified_shas = sorted({
         Path(_fk).stem.lower()
         for _fk, _fblob in files.items()
