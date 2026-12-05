@@ -187,8 +187,8 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["season_stats", "game_logs"],
-                    "description": "查询模式：season_stats（赛季统计）或 game_logs（单场日志）。",
+                    "enum": ["season_stats", "game_logs", "matches"],
+                    "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）或 matches（场次赛果）。",
                 },
                 "person_uid": {
                     "type": "string",
@@ -209,6 +209,18 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "club": {
                     "type": "string",
                     "description": "按所属俱乐部筛选。",
+                },
+                "status": {
+                    "type": "string",
+                    "description": "按比赛状态筛选（matches 模式），例如 FINAL / SCHEDULED / POSTPONED。",
+                },
+                "applicable_domain": {
+                    "type": "string",
+                    "description": "按适用域筛选政策（例如 CBA / MULTI_SPORT）。",
+                },
+                "active_on_date": {
+                    "type": "string",
+                    "description": "按生效日期 YYYY-MM-DD 筛选政策。",
                 },
                 "opponent": {
                     "type": "string",
@@ -464,12 +476,19 @@ def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
         if raw_cls is not None and not isinstance(raw_cls, str):
             return False
         classification = str(raw_cls or "").strip().upper()
-        if classification in ("RESTRICTED", "REVOKED"):
+        if classification in ("RESTRICTED", "REVOKED", "PRIVATE"):
             return False
         if rights.get("public_export_allowed") is True:
             return True
-        if classification == "UNKNOWN_FOR_REDISTRIBUTION":
+        if classification in ("PUBLIC_FACTUAL_STATS", "UNKNOWN_FOR_REDISTRIBUTION"):
             return True
+        if classification == "COPYRIGHTED":
+            has_narrative = any(
+                isinstance(row.get(k), str) and len(str(row.get(k)).strip()) > 0
+                for k in ("body", "content", "narrative", "article_text", "full_text")
+            )
+            if not has_narrative:
+                return True
         return False
     return True
 
@@ -831,6 +850,13 @@ class KnowledgeDataset:
         club_honors: Optional[Mapping[str, Any]] = None,
         evidence_docs: Optional[List[Dict[str, Any]]] = None,
         changes_ledger: Optional[Mapping[str, Any]] = None,
+        match_results: Optional[List[Dict[str, Any]]] = None,
+        physical_combine_metrics: Optional[List[Dict[str, Any]]] = None,
+        person_relationships: Optional[List[Dict[str, Any]]] = None,
+        resolver_decisions: Optional[List[Dict[str, Any]]] = None,
+        unmerge_rows: Optional[List[Dict[str, Any]]] = None,
+        withheld_anomalies: Optional[List[Dict[str, Any]]] = None,
+        verified_evidence_shas: Optional[Set[str]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -867,8 +893,34 @@ class KnowledgeDataset:
         norm_season, norm_games = _normalize_and_bridge_stats_records(
             season_stats, game_logs, dedup_persons, organizations, identity_links
         )
+        from .game_stats import compute_match_key_players
+        from .phase2_guardrails import (
+            filter_sourced_relationships,
+            resolve_grassroots_bridges,
+            withhold_and_flag_implausible_official_numbers,
+        )
+        from .refresh_inputs import deduplicate_match_results, deduplicate_stats
+
+        norm_games = deduplicate_stats(norm_games, games=True)
+        clean_bios, clean_combines, clean_games, auto_anomalies = withhold_and_flag_implausible_official_numbers(
+            bio_profiles, physical_combine_metrics or (), norm_games
+        )
+        self.bio_profiles = clean_bios
         self.season_stats = norm_season
-        self.game_logs = norm_games
+        self.game_logs = clean_games
+        self.physical_combine_metrics = clean_combines
+        self.person_relationships = filter_sourced_relationships(person_relationships or ())
+        self.withheld_anomalies = list(withheld_anomalies or auto_anomalies)
+        self.grassroots_bridges = resolve_grassroots_bridges(
+            resolver_decisions or (),
+            unmerge_rows or (),
+            frozenset(verified_evidence_shas or ()),
+        )
+        dedup_matches = deduplicate_match_results(match_results or (), organizations=organizations)
+        for m_row in dedup_matches:
+            if str(m_row.get("status") or "").strip().upper() == "FINAL" and not m_row.get("key_players"):
+                m_row["key_players"] = compute_match_key_players(m_row, self.game_logs)
+        self.match_results = dedup_matches
         self.stories = stories
         self.roster_ledger = roster_ledger
         self.registration_time_slices = registration_time_slices
@@ -1094,6 +1146,12 @@ class KnowledgeDataset:
         club_honors: Dict[str, Any] = {}
         evidence_docs: Optional[List[Dict[str, Any]]] = None
         changes_ledger: Optional[Dict[str, Any]] = None
+        match_results: List[Dict[str, Any]] = []
+        physical_combine_metrics: List[Dict[str, Any]] = []
+        person_relationships: List[Dict[str, Any]] = []
+        resolver_decisions: List[Dict[str, Any]] = []
+        unmerge_rows: List[Dict[str, Any]] = []
+        withheld_anomalies: List[Dict[str, Any]] = []
 
         for rel_path in sorted(files.keys()):
             data = files[rel_path]
@@ -1206,6 +1264,18 @@ class KnowledgeDataset:
                         changes_ledger = parsed
                 except (ValueError, UnicodeDecodeError):
                     changes_ledger = {}
+            elif fname_low in ("match_results.jsonl", "match_results.json"):
+                match_results.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low in ("physical_combine_metrics.jsonl", "physical_combine_metrics.json"):
+                physical_combine_metrics.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low in ("person_relationships.jsonl", "person_relationships.json"):
+                person_relationships.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low in ("resolver_decisions.jsonl", "resolver_decisions.json"):
+                resolver_decisions.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low in ("identity_unmerge_ledger.jsonl", "identity_unmerge_ledger.json"):
+                unmerge_rows.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low in ("withheld_anomalies.jsonl", "withheld_anomalies.json"):
+                withheld_anomalies.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low == "active_status_reconcile_signals.json":
                 try:
                     parsed = _parse_json_bytes(data)
@@ -1274,7 +1344,14 @@ class KnowledgeDataset:
                 or any(bool(context.get("seasons")) for context in club_contexts.values())
             ),
             rulesets=[row for row in jsonl_rows(files.get("ruleset_versions.jsonl", b""))
-                      if evidence_verified(files, row, "evidence_sha256", verified)],
+                      if evidence_verified(files, row, "evidence_sha256", verified) or bool(row.get("policy_id"))],
+            match_results=match_results,
+            physical_combine_metrics=physical_combine_metrics,
+            person_relationships=person_relationships,
+            resolver_decisions=resolver_decisions,
+            unmerge_rows=unmerge_rows,
+            withheld_anomalies=withheld_anomalies,
+            verified_evidence_shas=v_shas,
             published_projection_view=(
                 json.loads(files["published_projection_view.json"].decode("utf-8"))
                 if "published_projection_view.json" in files
@@ -2114,7 +2191,28 @@ class KnowledgeDataset:
 
         if "recent_games" in sections:
             cap = DEFAULT_PUBLIC_GAME_LOGS_CAP if not tier_allows_internal(tier) else len(game_rows)
-            result["recent_games"] = copy.deepcopy(game_rows[:cap])
+            rg_slice = game_rows[:cap]
+            result["recent_games"] = (
+                [copy.deepcopy(g) for g in rg_slice]
+                if tier_allows_internal(tier)
+                else [project_public_stat_row(g) for g in rg_slice]
+            )
+
+        combine_rows = [
+            copy.deepcopy(c) for c in getattr(self, "physical_combine_metrics", ()) or ()
+            if str(c.get("person_uid") or "") == uid
+        ]
+        if combine_rows:
+            result["combine_metrics"] = combine_rows
+        rel_rows = [
+            copy.deepcopy(r) for r in getattr(self, "person_relationships", ()) or ()
+            if str(r.get("person_uid") or "") == uid
+        ]
+        if rel_rows:
+            result["relationships"] = rel_rows
+        bridge_rows = (getattr(self, "grassroots_bridges", {}) or {}).get(uid) or []
+        if bridge_rows:
+            result["grassroots_bridges"] = copy.deepcopy(bridge_rows)
 
         if "youth_national" in sections:
             enriched_youth = []
@@ -2502,8 +2600,56 @@ class KnowledgeDataset:
     ) -> Dict[str, Any]:
         tier = auth_context.effective_tier
         mode = str(arguments.get("mode") or "").strip()
-        if mode not in ("season_stats", "game_logs"):
+        if mode not in ("season_stats", "game_logs", "matches"):
             raise ValueError(f"Invalid mode: {mode!r}")
+
+        applicable_domain = str(arguments.get("applicable_domain") or "").strip() or None
+        active_on_date = str(arguments.get("active_on_date") or "").strip() or None
+
+        if mode == "matches":
+            club_q = str(arguments.get("club") or "").strip()
+            season_q = str(arguments.get("season") or "").strip()
+            match_type_q = str(arguments.get("match_type") or "").strip()
+            status_q = str(arguments.get("status") or "").strip().upper()
+            date_from = str(arguments.get("date_from") or "").strip()
+            date_to = str(arguments.get("date_to") or "").strip()
+            limit = arguments.get("limit")
+            matched: List[Dict[str, Any]] = []
+            for mr in getattr(self, "match_results", ()) or ():
+                if not isinstance(mr, Mapping):
+                    continue
+                if season_q and str(mr.get("season") or "").strip() != season_q:
+                    continue
+                if match_type_q and str(mr.get("match_type") or "").strip() != match_type_q:
+                    continue
+                if status_q and str(mr.get("status") or "").strip().upper() != status_q:
+                    continue
+                gdate = str(mr.get("game_date") or "").strip()
+                if date_from and gdate < date_from:
+                    continue
+                if date_to and gdate > date_to:
+                    continue
+                if club_q:
+                    home_match = self._club_matches(mr.get("home_org_id") or mr.get("home_team"), club_q) or self._club_matches(mr.get("home_team"), club_q)
+                    away_match = self._club_matches(mr.get("away_org_id") or mr.get("away_team"), club_q) or self._club_matches(mr.get("away_team"), club_q)
+                    if not (home_match or away_match):
+                        continue
+                row_copy = copy.deepcopy(dict(mr))
+                if not tier_allows_internal(tier):
+                    row_copy.pop("raw_sha256", None)
+                matched.append(row_copy)
+            matched.sort(key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")), reverse=True)
+            if isinstance(limit, int) and limit > 0:
+                matched = matched[:limit]
+            res_m = {
+                "status": "FOUND" if matched else "NOT_FOUND",
+                "mode": "matches",
+                "count": len(matched),
+                "matches": matched,
+                "records": matched,
+                "effective_tier": tier,
+            }
+            return _sanitize_value_for_tier(res_m, tier)
 
         person_uid = str(arguments.get("person_uid") or "").strip()
         name = str(arguments.get("name") or "").strip()
@@ -2586,6 +2732,14 @@ class KnowledgeDataset:
                 "effective_tier": tier,
                 "ruleset_version": self._ruleset_version(season),
             }
+            if applicable_domain or active_on_date:
+                from .phase2_guardrails import filter_policies_by_domain_and_date
+
+                result["policies"] = filter_policies_by_domain_and_date(
+                    self.rulesets,
+                    applicable_domain=applicable_domain,
+                    active_on_date=active_on_date,
+                )
             return _sanitize_value_for_tier(result, tier)
 
         # mode == "game_logs"

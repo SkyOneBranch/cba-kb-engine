@@ -26,7 +26,7 @@ from .person_registry import CHRONICLER_ROLES, format_role_zh
 
 _SLUG_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
 _URL_RE = re.compile(r"https?://[^\s<>\"')，。；：！？（）【】、]+")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(((?:https?://|\.\./clubs/)[^)\s]+)\)")
 _INLINE_FN_REF_RE = re.compile(r"\[(\d+)\](?!\()")
 _PUBLIC_SITE_INTERNAL_TOKEN_RE = re.compile(
     r"(?:\b[\w.-]+\.(?:csv|jsonl)\b|\bteam_staff_snapshots\b|\bclub_announcement:)",
@@ -343,9 +343,12 @@ def _format_inline_markdown(
             tokens.append(_format_bare_urls(text[pos : match.start()], entity_links))
         label = html.escape(match.group(1))
         url = html.escape(match.group(2), quote=True)
-        tokens.append(
-            f'<a href="{url}" target="_blank" rel="noopener noreferrer">{label}</a>'
-        )
+        if url.startswith("../"):
+            tokens.append(f'<a href="{url}">{label}</a>')
+        else:
+            tokens.append(
+                f'<a href="{url}" target="_blank" rel="noopener noreferrer">{label}</a>'
+            )
         pos = match.end()
     if pos < len(text):
         tokens.append(_format_bare_urls(text[pos:], entity_links))
@@ -1163,7 +1166,7 @@ def compute_related_persons(
     return scored[: max(0, int(max_related))]
 
 
-_BARE_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_BARE_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(((?:https?://|\.\./clubs/)[^)\s]+)\)")
 _UPPER_ORG_ID_RE = re.compile(r"ORG-CBA-[A-Za-z0-9_-]+")
 _REDACTED_TAG_RE = re.compile(r"(?:<redacted-[^>]*>|&lt;redacted-[^&]*&gt;)", re.IGNORECASE)
 
@@ -2496,6 +2499,7 @@ def build_multi_club_public_site(
     valid_rel_paths = {
         "index.html",
         *(f"clubs/{c['org_slug']}/index.html" for c in validated_clubs),
+        *(f"clubs/{c['org_slug']}.html" for c in validated_clubs),
         *(f"persons/{p['slug']}.html" for p in validated_persons),
         *(f"sources/{slug}.html" for slug in sources_registry),
         *(f"sources/raw/{pdf_name}" for pdf_name in raw_pdfs_to_copy),

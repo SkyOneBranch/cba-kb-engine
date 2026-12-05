@@ -507,3 +507,93 @@ def summarize_recent_games(
         "games": decorated_games,
         "revision_summaries": revision_summaries,
     }
+
+
+def _stat_num(metrics: Dict[str, Any], row: Dict[str, Any], key: str) -> float:
+    val = metrics.get(key) if key in metrics else row.get(key)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return 0.0
+
+
+def _milestone_tags(pts: float, reb: float, ast: float, stl: float, blk: float) -> List[str]:
+    tags: List[str] = []
+    doubles = sum(1 for v in (pts, reb, ast, stl, blk) if v >= 10)
+    if doubles >= 3:
+        tags.append("三双")
+    elif doubles >= 2:
+        tags.append("两双")
+    if pts >= 30:
+        tags.append("30+分")
+    elif pts >= 20:
+        tags.append("20+分")
+    if reb >= 15:
+        tags.append("15+篮板")
+    if ast >= 10:
+        tags.append("10+助攻")
+    return tags
+
+
+def compute_match_key_players(
+    match_row: Dict[str, Any],
+    active_game_logs: Sequence[Dict[str, Any]],
+    *,
+    top_k: int = 2,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Deterministically compute Top 1-2 EFF key players per team for a FINAL match."""
+    gid = str(match_row.get("game_id") or "").strip()
+    home_oid = str(match_row.get("home_org_id") or match_row.get("home_team") or "").strip()
+    away_oid = str(match_row.get("away_org_id") or match_row.get("away_team") or "").strip()
+
+    home_candidates: List[Dict[str, Any]] = []
+    away_candidates: List[Dict[str, Any]] = []
+
+    for row in active_game_logs or ():
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("game_id") or "").strip() != gid:
+            continue
+        if row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip():
+            continue
+        uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
+        if not uid:
+            continue
+        metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+        pts = _stat_num(metrics, row, "points")
+        reb = _stat_num(metrics, row, "rebounds")
+        ast = _stat_num(metrics, row, "assists")
+        stl = _stat_num(metrics, row, "steals")
+        blk = _stat_num(metrics, row, "blocks")
+        fga = _stat_num(metrics, row, "field_goals_attempted")
+        fgm = _stat_num(metrics, row, "field_goals_made")
+        fta = _stat_num(metrics, row, "free_throws_attempted")
+        ftm = _stat_num(metrics, row, "free_throws_made")
+        tov = _stat_num(metrics, row, "turnovers")
+        eff = pts + reb + ast + stl + blk - (fga - fgm) - (fta - ftm) - tov
+        eff_val: int | float = int(eff) if eff.is_integer() else round(eff, 1)
+
+        entry = {
+            "person_uid": uid,
+            "player_name": str(row.get("player_name") or "").strip(),
+            "team_id": str(row.get("team_id") or "").strip(),
+            "eff": eff_val,
+            "points": int(pts) if pts.is_integer() else pts,
+            "rebounds": int(reb) if reb.is_integer() else reb,
+            "assists": int(ast) if ast.is_integer() else ast,
+            "milestones": _milestone_tags(pts, reb, ast, stl, blk),
+        }
+        tid = entry["team_id"]
+        if home_oid and tid == home_oid:
+            home_candidates.append(entry)
+        elif away_oid and tid == away_oid:
+            away_candidates.append(entry)
+
+    def _sort_key(e: Dict[str, Any]) -> tuple[float, float, float, str]:
+        return (-float(e["eff"]), -float(e["points"]), -float(e["assists"]), str(e["person_uid"]))
+
+    home_candidates.sort(key=_sort_key)
+    away_candidates.sort(key=_sort_key)
+    return {
+        "home": home_candidates[:top_k],
+        "away": away_candidates[:top_k],
+    }

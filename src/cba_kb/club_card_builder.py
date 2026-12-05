@@ -227,6 +227,7 @@ def build_club_panorama_card(
     career_stats: Optional[Sequence[Mapping[str, Any]]] = None,
     club_season_standings: Optional[Sequence[Mapping[str, Any]]] = None,
     club_honors: Optional[Mapping[str, Any] | Sequence[Mapping[str, Any]]] = None,
+    match_results: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Assemble and render a multi-season Club Panorama Card.
 
@@ -1173,6 +1174,54 @@ def build_club_panorama_card(
         else:
             lines.append("来源：当前快照未附带可核验原件链接（待补充核验）。")
         _append_season_roster_tables(to_season, include_bio=True)
+
+        # --- Recent Match Results (last 5 FINAL matches for this club) ---
+        if match_results:
+            club_final_matches = [
+                dict(mr)
+                for mr in match_results
+                if isinstance(mr, Mapping)
+                and str(mr.get("status") or "").strip().upper() == "FINAL"
+                and (
+                    str(mr.get("home_org_id") or "").strip() == organization_id
+                    or str(mr.get("away_org_id") or "").strip() == organization_id
+                )
+            ]
+            club_final_matches.sort(key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")), reverse=True)
+            recent_5_matches = club_final_matches[:5]
+            if recent_5_matches:
+                _m_refs = _register_section_refs(
+                    recent_5_matches,
+                    default_label=f"CBA 官方 {current_team_name} 当季近期赛果记录",
+                )
+                lines.extend([
+                    "",
+                    "## 当季近期赛果（近 5 场）",
+                    (
+                        f"来源：CBA 官方赛事赛果记录{_m_refs}。"
+                        if _m_refs
+                        else "来源：当前快照未附带可核验原件链接（待补充核验）。"
+                    ),
+                    "| 日期 | 轮次 | 主客 | 对手 | 比分 | 胜负 |",
+                    "| --- | --- | --- | --- | --- | --- |",
+                ])
+                for mr in recent_5_matches:
+                    is_home = str(mr.get("home_org_id") or "").strip() == organization_id
+                    ha = "主" if is_home else "客"
+                    opp_oid = str(mr.get("away_org_id") if is_home else mr.get("home_org_id") or "").strip()
+                    opp_cand = _reg_b1.get_candidate(opp_oid) if opp_oid else None
+                    opp_name = opp_cand.canonical_name if opp_cand else str(mr.get("away_team") if is_home else mr.get("home_team") or "—")
+                    hs = mr.get("home_score")
+                    aws = mr.get("away_score")
+                    score_txt = f"{hs}-{aws}" if hs is not None and aws is not None else "—"
+                    if isinstance(hs, int) and isinstance(aws, int):
+                        won = (hs > aws) if is_home else (aws > hs)
+                        wl = "胜" if won else ("负" if hs != aws else "平")
+                    else:
+                        wl = "—"
+                    lines.append(
+                        f"| {mr.get('game_date') or '—'} | {mr.get('round_label') or '—'} | {ha} | {opp_name} | {score_txt} | {wl} |"
+                    )
 
         # --- Name History & Sponsor Evolution Dual Tables (Club Wiki 2.0) ---
         _standings_team_spans: List[Tuple[str, str, str]] = []

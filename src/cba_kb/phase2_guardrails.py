@@ -1,0 +1,362 @@
+"""Phase 2 data fidelity, anti-confusion, and schema guardrails (REQ-267).
+
+Pure-stdlib deterministic guardrails:
+- Official JSON implausible/contradictory number withholding (None, never 0) + flagging.
+- PERS-GRASS-* grassroots/3x3 disambiguation & signed resolver_decisions + unmerge revocation.
+- Sourced person_relationships filtering (OFFICIAL_ANNOUNCEMENT / SELF_STATEMENT only).
+- MULTI_SPORT policy domain & four-time validity filtering.
+- 10-year UNDECIDED master_rows baseline counter.
+"""
+from __future__ import annotations
+
+import copy
+import re
+from typing import Any, Dict, List, Mapping, Sequence, Set, Tuple
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_SEASON_START_RE = re.compile(r"^(\d{4})-")
+
+_PLACEHOLDER_BIRTH_DATES = frozenset({"1900-01-01", "1970-01-01", "0000-00-00"})
+_ADMITTED_RELATIONSHIP_SOURCES = frozenset({"OFFICIAL_ANNOUNCEMENT", "SELF_STATEMENT"})
+
+FLAG_IMPLAUSIBLE = "OFFICIAL_JSON_IMPLAUSIBLE_NUMBER_WITHHELD"
+FLAG_MISMATCH = "OFFICIAL_JSON_MISMATCH_WITHHELD"
+
+_PHYSIOLOGY_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "height_cm": (140.0, 250.0),
+    "weight_kg": (40.0, 200.0),
+    "wingspan_cm": (140.0, 275.0),
+    "standing_reach_cm": (180.0, 340.0),
+    "body_fat_pct": (1.0, 45.0),
+}
+
+_NON_NEGATIVE_GAME_METRICS = (
+    "minutes_played",
+    "seconds_played",
+    "points",
+    "rebounds",
+    "offensive_rebounds",
+    "defensive_rebounds",
+    "assists",
+    "steals",
+    "blocks",
+    "turnovers",
+    "fouls",
+    "field_goals_made",
+    "field_goals_attempted",
+    "three_point_made",
+    "three_point_attempted",
+    "free_throws_made",
+    "free_throws_attempted",
+)
+
+
+def _is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _append_flag(row: Dict[str, Any], flag: str) -> None:
+    flags = row.get("data_quality_flags")
+    if not isinstance(flags, list):
+        flags = []
+    if flag not in flags:
+        flags.append(flag)
+    row["data_quality_flags"] = flags
+
+
+def is_implausible_birth_date(val: Any) -> bool:
+    """Return True when a birth_date string is a known placeholder or out of range."""
+    if not isinstance(val, str):
+        return False
+    s = val.strip()
+    if not s:
+        return False
+    if s in _PLACEHOLDER_BIRTH_DATES:
+        return True
+    m = _ISO_DATE_RE.match(s)
+    if not m:
+        return False
+    year = int(m.group(1))
+    return year < 1940 or year > 2016
+
+
+def is_implausible_body_metric(field: str, val: Any) -> bool:
+    """Return True when a physical/bio numeric field violates physiological bounds."""
+    bounds = _PHYSIOLOGY_BOUNDS.get(field)
+    if bounds is None or val is None:
+        return False
+    if not _is_number(val):
+        return False
+    lo, hi = bounds
+    fval = float(val)
+    return fval <= 0.0 or fval < lo or fval > hi
+
+
+def _withhold_bio_or_combine_row(
+    row: Mapping[str, Any],
+    *,
+    domain: str,
+    anomalies: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    out = copy.deepcopy(dict(row))
+    uid = str(out.get("person_uid") or "").strip()
+    rid = str(out.get("record_id") or uid or "").strip()
+
+    for fld in _PHYSIOLOGY_BOUNDS:
+        if fld in out and out[fld] is not None and is_implausible_body_metric(fld, out[fld]):
+            bad_val = out[fld]
+            out[fld] = None
+            _append_flag(out, FLAG_IMPLAUSIBLE)
+            anomalies.append({
+                "person_uid": uid,
+                "domain": domain,
+                "record_id": rid,
+                "field": fld,
+                "withheld_value": bad_val,
+                "flag": FLAG_IMPLAUSIBLE,
+                "reason": f"{fld}={bad_val!r} out of physiological bounds",
+            })
+
+    if "birth_date" in out and out["birth_date"] is not None and is_implausible_birth_date(out["birth_date"]):
+        bad_bd = out["birth_date"]
+        out["birth_date"] = None
+        _append_flag(out, FLAG_IMPLAUSIBLE)
+        anomalies.append({
+            "person_uid": uid,
+            "domain": domain,
+            "record_id": rid,
+            "field": "birth_date",
+            "withheld_value": bad_bd,
+            "flag": FLAG_IMPLAUSIBLE,
+            "reason": f"birth_date={bad_bd!r} placeholder or out of range",
+        })
+
+    return out
+
+
+def _withhold_game_log_row(
+    row: Mapping[str, Any],
+    anomalies: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    out = copy.deepcopy(dict(row))
+    uid = str(out.get("person_uid") or out.get("player_uid") or "").strip()
+    rid = str(out.get("record_id") or out.get("game_id") or "").strip()
+    metrics = out.get("metrics")
+    if not isinstance(metrics, dict):
+        metrics = dict(metrics) if isinstance(metrics, Mapping) else {}
+        out["metrics"] = metrics
+
+    def _withhold_metric(fld: str, reason: str, flag: str = FLAG_IMPLAUSIBLE) -> None:
+        bad_val = metrics.get(fld) if fld in metrics else out.get(fld)
+        if fld in metrics:
+            metrics[fld] = None
+        if fld in out:
+            out[fld] = None
+        _append_flag(out, flag)
+        anomalies.append({
+            "person_uid": uid,
+            "domain": "game_logs",
+            "record_id": rid,
+            "field": fld,
+            "withheld_value": bad_val,
+            "flag": flag,
+            "reason": reason,
+        })
+
+    for fld in _NON_NEGATIVE_GAME_METRICS:
+        val = metrics.get(fld) if fld in metrics else out.get(fld)
+        if val is not None and _is_number(val) and float(val) < 0.0:
+            _withhold_metric(fld, f"{fld}={val!r} negative statistic")
+
+    def _mget(fld: str) -> float | None:
+        val = metrics.get(fld) if fld in metrics else out.get(fld)
+        return float(val) if _is_number(val) else None
+
+    fgm, fga = _mget("field_goals_made"), _mget("field_goals_attempted")
+    if fgm is not None and fga is not None and fgm > fga:
+        _withhold_metric("field_goals_made", f"field_goals_made({fgm}) > field_goals_attempted({fga})")
+        _withhold_metric("field_goals_attempted", f"field_goals_made({fgm}) > field_goals_attempted({fga})")
+
+    tpm, tpa = _mget("three_point_made"), _mget("three_point_attempted")
+    if tpm is not None and tpa is not None and tpm > tpa:
+        _withhold_metric("three_point_made", f"three_point_made({tpm}) > three_point_attempted({tpa})")
+        _withhold_metric("three_point_attempted", f"three_point_made({tpm}) > three_point_attempted({tpa})")
+
+    fgm_cur = _mget("field_goals_made")
+    tpm_cur = _mget("three_point_made")
+    if tpm_cur is not None and fgm_cur is not None and tpm_cur > fgm_cur:
+        _withhold_metric("three_point_made", f"three_point_made({tpm_cur}) > field_goals_made({fgm_cur})")
+
+    ftm, fta = _mget("free_throws_made"), _mget("free_throws_attempted")
+    if ftm is not None and fta is not None and ftm > fta:
+        _withhold_metric("free_throws_made", f"free_throws_made({ftm}) > free_throws_attempted({fta})")
+        _withhold_metric("free_throws_attempted", f"free_throws_made({ftm}) > free_throws_attempted({fta})")
+
+    pts = _mget("points")
+    derived_pts = out.get("derived_points")
+    if pts is not None and _is_number(derived_pts) and float(derived_pts) != pts:
+        out["derived_points"] = None
+        _append_flag(out, FLAG_MISMATCH)
+        anomalies.append({
+            "person_uid": uid,
+            "domain": "game_logs",
+            "record_id": rid,
+            "field": "derived_points",
+            "withheld_value": derived_pts,
+            "flag": FLAG_MISMATCH,
+            "reason": f"derived_points({derived_pts}) != official points({pts})",
+        })
+
+    return out
+
+
+def withhold_and_flag_implausible_official_numbers(
+    bio_profiles: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]],
+    combine_rows: Sequence[Mapping[str, Any]],
+    game_logs: Sequence[Mapping[str, Any]],
+) -> Tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Withhold implausible/contradictory official JSON numbers to None and emit anomaly flags."""
+    anomalies: List[Dict[str, Any]] = []
+
+    if isinstance(bio_profiles, Mapping):
+        clean_bios: Any = {
+            k: _withhold_bio_or_combine_row(v, domain="person_bio_profiles", anomalies=anomalies)
+            if isinstance(v, Mapping) else v
+            for k, v in bio_profiles.items()
+        }
+    else:
+        clean_bios = [
+            _withhold_bio_or_combine_row(v, domain="person_bio_profiles", anomalies=anomalies)
+            for v in (bio_profiles or ())
+            if isinstance(v, Mapping)
+        ]
+
+    clean_combines = [
+        _withhold_bio_or_combine_row(r, domain="physical_combine_metrics", anomalies=anomalies)
+        for r in (combine_rows or ())
+        if isinstance(r, Mapping)
+    ]
+
+    clean_games = [
+        _withhold_game_log_row(r, anomalies)
+        for r in (game_logs or ())
+        if isinstance(r, Mapping)
+    ]
+
+    return clean_bios, clean_combines, clean_games, anomalies
+
+
+def resolve_grassroots_bridges(
+    resolver_decisions: Sequence[Mapping[str, Any]],
+    unmerge_rows: Sequence[Mapping[str, Any]],
+    verified_shas: Set[str] | frozenset[str] = frozenset(),
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Return active signed PERS-GRASS-* -> PERS-* bridges not revoked in unmerge ledger."""
+    revoked_ids: Set[str] = set()
+    revoked_pairs: Set[Tuple[str, str]] = set()
+    for u in unmerge_rows or ():
+        if not isinstance(u, Mapping):
+            continue
+        st = str(u.get("status") or "").strip().upper()
+        if st in ("REVOKED", "UNMERGED") or "operated_at" in u:
+            did = str(u.get("decision_id") or "").strip()
+            if did:
+                revoked_ids.add(did)
+            src = str(u.get("source_uid") or "").strip()
+            dst = str(u.get("target_uid") or "").strip()
+            if src and dst:
+                revoked_pairs.add((src, dst))
+
+    bridges: Dict[str, List[Dict[str, Any]]] = {}
+    for row in resolver_decisions or ():
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("decision") or "").strip().upper() != "CONFIRMED_SAME_PERSON":
+            continue
+        did = str(row.get("decision_id") or "").strip()
+        src = str(row.get("source_uid") or "").strip()
+        dst = str(row.get("target_uid") or "").strip()
+        ev_sha = str(row.get("evidence_sha256") or "").strip().lower()
+        signed_by = str(row.get("signed_by") or "").strip()
+        signed_at = str(row.get("signed_at") or "").strip()
+        if not (did and src.startswith("PERS-GRASS-") and dst.startswith("PERS-") and not dst.startswith("PERS-GRASS-")):
+            continue
+        if not (signed_by and signed_at and _SHA256_RE.fullmatch(ev_sha)):
+            continue
+        if verified_shas and ev_sha not in verified_shas:
+            continue
+        if did in revoked_ids or (src, dst) in revoked_pairs:
+            continue
+        bridges.setdefault(dst, []).append(dict(row))
+    return bridges
+
+
+def filter_sourced_relationships(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Admit only OFFICIAL_ANNOUNCEMENT / SELF_STATEMENT relationships with raw_sha256 + quote_span."""
+    admitted: List[Dict[str, Any]] = []
+    for row in rows or ():
+        if not isinstance(row, Mapping):
+            continue
+        src_type = str(row.get("source_type") or "").strip().upper()
+        if src_type not in _ADMITTED_RELATIONSHIP_SOURCES:
+            continue
+        sha = str(row.get("raw_sha256") or "").strip()
+        quote = str(row.get("quote_span") or "").strip()
+        if not (_SHA256_RE.fullmatch(sha) and quote):
+            continue
+        admitted.append(dict(row))
+    return admitted
+
+
+def filter_policies_by_domain_and_date(
+    policies: Sequence[Mapping[str, Any]],
+    *,
+    applicable_domain: str | None = None,
+    active_on_date: str | None = None,
+) -> List[Dict[str, Any]]:
+    """Filter ruleset/policy rows by applicable_domain and four-time [effective_from, effective_to]."""
+    dom = str(applicable_domain or "").strip().upper()
+    dt = str(active_on_date or "").strip()
+    out: List[Dict[str, Any]] = []
+    for row in policies or ():
+        if not isinstance(row, Mapping):
+            continue
+        if dom:
+            domains = [str(d).strip().upper() for d in (row.get("applicable_domains") or ()) if str(d).strip()]
+            if domains and dom not in domains:
+                continue
+        if dt:
+            eff_from = str(row.get("effective_from") or "").strip()
+            eff_to = str(row.get("effective_to") or "").strip()
+            if eff_from and dt < eff_from:
+                continue
+            if eff_to and dt > eff_to:
+                continue
+        out.append(dict(row))
+    return out
+
+
+def count_ten_year_undecided_rows(master_rows: Sequence[Mapping[str, Any]]) -> Tuple[int, int]:
+    """Return (shenzhen_ten_year_undecided_rows, league_ten_year_undecided_rows) for 2017-2024."""
+    sz_count = 0
+    league_count = 0
+    for row in master_rows or ():
+        if not isinstance(row, Mapping):
+            continue
+        puid = str(row.get("person_uid") or "").strip()
+        if puid.startswith("PERS-"):
+            continue
+        season = str(row.get("season") or "").strip()
+        m = _SEASON_START_RE.match(season)
+        if not m:
+            continue
+        yr = int(m.group(1))
+        if not (2017 <= yr <= 2024):
+            continue
+        league_count += 1
+        org = str(row.get("organization_id") or row.get("org_id") or row.get("team_id") or "").strip()
+        club = str(row.get("organization_name") or row.get("club_official") or row.get("club") or "").strip()
+        if org == "ORG-CBA-SHENZHEN" or "深圳" in club or "新世纪" in club:
+            sz_count += 1
+    return sz_count, league_count

@@ -26,7 +26,7 @@ from .mcp_tools import KnowledgeDataset, stat_visible_to_tier
 INVARIANT_REPORT_SCHEMA = "cba-kb.semantic-invariant-report.v1"
 
 PRODUCTION_COUNTER_BASELINES: Dict[str, int] = {
-    "enabled_invariants": 15,
+    "enabled_invariants": 16,
     "ppv_persons_count": 330,
     "html_persons_count": 400,
     "active_20_clubs_registered_total": 250,
@@ -377,7 +377,7 @@ def run_semantic_invariants(
 
     invariants: Dict[str, Dict[str, Any]] = {
         f"INV-{i:02d}": {"violations": 0, "samples": []}
-        for i in range(1, 16)
+        for i in range(1, 17)
     }
 
     def _add_violation(inv_id: str, detail: str) -> None:
@@ -1268,6 +1268,118 @@ def run_semantic_invariants(
     _collect_coach_discrepancies(getattr(ds, "shenzhen_pilot_context", None))
     coach_discrepancy_count = len(_coach_disc_keys)
     overseas_tenures_count = len(ds.overseas_tenures)
+
+    # INV-16: Match/game_logs uniqueness, HTML<->MCP<->PPV recent_games parity,
+    # implausible official numbers zero-leak, and grassroots/relationship guardrails.
+    from .phase2_guardrails import (
+        count_ten_year_undecided_rows,
+        is_implausible_birth_date,
+        is_implausible_body_metric,
+    )
+
+    seen_match_gids: Set[str] = set()
+    match_results_final_count = 0
+    for _mr_inv in getattr(ds, "match_results", ()) or ():
+        if not isinstance(_mr_inv, Mapping):
+            continue
+        _gid_m = str(_mr_inv.get("game_id") or "").strip()
+        if _gid_m:
+            if _gid_m in seen_match_gids:
+                _add_violation("INV-16", f"duplicate_match_game_id:{_gid_m}")
+            seen_match_gids.add(_gid_m)
+        if str(_mr_inv.get("status") or "").strip().upper() == "FINAL":
+            match_results_final_count += 1
+
+    seen_gl_pairs: Set[Tuple[str, str]] = set()
+    mcp_public_gl_uids: Set[str] = set()
+    active_season_gl_uids: Set[str] = set()
+    target_ss = str(ds.operational_checkpoint.get("target_season") or "").strip()
+    for _gl_inv in getattr(ds, "game_logs", ()) or ():
+        if not isinstance(_gl_inv, Mapping):
+            continue
+        _gl_uid = str(_gl_inv.get("person_uid") or "").strip()
+        _gl_gid = str(_gl_inv.get("game_id") or "").strip()
+        if _gl_uid and _gl_gid:
+            if (_gl_uid, _gl_gid) in seen_gl_pairs:
+                _add_violation("INV-16", f"duplicate_game_log:{_gl_uid}:{_gl_gid}")
+            seen_gl_pairs.add((_gl_uid, _gl_gid))
+        if _gl_uid and stat_visible_to_tier(_gl_inv, "public"):
+            mcp_public_gl_uids.add(_gl_uid)
+        if _gl_uid and target_ss and str(_gl_inv.get("season") or "").strip() == target_ss:
+            active_season_gl_uids.add(_gl_uid)
+
+    for _ppv_p in ppv_persons_list:
+        if not isinstance(_ppv_p, Mapping):
+            continue
+        _ppv_uid = str(_ppv_p.get("person_uid") or "").strip()
+        _ppv_rg = _ppv_p.get("recent_games") or ()
+        _seen_ppv_gids: Set[str] = set()
+        for _rg_item in _ppv_rg:
+            if not isinstance(_rg_item, Mapping):
+                continue
+            _rg_gid = str(_rg_item.get("game_id") or "").strip()
+            if _rg_gid:
+                if _rg_gid in _seen_ppv_gids:
+                    _add_violation("INV-16", f"ppv_duplicate_recent_game:{_ppv_uid}:{_rg_gid}")
+                _seen_ppv_gids.add(_rg_gid)
+
+    for _bp_uid, _bp_row in (ds.bio_profiles or {}).items():
+        if not isinstance(_bp_row, Mapping):
+            continue
+        if is_implausible_birth_date(_bp_row.get("birth_date")):
+            _add_violation("INV-16", f"unwithheld_implausible_birth_date:{_bp_uid}")
+        for _pfld in ("height_cm", "weight_kg", "wingspan_cm", "standing_reach_cm", "body_fat_pct"):
+            if is_implausible_body_metric(_pfld, _bp_row.get(_pfld)):
+                _add_violation("INV-16", f"unwithheld_implausible_{_pfld}:{_bp_uid}")
+
+    for _cm_row in getattr(ds, "physical_combine_metrics", ()) or ():
+        if not isinstance(_cm_row, Mapping):
+            continue
+        _cm_uid = str(_cm_row.get("person_uid") or "").strip()
+        for _pfld in ("height_cm", "weight_kg", "wingspan_cm", "standing_reach_cm", "body_fat_pct"):
+            if is_implausible_body_metric(_pfld, _cm_row.get(_pfld)):
+                _add_violation("INV-16", f"unwithheld_combine_{_pfld}:{_cm_uid}")
+
+    for _rel_row in getattr(ds, "person_relationships", ()) or ():
+        if not isinstance(_rel_row, Mapping):
+            continue
+        _st_rel = str(_rel_row.get("source_type") or "").strip().upper()
+        if _st_rel in ("MEDIA_RUMOR", "INFERRED"):
+            _add_violation("INV-16", f"unsourced_relationship:{_rel_row.get('record_id')}")
+
+    for _act_uid in active_by_uid_from_clubs:
+        if _act_uid.startswith("PERS-GRASS-"):
+            _add_violation("INV-16", f"grassroots_leaked_into_20_clubs:{_act_uid}")
+
+    html_recent_games_persons = 0
+    html_recent_uids: Set[str] = set()
+    for _ph in person_htmls:
+        _ptxt_gl = _ph.read_text(encoding="utf-8", errors="ignore")
+        if "gamelog-drawer" in _ptxt_gl:
+            html_recent_games_persons += 1
+            _m_gl = re.search(r'"identifier"\s*:\s*"(PERS-[^"]+)"', _ptxt_gl)
+            if _m_gl:
+                html_recent_uids.add(_m_gl.group(1).strip())
+    for _m_uid_gl in sorted(mcp_public_gl_uids):
+        _has_dated_game = any(
+            str(_g.get("person_uid") or "").strip() == _m_uid_gl
+            and bool(str(_g.get("game_date") or "").strip())
+            and bool(str(_g.get("game_id") or "").strip())
+            and stat_visible_to_tier(_g, "public")
+            for _g in getattr(ds, "game_logs", ()) or ()
+            if isinstance(_g, Mapping)
+        )
+        if _has_dated_game and _m_uid_gl.casefold() in html_text_by_uid and _m_uid_gl not in html_recent_uids:
+            _add_violation("INV-16", f"missing_html_gamelog_drawer:{_m_uid_gl}")
+    sz_undecided_10y, league_undecided_10y = count_ten_year_undecided_rows(ds.master_rows)
+    withheld_implausible_numbers_count = len(getattr(ds, "withheld_anomalies", ()) or ())
+
+    if match_results_final_count >= 20 and len(active_season_gl_uids) < 180:
+        _add_violation(
+            "INV-16",
+            f"adaptive_game_logs_floor_failed:final_matches={match_results_final_count}:players={len(active_season_gl_uids)}<180",
+        )
+
     counter_metrics: Dict[str, int] = {
         "ppv_persons_count": len(ppv_persons_list),
         "html_persons_count": len(person_htmls),
@@ -1287,6 +1399,13 @@ def run_semantic_invariants(
         "bio_int_heights_count": bio_int_heights_count,
         "broken_links_total": broken_links_total,
         "enabled_invariants": len(invariants),
+        "html_recent_games_persons": html_recent_games_persons,
+        "mcp_public_game_logs_persons": len(mcp_public_gl_uids),
+        "match_results_final_count": match_results_final_count,
+        "active_season_players_with_game_logs": len(active_season_gl_uids),
+        "withheld_implausible_numbers_count": withheld_implausible_numbers_count,
+        "shenzhen_ten_year_undecided_rows": sz_undecided_10y,
+        "league_ten_year_undecided_rows": league_undecided_10y,
     }
 
     counter_lock_failures: List[str] = []

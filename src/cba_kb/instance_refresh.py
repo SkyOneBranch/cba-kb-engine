@@ -1818,7 +1818,7 @@ def _run_wiki_ratchet_gates(
             if "年轻球员" in lead_text or "年轻球员" in html_lead_text:
                 raise ValueError(f"RATCHET_GATE3_VETERAN_MISLABELED:{uid}")
         recent = pcard.get("recent_games_summary") if isinstance(pcard.get("recent_games_summary"), Mapping) else {}
-        if recent.get("recent_games"):
+        if recent.get("games") or recent.get("recent_games"):
             if "近期单场数据" not in p_html or "<details" not in p_html:
                 raise ValueError(f"RATCHET_GATE3_MISSING_GAME_LOGS_DETAILS:{uid}")
     if prev_stat_rows:
@@ -2810,6 +2810,34 @@ def _build_refresh_output(
         source, history, previous, persons, organizations, identity_links, revocations, deletions,
         uid_remap=uid_remap,
     )
+    from .game_stats import compute_match_key_players
+    from .phase2_guardrails import (
+        count_ten_year_undecided_rows,
+        filter_sourced_relationships,
+        withhold_and_flag_implausible_official_numbers,
+    )
+    from .refresh_inputs import deduplicate_match_results
+
+    raw_match_results = _load_table_rows(staging, ("match_results.jsonl", "match_results.json"), ())
+    match_results_list = deduplicate_match_results(raw_match_results, organizations=organizations)
+    raw_combine_rows = _load_table_rows(staging, ("physical_combine_metrics.jsonl", "physical_combine_metrics.json"), ())
+    raw_rel_rows = _load_table_rows(staging, ("person_relationships.jsonl", "person_relationships.json"), ())
+    sourced_relationships = filter_sourced_relationships(raw_rel_rows)
+    if (staging / "person_relationships.jsonl").is_file() or sourced_relationships:
+        atomic(staging / "person_relationships.jsonl", jsonl_bytes(sourced_relationships))
+
+    _, clean_combine_rows, norm_games, _stats_anomalies = withhold_and_flag_implausible_official_numbers(
+        {}, raw_combine_rows, norm_games
+    )
+    withheld_anomalies_all: List[Dict[str, Any]] = list(_stats_anomalies)
+    if (staging / "physical_combine_metrics.jsonl").is_file() or clean_combine_rows:
+        atomic(staging / "physical_combine_metrics.jsonl", jsonl_bytes(clean_combine_rows))
+    for mr in match_results_list:
+        if str(mr.get("status") or "").strip().upper() == "FINAL":
+            mr["key_players"] = compute_match_key_players(mr, norm_games)
+    if (staging / "match_results.jsonl").is_file() or match_results_list:
+        atomic(staging / "match_results.jsonl", jsonl_bytes(match_results_list))
+
     if norm_season:
         atomic(
             staging / "season_stats.jsonl",
@@ -3294,7 +3322,14 @@ def _build_refresh_output(
                         _seen_bio_keys.add(_bk)
                         _dedup_bio_refs.append(_ref)
                 _b["evidence_refs"] = _dedup_bio_refs
+        if isinstance(bio_profiles.get("profiles"), list):
+            clean_bio_list, _, _, _bio_anomalies = withhold_and_flag_implausible_official_numbers(
+                bio_profiles["profiles"], (), ()
+            )
+            bio_profiles["profiles"] = clean_bio_list
+            withheld_anomalies_all.extend(_bio_anomalies)
         write_json(staging / "person_bio_profiles.json", bio_profiles)
+    atomic(staging / "withheld_anomalies.jsonl", jsonl_bytes(withheld_anomalies_all))
     # REQ-261 A5: Ingest sibling unresolved_registrations.jsonl (UNDECIDED plain-text track, 0 guessed PERS-*)
     from .club_registry import ClubRegistry
     from .canonical_projection import (
@@ -3753,6 +3788,14 @@ def _build_refresh_output(
             card_style="wiki_v241",
             output_dir=cards_dir / "persons",
             precomputed_pool=shared_candidate_pool,
+            match_results=match_results_list or None,
+            combine_metrics=clean_combine_rows or None,
+            withheld_anomalies=withheld_anomalies_all or None,
+            data_quality_flags=sorted({
+                str(a.get("flag") or "")
+                for a in withheld_anomalies_all
+                if str(a.get("person_uid") or "") == q and a.get("flag")
+            }) or None,
         )
         if pcard.get("status") != "BUILT":
             status_val = str(pcard.get("status") or "UNKNOWN")
@@ -3883,6 +3926,7 @@ def _build_refresh_output(
             career_stats=norm_season,
             club_season_standings=_club_season_standings or None,
             club_honors=_club_honors_doc,
+            match_results=match_results_list or None,
         )
         _append_notices(club_card, notices_by_org.get(oid, []))
         org_tokens = club_tokens_by_oid[oid]
@@ -4051,6 +4095,11 @@ def _build_refresh_output(
         for c in organizations
         if isinstance(c, Mapping) and c.get("organization_id")
     )
+    public_games_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for pg_row in public_games:
+        if isinstance(pg_row, Mapping) and pg_row.get("person_uid"):
+            public_games_by_uid[str(pg_row["person_uid"]).strip()].append(dict(pg_row))
+
     projected_persons = tuple(
         {
             "person_uid": str(p.get("person_uid") or ""),
@@ -4064,6 +4113,11 @@ def _build_refresh_output(
             ),
             "roles": list(p.get("roles") or ()),
             "winning_contract": winning_contracts_by_uid.get(str(p.get("person_uid") or "")),
+            "recent_games": sorted(
+                public_games_by_uid.get(str(p.get("person_uid") or ""), ()),
+                key=lambda g: str(g.get("game_date") or ""),
+                reverse=True,
+            )[:5],
         }
         for p in persons
         if isinstance(p, Mapping) and p.get("person_uid")
@@ -4079,6 +4133,10 @@ def _build_refresh_output(
     ).to_dict()
     projection_view["winning_contracts_by_uid"] = winning_contracts_by_uid
     projection_view["freshness"] = _freshness_summary
+    projection_view["match_results"] = [
+        {k: v for k, v in mr.items() if k != "raw_sha256"}
+        for mr in match_results_list
+    ]
     projection_view["format_anomalies"] = [
         {
             "record_key": m_row.get("record_key"),
@@ -4376,6 +4434,8 @@ def _build_refresh_output(
         current_foreign_rows=foreign_rows,
         current_official_events=_raw_event_rows,
         current_season_stats=norm_season,
+        current_match_results=match_results_list,
+        current_game_logs=norm_games,
         current_observed_until=observed_until,
         current_public_rights_generation=public_rights_generation,
         revocations=revocations,
@@ -4468,11 +4528,14 @@ def _build_refresh_output(
         "html_career_stats_persons": len(_public_stat_uids_html),
         "mcp_sharded_career_stats_persons": len(_public_stat_uids_html),
         "overseas_tenures_count": len(overseas_tenures),
-        "enabled_invariants": 15,
+        "enabled_invariants": 16,
     }
     if enforce_production_floors:
         for _k, _v in PRODUCTION_COUNTER_BASELINES.items():
             _auto_baselines[_k] = max(_auto_baselines.get(_k, 0), _v)
+        _auto_baselines["enabled_invariants"] = 16
+        _auto_baselines["html_recent_games_persons"] = max(_auto_baselines.get("html_recent_games_persons", 0), 15)
+        _auto_baselines["mcp_public_game_logs_persons"] = max(_auto_baselines.get("mcp_public_game_logs_persons", 0), 15)
     if counter_baselines:
         for _k, _v in counter_baselines.items():
             if isinstance(_v, int):
@@ -4572,6 +4635,8 @@ def _build_refresh_output(
         },
     }
 
+    sz_undecided_10y, league_undecided_10y = count_ten_year_undecided_rows(master_rows)
+
     # 8. Redacted refresh receipt
     receipt = {
         "release_id": str(checkpoint.get("release_id") or "unknown"),
@@ -4580,6 +4645,10 @@ def _build_refresh_output(
         "story_count": story_count,
         "season_stats_count": len(norm_season),
         "game_logs_count": len(norm_games),
+        "match_results_count": len(match_results_list),
+        "withheld_implausible_numbers_count": len(withheld_anomalies_all),
+        "shenzhen_ten_year_undecided_rows": sz_undecided_10y,
+        "league_ten_year_undecided_rows": league_undecided_10y,
         "clubs": club_ids,
         "shard_manifest_sha256": hashlib.sha256((shards_dir / "shard_manifest.json").read_bytes()).hexdigest(),
         "single_bundle_sha256": single_sha,
