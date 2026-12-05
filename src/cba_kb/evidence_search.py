@@ -1118,6 +1118,39 @@ def _classify_change_temporal(
     return "NEWLY_OCCURRED"
 
 
+def _classify_game_result_temporal(
+    *,
+    occurred_raw: Any,
+    ingested_raw: Any,
+    prev_observed_until: Optional[str],
+    cur_observed_until: Optional[str],
+) -> str:
+    """Pure-date classification for GAME_RESULT: same-day final matches are NEWLY_OCCURRED."""
+    occ_parsed = _parse_iso_instant(occurred_raw)
+    if occ_parsed is None:
+        return "HISTORICAL_BACKFILL"
+    occ_day = occ_parsed[0].date()
+
+    prev_parsed = _parse_iso_instant(prev_observed_until)
+    if prev_parsed is not None and occ_day < prev_parsed[0].date():
+        return "HISTORICAL_BACKFILL"
+
+    cur_parsed = _parse_iso_instant(cur_observed_until)
+    cur_obs = cur_parsed[0].date() if cur_parsed is not None else _parse_iso_day(cur_observed_until)
+    ing_parsed = _parse_iso_instant(ingested_raw)
+    ing_day = ing_parsed[0].date() if ing_parsed is not None else _parse_iso_day(ingested_raw)
+    if cur_obs is not None:
+        if occ_day > cur_obs:
+            return "HISTORICAL_BACKFILL"
+    elif ing_day is not None and occ_day > ing_day:
+        return "HISTORICAL_BACKFILL"
+
+    anchor = cur_obs or ing_day
+    if anchor is not None and (anchor - occ_day).days > 45:
+        return "HISTORICAL_BACKFILL"
+    return "NEWLY_OCCURRED"
+
+
 def build_changes_ledger(
     *,
     previous_dir: Optional[Path],
@@ -1644,7 +1677,7 @@ def build_changes_ledger(
         ck = (
             "HISTORICAL_BACKFILL"
             if change_type == "CORRECTION"
-            else _classify_change_temporal(
+            else _classify_game_result_temporal(
                 occurred_raw=occ,
                 ingested_raw=ing,
                 prev_observed_until=prior_observed_until,
