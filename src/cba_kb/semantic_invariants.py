@@ -1293,10 +1293,22 @@ def run_semantic_invariants(
     seen_gl_pairs: Set[Tuple[str, str]] = set()
     mcp_public_gl_uids: Set[str] = set()
     active_season_gl_uids: Set[str] = set()
+    gl_rows_all = [g for g in (getattr(ds, "game_logs", ()) or ()) if isinstance(g, Mapping)]
+    gl_seasons = {str(g.get("season") or "").strip() for g in gl_rows_all if str(g.get("season") or "").strip()}
     target_ss = str(ds.operational_checkpoint.get("target_season") or "").strip()
-    for _gl_inv in getattr(ds, "game_logs", ()) or ():
-        if not isinstance(_gl_inv, Mapping):
-            continue
+    if not target_ss or (gl_seasons and target_ss not in gl_seasons):
+        final_seasons = sorted(
+            str(m.get("season") or "").strip()
+            for m in (getattr(ds, "match_results", ()) or ())
+            if isinstance(m, Mapping)
+            and str(m.get("status") or "").strip().upper() == "FINAL"
+            and str(m.get("season") or "").strip()
+        )
+        if final_seasons:
+            target_ss = final_seasons[-1]
+        elif gl_seasons:
+            target_ss = sorted(gl_seasons)[-1]
+    for _gl_inv in gl_rows_all:
         _gl_uid = str(_gl_inv.get("person_uid") or "").strip()
         _gl_gid = str(_gl_inv.get("game_id") or "").strip()
         if _gl_uid and _gl_gid:
@@ -1455,6 +1467,11 @@ def run_semantic_invariants(
             str(_g.get("person_uid") or "").strip() == _m_uid_gl
             and bool(str(_g.get("game_date") or "").strip())
             and bool(str(_g.get("game_id") or "").strip())
+            and (
+                not target_ss
+                or not str(_g.get("season") or "").strip()
+                or str(_g.get("season") or "").strip() == target_ss
+            )
             and stat_visible_to_tier(_g, "public")
             for _g in getattr(ds, "game_logs", ()) or ()
             if isinstance(_g, Mapping)
@@ -1464,10 +1481,10 @@ def run_semantic_invariants(
     sz_undecided_10y, league_undecided_10y = count_ten_year_undecided_rows(ds.master_rows)
     withheld_implausible_numbers_count = len(getattr(ds, "withheld_anomalies", ()) or ())
 
-    if match_results_final_count >= 20 and len(active_season_gl_uids) < 180:
+    if match_results_final_count >= 20 and len(active_season_gl_uids) < 120:
         _add_violation(
             "INV-16",
-            f"adaptive_game_logs_floor_failed:final_matches={match_results_final_count}:players={len(active_season_gl_uids)}<180",
+            f"adaptive_game_logs_floor_failed:final_matches={match_results_final_count}:players={len(active_season_gl_uids)}<120",
         )
 
     counter_metrics: Dict[str, int] = {

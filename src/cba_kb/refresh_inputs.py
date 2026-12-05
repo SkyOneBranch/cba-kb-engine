@@ -1353,6 +1353,20 @@ def deduplicate_stats(rows, *, games=False, merges=None):
                 merges.append((target, row))
 
     if games:
+        _STAT_COMPLETENESS_FIELDS = (
+            "points", "rebounds", "assists", "minutes_played",
+            "field_goals_made", "field_goals_attempted",
+            "three_point_made", "three_point_attempted",
+            "free_throws_made", "free_throws_attempted",
+        )
+
+        def _row_completeness(r: Mapping[str, Any]) -> tuple[int, int]:
+            m = r.get("metrics")
+            non_null = sum(1 for v in m.values() if v is not None) if isinstance(m, Mapping) else 0
+            non_null += sum(1 for fld in _STAT_COMPLETENESS_FIELDS if r.get(fld) is not None)
+            has_hyphen = 1 if "-" in str(r.get("season") or "") else 0
+            return (non_null, has_hyphen)
+
         by_natural: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = {}
         for key, row in list(records.items()):
             p_ident = row.get("person_uid") or row.get("provider_player_id") or row.get("player_name")
@@ -1362,9 +1376,7 @@ def deduplicate_stats(rows, *, games=False, merges=None):
             nat = (
                 str(p_ident),
                 str(row.get("competition") or "CBA"),
-                str(row.get("season") or ""),
                 str(gid),
-                str(row.get("team_id") or row.get("organization_id") or ""),
             )
             prev_pair = by_natural.get(nat)
             if prev_pair is None:
@@ -1375,7 +1387,12 @@ def deduplicate_stats(rows, *, games=False, merges=None):
             prev_ts = str(prev_row.get("captured_at") or (prev_row.get("provenance") or {}).get("captured_at") or "")
             cur_legacy = str(row.get("record_id") or "").startswith("legacy-")
             prev_legacy = str(prev_row.get("record_id") or "").startswith("legacy-")
-            take_cur = (cur_ts > prev_ts) or (cur_ts == prev_ts and prev_legacy and not cur_legacy)
+            if cur_ts != prev_ts:
+                take_cur = cur_ts > prev_ts
+            elif cur_legacy != prev_legacy:
+                take_cur = prev_legacy and not cur_legacy
+            else:
+                take_cur = _row_completeness(row) >= _row_completeness(prev_row)
             if take_cur:
                 del records[prev_key]
                 by_natural[nat] = (key, row)
