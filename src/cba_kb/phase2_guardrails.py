@@ -10,12 +10,16 @@ Pure-stdlib deterministic guardrails:
 from __future__ import annotations
 
 import copy
+import math
 import re
 from typing import Any, Dict, List, Mapping, Sequence, Set, Tuple
+
+from .known_time import known_instant
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _SEASON_START_RE = re.compile(r"^(\d{4})-")
+_SIGNED_BY_RE = re.compile(r"^[A-Za-z0-9_.-]{2,64}$")
 
 _PLACEHOLDER_BIRTH_DATES = frozenset({"1900-01-01", "1970-01-01", "0000-00-00"})
 _ADMITTED_RELATIONSHIP_SOURCES = frozenset({"OFFICIAL_ANNOUNCEMENT", "SELF_STATEMENT"})
@@ -29,6 +33,14 @@ _PHYSIOLOGY_BOUNDS: Dict[str, Tuple[float, float]] = {
     "wingspan_cm": (140.0, 275.0),
     "standing_reach_cm": (180.0, 340.0),
     "body_fat_pct": (1.0, 45.0),
+}
+
+_CROSS_SOURCE_TOLERANCE: Dict[str, float] = {
+    "height_cm": 2.0,
+    "weight_kg": 2.0,
+    "wingspan_cm": 2.0,
+    "standing_reach_cm": 2.0,
+    "body_fat_pct": 1.0,
 }
 
 _NON_NEGATIVE_GAME_METRICS = (
@@ -52,8 +64,29 @@ _NON_NEGATIVE_GAME_METRICS = (
 )
 
 
-def _is_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+def _parse_finite_number(val: Any) -> Tuple[bool, float | None]:
+    """Return (is_valid_finite_number, float_value). Rejects bool, NaN, Inf, and non-numeric strings."""
+    if val is None:
+        return True, None
+    if isinstance(val, bool):
+        return False, None
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        if not math.isfinite(fval):
+            return False, None
+        return True, fval
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return True, None
+        try:
+            fval = float(s)
+        except ValueError:
+            return False, None
+        if not math.isfinite(fval):
+            return False, None
+        return True, fval
+    return False, None
 
 
 def _append_flag(row: Dict[str, Any], flag: str) -> None:
@@ -82,14 +115,16 @@ def is_implausible_birth_date(val: Any) -> bool:
 
 
 def is_implausible_body_metric(field: str, val: Any) -> bool:
-    """Return True when a physical/bio numeric field violates physiological bounds."""
+    """Return True when a physical/bio numeric field violates type, finiteness, or physiological bounds."""
     bounds = _PHYSIOLOGY_BOUNDS.get(field)
     if bounds is None or val is None:
         return False
-    if not _is_number(val):
+    ok, fval = _parse_finite_number(val)
+    if not ok:
+        return True
+    if fval is None:
         return False
     lo, hi = bounds
-    fval = float(val)
     return fval <= 0.0 or fval < lo or fval > hi
 
 
@@ -113,9 +148,9 @@ def _withhold_bio_or_combine_row(
                 "domain": domain,
                 "record_id": rid,
                 "field": fld,
-                "withheld_value": bad_val,
+                "withheld_value": str(bad_val) if isinstance(bad_val, float) and not math.isfinite(bad_val) else bad_val,
                 "flag": FLAG_IMPLAUSIBLE,
-                "reason": f"{fld}={bad_val!r} out of physiological bounds",
+                "reason": f"{fld}={bad_val!r} invalid or out of physiological bounds",
             })
 
     if "birth_date" in out and out["birth_date"] is not None and is_implausible_birth_date(out["birth_date"]):
@@ -159,19 +194,31 @@ def _withhold_game_log_row(
             "domain": "game_logs",
             "record_id": rid,
             "field": fld,
-            "withheld_value": bad_val,
+            "withheld_value": str(bad_val) if isinstance(bad_val, float) and not math.isfinite(bad_val) else bad_val,
             "flag": flag,
             "reason": reason,
         })
 
-    for fld in _NON_NEGATIVE_GAME_METRICS:
+    for fld in (*_NON_NEGATIVE_GAME_METRICS, "plus_minus"):
         val = metrics.get(fld) if fld in metrics else out.get(fld)
-        if val is not None and _is_number(val) and float(val) < 0.0:
-            _withhold_metric(fld, f"{fld}={val!r} negative statistic")
+        if val is None:
+            continue
+        ok, fval = _parse_finite_number(val)
+        if not ok or (fld != "plus_minus" and fval is not None and fval < 0.0):
+            _withhold_metric(fld, f"{fld}={val!r} invalid, non-finite, or negative statistic")
+
+    is_dnp = out.get("did_not_play") is True or bool(str(out.get("dnp_reason") or "").strip())
+    if is_dnp:
+        for fld in _NON_NEGATIVE_GAME_METRICS:
+            val = metrics.get(fld) if fld in metrics else out.get(fld)
+            ok, fval = _parse_finite_number(val)
+            if ok and fval is not None and fval > 0.0:
+                _withhold_metric(fld, f"{fld}={val!r} positive statistic on DNP game")
 
     def _mget(fld: str) -> float | None:
         val = metrics.get(fld) if fld in metrics else out.get(fld)
-        return float(val) if _is_number(val) else None
+        ok, fval = _parse_finite_number(val)
+        return fval if ok else None
 
     fgm, fga = _mget("field_goals_made"), _mget("field_goals_attempted")
     if fgm is not None and fga is not None and fgm > fga:
@@ -193,9 +240,33 @@ def _withhold_game_log_row(
         _withhold_metric("free_throws_made", f"free_throws_made({ftm}) > free_throws_attempted({fta})")
         _withhold_metric("free_throws_attempted", f"free_throws_made({ftm}) > free_throws_attempted({fta})")
 
+    # Shot-to-points mathematical bounds: points must not exceed max possible from attempts
+    # (2*fga + tpa + fta) and must not be less than made shots (2*fgm + ftm) when attempts/made are present.
     pts = _mget("points")
+    fga_id, tpa_id, fta_id = _mget("field_goals_attempted"), _mget("three_point_attempted"), _mget("free_throws_attempted")
+    fgm_id, tpm_id, ftm_id = _mget("field_goals_made"), _mget("three_point_made"), _mget("free_throws_made")
+    if pts is not None and fga_id is not None and tpa_id is not None and fta_id is not None:
+        max_pts = 2.0 * fga_id + tpa_id + fta_id
+        if pts > max_pts + 1e-6:
+            _withhold_metric(
+                "points",
+                f"points({pts}) > max_possible_points({max_pts})",
+                flag=FLAG_MISMATCH,
+            )
+            pts = None
+    if pts is not None and fgm_id is not None and ftm_id is not None:
+        min_pts = 2.0 * fgm_id + ftm_id + (tpm_id or 0.0)
+        if pts + 1e-6 < min_pts:
+            _withhold_metric(
+                "points",
+                f"points({pts}) < min_made_points({min_pts})",
+                flag=FLAG_MISMATCH,
+            )
+            pts = None
+
     derived_pts = out.get("derived_points")
-    if pts is not None and _is_number(derived_pts) and float(derived_pts) != pts:
+    ok_dp, dp_val = _parse_finite_number(derived_pts)
+    if derived_pts is not None and (not ok_dp or (pts is not None and dp_val is not None and dp_val != pts)):
         out["derived_points"] = None
         _append_flag(out, FLAG_MISMATCH)
         anomalies.append({
@@ -238,6 +309,38 @@ def withhold_and_flag_implausible_official_numbers(
         if isinstance(r, Mapping)
     ]
 
+    # Cross-source conflict detection for combine metrics grouped by (person_uid, season)
+    by_person_season: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for row in clean_combines:
+        uid = str(row.get("person_uid") or "").strip()
+        ss = str(row.get("season") or "").strip()
+        if uid:
+            by_person_season.setdefault((uid, ss), []).append(row)
+    for (uid, ss), group in by_person_season.items():
+        if len(group) < 2:
+            continue
+        for fld, tol in _CROSS_SOURCE_TOLERANCE.items():
+            vals: List[float] = []
+            for r in group:
+                ok, fval = _parse_finite_number(r.get(fld))
+                if ok and fval is not None:
+                    vals.append(fval)
+            if len(vals) >= 2 and (max(vals) - min(vals)) > tol:
+                for r in group:
+                    if r.get(fld) is not None:
+                        bad_v = r[fld]
+                        r[fld] = None
+                        _append_flag(r, FLAG_MISMATCH)
+                        anomalies.append({
+                            "person_uid": uid,
+                            "domain": "physical_combine_metrics",
+                            "record_id": str(r.get("record_id") or f"{uid}:{ss}"),
+                            "field": fld,
+                            "withheld_value": bad_v,
+                            "flag": FLAG_MISMATCH,
+                            "reason": f"cross-source conflict on {fld}: {vals}",
+                        })
+
     clean_games = [
         _withhold_game_log_row(r, anomalies)
         for r in (game_logs or ())
@@ -252,7 +355,11 @@ def resolve_grassroots_bridges(
     unmerge_rows: Sequence[Mapping[str, Any]],
     verified_shas: Set[str] | frozenset[str] = frozenset(),
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Return active signed PERS-GRASS-* -> PERS-* bridges not revoked in unmerge ledger."""
+    """Return active signed PERS-GRASS-* -> PERS-* bridges not revoked in unmerge ledger (fail-closed)."""
+    if not verified_shas:
+        return {}
+    normalized_verified = {str(s).strip().lower() for s in verified_shas if isinstance(s, str)}
+
     revoked_ids: Set[str] = set()
     revoked_pairs: Set[Tuple[str, str]] = set()
     for u in unmerge_rows or ():
@@ -282,9 +389,9 @@ def resolve_grassroots_bridges(
         signed_at = str(row.get("signed_at") or "").strip()
         if not (did and src.startswith("PERS-GRASS-") and dst.startswith("PERS-") and not dst.startswith("PERS-GRASS-")):
             continue
-        if not (signed_by and signed_at and _SHA256_RE.fullmatch(ev_sha)):
+        if not (_SIGNED_BY_RE.fullmatch(signed_by) and known_instant(signed_at) is not None):
             continue
-        if verified_shas and ev_sha not in verified_shas:
+        if not _SHA256_RE.fullmatch(ev_sha) or ev_sha not in normalized_verified:
             continue
         if did in revoked_ids or (src, dst) in revoked_pairs:
             continue

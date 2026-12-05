@@ -2819,7 +2819,24 @@ def _build_refresh_output(
     from .refresh_inputs import deduplicate_match_results
 
     raw_match_results = _load_table_rows(staging, ("match_results.jsonl", "match_results.json"), ())
-    match_results_list = deduplicate_match_results(raw_match_results, organizations=organizations)
+    _dedup_matches = deduplicate_match_results(raw_match_results, organizations=organizations)
+    match_results_list: List[Dict[str, Any]] = []
+    for _mr in _dedup_matches:
+        _gid_mr = str(_mr.get("game_id") or "").strip()
+        _mr_orgs = {
+            str(_mr.get("home_org_id") or "").strip(),
+            str(_mr.get("away_org_id") or "").strip(),
+        } - {""}
+        _mr_ops = [
+            op for op in [*deletions, *revocations]
+            if any(applies(op, "match_results", mid, _mr_orgs) for mid in (_gid_mr, str(_mr.get("record_id") or "").strip(), "*") if mid)
+        ]
+        if any("channels" not in op for op in _mr_ops):
+            continue
+        if _mr_ops:
+            _mr = {**_mr, "public_rights_revoked": True}
+        match_results_list.append(_mr)
+
     raw_combine_rows = _load_table_rows(staging, ("physical_combine_metrics.jsonl", "physical_combine_metrics.json"), ())
     raw_rel_rows = _load_table_rows(staging, ("person_relationships.jsonl", "person_relationships.json"), ())
     sourced_relationships = filter_sourced_relationships(raw_rel_rows)
@@ -2832,11 +2849,14 @@ def _build_refresh_output(
     withheld_anomalies_all: List[Dict[str, Any]] = list(_stats_anomalies)
     if (staging / "physical_combine_metrics.jsonl").is_file() or clean_combine_rows:
         atomic(staging / "physical_combine_metrics.jsonl", jsonl_bytes(clean_combine_rows))
+    public_games_for_kp = [g for g in norm_games if stat_visible_to_tier(g, "public")]
     for mr in match_results_list:
         if str(mr.get("status") or "").strip().upper() == "FINAL":
-            mr["key_players"] = compute_match_key_players(mr, norm_games)
+            mr["key_players"] = compute_match_key_players(mr, public_games_for_kp)
     if (staging / "match_results.jsonl").is_file() or match_results_list:
         atomic(staging / "match_results.jsonl", jsonl_bytes(match_results_list))
+    public_match_results = [project_public_stat_row(mr) for mr in match_results_list if stat_visible_to_tier(mr, "public")]
+    public_combine_rows = [project_public_stat_row(cm) for cm in clean_combine_rows if stat_visible_to_tier(cm, "public")]
 
     if norm_season:
         atomic(
@@ -3788,8 +3808,8 @@ def _build_refresh_output(
             card_style="wiki_v241",
             output_dir=cards_dir / "persons",
             precomputed_pool=shared_candidate_pool,
-            match_results=match_results_list or None,
-            combine_metrics=clean_combine_rows or None,
+            match_results=public_match_results or None,
+            combine_metrics=public_combine_rows or None,
             withheld_anomalies=withheld_anomalies_all or None,
             data_quality_flags=sorted({
                 str(a.get("flag") or "")
@@ -3926,7 +3946,7 @@ def _build_refresh_output(
             career_stats=norm_season,
             club_season_standings=_club_season_standings or None,
             club_honors=_club_honors_doc,
-            match_results=match_results_list or None,
+            match_results=public_match_results or None,
         )
         _append_notices(club_card, notices_by_org.get(oid, []))
         org_tokens = club_tokens_by_oid[oid]
@@ -4099,6 +4119,10 @@ def _build_refresh_output(
     for pg_row in public_games:
         if isinstance(pg_row, Mapping) and pg_row.get("person_uid"):
             public_games_by_uid[str(pg_row["person_uid"]).strip()].append(dict(pg_row))
+    public_combines_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for pc_row in public_combine_rows:
+        if isinstance(pc_row, Mapping) and pc_row.get("person_uid"):
+            public_combines_by_uid[str(pc_row["person_uid"]).strip()].append(dict(pc_row))
 
     projected_persons = tuple(
         {
@@ -4118,6 +4142,7 @@ def _build_refresh_output(
                 key=lambda g: str(g.get("game_date") or ""),
                 reverse=True,
             )[:5],
+            "combine_metrics": public_combines_by_uid.get(str(p.get("person_uid") or ""), []),
         }
         for p in persons
         if isinstance(p, Mapping) and p.get("person_uid")
@@ -4133,10 +4158,7 @@ def _build_refresh_output(
     ).to_dict()
     projection_view["winning_contracts_by_uid"] = winning_contracts_by_uid
     projection_view["freshness"] = _freshness_summary
-    projection_view["match_results"] = [
-        {k: v for k, v in mr.items() if k != "raw_sha256"}
-        for mr in match_results_list
-    ]
+    projection_view["match_results"] = public_match_results
     projection_view["format_anomalies"] = [
         {
             "record_key": m_row.get("record_key"),
@@ -4195,6 +4217,14 @@ def _build_refresh_output(
     _cp_doc["code_commit"] = _resolved_commit or "unknown"
     _cp_doc["observed_until"] = str(_freshness_summary.get("as_of") or _cp_doc.get("observed_until") or observed_until)
     _cp_doc["freshness"] = _freshness_summary
+    _cp_verified_shas = sorted({
+        Path(_fk).stem.lower()
+        for _fk, _fblob in files.items()
+        if isinstance(_fk, str) and _fk.startswith("evidence/") and isinstance(_fblob, (bytes, bytearray))
+        and len(Path(_fk).stem) == 64 and hashlib.sha256(_fblob).hexdigest() == Path(_fk).stem.lower()
+    })
+    if _cp_verified_shas:
+        _cp_doc["verified_evidence_shas"] = _cp_verified_shas
     write_json(_cp_path, _cp_doc)
 
     # Bidirectional 100% Lineage Accounting Ledger (real input hashes, fail-closed on orphans/unaccounted)

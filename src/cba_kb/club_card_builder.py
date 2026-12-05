@@ -1182,6 +1182,7 @@ def build_club_panorama_card(
                 for mr in match_results
                 if isinstance(mr, Mapping)
                 and str(mr.get("status") or "").strip().upper() == "FINAL"
+                and (not str(mr.get("season") or "").strip() or str(mr.get("season") or "").strip() == str(to_season).strip())
                 and (
                     str(mr.get("home_org_id") or "").strip() == organization_id
                     or str(mr.get("away_org_id") or "").strip() == organization_id

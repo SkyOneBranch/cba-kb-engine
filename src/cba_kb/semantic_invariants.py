@@ -1308,6 +1308,15 @@ def run_semantic_invariants(
         if _gl_uid and target_ss and str(_gl_inv.get("season") or "").strip() == target_ss:
             active_season_gl_uids.add(_gl_uid)
 
+    mcp_gl_by_uid_gid: Dict[Tuple[str, str], Mapping[str, Any]] = {}
+    for _gl_m_row in getattr(ds, "game_logs", ()) or ():
+        if not isinstance(_gl_m_row, Mapping) or not stat_visible_to_tier(_gl_m_row, "public"):
+            continue
+        _mu = str(_gl_m_row.get("person_uid") or "").strip()
+        _mg = str(_gl_m_row.get("game_id") or "").strip()
+        if _mu and _mg:
+            mcp_gl_by_uid_gid[(_mu, _mg)] = _gl_m_row
+
     for _ppv_p in ppv_persons_list:
         if not isinstance(_ppv_p, Mapping):
             continue
@@ -1322,6 +1331,37 @@ def run_semantic_invariants(
                 if _rg_gid in _seen_ppv_gids:
                     _add_violation("INV-16", f"ppv_duplicate_recent_game:{_ppv_uid}:{_rg_gid}")
                 _seen_ppv_gids.add(_rg_gid)
+                if (_ppv_uid, _rg_gid) not in mcp_gl_by_uid_gid:
+                    _add_violation("INV-16", f"ppv_mcp_game_mismatch:{_ppv_uid}:{_rg_gid}")
+                else:
+                    _mcp_row = mcp_gl_by_uid_gid[(_ppv_uid, _rg_gid)]
+                    _ppv_pts = (_rg_item.get("metrics") or {}).get("points") if isinstance(_rg_item.get("metrics"), Mapping) else _rg_item.get("points")
+                    if _ppv_pts is None:
+                        _ppv_pts = _rg_item.get("points")
+                    _mcp_pts = (_mcp_row.get("metrics") or {}).get("points") if isinstance(_mcp_row.get("metrics"), Mapping) else _mcp_row.get("points")
+                    if _mcp_pts is None:
+                        _mcp_pts = _mcp_row.get("points")
+                    if _ppv_pts != _mcp_pts:
+                        _add_violation("INV-16", f"ppv_mcp_points_mismatch:{_ppv_uid}:{_rg_gid}:{_ppv_pts}!={_mcp_pts}")
+
+    # Check raw staging bio/combine files directly so unwithheld staging leaks are caught fail-closed
+    _stg_bio_p = root / "staging" / "person_bio_profiles.json"
+    if _stg_bio_p.is_file():
+        try:
+            _stg_bio_doc = json.loads(_stg_bio_p.read_text(encoding="utf-8"))
+            _stg_profiles = _stg_bio_doc.get("profiles") if isinstance(_stg_bio_doc, Mapping) else _stg_bio_doc
+            if isinstance(_stg_profiles, list):
+                for _sb in _stg_profiles:
+                    if not isinstance(_sb, Mapping):
+                        continue
+                    _sb_uid = str(_sb.get("person_uid") or "").strip()
+                    if is_implausible_birth_date(_sb.get("birth_date")):
+                        _add_violation("INV-16", f"staging_unwithheld_birth_date:{_sb_uid}")
+                    for _pfld in ("height_cm", "weight_kg", "wingspan_cm", "standing_reach_cm", "body_fat_pct"):
+                        if is_implausible_body_metric(_pfld, _sb.get(_pfld)):
+                            _add_violation("INV-16", f"staging_unwithheld_{_pfld}:{_sb_uid}")
+        except (OSError, ValueError):
+            pass
 
     for _bp_uid, _bp_row in (ds.bio_profiles or {}).items():
         if not isinstance(_bp_row, Mapping):

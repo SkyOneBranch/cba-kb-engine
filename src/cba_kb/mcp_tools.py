@@ -916,10 +916,15 @@ class KnowledgeDataset:
             unmerge_rows or (),
             frozenset(verified_evidence_shas or ()),
         )
-        dedup_matches = deduplicate_match_results(match_results or (), organizations=organizations)
+        self._raw_match_results = [copy.deepcopy(dict(m)) for m in (match_results or ()) if isinstance(m, Mapping)]
+        self._raw_physical_combine_metrics = [
+            copy.deepcopy(dict(c)) for c in (physical_combine_metrics or ()) if isinstance(c, Mapping)
+        ]
+        dedup_matches = deduplicate_match_results(self._raw_match_results, organizations=organizations)
+        public_games_for_kp = [g for g in self.game_logs if stat_visible_to_tier(g, "public")]
         for m_row in dedup_matches:
-            if str(m_row.get("status") or "").strip().upper() == "FINAL" and not m_row.get("key_players"):
-                m_row["key_players"] = compute_match_key_players(m_row, self.game_logs)
+            if str(m_row.get("status") or "").strip().upper() == "FINAL":
+                m_row["key_players"] = compute_match_key_players(m_row, public_games_for_kp)
         self.match_results = dedup_matches
         self.stories = stories
         self.roster_ledger = roster_ledger
@@ -1351,7 +1356,11 @@ class KnowledgeDataset:
             resolver_decisions=resolver_decisions,
             unmerge_rows=unmerge_rows,
             withheld_anomalies=withheld_anomalies,
-            verified_evidence_shas=v_shas,
+            verified_evidence_shas=v_shas | {
+                str(s).strip().lower()
+                for s in (operational_checkpoint.get("verified_evidence_shas") or ())
+                if isinstance(s, str) and len(s.strip()) == 64
+            },
             published_projection_view=(
                 json.loads(files["published_projection_view.json"].decode("utf-8"))
                 if "published_projection_view.json" in files
@@ -2199,8 +2208,9 @@ class KnowledgeDataset:
             )
 
         combine_rows = [
-            copy.deepcopy(c) for c in getattr(self, "physical_combine_metrics", ()) or ()
-            if str(c.get("person_uid") or "") == uid
+            copy.deepcopy(c) if tier_allows_internal(tier) else project_public_stat_row(c)
+            for c in getattr(self, "physical_combine_metrics", ()) or ()
+            if str(c.get("person_uid") or "") == uid and stat_visible_to_tier(c, tier)
         ]
         if combine_rows:
             result["combine_metrics"] = combine_rows
@@ -2618,6 +2628,8 @@ class KnowledgeDataset:
             for mr in getattr(self, "match_results", ()) or ():
                 if not isinstance(mr, Mapping):
                     continue
+                if not stat_visible_to_tier(mr, tier):
+                    continue
                 if season_q and str(mr.get("season") or "").strip() != season_q:
                     continue
                 if match_type_q and str(mr.get("match_type") or "").strip() != match_type_q:
@@ -2634,9 +2646,10 @@ class KnowledgeDataset:
                     away_match = self._club_matches(mr.get("away_org_id") or mr.get("away_team"), club_q) or self._club_matches(mr.get("away_team"), club_q)
                     if not (home_match or away_match):
                         continue
-                row_copy = copy.deepcopy(dict(mr))
-                if not tier_allows_internal(tier):
-                    row_copy.pop("raw_sha256", None)
+                row_copy = copy.deepcopy(dict(mr)) if tier_allows_internal(tier) else project_public_stat_row(mr)
+                if tier_allows_internal(tier) and str(row_copy.get("status") or "").strip().upper() == "FINAL":
+                    from .game_stats import compute_match_key_players
+                    row_copy["key_players"] = compute_match_key_players(row_copy, self.game_logs)
                 matched.append(row_copy)
             matched.sort(key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")), reverse=True)
             if isinstance(limit, int) and limit > 0:
@@ -3196,7 +3209,9 @@ class KnowledgeDataset:
         relevant = {
             "get_person_dossier": {"persons"},
             "get_club_roster": {"organizations", "roster_ledger", "registration_time_slices", "master_rows", "club_contexts"},
-            "query_stats_and_games": {"season_stats" if mode == "season_stats" else "game_logs"},
+            "query_stats_and_games": {
+                "season_stats" if mode == "season_stats" else ("match_results" if mode == "matches" else "game_logs")
+            },
             "verify_statement": set(),
         }[tool]
         if tool == "get_person_dossier":
@@ -3412,10 +3427,41 @@ class KnowledgeDataset:
             if available([{**context, "organization_id": oid}], "club_contexts")
         }
         view.shenzhen_pilot_context = {}
-        view.season_stats, view.game_logs = _normalize_and_bridge_stats_records(
+        view.season_stats, raw_hist_games = _normalize_and_bridge_stats_records(
             available(self._raw_season_stats, "season_stats"), available(self._raw_game_logs, "game_logs"), view.persons,
             view.organizations, self.identity_links, cutoff,
         )
+        from .game_stats import compute_match_key_players
+        from .phase2_guardrails import withhold_and_flag_implausible_official_numbers
+        from .refresh_inputs import deduplicate_match_results, deduplicate_stats
+
+        dedup_hist_games = deduplicate_stats(raw_hist_games, games=True)
+        avail_combines = available(getattr(self, "_raw_physical_combine_metrics", ()), "physical_combine_metrics")
+        _, clean_hist_combines, clean_hist_games, _ = withhold_and_flag_implausible_official_numbers(
+            {}, avail_combines, dedup_hist_games
+        )
+        view.game_logs = clean_hist_games
+        view.physical_combine_metrics = clean_hist_combines
+
+        raw_matches_src = getattr(self, "_raw_match_results", ()) or ()
+        cutoff_matches = []
+        for mr in raw_matches_src:
+            if not isinstance(mr, Mapping):
+                continue
+            kt = mr.get("known_time") or mr.get("captured_at") or mr.get("game_date")
+            if kt is not None:
+                kt_s = str(kt).strip()
+                if len(kt_s) == 10 and kt_s[4] == "-":
+                    kt_s = f"{kt_s}T00:00:00Z"
+                if not cutoff.includes(kt_s):
+                    continue
+            cutoff_matches.append(mr)
+        dedup_hist_matches = deduplicate_match_results(cutoff_matches, organizations=view.organizations)
+        pub_hist_games = [g for g in view.game_logs if stat_visible_to_tier(g, "public")]
+        for m_row in dedup_hist_matches:
+            if str(m_row.get("status") or "").strip().upper() == "FINAL":
+                m_row["key_players"] = compute_match_key_players(m_row, pub_hist_games)
+        view.match_results = dedup_hist_matches
         view.foreign_rows = available(self.foreign_rows, "foreign_rows")
         view.by_person_uid = MappingProxyType(view._person_by_uid)
         view.by_org_season = view._build_org_season_index()

@@ -509,11 +509,11 @@ def summarize_recent_games(
     }
 
 
-def _stat_num(metrics: Dict[str, Any], row: Dict[str, Any], key: str) -> float:
+def _stat_num(metrics: Dict[str, Any], row: Dict[str, Any], key: str) -> Optional[float]:
     val = metrics.get(key) if key in metrics else row.get(key)
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
         return float(val)
-    return 0.0
+    return None
 
 
 def _milestone_tags(pts: float, reb: float, ast: float, stl: float, blk: float) -> List[str]:
@@ -569,6 +569,10 @@ def compute_match_key_players(
         fta = _stat_num(metrics, row, "free_throws_attempted")
         ftm = _stat_num(metrics, row, "free_throws_made")
         tov = _stat_num(metrics, row, "turnovers")
+        if any(v is None for v in (pts, reb, ast, stl, blk, fga, fgm, fta, ftm, tov)):
+            continue
+        assert pts is not None and reb is not None and ast is not None and stl is not None and blk is not None
+        assert fga is not None and fgm is not None and fta is not None and ftm is not None and tov is not None
         eff = pts + reb + ast + stl + blk - (fga - fgm) - (fta - ftm) - tov
         eff_val: int | float = int(eff) if eff.is_integer() else round(eff, 1)
 

@@ -965,7 +965,13 @@ def assemble_business_files(latest, history, previous):
                 and Path(name).suffix in {".json", ".jsonl"}
                 and Path(name).name not in {"club_pack.json", "club_context.json"}
             ):
-                if name.endswith(".jsonl") or (old.lstrip().startswith(b"[") and blob.lstrip().startswith(b"[")):
+                if Path(name).stem == "match_results":
+                    merged_matches = deduplicate_match_results(
+                        _parse_json_or_jsonl_bytes(old) + _parse_json_or_jsonl_bytes(blob)
+                    )
+                    blob = (jsonl_bytes(merged_matches) if name.endswith(".jsonl")
+                            else canonical_json_bytes(merged_matches))
+                elif name.endswith(".jsonl") or (old.lstrip().startswith(b"[") and blob.lstrip().startswith(b"[")):
                     existing = {}
                     for row in _parse_json_or_jsonl_bytes(old) + _parse_json_or_jsonl_bytes(blob):
                         existing[_row_key(name, row) or canonical_json_bytes(row)] = row
@@ -1418,9 +1424,17 @@ def deduplicate_match_results(rows, *, organizations=None):
         elif prev_status == "FINAL" and status != "FINAL":
             continue
         else:
-            cur_ts = str(row.get("captured_at") or "")
-            prev_ts = str(prev.get("captured_at") or "")
-            if row.get("supersedes_record_id") or cur_ts >= prev_ts:
+            from .known_time import known_instant
+
+            cur_ts = str(row.get("captured_at") or "").strip()
+            prev_ts = str(prev.get("captured_at") or "").strip()
+            cur_dt = known_instant(cur_ts)
+            prev_dt = known_instant(prev_ts)
+            if cur_dt is not None and prev_dt is not None:
+                newer_or_equal = cur_dt >= prev_dt
+            else:
+                newer_or_equal = cur_ts >= prev_ts
+            if row.get("supersedes_record_id") or newer_or_equal:
                 by_gid[gid] = row
     return sorted(by_gid.values(), key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")), reverse=True)
 
@@ -1573,6 +1587,10 @@ def resolve_identity_merges(
             return False
         members_a = cluster_members.get(root_a, {root_a})
         members_b = cluster_members.get(root_b, {root_b})
+        has_grass_a = any(str(u).startswith("PERS-GRASS-") for u in members_a)
+        has_grass_b = any(str(u).startswith("PERS-GRASS-") for u in members_b)
+        if has_grass_a != has_grass_b:
+            return False
         for ua in members_a:
             for ub in members_b:
                 if frozenset((ua, ub)) in blocked_pairs:
