@@ -12,7 +12,7 @@ import math
 import re
 import sqlite3
 from collections import Counter
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
@@ -1118,6 +1118,53 @@ def _classify_change_temporal(
     return "NEWLY_OCCURRED"
 
 
+_CST_TZ = timezone(timedelta(hours=8))
+
+
+def _parse_cst_date(raw: Any) -> Optional[date]:
+    """Parse an ISO date or timestamp into its Asia/Shanghai (UTC+8) calendar date."""
+    parsed = _parse_iso_instant(raw)
+    if parsed is not None:
+        dt, has_time = parsed
+        return dt.astimezone(_CST_TZ).date() if has_time else dt.date()
+    return _parse_iso_day(raw)
+
+
+def _classify_match_result_temporal(
+    *,
+    occurred_raw: Any,
+    ingested_raw: Any,
+    prev_observed_until: Optional[str],
+    cur_observed_until: Optional[str],
+    prev_status: Optional[str],
+) -> str:
+    """Classify newly finalized match_results using CST calendar days & prior schedule state."""
+    occ_day = _parse_cst_date(occurred_raw)
+    if occ_day is None:
+        return "HISTORICAL_BACKFILL"
+
+    cur_obs_cst = _parse_cst_date(cur_observed_until)
+    ing_cst = _parse_cst_date(ingested_raw)
+    anchor = cur_obs_cst or ing_cst
+
+    if cur_obs_cst is not None and occ_day > cur_obs_cst:
+        return "HISTORICAL_BACKFILL"
+    if cur_obs_cst is None and ing_cst is not None and occ_day > ing_cst:
+        return "HISTORICAL_BACKFILL"
+    if anchor is not None and (anchor - occ_day).days > 45:
+        return "HISTORICAL_BACKFILL"
+
+    if prev_status in {"SCHEDULED", "POSTPONED", "IN_PROGRESS"} and (
+        anchor is None or 0 <= (anchor - occ_day).days <= 7
+    ):
+        return "NEWLY_OCCURRED"
+
+    prev_obs_cst = _parse_cst_date(prev_observed_until)
+    if prev_obs_cst is None or occ_day >= prev_obs_cst:
+        return "NEWLY_OCCURRED"
+    return "HISTORICAL_BACKFILL"
+
+
 def build_changes_ledger(
     *,
     previous_dir: Optional[Path],
@@ -1644,11 +1691,12 @@ def build_changes_ledger(
         ck = (
             "HISTORICAL_BACKFILL"
             if change_type == "CORRECTION"
-            else _classify_change_temporal(
+            else _classify_match_result_temporal(
                 occurred_raw=occ,
                 ingested_raw=ing,
                 prev_observed_until=prior_observed_until,
                 cur_observed_until=current_observed_until,
+                prev_status=prev_status,
             )
         )
         m_orgs = [
