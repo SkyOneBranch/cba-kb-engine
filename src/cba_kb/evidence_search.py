@@ -1725,7 +1725,7 @@ def build_changes_ledger(
             change_type = "CORRECTION"
         if change_type is None:
             continue
-        occ = mr.get("game_date") or mr.get("occurred_at")
+        occ = mr.get("occurred_at") or mr.get("game_date")
         ing = mr.get("captured_at") or mr.get("ingested_at")
         ck = (
             "HISTORICAL_BACKFILL"
