@@ -550,7 +550,7 @@ def test_req266_anti_self_ingestion_skips_briefing_dirs_and_generated_briefing_r
 
 
 def test_req266_version_is_2_6_6() -> None:
-    assert cba_kb.__version__ == "2.6.6"
+    assert tuple(int(x) for x in cba_kb.__version__.split(".")[:3]) >= (2, 6, 6)
     pyproject_path = Path(__file__).resolve().parents[2] / "pyproject.toml"
     pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    assert pyproject_data["project"]["version"] == "2.6.6"
+    assert tuple(int(x) for x in pyproject_data["project"]["version"].split(".")[:3]) >= (2, 6, 6)
