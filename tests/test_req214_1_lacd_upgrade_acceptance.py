@@ -117,4 +117,4 @@ def test_ac4_no_backup_and_configs_unchanged():
         PREPARE_PRODUCTION_SHA
     )
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    assert pyproject["project"]["version"] == "2.6.6"
+    assert pyproject["project"]["version"] == "2.6.7"

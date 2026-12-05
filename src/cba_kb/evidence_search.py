@@ -1128,6 +1128,8 @@ def build_changes_ledger(
     current_observed_until: str,
     current_public_rights_generation: Optional[str],
     current_season_stats: Sequence[Mapping[str, Any]] = (),
+    current_match_results: Sequence[Mapping[str, Any]] = (),
+    current_game_logs: Sequence[Mapping[str, Any]] = (),
     revocations: Sequence[Mapping[str, Any]] = (),
     deletions: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
@@ -1158,6 +1160,8 @@ def build_changes_ledger(
     prior_foreign_hashes: Dict[str, str] = {}
     prior_event_revs: Dict[str, Dict[str, str]] = {}
     prior_stat_hashes: Dict[str, str] = {}
+    prior_matches_by_gid: Dict[str, Mapping[str, Any]] = {}
+    prior_game_log_ids: Set[str] = set()
 
     def _stat_item_key(row: Mapping[str, Any]) -> str:
         rk = str(row.get("record_id") or row.get("record_key") or "").strip()
@@ -1245,6 +1249,21 @@ def build_changes_ledger(
                     except ValueError:
                         continue
             return out
+
+        for pm in _read_prev_jsonl("match_results.jsonl"):
+            gid = str(pm.get("game_id") or "").strip()
+            if gid:
+                prior_matches_by_gid[gid] = pm
+        if (previous_dir / "staging" / "game_logs").is_dir():
+            for gl_file in sorted((previous_dir / "staging" / "game_logs").glob("*.jsonl")):
+                for ln in gl_file.read_text(encoding="utf-8").splitlines():
+                    if ln.strip():
+                        try:
+                            g_obj = json.loads(ln)
+                            if isinstance(g_obj, dict) and g_obj.get("record_id"):
+                                prior_game_log_ids.add(str(g_obj["record_id"]).strip())
+                        except ValueError:
+                            pass
 
         for st in _read_prev_jsonl("story_records.jsonl"):
             if st.get("story_id"):
@@ -1600,6 +1619,89 @@ def build_changes_ledger(
                     "since_generation_id": prior_generation_id,
                 }
             )
+
+    for mr in current_match_results or ():
+        if not isinstance(mr, Mapping):
+            continue
+        gid = str(mr.get("game_id") or "").strip()
+        if not gid:
+            continue
+        cur_status = str(mr.get("status") or "").strip().upper()
+        cur_scores = (mr.get("home_score"), mr.get("away_score"))
+        prev_m = prior_matches_by_gid.get(gid)
+        prev_status = str(prev_m.get("status") or "").strip().upper() if prev_m else None
+        prev_scores = (prev_m.get("home_score"), prev_m.get("away_score")) if prev_m else None
+
+        change_type: Optional[str] = None
+        if cur_status == "FINAL" and prev_status != "FINAL":
+            change_type = "GAME_RESULT"
+        elif cur_status == "FINAL" and prev_status == "FINAL" and cur_scores != prev_scores:
+            change_type = "CORRECTION"
+        if change_type is None:
+            continue
+        occ = mr.get("game_date") or mr.get("occurred_at")
+        ing = mr.get("captured_at") or mr.get("ingested_at")
+        ck = (
+            "HISTORICAL_BACKFILL"
+            if change_type == "CORRECTION"
+            else _classify_change_temporal(
+                occurred_raw=occ,
+                ingested_raw=ing,
+                prev_observed_until=prior_observed_until,
+                cur_observed_until=current_observed_until,
+            )
+        )
+        m_orgs = [
+            str(x).strip()
+            for x in (mr.get("home_org_id"), mr.get("away_org_id"))
+            if isinstance(x, str) and x.strip()
+        ]
+        _append_change(
+            {
+                "change_id": f"match_results:{gid}:{change_type.lower()}:{cur_scores[0]}-{cur_scores[1]}",
+                "domain": "match_results",
+                "game_id": gid,
+                "item_id": gid,
+                "title": f"{mr.get('home_team') or mr.get('home_org_id') or ''} vs {mr.get('away_team') or mr.get('away_org_id') or ''} ({cur_scores[0]}-{cur_scores[1]})".strip(),
+                "organization_ids": m_orgs,
+                "occurred_at": occ,
+                "ingested_at": ing,
+                "visibility": "public_safe",
+                "change_type": change_type,
+                "change_kind": ck,
+                "classification": ck,
+                "since_generation_id": prior_generation_id,
+            }
+        )
+
+    for gl in current_game_logs or ():
+        if not isinstance(gl, Mapping):
+            continue
+        rid = str(gl.get("record_id") or "").strip()
+        sup = str(gl.get("supersedes_record_id") or "").strip()
+        if not (rid and sup) or rid in prior_game_log_ids:
+            continue
+        occ = gl.get("game_date") or gl.get("occurred_at")
+        ing = gl.get("captured_at") or (gl.get("provenance") or {}).get("captured_at")
+        _append_change(
+            {
+                "change_id": f"game_stat_revisions:{rid}",
+                "domain": "game_stat_revisions",
+                "item_id": rid,
+                "game_id": gl.get("game_id"),
+                "person_uid": gl.get("person_uid"),
+                "supersedes_record_id": sup,
+                "title": f"{gl.get('player_name') or gl.get('person_uid') or rid} ({gl.get('game_id') or ''})".strip(),
+                "organization_ids": [str(gl.get("team_id") or "").strip()] if gl.get("team_id") else [],
+                "occurred_at": occ,
+                "ingested_at": ing,
+                "visibility": _stat_visibility(gl),
+                "change_type": "GAME_STAT_REVISION",
+                "change_kind": "HISTORICAL_BACKFILL",
+                "classification": "HISTORICAL_BACKFILL",
+                "since_generation_id": prior_generation_id,
+            }
+        )
 
     if (
         previous_dir is not None

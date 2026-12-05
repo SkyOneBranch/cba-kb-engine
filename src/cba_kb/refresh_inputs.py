@@ -238,8 +238,72 @@ CONSUMABLE_DOMAIN_CONTRACTS: dict[str, dict[str, Any]] = {
     "identity_unmerge_ledger": {
         "contract_family": "0.2.x",
         "required_fields": (),
-        "optional_fields": ("operation_id", "person_uid", "target_person_uid", "record_key", "raw_sha256"),
+        "optional_fields": ("link_id", "source_uid", "target_uid", "status", "operated_at"),
         "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "match_results": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("game_id", "season", "game_date", "status", "home_team", "away_team", "home_score", "away_score"),
+        "merge_strategy": "table_by_key",
+        "key_field": "game_id",
+        "historical": True,
+    },
+    "match_results.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("game_id", "season", "game_date", "status", "home_team", "away_team", "home_score", "away_score"),
+        "merge_strategy": "table_by_key",
+        "key_field": "game_id",
+        "historical": True,
+    },
+    "physical_combine_metrics": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("record_id", "person_uid", "season", "height_cm", "wingspan_cm", "standing_reach_cm", "body_fat_pct"),
+        "merge_strategy": "table_by_key",
+        "key_field": "record_id",
+        "historical": True,
+    },
+    "physical_combine_metrics.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("record_id", "person_uid", "season", "height_cm", "wingspan_cm", "standing_reach_cm", "body_fat_pct"),
+        "merge_strategy": "table_by_key",
+        "key_field": "record_id",
+        "historical": True,
+    },
+    "person_relationships": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("record_id", "person_uid", "source_type", "raw_sha256", "quote_span"),
+        "merge_strategy": "table_by_key",
+        "key_field": "record_id",
+        "historical": True,
+    },
+    "person_relationships.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("record_id", "person_uid", "source_type", "raw_sha256", "quote_span"),
+        "merge_strategy": "table_by_key",
+        "key_field": "record_id",
+        "historical": True,
+    },
+    "resolver_decisions": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("decision_id", "decision", "source_uid", "target_uid", "evidence_sha256", "signed_by", "signed_at"),
+        "merge_strategy": "table_by_key",
+        "key_field": "decision_id",
+        "historical": True,
+    },
+    "resolver_decisions.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("decision_id", "decision", "source_uid", "target_uid", "evidence_sha256", "signed_by", "signed_at"),
+        "merge_strategy": "table_by_key",
+        "key_field": "decision_id",
         "historical": True,
     },
     "identity_registry.json": {
@@ -835,6 +899,10 @@ def _row_key(name, row):
         return (row.get("platform"), row.get("post_id")) if row.get("post_id") else None
     if stem == "story_records":
         return row.get("story_id")
+    if stem == "match_results":
+        return row.get("game_id")
+    if stem == "resolver_decisions":
+        return row.get("decision_id")
     if stem in {"master_rows", "foreign_rows"}:
         return row.get("record_key")
     return row.get("record_id")
@@ -897,7 +965,13 @@ def assemble_business_files(latest, history, previous):
                 and Path(name).suffix in {".json", ".jsonl"}
                 and Path(name).name not in {"club_pack.json", "club_context.json"}
             ):
-                if name.endswith(".jsonl") or (old.lstrip().startswith(b"[") and blob.lstrip().startswith(b"[")):
+                if Path(name).stem == "match_results":
+                    merged_matches = deduplicate_match_results(
+                        _parse_json_or_jsonl_bytes(old) + _parse_json_or_jsonl_bytes(blob)
+                    )
+                    blob = (jsonl_bytes(merged_matches) if name.endswith(".jsonl")
+                            else canonical_json_bytes(merged_matches))
+                elif name.endswith(".jsonl") or (old.lstrip().startswith(b"[") and blob.lstrip().startswith(b"[")):
                     existing = {}
                     for row in _parse_json_or_jsonl_bytes(old) + _parse_json_or_jsonl_bytes(blob):
                         existing[_row_key(name, row) or canonical_json_bytes(row)] = row
@@ -1277,7 +1351,92 @@ def deduplicate_stats(rows, *, games=False, merges=None):
             del records[target_key]
             if merges is not None:
                 merges.append((target, row))
+
+    if games:
+        by_natural: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = {}
+        for key, row in list(records.items()):
+            p_ident = row.get("person_uid") or row.get("provider_player_id") or row.get("player_name")
+            gid = row.get("game_id")
+            if not (p_ident and gid):
+                continue
+            nat = (
+                str(p_ident),
+                str(row.get("competition") or "CBA"),
+                str(row.get("season") or ""),
+                str(gid),
+                str(row.get("team_id") or row.get("organization_id") or ""),
+            )
+            prev_pair = by_natural.get(nat)
+            if prev_pair is None:
+                by_natural[nat] = (key, row)
+                continue
+            prev_key, prev_row = prev_pair
+            cur_ts = str(row.get("captured_at") or (row.get("provenance") or {}).get("captured_at") or "")
+            prev_ts = str(prev_row.get("captured_at") or (prev_row.get("provenance") or {}).get("captured_at") or "")
+            cur_legacy = str(row.get("record_id") or "").startswith("legacy-")
+            prev_legacy = str(prev_row.get("record_id") or "").startswith("legacy-")
+            take_cur = (cur_ts > prev_ts) or (cur_ts == prev_ts and prev_legacy and not cur_legacy)
+            if take_cur:
+                del records[prev_key]
+                by_natural[nat] = (key, row)
+                if merges is not None:
+                    merges.append((prev_row, row))
+            else:
+                del records[key]
+                if merges is not None:
+                    merges.append((row, prev_row))
     return list(records.values())
+
+
+def deduplicate_match_results(rows, *, organizations=None):
+    """Normalize clubs, preserve None for unplayed scores, and fold match_results by game_id."""
+    from .club_registry import ClubRegistry
+
+    registry = ClubRegistry(organizations=organizations) if organizations else ClubRegistry.builtin()
+    by_gid: dict[str, dict[str, Any]] = {}
+    for raw in rows or ():
+        if not isinstance(raw, Mapping):
+            continue
+        row = dict(raw)
+        gid = str(row.get("game_id") or "").strip()
+        if not gid:
+            continue
+        season = str(row.get("season") or "").strip() or None
+        for side in ("home", "away"):
+            oid_key = f"{side}_org_id"
+            team_key = f"{side}_team"
+            cand = str(row.get(oid_key) or row.get(team_key) or "").strip()
+            if cand:
+                res = registry.resolve_strict(cand, season=season)
+                if res.status == "RESOLVED" and res.organization_id:
+                    row[oid_key] = res.organization_id
+        status = str(row.get("status") or "").strip().upper()
+        if status in ("SCHEDULED", "POSTPONED"):
+            row["home_score"] = None
+            row["away_score"] = None
+        prev = by_gid.get(gid)
+        if prev is None:
+            by_gid[gid] = row
+            continue
+        prev_status = str(prev.get("status") or "").strip().upper()
+        if status == "FINAL" and prev_status != "FINAL":
+            by_gid[gid] = row
+        elif prev_status == "FINAL" and status != "FINAL":
+            continue
+        else:
+            from .known_time import known_instant
+
+            cur_ts = str(row.get("captured_at") or "").strip()
+            prev_ts = str(prev.get("captured_at") or "").strip()
+            cur_dt = known_instant(cur_ts)
+            prev_dt = known_instant(prev_ts)
+            if cur_dt is not None and prev_dt is not None:
+                newer_or_equal = cur_dt >= prev_dt
+            else:
+                newer_or_equal = cur_ts >= prev_ts
+            if row.get("supersedes_record_id") or newer_or_equal:
+                by_gid[gid] = row
+    return sorted(by_gid.values(), key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")), reverse=True)
 
 
 def _season_start_year(season: str | None) -> int | None:
@@ -1428,6 +1587,10 @@ def resolve_identity_merges(
             return False
         members_a = cluster_members.get(root_a, {root_a})
         members_b = cluster_members.get(root_b, {root_b})
+        has_grass_a = any(str(u).startswith("PERS-GRASS-") for u in members_a)
+        has_grass_b = any(str(u).startswith("PERS-GRASS-") for u in members_b)
+        if has_grass_a != has_grass_b:
+            return False
         for ua in members_a:
             for ub in members_b:
                 if frozenset((ua, ub)) in blocked_pairs:

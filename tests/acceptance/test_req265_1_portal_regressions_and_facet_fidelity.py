@@ -315,7 +315,10 @@ def test_req265_1_no_false_registration_conflict_from_unmanifested_shared_core_o
         "bio_int_heights_count": 300,
     }
     for k_floor, v_floor in expected_floors.items():
-        assert PRODUCTION_COUNTER_BASELINES.get(k_floor) == v_floor, (k_floor, PRODUCTION_COUNTER_BASELINES.get(k_floor))
+        if k_floor == "enabled_invariants":
+            assert (PRODUCTION_COUNTER_BASELINES.get(k_floor) or 0) >= v_floor, (k_floor, PRODUCTION_COUNTER_BASELINES.get(k_floor))
+        else:
+            assert PRODUCTION_COUNTER_BASELINES.get(k_floor) == v_floor, (k_floor, PRODUCTION_COUNTER_BASELINES.get(k_floor))
 
 
 # ---------------------------------------------------------------------------

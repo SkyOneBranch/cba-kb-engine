@@ -1079,6 +1079,11 @@ def _render_wiki_v241_card(
                 opp = _resolve_team_name_zh(raw_opp_id, fallback_name=raw_opp_name or None)
             else:
                 opp = raw_opp_name or "-"
+            opp_slug = str(raw_opp_id or "").strip().lower().replace("_", "-")
+            if opp != "-" and opp_slug.startswith("org-cba-"):
+                opp = f"[{opp}](../clubs/{opp_slug}.html)"
+            score_s = str(g.get("match_score") or "").strip()
+            opp_disp = f"{opp} ({score_s})" if score_s else opp
             mins = _fmt_g(m.get("minutes_played"))
             pts = "-" if m.get("points") is None else str(m.get("points"))
             reb = "-" if m.get("rebounds") is None else str(m.get("rebounds"))
@@ -1098,8 +1103,31 @@ def _render_wiki_v241_card(
                 if m.get("free_throws_made") is not None and m.get("free_throws_attempted") is not None
                 else "-"
             )
-            lines.append(f"| {g_date} | {rnd} | {opp} | {mins} | {pts}-{reb}-{ast} | {fg_s} / {tp_s} / {ft_s} |")
+            lines.append(f"| {g_date} | {rnd} | {opp_disp} | {mins} | {pts}-{reb}-{ast} | {fg_s} / {tp_s} / {ft_s} |")
         lines.extend(["", "</details>"])
+
+    # 2b. Physical Combine Metrics (only non-None fields; Unknown != 0)
+    combine_list = payload.get("combine_metrics") or []
+    if isinstance(combine_list, list) and combine_list:
+        c_lines: List[str] = []
+        for cm in combine_list:
+            if not isinstance(cm, Mapping):
+                continue
+            parts_c: List[str] = []
+            for ck, clabel, cunit in (
+                ("height_cm", "身高", "cm"),
+                ("wingspan_cm", "臂展", "cm"),
+                ("standing_reach_cm", "站立摸高", "cm"),
+                ("body_fat_pct", "体脂率", "%"),
+            ):
+                cval = cm.get(ck)
+                if cval is not None:
+                    parts_c.append(f"{clabel} {cval}{cunit}")
+            if parts_c:
+                c_ss = str(cm.get("season") or "-").strip()
+                c_lines.append(f"- {c_ss} 赛季体测：{'｜'.join(parts_c)}")
+        if c_lines:
+            lines.extend(["", "## 体测数据", *c_lines])
 
     # 3. Coaching Role Facets
     raw_facets = payload.get("coach_role_facets")
@@ -1602,6 +1630,10 @@ def _render_wiki_v241_card(
     if locator and not (is_public and _is_internal_locator(locator)):
         if not is_public or _public_locator(locator):
             audit_lines.append(f"- Locator: {locator}")
+    w_anom = payload.get("withheld_anomalies") or []
+    dq_flags = payload.get("data_quality_flags") or []
+    if w_anom or dq_flags:
+        audit_lines.append(f"- 异常数字扣留说明：已扣留并置空 {len(w_anom) or len(dq_flags)} 项官方原始数据中的异常或冲突数值（严守未知不填零）。")
     audit_lines.extend(["", "</details>"])
     lines.extend(audit_lines)
 

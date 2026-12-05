@@ -106,6 +106,8 @@ class IdentityLinks:
         revocations = jsonl_rows(files.get("identity_unmerge_ledger.jsonl", b""))
         revocations.extend(row for row in rows if row.get("status") in ("UNMERGED", "REVOKED") or "operated_at" in row)
         for row in revocations:
+            if "decision_id" in row and "external_system" not in row:
+                continue
             key = revocation_key(row)
             self._revocations.add(key)
             self._managed.add(key[:2])

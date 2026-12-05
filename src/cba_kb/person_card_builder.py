@@ -1915,6 +1915,10 @@ def build_person_card(
     resolved_candidate: Optional[Mapping[str, Any]] = None,
     managed_current_club: str | None = "",
     precomputed_pool: Optional[Sequence[Dict[str, Any]]] = None,
+    match_results: Optional[Sequence[Mapping[str, Any]]] = None,
+    combine_metrics: Optional[Sequence[Mapping[str, Any]]] = None,
+    withheld_anomalies: Optional[Sequence[Mapping[str, Any]]] = None,
+    data_quality_flags: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Assemble and render an on-demand research card for any player in local KB.
 
@@ -2277,6 +2281,18 @@ def build_person_card(
     payload["registration_profile"] = reg_profile
 
     if recent_summary is not None:
+        if isinstance(recent_summary, dict) and match_results:
+            match_by_gid = {
+                str(mr.get("game_id") or "").strip(): mr
+                for mr in match_results
+                if isinstance(mr, Mapping) and str(mr.get("game_id") or "").strip()
+            }
+            for g_item in recent_summary.get("games") or ():
+                if not isinstance(g_item, dict):
+                    continue
+                mr = match_by_gid.get(str(g_item.get("game_id") or "").strip())
+                if mr and mr.get("home_score") is not None and mr.get("away_score") is not None:
+                    g_item["match_score"] = f"{mr['home_score']}-{mr['away_score']}"
         payload["recent_games_summary"] = recent_summary
     elif not (
         style in ("wiki_v240", "wiki_v241")
@@ -2287,6 +2303,19 @@ def build_person_card(
             "available": False,
             "degraded": bool(game_stats_degraded),
         }
+    puid_target = str(person.get("person_uid") or payload.get("person_uid") or "").strip()
+    if combine_metrics and puid_target:
+        payload["combine_metrics"] = [
+            dict(cm) for cm in combine_metrics
+            if isinstance(cm, Mapping) and str(cm.get("person_uid") or "").strip() == puid_target
+        ]
+    if withheld_anomalies and puid_target:
+        payload["withheld_anomalies"] = [
+            dict(wa) for wa in withheld_anomalies
+            if isinstance(wa, Mapping) and str(wa.get("person_uid") or "").strip() == puid_target
+        ]
+    if data_quality_flags:
+        payload["data_quality_flags"] = list(data_quality_flags)
     if citations:
         payload["external_citations"] = citations
     if obs_horizon is not None:

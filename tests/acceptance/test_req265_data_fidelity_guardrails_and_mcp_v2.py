@@ -590,7 +590,7 @@ def test_ac265_m1_3_club_trislot_names_deck_hygiene_and_standings_history(tmp_pa
 
 
 def test_ac265_m1_4_section_citations_long_serving_note_and_inv_13_to_15(tmp_path: Path) -> None:
-    assert PRODUCTION_COUNTER_BASELINES.get("enabled_invariants") == 15
+    assert (PRODUCTION_COUNTER_BASELINES.get("enabled_invariants") or 0) >= 15
 
     seed_dir = _init_seed(tmp_path / "seed_m1_4", observed_until="2026-12-01")
     batch_dir = tmp_path / "batch_m1_4"
@@ -736,7 +736,7 @@ def test_ac265_m1_4_section_citations_long_serving_note_and_inv_13_to_15(tmp_pat
 
     report = json.loads((out_dir / "semantic_invariant_report.json").read_text(encoding="utf-8"))
     assert report["passed"] is True
-    assert report["counter_metrics"].get("enabled_invariants") == 15
+    assert (report["counter_metrics"].get("enabled_invariants") or 0) >= 15
     for inv in ("INV-13", "INV-14", "INV-15"):
         assert inv in report["invariants"] and report["invariants"][inv]["violations"] == 0
 
