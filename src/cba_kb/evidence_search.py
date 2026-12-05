@@ -1138,31 +1138,70 @@ def _classify_match_result_temporal(
     cur_observed_until: Optional[str],
     prev_status: Optional[str],
 ) -> str:
-    """Classify newly finalized match_results using CST calendar days & prior schedule state."""
-    occ_day = _parse_cst_date(occurred_raw)
-    if occ_day is None:
+    """Classify newly finalized match_results, preserving instant precision when present."""
+    occ_parsed = _parse_iso_instant(occurred_raw)
+    if occ_parsed is None:
         return "HISTORICAL_BACKFILL"
+    occ_dt, occ_has_time = occ_parsed
+    occ_day = occ_dt.astimezone(_CST_TZ).date() if occ_has_time else occ_dt.date()
 
-    cur_obs_cst = _parse_cst_date(cur_observed_until)
-    ing_cst = _parse_cst_date(ingested_raw)
+    cur_parsed = _parse_iso_instant(cur_observed_until)
+    ing_parsed = _parse_iso_instant(ingested_raw)
+    prev_parsed = _parse_iso_instant(prev_observed_until)
+
+    cur_obs_cst = (
+        cur_parsed[0].astimezone(_CST_TZ).date()
+        if (cur_parsed is not None and cur_parsed[1])
+        else (cur_parsed[0].date() if cur_parsed is not None else _parse_iso_day(cur_observed_until))
+    )
+    ing_cst = (
+        ing_parsed[0].astimezone(_CST_TZ).date()
+        if (ing_parsed is not None and ing_parsed[1])
+        else (ing_parsed[0].date() if ing_parsed is not None else _parse_iso_day(ingested_raw))
+    )
+    prev_obs_cst = (
+        prev_parsed[0].astimezone(_CST_TZ).date()
+        if (prev_parsed is not None and prev_parsed[1])
+        else (prev_parsed[0].date() if prev_parsed is not None else _parse_iso_day(prev_observed_until))
+    )
     anchor = cur_obs_cst or ing_cst
 
-    if cur_obs_cst is not None and occ_day > cur_obs_cst:
+    # 1. Reject future instants/dates against current observation boundary (or ingestion fallback).
+    if cur_parsed is not None:
+        cur_dt, cur_has_time = cur_parsed
+        if occ_has_time and cur_has_time:
+            if occ_dt > cur_dt:
+                return "HISTORICAL_BACKFILL"
+        elif cur_obs_cst is not None and occ_day > cur_obs_cst:
+            return "HISTORICAL_BACKFILL"
+    elif cur_obs_cst is not None and occ_day > cur_obs_cst:
         return "HISTORICAL_BACKFILL"
-    if cur_obs_cst is None and ing_cst is not None and occ_day > ing_cst:
+    elif ing_parsed is not None:
+        ing_dt, ing_has_time = ing_parsed
+        if occ_has_time and ing_has_time:
+            if occ_dt > ing_dt:
+                return "HISTORICAL_BACKFILL"
+        elif ing_cst is not None and occ_day > ing_cst:
+            return "HISTORICAL_BACKFILL"
+    elif ing_cst is not None and occ_day > ing_cst:
         return "HISTORICAL_BACKFILL"
+
     if anchor is not None and (anchor - occ_day).days > 45:
         return "HISTORICAL_BACKFILL"
 
+    # 2. Recent scheduled/postponed/in-progress matches turning FINAL belong to NEWLY_OCCURRED.
     if prev_status in {"SCHEDULED", "POSTPONED", "IN_PROGRESS"} and (
         anchor is None or 0 <= (anchor - occ_day).days <= 7
     ):
         return "NEWLY_OCCURRED"
 
-    prev_obs_cst = _parse_cst_date(prev_observed_until)
-    if prev_obs_cst is None or occ_day >= prev_obs_cst:
-        return "NEWLY_OCCURRED"
-    return "HISTORICAL_BACKFILL"
+    # 3. For timestamps, enforce exact prior instant; for date-only game_date, use CST day >= prev.
+    if prev_parsed is None:
+        return "NEWLY_OCCURRED" if (prev_obs_cst is None or occ_day >= prev_obs_cst) else "HISTORICAL_BACKFILL"
+    prev_dt, prev_has_time = prev_parsed
+    if occ_has_time and prev_has_time:
+        return "NEWLY_OCCURRED" if occ_dt > prev_dt else "HISTORICAL_BACKFILL"
+    return "NEWLY_OCCURRED" if (prev_obs_cst is None or occ_day >= prev_obs_cst) else "HISTORICAL_BACKFILL"
 
 
 def build_changes_ledger(
