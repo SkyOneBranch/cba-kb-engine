@@ -1487,6 +1487,27 @@ def run_semantic_invariants(
             f"adaptive_game_logs_floor_failed:final_matches={match_results_final_count}:players={len(active_season_gl_uids)}<120",
         )
 
+    from .content_envelope import link_envelopes_to_games, normalize_content_envelopes
+    from .game_stats import compute_match_key_players
+
+    final_matches_with_key_players = 0
+    game_dossiers_built = 0
+    _ds_matches = [m for m in (getattr(ds, "match_results", ()) or ()) if isinstance(m, Mapping)]
+    _ds_logs = [g for g in (getattr(ds, "game_logs", ()) or ()) if isinstance(g, Mapping) and stat_visible_to_tier(g, "public")]
+    _ds_orgs = getattr(ds, "organizations", ()) or ()
+    for _mr in _ds_matches:
+        if str(_mr.get("status") or "").strip().upper() == "FINAL":
+            game_dossiers_built += 1
+            _kp = compute_match_key_players(_mr, _ds_logs, organizations=_ds_orgs)
+            if _kp.get("home") or _kp.get("away"):
+                final_matches_with_key_players += 1
+    _ds_envelopes = normalize_content_envelopes(
+        getattr(ds, "content_envelopes", ()) or (),
+        social_posts=getattr(ds, "social_posts", ()) or (),
+    )
+    _linked_map, _ = link_envelopes_to_games(_ds_envelopes, _ds_matches, organizations=_ds_orgs)
+    linked_content_games_count = len(_linked_map)
+
     counter_metrics: Dict[str, int] = {
         "ppv_persons_count": len(ppv_persons_list),
         "html_persons_count": len(person_htmls),
@@ -1509,6 +1530,9 @@ def run_semantic_invariants(
         "html_recent_games_persons": html_recent_games_persons,
         "mcp_public_game_logs_persons": len(mcp_public_gl_uids),
         "match_results_final_count": match_results_final_count,
+        "final_matches_with_key_players": final_matches_with_key_players,
+        "game_dossiers_built": game_dossiers_built,
+        "linked_content_games_count": linked_content_games_count,
         "active_season_players_with_game_logs": len(active_season_gl_uids),
         "withheld_implausible_numbers_count": withheld_implausible_numbers_count,
         "shenzhen_ten_year_undecided_rows": sz_undecided_10y,

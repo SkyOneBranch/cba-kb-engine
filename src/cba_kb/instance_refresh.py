@@ -3160,6 +3160,12 @@ def _build_refresh_output(
         social_posts = filtered_posts
         if social_posts and not (staging / "social_posts.jsonl").is_file():
             atomic(staging / "social_posts.jsonl", jsonl_bytes(social_posts))
+    from .content_envelope import normalize_content_envelopes
+
+    raw_envelopes = _load_table_rows(staging, ("content_envelopes.jsonl", "content_envelopes.json"), ())
+    content_envelopes_list = normalize_content_envelopes(raw_envelopes)
+    if content_envelopes_list or (staging / "content_envelopes.jsonl").is_file():
+        atomic(staging / "content_envelopes.jsonl", jsonl_bytes(content_envelopes_list))
     roster_ledger = rewrite_rows_uid(roster_ledger, uid_remap)
     master_rows = rewrite_rows_uid(master_rows, uid_remap)
     foreign_rows = rewrite_rows_uid(foreign_rows, uid_remap)
@@ -3974,6 +3980,8 @@ def _build_refresh_output(
             club_season_standings=_club_season_standings or None,
             club_honors=_club_honors_doc,
             match_results=public_match_results or None,
+            game_logs=public_games,
+            organizations=organizations,
         )
         _append_notices(club_card, notices_by_org.get(oid, []))
         org_tokens = club_tokens_by_oid[oid]

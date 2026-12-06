@@ -369,6 +369,27 @@ TIERED_TOOL_DEFINITIONS.extend([
             "additionalProperties": False,
         },
     },
+    {
+        "name": "get_game_dossier",
+        "description": (
+            "按 game_id 返回单场赛事的完整只读档案袋：赛果头部、可选四节小分、团队统计、"
+            "主客各 Top 3 核心球员、全员不截断出场名单、积分榜背景、6 类确定性看点候选池"
+            "angle_candidates[]、确定性挂载的合规内容信封 linked_content 及权威查表字典。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "game_id": {"type": "string", "description": "目标比赛唯一标识 game_id。"},
+                "recipient_tier": {
+                    "type": "string",
+                    "description": "受众可见性级别：public（默认）、internal_ops 或 privileged_research。",
+                    "default": "public",
+                },
+            },
+            "required": ["game_id"],
+            "additionalProperties": False,
+        },
+    },
 ])
 for definition in TIERED_TOOL_DEFINITIONS:
     definition["inputSchema"].setdefault("properties", {})["expected_generation_id"] = {
@@ -814,6 +835,60 @@ def probe_upstream_collector_health(
     return out
 
 
+_SENSITIVE_DOMAINS = frozenset({
+    "contract_financial",
+    "medical_private",
+    "internal_scouting",
+    "unverified_rumor",
+    "minor_private_social",
+})
+_VALID_RECIPIENT_TIERS = frozenset({"public", "internal_ops", "privileged_research"})
+
+
+def filter_by_recipient_tier(payload: Any, recipient_tier: str = "public") -> Any:
+    """Pre-filter sensitive domains and raw_full_text at Engine egress (Fail-Closed).
+
+    Sports-equality invariant: youth matches (CBDL/U-series), young players, and rotation
+    players carry sensitivity_domain="public" and are 100% preserved across all tiers.
+    """
+    norm_tier = str(recipient_tier or "").strip().lower()
+    if norm_tier not in _VALID_RECIPIENT_TIERS:
+        norm_tier = "public"
+    if norm_tier != "public":
+        return copy.deepcopy(payload)
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, Mapping):
+            domain = str(node.get("sensitivity_domain") or "public").strip().lower()
+            if domain in _SENSITIVE_DOMAINS:
+                return None
+            out_d: Dict[str, Any] = {}
+            for k, v in node.items():
+                if k == "raw_full_text":
+                    continue
+                if k == "short_excerpt" and isinstance(v, str):
+                    out_d[k] = v if len(v) <= 160 else (v[:159] + "…")
+                    continue
+                cleaned = _walk(v)
+                if cleaned is not None or v is None:
+                    out_d[k] = cleaned
+            return out_d
+        if isinstance(node, list):
+            out_l: List[Any] = []
+            for item in node:
+                if isinstance(item, Mapping):
+                    domain = str(item.get("sensitivity_domain") or "public").strip().lower()
+                    if domain in _SENSITIVE_DOMAINS:
+                        continue
+                cleaned_item = _walk(item)
+                if cleaned_item is not None or item is None:
+                    out_l.append(cleaned_item)
+            return out_l
+        return copy.deepcopy(node)
+
+    return _walk(payload)
+
+
 def _scrub_stat_value(val: Any, blocked_keys: set[str]) -> Any:
     if isinstance(val, Mapping):
         return {
@@ -1178,6 +1253,7 @@ class KnowledgeDataset:
         unmerge_rows: Optional[List[Dict[str, Any]]] = None,
         withheld_anomalies: Optional[List[Dict[str, Any]]] = None,
         verified_evidence_shas: Optional[Set[str]] = None,
+        content_envelopes: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -1261,6 +1337,7 @@ class KnowledgeDataset:
         )
         self.social_profiles = list(social_profiles or [])
         self.social_posts = list(social_posts or [])
+        self.content_envelopes = list(content_envelopes or [])
         self.club_season_standings = list(club_season_standings or [])
         self.club_honors = dict(club_honors or {})
         if demand_ledger_path is not None:
@@ -1478,6 +1555,7 @@ class KnowledgeDataset:
         resolver_decisions: List[Dict[str, Any]] = []
         unmerge_rows: List[Dict[str, Any]] = []
         withheld_anomalies: List[Dict[str, Any]] = []
+        content_envelopes: List[Dict[str, Any]] = []
 
         for rel_path in sorted(files.keys()):
             data = files[rel_path]
@@ -1563,6 +1641,8 @@ class KnowledgeDataset:
                     social_profiles.extend(p for p in parsed if isinstance(p, dict))
             elif fname_low in ("social_posts.jsonl", "social_posts.json"):
                 social_posts.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low in ("content_envelopes.jsonl", "content_envelopes.json"):
+                content_envelopes.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("foreign_rows.jsonl", "foreign_rows.json"):
                 foreign_rows.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low == "pinyin_lookup.json":
@@ -1677,6 +1757,7 @@ class KnowledgeDataset:
             resolver_decisions=resolver_decisions,
             unmerge_rows=unmerge_rows,
             withheld_anomalies=withheld_anomalies,
+            content_envelopes=content_envelopes,
             verified_evidence_shas=(
                 v_shas | {
                     str(s).strip().lower()
@@ -2895,6 +2976,16 @@ class KnowledgeDataset:
             else None
         )
 
+        from .game_analytics import compute_club_recent_form
+
+        recent_form = compute_club_recent_form(
+            org_id,
+            season,
+            getattr(self, "match_results", ()),
+            [g for g in self.game_logs if stat_visible_to_tier(g, tier)],
+            organizations=self.organizations,
+        )
+
         result = {
             "club": club_display,
             "organization_id": org_id,
@@ -2909,6 +3000,7 @@ class KnowledgeDataset:
             "coaching_staff": coaching_staff,
             "standings": club_standings,
             "club_honors": club_honor_entry,
+            "recent_form": recent_form,
             "ruleset_version": self._ruleset_version(season),
             "freshness": freshness,
             "effective_tier": tier,
@@ -3075,8 +3167,19 @@ class KnowledgeDataset:
                         continue
                 row_copy = copy.deepcopy(dict(mr)) if tier_allows_internal(tier) else project_public_stat_row(mr)
                 if str(row_copy.get("status") or "").strip().upper() == "FINAL":
-                    from .game_stats import compute_match_key_players
-                    row_copy["key_players"] = compute_match_key_players(row_copy, visible_logs)
+                    from .game_stats import compute_match_key_players, normalize_quarter_scores
+                    row_copy["key_players"] = compute_match_key_players(
+                        row_copy, visible_logs, organizations=self.organizations,
+                    )
+                    norm_qs, qs_status = normalize_quarter_scores(
+                        row_copy.get("quarter_scores"),
+                        home_score=row_copy.get("home_score"),
+                        away_score=row_copy.get("away_score"),
+                    )
+                    row_copy["quarter_scores"] = norm_qs
+                    row_copy["quarter_scores_status"] = qs_status
+                else:
+                    row_copy["quarter_scores"] = None
                 m_sea = str(row_copy.get("season") or "").strip()
                 h_oid = str(row_copy.get("home_org_id") or "").strip().upper()
                 a_oid = str(row_copy.get("away_org_id") or "").strip().upper()
@@ -3998,6 +4101,142 @@ class KnowledgeDataset:
             context_window=int(args.get("context_window") if args.get("context_window") is not None else 1),
         )
 
+    def tool_get_game_dossier(
+        self,
+        arguments: Mapping[str, Any],
+        auth_context: AuthContext,
+    ) -> Dict[str, Any]:
+        """Return complete read-only dossier for a single game_id (ENG-268-M4)."""
+        from . import __version__
+        from .content_envelope import link_envelopes_to_games, normalize_content_envelopes
+        from .game_analytics import compute_causal_game_analytics
+        from .game_stats import build_team_org_resolver, normalize_quarter_scores, resolve_team_org_id
+
+        auth_tier = auth_context.effective_tier
+        req_tier = str(arguments.get("recipient_tier") or "public").strip().lower()
+        if auth_tier == "public" or req_tier not in _VALID_RECIPIENT_TIERS:
+            effective_recipient_tier = "public"
+        else:
+            effective_recipient_tier = req_tier
+
+        gid = str(arguments.get("game_id") or "").strip()
+        all_matches = [
+            dict(mr)
+            for mr in getattr(self, "match_results", ()) or ()
+            if isinstance(mr, Mapping) and stat_visible_to_tier(mr, auth_tier)
+        ]
+        target_match = next((m for m in all_matches if str(m.get("game_id") or "").strip() == gid), None)
+        if target_match is None:
+            return {
+                "tool": "get_game_dossier",
+                "version": __version__,
+                "found": False,
+                "recipient_tier": effective_recipient_tier,
+                "game_id": gid,
+                "match_header": None,
+                "quarter_scores": None,
+                "team_totals": None,
+                "top_players": {"home": [], "away": []},
+                "boxscore": {"home": [], "away": []},
+                "standings_context": {"home": None, "away": None},
+                "angle_candidates": [],
+                "linked_content": [],
+                "authoritative_claims_index": {},
+            }
+
+        visible_logs = [g for g in self.game_logs if stat_visible_to_tier(g, auth_tier)]
+        analytics = compute_causal_game_analytics(
+            target_match,
+            all_matches,
+            visible_logs,
+            getattr(self, "club_season_standings", ()),
+            organizations=self.organizations,
+        )
+        norm_qs, qs_status = normalize_quarter_scores(
+            target_match.get("quarter_scores"),
+            home_score=target_match.get("home_score"),
+            away_score=target_match.get("away_score"),
+        )
+        if norm_qs is None and target_match.get("quarter_scores_status"):
+            qs_status = str(target_match.get("quarter_scores_status"))
+        team_lookup = build_team_org_resolver(self.organizations)
+        home_oid = resolve_team_org_id(
+            target_match.get("home_org_id"), target_match.get("home_team"), target_match.get("home_team_name"),
+            resolver=team_lookup,
+        ) or str(target_match.get("home_org_id") or "").strip()
+        away_oid = resolve_team_org_id(
+            target_match.get("away_org_id"), target_match.get("away_team"), target_match.get("away_team_name"),
+            resolver=team_lookup,
+        ) or str(target_match.get("away_org_id") or "").strip()
+
+        def _org_display(oid: str, fallback: Any) -> str:
+            for o in self.organizations or ():
+                if isinstance(o, Mapping) and str(o.get("organization_id") or "").strip() == oid:
+                    return str(o.get("short_name") or o.get("canonical_name") or oid).strip()
+            return str(fallback or oid).strip()
+
+        logged_counts = analytics["team_totals"]["roster_logged_counts"]
+        total_logged = logged_counts["home"] + logged_counts["away"]
+        completeness = "FULL" if total_logged >= 10 else ("PARTIAL" if total_logged > 0 else "MISSING")
+
+        match_header: Dict[str, Any] = {
+            "game_id": gid,
+            "season": target_match.get("season"),
+            "stage": target_match.get("match_type"),
+            "round": target_match.get("round_label"),
+            "match_date": target_match.get("game_date"),
+            "status": target_match.get("status"),
+            "home_org_id": home_oid,
+            "home_team_name": _org_display(home_oid, target_match.get("home_team_name") or target_match.get("home_team")),
+            "home_score": target_match.get("home_score"),
+            "away_org_id": away_oid,
+            "away_team_name": _org_display(away_oid, target_match.get("away_team_name") or target_match.get("away_team")),
+            "away_score": target_match.get("away_score"),
+            "venue": target_match.get("venue"),
+            "roster_completeness": completeness,
+        }
+        if qs_status != "AVAILABLE":
+            match_header["quarter_scores_status"] = qs_status
+
+        m_season = str(target_match.get("season") or "").strip()
+        standings_ctx: Dict[str, Any] = {"home": None, "away": None}
+        for sr in getattr(self, "club_season_standings", ()) or ():
+            if not isinstance(sr, Mapping) or not standings_visible_to_tier(sr, auth_tier):
+                continue
+            if m_season and str(sr.get("season") or "").strip() != m_season:
+                continue
+            s_oid = str(sr.get("organization_id") or "").strip()
+            if s_oid == home_oid:
+                standings_ctx["home"] = {k: sr.get(k) for k in ("organization_id", "wins", "losses", "rank") if k in sr}
+            elif s_oid == away_oid:
+                standings_ctx["away"] = {k: sr.get(k) for k in ("organization_id", "wins", "losses", "rank") if k in sr}
+
+        envelopes = normalize_content_envelopes(
+            getattr(self, "content_envelopes", ()),
+            social_posts=getattr(self, "social_posts", ()),
+        )
+        linked_by_gid, _ = link_envelopes_to_games(envelopes, all_matches, organizations=self.organizations)
+        linked_items = linked_by_gid.get(gid, [])
+
+        raw_dossier = {
+            "tool": "get_game_dossier",
+            "version": __version__,
+            "found": True,
+            "recipient_tier": effective_recipient_tier,
+            "game_id": gid,
+            "match_header": match_header,
+            "quarter_scores": norm_qs,
+            "team_totals": analytics["team_totals"],
+            "top_players": analytics["top_players"],
+            "boxscore": analytics["boxscore"],
+            "standings_context": standings_ctx,
+            "angle_candidates": analytics["angle_candidates"],
+            "linked_content": linked_items,
+            "authoritative_claims_index": analytics["authoritative_claims_index"],
+        }
+        filtered = filter_by_recipient_tier(raw_dossier, effective_recipient_tier)
+        return _sanitize_value_for_tier(filtered, "public" if effective_recipient_tier == "public" else auth_tier)
+
     def tool_list_changes(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
         from .evidence_search import query_changes_ledger
 
@@ -4162,6 +4401,7 @@ class KnowledgeDataset:
             "search_evidence": self.tool_search_evidence,
             "read_evidence": self.tool_read_evidence,
             "list_changes": self.tool_list_changes,
+            "get_game_dossier": self.tool_get_game_dossier,
         }
         handler = dispatch.get(tool_name)
         if handler is None or (tool_name == "query_official_events" and not self.supports_official_events):

@@ -1054,13 +1054,15 @@ def _render_wiki_v241_card(
         latest_game_date = max(game_dates) if game_dates else str(
             recent_games.get("latest_game_date") or ""
         ).strip()
+        display_season = str(recent_games.get("display_season") or "").strip()
+        season_prefix = f"{display_season} 赛季｜" if display_season else ""
         date_prefix = f"最新比赛日：{latest_game_date}｜" if latest_game_date else ""
 
         lines.extend([
             "",
             "## 近期单场数据",
             '<details class="gamelog-drawer">',
-            f"<summary>展开查看近 {played_n} 场已记录单场数据（{date_prefix}场均 {_fmt_g(avgs.get('points'))} 分 {_fmt_g(avgs.get('rebounds'))} 篮板 {_fmt_g(avgs.get('assists'))} 助攻）</summary>",
+            f"<summary>展开查看近 {played_n} 场已记录单场数据（{season_prefix}{date_prefix}场均 {_fmt_g(avgs.get('points'))} 分 {_fmt_g(avgs.get('rebounds'))} 篮板 {_fmt_g(avgs.get('assists'))} 助攻）</summary>",
             "",
             "| 日期 | 轮次 | 对手 | 时间 | 得分-篮板-助攻 | 投篮 / 三分 / 罚球 |",
             "| --- | --- | --- | --- | --- | --- |",
@@ -1071,15 +1073,21 @@ def _render_wiki_v241_card(
             m = g.get("metrics") or {}
             g_date = str(g.get("game_date") or "-")
             rnd = str(g.get("round_label") or "-")
+            from .game_stats import resolve_team_org_id
+
             raw_opp_name = str(g.get("opponent_team_name") or "").strip()
+            raw_opp_text = str(g.get("opponent") or "").strip()
             raw_opp_id = g.get("opponent_team_id")
             if raw_opp_name and not raw_opp_name.isdigit():
                 opp = raw_opp_name
+            elif raw_opp_text and not raw_opp_text.isdigit():
+                opp = raw_opp_text
             elif raw_opp_id is not None and str(raw_opp_id).strip():
-                opp = _resolve_team_name_zh(raw_opp_id, fallback_name=raw_opp_name or None)
+                opp = _resolve_team_name_zh(raw_opp_id, fallback_name=raw_opp_name or raw_opp_text or None)
             else:
-                opp = raw_opp_name or "-"
-            opp_slug = str(raw_opp_id or "").strip().lower().replace("_", "-")
+                opp = raw_opp_name or raw_opp_text or "-"
+            resolved_opp_oid = resolve_team_org_id(raw_opp_id, raw_opp_name, raw_opp_text, opp)
+            opp_slug = (resolved_opp_oid or str(raw_opp_id or "")).strip().lower().replace("_", "-")
             if opp != "-" and opp_slug.startswith("org-cba-"):
                 opp = f"[{opp}](../clubs/{opp_slug}.html)"
             score_s = str(g.get("match_score") or "").strip()

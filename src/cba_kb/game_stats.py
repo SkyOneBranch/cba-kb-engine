@@ -13,7 +13,7 @@ from __future__ import annotations
 import datetime
 import math
 import re
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .evidence_ledger import canonical_bytes
 
@@ -534,22 +534,155 @@ def _milestone_tags(pts: float, reb: float, ast: float, stl: float, blk: float) 
     return tags
 
 
+def normalize_quarter_scores(
+    raw_qs: Any,
+    *,
+    home_score: Optional[int] = None,
+    away_score: Optional[int] = None,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Normalize optional quarter_scores and validate sums against total scores.
+
+    Unknown != 0: returns (None, "MISSING") when absent, (None, "MISMATCH_DROPPED")
+    when sums contradict home_score/away_score, or (normalized_dict, "AVAILABLE").
+    """
+    if not isinstance(raw_qs, Mapping):
+        return None, "MISSING"
+    raw_home = raw_qs.get("home")
+    raw_away = raw_qs.get("away")
+    if not isinstance(raw_home, (list, tuple)) or not isinstance(raw_away, (list, tuple)):
+        return None, "MISSING"
+    if len(raw_home) < 4 or len(raw_home) != len(raw_away):
+        return None, "MISMATCH_DROPPED"
+    home_vals: List[int] = []
+    away_vals: List[int] = []
+    for h_val, a_val in zip(raw_home, raw_away):
+        if (
+            isinstance(h_val, bool)
+            or isinstance(a_val, bool)
+            or not isinstance(h_val, (int, float))
+            or not isinstance(a_val, (int, float))
+        ):
+            return None, "MISMATCH_DROPPED"
+        h_int = int(h_val)
+        a_int = int(a_val)
+        if h_int < 0 or a_int < 0 or h_int != h_val or a_int != a_val:
+            return None, "MISMATCH_DROPPED"
+        home_vals.append(h_int)
+        away_vals.append(a_int)
+    if (
+        isinstance(home_score, int)
+        and not isinstance(home_score, bool)
+        and sum(home_vals) != home_score
+    ):
+        return None, "MISMATCH_DROPPED"
+    if (
+        isinstance(away_score, int)
+        and not isinstance(away_score, bool)
+        and sum(away_vals) != away_score
+    ):
+        return None, "MISMATCH_DROPPED"
+    ot = raw_qs.get("overtime_periods")
+    if isinstance(ot, int) and not isinstance(ot, bool) and ot >= 0:
+        ot_periods = ot
+    else:
+        ot_periods = max(0, len(home_vals) - 4)
+    return {
+        "home": home_vals,
+        "away": away_vals,
+        "overtime_periods": ot_periods,
+    }, "AVAILABLE"
+
+
+def build_team_org_resolver(
+    organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Dict[str, str]:
+    """Build deterministic token -> canonical ORG-CBA-* lookup from organizations & ClubRegistry."""
+    from .club_registry import _CLUB_SPECS
+
+    resolver: Dict[str, str] = {}
+    for spec in _CLUB_SPECS:
+        oid = spec.organization_id
+        for tok in (
+            oid,
+            spec.canonical_name,
+            spec.short_name,
+            *spec.short_names,
+            *spec.predecessors,
+        ):
+            s = str(tok or "").strip().casefold()
+            if s:
+                resolver[s] = oid
+    for org in organizations or ():
+        if not isinstance(org, Mapping):
+            continue
+        oid = str(org.get("organization_id") or "").strip()
+        if not oid:
+            continue
+        ext = org.get("external_ids") if isinstance(org.get("external_ids"), Mapping) else {}
+        for tok in (
+            oid,
+            org.get("cba_team_id"),
+            org.get("team_id"),
+            ext.get("cba_team_id"),
+            ext.get("team_id"),
+            org.get("canonical_name"),
+            org.get("short_name"),
+            *(org.get("aliases") or ()),
+        ):
+            s = str(tok or "").strip().casefold()
+            if s:
+                resolver[s] = oid
+    return resolver
+
+
+def resolve_team_org_id(
+    *candidates: Any,
+    resolver: Optional[Mapping[str, str]] = None,
+    organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> str:
+    """Resolve any team_id / cba_team_id / club name / org_id to canonical ORG-CBA-*."""
+    lookup = resolver if resolver is not None else build_team_org_resolver(organizations)
+    for cand in candidates:
+        s = str(cand or "").strip()
+        if not s:
+            continue
+        hit = lookup.get(s.casefold())
+        if hit:
+            return hit
+        if s.upper().startswith("ORG-CBA-"):
+            return s.upper()
+    return ""
+
+
 def compute_match_key_players(
-    match_row: Dict[str, Any],
-    active_game_logs: Sequence[Dict[str, Any]],
+    match_row: Mapping[str, Any],
+    active_game_logs: Sequence[Mapping[str, Any]],
     *,
     top_k: int = 2,
+    organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+    resolver: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Deterministically compute Top 1-2 EFF key players per team for a FINAL match."""
+    """Deterministically compute Top K EFF key players per team for a FINAL match."""
     gid = str(match_row.get("game_id") or "").strip()
-    home_oid = str(match_row.get("home_org_id") or match_row.get("home_team") or "").strip()
-    away_oid = str(match_row.get("away_org_id") or match_row.get("away_team") or "").strip()
+    team_lookup = resolver if resolver is not None else build_team_org_resolver(organizations)
+    home_oid = resolve_team_org_id(
+        match_row.get("home_org_id"),
+        match_row.get("home_team"),
+        match_row.get("home_team_name"),
+        resolver=team_lookup,
+    ) or str(match_row.get("home_org_id") or match_row.get("home_team") or "").strip()
+    away_oid = resolve_team_org_id(
+        match_row.get("away_org_id"),
+        match_row.get("away_team"),
+        match_row.get("away_team_name"),
+        resolver=team_lookup,
+    ) or str(match_row.get("away_org_id") or match_row.get("away_team") or "").strip()
 
     home_candidates: List[Dict[str, Any]] = []
     away_candidates: List[Dict[str, Any]] = []
 
     for row in active_game_logs or ():
-        if not isinstance(row, dict):
+        if not isinstance(row, Mapping):
             continue
         if str(row.get("game_id") or "").strip() != gid:
             continue
@@ -588,12 +721,22 @@ def compute_match_key_players(
         }
         tid = entry["team_id"]
         tname = str(row.get("team_name") or "").strip()
+        cname = str(row.get("club") or "").strip()
+        row_oid = resolve_team_org_id(tid, cname, tname, resolver=team_lookup)
         ha = str(row.get("home_away") or "").strip().upper()
-        h_team = str(match_row.get("home_team") or "").strip()
-        a_team = str(match_row.get("away_team") or "").strip()
-        if (home_oid and tid == home_oid) or (h_team and tname == h_team) or ha == "HOME":
+        h_team = str(match_row.get("home_team") or match_row.get("home_team_name") or "").strip()
+        a_team = str(match_row.get("away_team") or match_row.get("away_team_name") or "").strip()
+        if (
+            (home_oid and (row_oid == home_oid or tid == home_oid))
+            or (h_team and (tname == h_team or cname == h_team))
+            or ha == "HOME"
+        ):
             home_candidates.append(entry)
-        elif (away_oid and tid == away_oid) or (a_team and tname == a_team) or ha == "AWAY":
+        elif (
+            (away_oid and (row_oid == away_oid or tid == away_oid))
+            or (a_team and (tname == a_team or cname == a_team))
+            or ha == "AWAY"
+        ):
             away_candidates.append(entry)
 
     def _sort_key(e: Dict[str, Any]) -> tuple[float, float, float, str]:
