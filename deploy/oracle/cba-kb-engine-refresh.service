@@ -1,6 +1,7 @@
 [Unit]
 Description=CBA-KB Engine Incremental Refresh & Zero-Downtime Hot Reload
 After=network-online.target cba-kb-mcp.service
+OnSuccess=cba-kb-research-agent.service
 
 [Service]
 Type=oneshot
@@ -9,12 +10,18 @@ Group=cbakb
 WorkingDirectory=/opt/cba-kb/cba-kb-engine
 EnvironmentFile=/etc/cba-kb/mcp.env
 ExecStart=/bin/bash -euo pipefail -c '\
-  SOURCE_DIR=/opt/cba-kb/instance/runtime/v077; \
-  if [ ! -e "$SOURCE_DIR/current" ]; then SOURCE_DIR=/opt/cba-kb/instance/runtime/v076; fi; \
+  SOURCE_DIR="$(readlink -f /opt/cba-kb/instance/runtime/approved/current)"; \
+  OUTPUT_DIR=/opt/cba-kb/instance/runtime/engine_current; \
+  ATTEST_LINK=/opt/cba-kb/instance/runtime/.engine_current.shard-attestation-key; \
+  if [ -n "${CBA_KB_SHARD_ATTESTATION_KEY_FILE:-}" ] && [ -f "${CBA_KB_SHARD_ATTESTATION_KEY_FILE}" ] && [ ! -e "$ATTEST_LINK" ]; then \
+    ln -sf "${CBA_KB_SHARD_ATTESTATION_KEY_FILE}" "$ATTEST_LINK"; \
+  fi; \
   /opt/cba-kb/cba-kb-engine/.venv/bin/python -m cba_kb.cli refresh-instance-shards \
     --instance-dir "$SOURCE_DIR" \
-    --history-dir /opt/cba-kb/instance/seed_v2521_history \
-    --output-dir /opt/cba-kb/instance/runtime/engine_current; \
+    --history-dir /opt/cba-kb/instance/seed_v260_history \
+    --previous-output-dir "$OUTPUT_DIR" \
+    --output-dir "$OUTPUT_DIR" \
+    --production-floors; \
   curl -fsS -X POST http://127.0.0.1:8787/internal/reload-shards \
     -H "Authorization: Bearer ${CBA_KB_MCP_ADMIN_CREDENTIAL}"; \
   curl -fsS http://127.0.0.1:8787/healthz >/dev/null'

@@ -90,6 +90,8 @@ def handle_mcp_http_request(
                 json.dumps({"error": "METHOD_NOT_ALLOWED"}).encode("utf-8"),
             )
         dataset = server.dataset
+        from .mcp_tools import probe_upstream_collector_health
+
         manifest_sha = getattr(dataset, "shard_manifest_sha256", None)
         club_count = getattr(dataset, "shard_club_count", None)
         if club_count is None:
@@ -101,6 +103,9 @@ def handle_mcp_http_request(
             "entity_count": dataset.entity_count,
             "manifest_sha256_prefix": manifest_sha[:12] if manifest_sha else None,
             "club_count": club_count,
+            "upstream_collector_health": probe_upstream_collector_health(
+                shard_dir=getattr(dataset, "_shard_dir", None),
+            ),
         }
         return (
             200,

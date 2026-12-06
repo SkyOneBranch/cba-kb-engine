@@ -17,6 +17,7 @@ from .known_time import HistoricalCutoff, known_instant
 DOMAINS = frozenset({
     "DISCIPLINARY_SUSPENSION", "OFFICIAL_INJURY_REPORT",
     "MID_SEASON_ROSTER_CHANGE", "TOURNAMENT_ROSTER_RESULT",
+    "REGISTRATION_NOTICE",
 })
 FILTERS = ("person_uid", "organization_id", "event_domain", "season", "date_from", "date_to")
 FIELDS = (

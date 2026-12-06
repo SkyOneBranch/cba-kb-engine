@@ -25,6 +25,7 @@ import io
 import json
 import os
 import re
+import stat
 import tarfile
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -187,8 +188,8 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["season_stats", "game_logs", "matches"],
-                    "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）或 matches（场次赛果）。",
+                    "enum": ["season_stats", "game_logs", "matches", "standings"],
+                    "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）、matches（场次赛果与赛程）或 standings（俱乐部积分榜）。",
                 },
                 "person_uid": {
                     "type": "string",
@@ -491,6 +492,326 @@ def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
                 return True
         return False
     return True
+
+
+def standings_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
+    """Standings visibility: explicit public_export_allowed=False always denies non-internal tiers."""
+    if not tier_allows_internal(tier):
+        rights = row.get("rights")
+        if isinstance(rights, Mapping) and rights.get("public_export_allowed") is False:
+            return False
+    return stat_visible_to_tier(row, tier)
+
+
+_UPSTREAM_ABS_PATH_RE = re.compile(
+    r"(?:file://[^\s]+|[A-Za-z]:\\[^\s]+|(?<!\w)/(?:[^\s/]+(?:/[^\s]*)*))"
+)
+_UPSTREAM_FILE_EXT_RE = re.compile(
+    r"\.(?:jsonl|json|csv|txt|py|db|sqlite|log|env|key|yaml|yml|toml|ini|conf|sh)\b",
+    re.IGNORECASE,
+)
+_UPSTREAM_CODE_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}\Z")
+
+
+def _sanitize_upstream_error_token(raw: Any) -> Optional[str]:
+    """Strip host paths (including single-segment /etc or spaces) and internal filenames from upstream errors."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    has_path_or_ext = bool(
+        "/" in text
+        or "\\" in text
+        or "file://" in text.lower()
+        or _UPSTREAM_FILE_EXT_RE.search(text)
+    )
+    text = _UPSTREAM_ABS_PATH_RE.sub(" ", text)
+    kept_tokens: List[str] = []
+    for tok in text.split():
+        if _UPSTREAM_FILE_EXT_RE.search(tok):
+            continue
+        cleaned_tok = tok.replace("/", " ").replace("\\", " ").strip()
+        if cleaned_tok:
+            kept_tokens.append(cleaned_tok)
+    code_tokens = [t for t in kept_tokens if _UPSTREAM_CODE_TOKEN_RE.fullmatch(t)]
+    if code_tokens:
+        return " ".join(code_tokens)[:120]
+    if has_path_or_ext:
+        return "UPSTREAM_ERROR_REDACTED"
+    cleaned = " ".join(kept_tokens).strip()
+    return cleaned[:120] if cleaned else None
+
+
+def _parse_safe_nonneg_int(val: Any) -> Tuple[Optional[int], bool]:
+    """Parse ASCII non-negative int safely; returns (value, invalid_flag) without raising."""
+    if val is None:
+        return (None, False)
+    if isinstance(val, bool):
+        return (None, True)
+    if isinstance(val, int):
+        return (val, False) if val >= 0 else (None, True)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return (None, False)
+        if re.fullmatch(r"[0-9]{1,18}", s):
+            try:
+                return (int(s), False)
+            except ValueError:
+                return (None, True)
+        return (None, True)
+    return (None, True)
+
+
+def _read_regular_file_bounded(
+    root_dir: Path,
+    filename: str,
+    *,
+    max_bytes: int,
+    tail: bool = False,
+) -> Tuple[Optional[bytes], bool]:
+    """Safely open a regular non-symlink file inside root_dir with O_NOFOLLOW + O_NONBLOCK + fstat."""
+    try:
+        root_real = root_dir.resolve(strict=True)
+        target = root_real / filename
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        o_nonblock = getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(target), os.O_RDONLY | o_nofollow | o_nonblock)
+    except OSError:
+        return (None, False)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return (None, False)
+        try:
+            if not target.resolve(strict=True).is_relative_to(root_real):
+                return (None, False)
+        except OSError:
+            return (None, False)
+        size = st.st_size
+        if size <= 0:
+            return (b"", False)
+        if not tail:
+            if size > max_bytes:
+                return (None, True)
+            chunks: List[bytes] = []
+            remaining = size
+            while remaining > 0:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return (b"".join(chunks), False)
+        truncated = size > max_bytes
+        offset = max(0, size - max_bytes)
+        if offset > 0:
+            os.lseek(fd, offset, os.SEEK_SET)
+        chunks = []
+        remaining = min(size, max_bytes)
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return (b"".join(chunks), truncated)
+    except OSError:
+        return (None, False)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_bounded_tail_jsonl(path_dir: Path, filename: str = "runs.jsonl", *, max_bytes: int = 65536) -> Tuple[List[Dict[str, Any]], bool]:
+    """Read tail lines of a regular JSONL file in O(1) bounded memory, ignoring malformed lines."""
+    raw_bytes, truncated = _read_regular_file_bounded(path_dir, filename, max_bytes=max_bytes, tail=True)
+    if not raw_bytes:
+        return ([], truncated)
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if truncated and lines:
+        lines = lines[1:]
+    rows: List[Dict[str, Any]] = []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, Mapping):
+            rows.append(dict(obj))
+    return (rows, truncated)
+
+
+def probe_upstream_collector_health(
+    *,
+    approved_dir: Optional[Path] = None,
+    shard_dir: Optional[Path] = None,
+    instance_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Live read-only probe of upstream collector runs.jsonl and source_health.json."""
+    default_health: Dict[str, Any] = {
+        "last_status": "UNKNOWN",
+        "consecutive_failures": 0,
+        "last_attempt_at": None,
+        "last_success_at": None,
+        "last_error_class": None,
+        "last_error_detail": None,
+        "is_degraded": False,
+    }
+
+    candidates: List[Path] = []
+    env_dir = os.environ.get("CBA_KB_APPROVED_RUNTIME_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    else:
+        if approved_dir is not None:
+            candidates.append(Path(approved_dir))
+        if instance_dir is not None:
+            inst = Path(instance_dir)
+            candidates.append(inst)
+            candidates.append(inst.parent.parent)
+        if shard_dir is not None:
+            sd = Path(shard_dir)
+            candidates.append(sd.parent.parent / "approved")
+            candidates.append(sd.parent / "approved")
+
+    resolved_dir: Optional[Path] = None
+    for cand in candidates:
+        try:
+            if cand.is_dir() and (
+                (cand / "runs.jsonl").is_file() or (cand / "source_health.json").is_file()
+            ):
+                resolved_dir = cand
+                break
+        except OSError:
+            continue
+
+    if resolved_dir is None:
+        return default_health
+
+    health_doc: Dict[str, Any] = {}
+    sh_bytes, _ = _read_regular_file_bounded(resolved_dir, "source_health.json", max_bytes=262144, tail=False)
+    if sh_bytes:
+        try:
+            parsed = json.loads(sh_bytes.decode("utf-8", errors="replace"))
+            if isinstance(parsed, Mapping):
+                health_doc = dict(parsed)
+        except ValueError:
+            health_doc = {}
+
+    runs, runs_truncated = _read_bounded_tail_jsonl(resolved_dir, "runs.jsonl")
+    if not runs and not health_doc:
+        return default_health
+
+    last_status = str(health_doc.get("last_status") or health_doc.get("status") or "UNKNOWN").strip().upper() or "UNKNOWN"
+    health_cf, cf_invalid = _parse_safe_nonneg_int(health_doc.get("consecutive_failures"))
+    consecutive_failures: Optional[int] = health_cf if health_cf is not None else (1 if last_status == "FAILED" else 0)
+    consecutive_failures_truncated = False
+    consecutive_failures_lower_bound: Optional[int] = None
+
+    last_attempt_at = (
+        health_doc.get("last_attempt_at")
+        or health_doc.get("checked_at")
+        or health_doc.get("updated_at")
+        or None
+    )
+    last_success_at = health_doc.get("last_success_at") or None
+    last_error_class = _sanitize_upstream_error_token(
+        health_doc.get("last_error_class")
+        or health_doc.get("failure_class")
+        or health_doc.get("error_class")
+    )
+    last_error_detail = _sanitize_upstream_error_token(
+        health_doc.get("last_error_detail")
+        or health_doc.get("error_detail")
+        or health_doc.get("detail")
+    )
+
+    if runs:
+        latest = runs[-1]
+        run_status = str(latest.get("status") or "").strip().upper()
+        if run_status:
+            last_status = run_status
+        last_attempt_at = (
+            latest.get("finished_at")
+            or latest.get("completed_at")
+            or latest.get("last_attempt_at")
+            or latest.get("checked_at")
+            or latest.get("started_at")
+            or last_attempt_at
+        )
+        for row in reversed(runs):
+            if str(row.get("status") or "").strip().upper() == "SUCCEEDED":
+                last_success_at = (
+                    row.get("finished_at")
+                    or row.get("completed_at")
+                    or row.get("last_success_at")
+                    or row.get("checked_at")
+                    or row.get("started_at")
+                    or last_success_at
+                )
+                break
+        if last_success_at is None:
+            last_success_at = latest.get("last_success_at") or None
+        tail_failures = 0
+        for row in reversed(runs):
+            if str(row.get("status") or "").strip().upper() == "FAILED":
+                tail_failures += 1
+            else:
+                break
+        if tail_failures > 0:
+            if runs_truncated and tail_failures == len(runs):
+                if health_cf is not None and health_cf >= tail_failures:
+                    consecutive_failures = health_cf
+                else:
+                    consecutive_failures = None
+                    consecutive_failures_truncated = True
+                    consecutive_failures_lower_bound = tail_failures
+            else:
+                consecutive_failures = max(tail_failures, health_cf or 0)
+            last_error_class = _sanitize_upstream_error_token(
+                latest.get("failure_class") or latest.get("error_class") or last_error_class
+            )
+            last_error_detail = _sanitize_upstream_error_token(
+                latest.get("error_detail") or latest.get("detail") or last_error_detail
+            )
+        elif last_status == "SUCCEEDED":
+            consecutive_failures = 0
+            last_error_class = None
+            last_error_detail = None
+
+    if cf_invalid:
+        last_error_class = last_error_class or "INVALID_HEALTH_SUMMARY"
+    is_degraded = bool(
+        cf_invalid
+        or health_doc.get("is_degraded") is True
+        or last_status == "FAILED"
+        or (consecutive_failures is not None and consecutive_failures > 0)
+        or consecutive_failures_truncated
+    )
+    if not cf_invalid and last_status == "SUCCEEDED" and consecutive_failures == 0:
+        is_degraded = False
+
+    out: Dict[str, Any] = {
+        "last_status": last_status,
+        "consecutive_failures": consecutive_failures,
+        "last_attempt_at": last_attempt_at,
+        "last_success_at": last_success_at,
+        "last_error_class": last_error_class,
+        "last_error_detail": last_error_detail,
+        "is_degraded": is_degraded,
+    }
+    if consecutive_failures_truncated:
+        out["consecutive_failures_truncated"] = True
+        out["consecutive_failures_lower_bound"] = consecutive_failures_lower_bound
+    return out
 
 
 def _scrub_stat_value(val: Any, blocked_keys: set[str]) -> Any:
@@ -1448,6 +1769,7 @@ class KnowledgeDataset:
         dataset = cls._from_file_map(files, demand_ledger_path=demand_ledger_path, audited_shards=audited)
         dataset.shard_manifest_sha256 = hashlib.sha256(blob).hexdigest()
         dataset._publication_rights_root = local_output
+        dataset._shard_dir = Path(shard_dir) if shard_dir is not None else None
         dataset._publication_rights_generation = manifest.get("public_rights_generation")
         if not dataset.public_rights_current():
             raise ValueError("PUBLIC_SCOPE_BLOCKED")
@@ -1622,6 +1944,9 @@ class KnowledgeDataset:
             "code_commit": self.code_commit,
             "observed_until": self.observed_until,
             "freshness": freshness,
+            "upstream_collector_health": probe_upstream_collector_health(
+                shard_dir=getattr(self, "_shard_dir", None),
+            ),
             "entity_counts": {
                 "persons": len(self.persons),
                 "organizations": len(self.organizations),
@@ -2614,11 +2939,108 @@ class KnowledgeDataset:
     ) -> Dict[str, Any]:
         tier = auth_context.effective_tier
         mode = str(arguments.get("mode") or "").strip()
-        if mode not in ("season_stats", "game_logs", "matches"):
+        if mode not in ("season_stats", "game_logs", "matches", "standings"):
             raise ValueError(f"Invalid mode: {mode!r}")
 
         applicable_domain = str(arguments.get("applicable_domain") or "").strip() or None
         active_on_date = str(arguments.get("active_on_date") or "").strip() or None
+
+        from .evidence_search import extract_standing_fields, format_standing_brief
+
+        visible_standings = [
+            sr
+            for sr in (getattr(self, "club_season_standings", ()) or ())
+            if isinstance(sr, Mapping) and standings_visible_to_tier(sr, tier)
+        ]
+
+        standings_by_org_season: Dict[Tuple[str, str], Mapping[str, Any]] = {}
+        for sr in visible_standings:
+            oid_s = str(sr.get("organization_id") or "").strip().upper()
+            sea_s = str(sr.get("season") or "").strip()
+            if oid_s and sea_s:
+                standings_by_org_season[(oid_s, sea_s)] = sr
+
+        if mode == "standings":
+            club_q = str(arguments.get("club") or "").strip()
+            season_q = str(arguments.get("season") or "").strip()
+            if not season_q and visible_standings:
+                seasons_avail = sorted(
+                    {str(sr.get("season") or "").strip() for sr in visible_standings if str(sr.get("season") or "").strip()}
+                )
+                if seasons_avail:
+                    season_q = seasons_avail[-1]
+            if not season_q:
+                season_q = str(self.operational_checkpoint.get("target_season") or "").strip()
+
+            standings_rows: List[Dict[str, Any]] = []
+            for sr in visible_standings:
+                sr_season = str(sr.get("season") or "").strip()
+                if season_q and sr_season != season_q:
+                    continue
+                oid_s = str(sr.get("organization_id") or "").strip()
+                org_rec = self.by_org_id.get(oid_s) if oid_s else None
+                spec = self.club_registry.get_spec(oid_s) if oid_s else None
+                fallback_name = (
+                    (org_rec.get("short_name") or org_rec.get("canonical_name"))
+                    if isinstance(org_rec, Mapping)
+                    else None
+                ) or (spec.short_name if spec is not None else None)
+                t_name = str(
+                    sr.get("season_team_name")
+                    or sr.get("canonical_club_name")
+                    or sr.get("club_name")
+                    or sr.get("club")
+                    or fallback_name
+                    or oid_s
+                ).strip()
+                if club_q and not (
+                    self._club_matches(oid_s, club_q) or self._club_matches(t_name, club_q)
+                ):
+                    continue
+                wins_i, losses_i, rank_i, is_tied = extract_standing_fields(sr)
+                win_rate_str: Optional[str] = None
+                win_pct = 0.0
+                if wins_i is not None and losses_i is not None and (wins_i + losses_i) > 0:
+                    win_pct = wins_i / (wins_i + losses_i)
+                    win_rate_str = f"{win_pct * 100:.1f}%"
+                row_out: Dict[str, Any] = {
+                    "organization_id": oid_s,
+                    "team_name": t_name,
+                    "season": sr_season,
+                    "wins": wins_i,
+                    "losses": losses_i,
+                    "win_rate": win_rate_str,
+                    "rank": rank_i,
+                    "standing_brief": format_standing_brief(sr),
+                    "playoff_finish": sr.get("playoff_finish"),
+                    "_win_pct": win_pct,
+                }
+                if is_tied:
+                    row_out["rank_is_tied"] = True
+                standings_rows.append(row_out)
+
+            standings_rows.sort(
+                key=lambda r: (
+                    r["rank"] is None,
+                    r["rank"] if r["rank"] is not None else 999999,
+                    -r["_win_pct"],
+                    -(r["wins"] if r["wins"] is not None else -1),
+                    str(r["organization_id"] or ""),
+                )
+            )
+            for r in standings_rows:
+                r.pop("_win_pct", None)
+
+            res_s = {
+                "status": "FOUND" if standings_rows else "NOT_FOUND",
+                "mode": "standings",
+                "season": season_q,
+                "count": len(standings_rows),
+                "standings": standings_rows,
+                "records": standings_rows,
+                "effective_tier": tier,
+            }
+            return _sanitize_value_for_tier(res_s, tier)
 
         if mode == "matches":
             club_q = str(arguments.get("club") or "").strip()
@@ -2628,6 +3050,7 @@ class KnowledgeDataset:
             date_from = str(arguments.get("date_from") or "").strip()
             date_to = str(arguments.get("date_to") or "").strip()
             limit = arguments.get("limit")
+            visible_logs = [g for g in self.game_logs if stat_visible_to_tier(g, tier)]
             matched: List[Dict[str, Any]] = []
             for mr in getattr(self, "match_results", ()) or ():
                 if not isinstance(mr, Mapping):
@@ -2651,11 +3074,26 @@ class KnowledgeDataset:
                     if not (home_match or away_match):
                         continue
                 row_copy = copy.deepcopy(dict(mr)) if tier_allows_internal(tier) else project_public_stat_row(mr)
-                if tier_allows_internal(tier) and str(row_copy.get("status") or "").strip().upper() == "FINAL":
+                if str(row_copy.get("status") or "").strip().upper() == "FINAL":
                     from .game_stats import compute_match_key_players
-                    row_copy["key_players"] = compute_match_key_players(row_copy, self.game_logs)
+                    row_copy["key_players"] = compute_match_key_players(row_copy, visible_logs)
+                m_sea = str(row_copy.get("season") or "").strip()
+                h_oid = str(row_copy.get("home_org_id") or "").strip().upper()
+                a_oid = str(row_copy.get("away_org_id") or "").strip().upper()
+                row_copy["home_standing_brief"] = format_standing_brief(
+                    standings_by_org_season.get((h_oid, m_sea))
+                ) if h_oid else None
+                row_copy["away_standing_brief"] = format_standing_brief(
+                    standings_by_org_season.get((a_oid, m_sea))
+                ) if a_oid else None
+                row_copy["evidence_grade"] = "A"
+                row_copy["source_badge"] = "[A·CBA官方数据]"
+                row_copy["epistemic_status"] = "CANONICAL_FACT"
                 matched.append(row_copy)
-            matched.sort(key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")), reverse=True)
+            matched.sort(
+                key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")),
+                reverse=(status_q != "SCHEDULED"),
+            )
             if isinstance(limit, int) and limit > 0:
                 matched = matched[:limit]
             res_m = {
@@ -3213,9 +3651,19 @@ class KnowledgeDataset:
         relevant = {
             "get_person_dossier": {"persons"},
             "get_club_roster": {"organizations", "roster_ledger", "registration_time_slices", "master_rows", "club_contexts"},
-            "query_stats_and_games": {
-                "season_stats" if mode == "season_stats" else ("match_results" if mode == "matches" else "game_logs")
-            },
+            "query_stats_and_games": (
+                {"season_stats"}
+                if mode == "season_stats"
+                else (
+                    {"match_results", "club_season_standings"}
+                    if mode == "matches"
+                    else (
+                        {"club_season_standings"}
+                        if mode == "standings"
+                        else {"game_logs"}
+                    )
+                )
+            ),
             "verify_statement": set(),
         }[tool]
         if tool == "get_person_dossier":
@@ -3259,7 +3707,11 @@ class KnowledgeDataset:
                 return False
             if season and row.get("season") != season and source not in ("organizations", "club_contexts"):
                 return False
-            return not args.get("match_type") or row.get("match_type") == args["match_type"]
+            return (
+                source == "club_season_standings"
+                or not args.get("match_type")
+                or row.get("match_type") == args["match_type"]
+            )
 
         def available(rows: Iterable[dict], source: str = "") -> list[dict]:
             nonlocal gaps
@@ -3472,6 +3924,24 @@ class KnowledgeDataset:
                 m_row["key_players"] = compute_match_key_players(m_row, pub_hist_games)
         view.match_results = dedup_hist_matches
         view.foreign_rows = available(self.foreign_rows, "foreign_rows")
+        hist_standings: List[Dict[str, Any]] = []
+        for sr in getattr(self, "club_season_standings", ()) or ():
+            if not isinstance(sr, Mapping) or not standings_visible_to_tier(sr, tier):
+                continue
+            kt_sr = sr.get("known_time") or sr.get("published_at") or sr.get("captured_at")
+            if kt_sr is None or not str(kt_sr).strip():
+                if allows_gap(sr, "club_season_standings"):
+                    gaps += 1
+                continue
+            kt_sr_s = str(kt_sr).strip()
+            if len(kt_sr_s) == 10 and kt_sr_s[4] == "-":
+                kt_sr_s = f"{kt_sr_s}T00:00:00Z"
+            if known_instant(kt_sr_s) is None or not cutoff.includes(kt_sr_s):
+                if known_instant(kt_sr_s) is None and allows_gap(sr, "club_season_standings"):
+                    gaps += 1
+                continue
+            hist_standings.append(dict(sr))
+        view.club_season_standings = hist_standings
         view.by_person_uid = MappingProxyType(view._person_by_uid)
         view.by_org_season = view._build_org_season_index()
         return view, gaps
@@ -3490,8 +3960,16 @@ class KnowledgeDataset:
         return next(iter(versions)) if len(versions) == 1 else "UNKNOWN"
 
     def tool_query_official_events(self, args: Mapping, auth_context: AuthContext) -> dict:
+        from .evidence_search import classify_evidence_grade_and_badge
+
         cutoff = parse_as_of(args["as_of"]) if "as_of" in args else None
         result = self.official_events.query(args, auth_context.effective_tier, self.release_id, cutoff)
+        for ev in result.get("events") or ():
+            if isinstance(ev, dict):
+                g, b, ep = classify_evidence_grade_and_badge(ev, domain="official_events")
+                ev.setdefault("evidence_grade", g)
+                ev.setdefault("source_badge", b)
+                ev.setdefault("epistemic_status", ep)
         return _sanitize_value_for_tier(result, auth_context.effective_tier)
 
     def tool_search_evidence(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:

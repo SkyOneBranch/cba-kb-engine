@@ -24,3 +24,7 @@ Both `cba-kb-mcp.service` and `cba-kb-engine-refresh.service` run as `cbakb:cbak
 ## 3. Caddy HTTPS Reverse Proxy
 
 Replace `<ORACLE_PUBLIC_HOST>` in `Caddyfile.template` with your domain or `<PUBLIC_IP>.sslip.io` and install to `/etc/caddy/Caddyfile`. Public access to `/internal/*` is explicitly blocked with `403`.
+
+## 4. Event-Driven `OnSuccess` Chain & Fallback Timer Windows
+
+`cba-kb-engine-refresh.service` dereferences `/opt/cba-kb/instance/runtime/approved/current`, refreshes `/opt/cba-kb/instance/runtime/engine_current` with `--history-dir /opt/cba-kb/instance/seed_v260_history --production-floors`, triggers `/internal/reload-shards` + `/healthz`, and declares `OnSuccess=cba-kb-research-agent.service` to chain downstream briefing execution automatically. `cba-kb-engine-refresh.timer` provides anti-collision fallback windows at `00:10:00`, `03:35:00`, and `09:05:00 Asia/Shanghai`.
