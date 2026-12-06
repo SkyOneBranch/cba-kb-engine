@@ -47,6 +47,119 @@ _VISIBLE_TIERS_MAP: Dict[str, Tuple[str, ...]] = {
 _FTS5_AVAILABLE: Optional[bool] = None
 
 
+_STATE_MEDIA_NAMES = (
+    "新华社",
+    "新华网",
+    "央视",
+    "cctv",
+    "人民日报",
+    "中新社",
+    "中国新闻社",
+    "光明日报",
+    "中国体育报",
+)
+_OFFICIAL_URL_DOMAINS = (
+    "cbaleague.com",
+    "cba.net.cn",
+    "fiba.basketball",
+    "sport.gov.cn",
+)
+
+
+def format_standing_brief(row: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Format compact Chinese standing brief without inventing 0 for unknown values."""
+    if not isinstance(row, Mapping):
+        return None
+    wins = row.get("wins")
+    losses = row.get("losses")
+    if wins is None or losses is None:
+        return None
+    try:
+        w_int = int(wins)
+        l_int = int(losses)
+    except (TypeError, ValueError):
+        return None
+    rank_val = row.get("rank")
+    if rank_val is not None:
+        try:
+            r_int = int(rank_val)
+            if r_int > 0:
+                return f"{w_int}胜{l_int}负（第{r_int}名）"
+        except (TypeError, ValueError):
+            pass
+    return f"{w_int}胜{l_int}负"
+
+
+def classify_evidence_grade_and_badge(
+    record: Mapping[str, Any], *, domain: Optional[str] = None
+) -> Tuple[str, str, str]:
+    """Deterministically classify a record into (evidence_grade A/B/C/D, source_badge, epistemic_status)."""
+    dom = str(domain or record.get("domain") or "").strip().lower()
+    if dom in ("social_posts", "social_post") or (
+        record.get("post_id") and not record.get("story_id") and not record.get("event_id")
+    ):
+        acc_type = str(record.get("account_type") or "").strip().upper()
+        has_org = bool(str(record.get("organization_id") or "").strip())
+        has_person = bool(str(record.get("person_uid") or "").strip())
+        if acc_type in ("CLUB_OFFICIAL", "TEAM_OFFICIAL", "CLUB") or (has_org and not has_person):
+            return ("C", "[C·俱乐部官方]", "SELF_STATEMENT")
+        return ("D", "[D·当事人自述]", "SELF_STATEMENT")
+
+    if dom in (
+        "match_results",
+        "game_logs",
+        "game_stat_revisions",
+        "season_stats",
+        "physical_combine_metrics",
+    ):
+        return ("A", "[A·CBA官方数据]", "CANONICAL_FACT")
+
+    if dom in ("domestic_registrations", "foreign_registrations"):
+        return ("A", "[A·CBA注册公示]", "CANONICAL_FACT")
+
+    if dom in ("official_events", "official_event") or record.get("event_id"):
+        ev_dom = str(record.get("event_domain") or "").strip().upper()
+        title_s = str(record.get("title") or "")
+        if ev_dom == "REGISTRATION_NOTICE" or "注册" in title_s:
+            return ("A", "[A·CBA注册公示]", "CANONICAL_FACT")
+        return ("A", "[A·官方公告]", "CANONICAL_FACT")
+
+    c_src = record.get("canonical_source") if isinstance(record.get("canonical_source"), Mapping) else {}
+    publisher = str(c_src.get("publisher") or record.get("publisher") or "").strip()
+    source_kind = str(c_src.get("source_kind") or record.get("source_kind") or "").strip().lower()
+    src_url = str(c_src.get("url") or record.get("source_url") or "").strip().lower()
+    title = str(c_src.get("title") or record.get("title") or "").strip()
+
+    if (
+        source_kind in ("league_official", "official_notice", "official_stats", "cba_official")
+        or any(d in src_url for d in _OFFICIAL_URL_DOMAINS)
+        or any(k in publisher for k in ("CBA官方", "中国篮协", "FIBA", "国家体育总局"))
+    ):
+        if "注册" in title:
+            return ("A", "[A·CBA注册公示]", "CANONICAL_FACT")
+        return ("A", "[A·官方公告]", "CANONICAL_FACT")
+
+    pub_low = publisher.lower()
+    title_low = title.lower()
+    if (
+        source_kind in ("authoritative_media", "state_media")
+        or any(m in pub_low for m in _STATE_MEDIA_NAMES)
+        or any(m in title_low for m in _STATE_MEDIA_NAMES)
+    ):
+        return ("B", "[B·权威央媒]", "AUTHORITATIVE_MEDIA_REPORT")
+
+    if source_kind in ("club_official", "official_press_release") or "俱乐部官方" in publisher:
+        return ("C", "[C·俱乐部官方]", "ATTRIBUTED_REPORT")
+
+    if (
+        source_kind in ("professional_media", "sports_media", "chronicler", "news_article", "interview")
+        or bool(publisher)
+    ):
+        return ("C", "[C·专业媒体]", "ATTRIBUTED_REPORT")
+
+    return ("D", "[D·当事人自述]", "SELF_STATEMENT")
+
+
 def _has_sqlite_fts5() -> bool:
     global _FTS5_AVAILABLE
     if _FTS5_AVAILABLE is None:
@@ -340,6 +453,19 @@ def build_evidence_corpus_records(
             and src_kind.lower() not in _BLOCKED_PUBLIC_KINDS
         )
 
+        grade, badge, classified_ep = classify_evidence_grade_and_badge(
+            {
+                "canonical_source": c_src,
+                "source_kind": src_kind,
+                "publisher": publisher,
+                "source_url": src_url,
+                "title": str(c_src.get("title") or st.get("title") or src_id).strip(),
+            },
+            domain="stories",
+        )
+        if ep_status not in _BLOCKED_PUBLIC_EPISTEMIC and input_ep == "":
+            ep_status = classified_ep
+
         docs_by_id[src_id] = {
             "schema": "cba-kb.evidence-doc.v1",
             "source_id": src_id,
@@ -351,6 +477,8 @@ def build_evidence_corpus_records(
             "source_url": src_url or None,
             "source_kind": src_kind or None,
             "publisher": publisher or None,
+            "evidence_grade": grade,
+            "source_badge": badge,
             "raw_sha256": raw_sha or None,
             "original_verified": orig_verified,
             "public_export_allowed": pub_allowed,
@@ -946,12 +1074,22 @@ def search_evidence_corpus(
         doc = rec["doc"]
         p_txt = rec["text"]
         snippet = p_txt if len(p_txt) <= 220 else (p_txt[:217] + "...")
+        d_grade = doc.get("evidence_grade")
+        d_badge = doc.get("source_badge")
+        d_ep = doc.get("epistemic_status")
+        if not (d_grade and d_badge):
+            c_grade, c_badge, c_ep = classify_evidence_grade_and_badge(doc)
+            d_grade = d_grade or c_grade
+            d_badge = d_badge or c_badge
+            d_ep = d_ep or c_ep
         matches.append(
             {
                 "source_id": doc["source_id"],
                 "title": doc.get("title"),
                 "published_at": doc.get("published_at"),
-                "epistemic_status": doc.get("epistemic_status") or "ATTRIBUTED_STATEMENT",
+                "epistemic_status": d_ep or "ATTRIBUTED_STATEMENT",
+                "evidence_grade": d_grade,
+                "source_badge": d_badge,
                 "snippet": snippet,
                 "paragraph_index": rec["paragraph_index"],
                 "page_number": rec["paragraph_index"] + 1,
@@ -1012,11 +1150,22 @@ def read_evidence_paragraphs(
     else:
         out_paras = []
 
+    d_grade = target_doc.get("evidence_grade")
+    d_badge = target_doc.get("source_badge")
+    d_ep = target_doc.get("epistemic_status")
+    if not (d_grade and d_badge):
+        c_grade, c_badge, c_ep = classify_evidence_grade_and_badge(target_doc)
+        d_grade = d_grade or c_grade
+        d_badge = d_badge or c_badge
+        d_ep = d_ep or c_ep
+
     return {
         "source_id": sid,
         "title": target_doc.get("title"),
         "published_at": target_doc.get("published_at"),
-        "epistemic_status": target_doc.get("epistemic_status") or "ATTRIBUTED_STATEMENT",
+        "epistemic_status": d_ep or "ATTRIBUTED_STATEMENT",
+        "evidence_grade": d_grade,
+        "source_badge": d_badge,
         "source_url": target_doc.get("source_url"),
         "paragraph_index": idx,
         "page_number": idx + 1,
@@ -1216,6 +1365,8 @@ def build_changes_ledger(
     current_season_stats: Sequence[Mapping[str, Any]] = (),
     current_match_results: Sequence[Mapping[str, Any]] = (),
     current_game_logs: Sequence[Mapping[str, Any]] = (),
+    current_club_season_standings: Sequence[Mapping[str, Any]] = (),
+    current_social_posts: Sequence[Mapping[str, Any]] = (),
     revocations: Sequence[Mapping[str, Any]] = (),
     deletions: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
@@ -1237,6 +1388,8 @@ def build_changes_ledger(
         "foreign_registrations": "foreign_registrations",
         "season_stat": "season_stats",
         "season_stats": "season_stats",
+        "social_post": "social_posts",
+        "social_posts": "social_posts",
     }
     current_revoked_channels: Dict[str, Set[str]] = {}
     current_deleted_keys: Set[str] = set()
@@ -1248,6 +1401,7 @@ def build_changes_ledger(
     prior_stat_hashes: Dict[str, str] = {}
     prior_matches_by_gid: Dict[str, Mapping[str, Any]] = {}
     prior_game_log_ids: Set[str] = set()
+    prior_social_hashes: Dict[str, str] = {}
 
     def _stat_item_key(row: Mapping[str, Any]) -> str:
         rk = str(row.get("record_id") or row.get("record_key") or "").strip()
@@ -1369,6 +1523,23 @@ def build_changes_ledger(
             sk_p = _stat_item_key(sr)
             if sk_p:
                 prior_stat_hashes[sk_p] = _record_digest(sr)
+        for sp in _read_prev_jsonl("social_posts.jsonl"):
+            sp_id = str(sp.get("post_id") or sp.get("record_id") or "").strip()
+            if sp_id:
+                prior_social_hashes[sp_id] = _record_digest(sp)
+        if not prior_social_hashes:
+            prev_sp_json = previous_dir / "staging" / "social_posts.json"
+            if prev_sp_json.is_file():
+                try:
+                    sp_obj = json.loads(prev_sp_json.read_text(encoding="utf-8"))
+                    sp_rows = sp_obj.get("records", sp_obj) if isinstance(sp_obj, Mapping) else sp_obj
+                    for sp in sp_rows if isinstance(sp_rows, list) else ():
+                        if isinstance(sp, Mapping):
+                            sp_id = str(sp.get("post_id") or sp.get("record_id") or "").strip()
+                            if sp_id:
+                                prior_social_hashes[sp_id] = _record_digest(sp)
+                except (OSError, ValueError):
+                    pass
         if not prior_stat_hashes:
             prev_cs = previous_dir / "staging" / "career_stats.json"
             if prev_cs.is_file():
@@ -1512,6 +1683,15 @@ def build_changes_ledger(
     historical_backfills: List[Dict[str, Any]] = []
 
     def _append_change(entry: Dict[str, Any]) -> None:
+        if not (
+            entry.get("evidence_grade")
+            and entry.get("source_badge")
+            and entry.get("epistemic_status")
+        ):
+            g, b, ep = classify_evidence_grade_and_badge(entry, domain=entry.get("domain"))
+            entry.setdefault("evidence_grade", g)
+            entry.setdefault("source_badge", b)
+            entry.setdefault("epistemic_status", ep)
         if entry["change_kind"] == "NEWLY_OCCURRED":
             newly_occurred.append(entry)
         else:
@@ -1545,6 +1725,7 @@ def build_changes_ledger(
                     cur_observed_until=current_observed_until,
                 )
             )
+            st_grade, st_badge, st_ep = classify_evidence_grade_and_badge(st, domain="stories")
             _append_change(
                 {
                     "change_id": f"story:{sid}" + (f":correction:{cur_digest[:8]}" if is_correction else ""),
@@ -1555,6 +1736,9 @@ def build_changes_ledger(
                     "occurred_at": occ,
                     "ingested_at": ing,
                     "visibility": current_item_visibility.get(s_key, _doc_visibility(st)),
+                    "evidence_grade": st_grade,
+                    "source_badge": st_badge,
+                    "epistemic_status": st_ep,
                     "change_type": "CORRECTION" if is_correction else "ADDED",
                     "change_kind": ck,
                     "classification": ck,
@@ -1706,6 +1890,19 @@ def build_changes_ledger(
                 }
             )
 
+    standings_by_org_season: Dict[Tuple[str, str], Mapping[str, Any]] = {}
+    for sr in current_club_season_standings or ():
+        if not isinstance(sr, Mapping):
+            continue
+        oid_s = str(sr.get("organization_id") or "").strip().upper()
+        sea_s = str(sr.get("season") or "").strip()
+        if oid_s and sea_s:
+            standings_by_org_season[(oid_s, sea_s)] = sr
+
+    public_logs_for_kp = [
+        g for g in (current_game_logs or ()) if isinstance(g, Mapping) and _stat_visibility(g) == "public_safe"
+    ]
+
     for mr in current_match_results or ():
         if not isinstance(mr, Mapping):
             continue
@@ -1738,22 +1935,43 @@ def build_changes_ledger(
                 prev_status=prev_status,
             )
         )
-        m_orgs = [
-            str(x).strip()
-            for x in (mr.get("home_org_id"), mr.get("away_org_id"))
-            if isinstance(x, str) and x.strip()
-        ]
+        home_oid = str(mr.get("home_org_id") or "").strip()
+        away_oid = str(mr.get("away_org_id") or "").strip()
+        m_orgs = [x for x in (home_oid, away_oid) if x]
+        m_season = str(mr.get("season") or "").strip()
+        home_brief = format_standing_brief(standings_by_org_season.get((home_oid.upper(), m_season))) if home_oid else None
+        away_brief = format_standing_brief(standings_by_org_season.get((away_oid.upper(), m_season))) if away_oid else None
+        kp_val = mr.get("key_players")
+        if not kp_val and public_logs_for_kp:
+            from .game_stats import compute_match_key_players
+            kp_val = compute_match_key_players(mr, public_logs_for_kp)
+        home_name = str(mr.get("home_team") or home_oid or "").strip()
+        away_name = str(mr.get("away_team") or away_oid or "").strip()
         _append_change(
             {
                 "change_id": f"match_results:{gid}:{change_type.lower()}:{cur_scores[0]}-{cur_scores[1]}",
                 "domain": "match_results",
                 "game_id": gid,
                 "item_id": gid,
-                "title": f"{mr.get('home_team') or mr.get('home_org_id') or ''} vs {mr.get('away_team') or mr.get('away_org_id') or ''} ({cur_scores[0]}-{cur_scores[1]})".strip(),
+                "season": m_season or None,
+                "match_type": mr.get("match_type"),
+                "home_org_id": home_oid or None,
+                "away_org_id": away_oid or None,
+                "home_team_name": home_name or None,
+                "away_team_name": away_name or None,
+                "home_score": cur_scores[0],
+                "away_score": cur_scores[1],
+                "home_standing_brief": home_brief,
+                "away_standing_brief": away_brief,
+                "key_players": kp_val,
+                "title": f"{home_name} vs {away_name} ({cur_scores[0]}-{cur_scores[1]})".strip(),
                 "organization_ids": m_orgs,
                 "occurred_at": occ,
                 "ingested_at": ing,
                 "visibility": "public_safe",
+                "evidence_grade": "A",
+                "source_badge": "[A·CBA官方数据]",
+                "epistemic_status": "CANONICAL_FACT",
                 "change_type": change_type,
                 "change_kind": ck,
                 "classification": ck,
@@ -1789,6 +2007,75 @@ def build_changes_ledger(
                 "since_generation_id": prior_generation_id,
             }
         )
+
+    if prior_generation_id is not None:
+        for sp in current_social_posts or ():
+            if not isinstance(sp, Mapping):
+                continue
+            pid = str(sp.get("post_id") or sp.get("record_id") or "").strip()
+            if not pid:
+                continue
+            sp_key = f"social_posts:{pid}"
+            sp_orgs = [str(sp.get("organization_id")).strip()] if sp.get("organization_id") else []
+            sp_targets = [*sp_orgs, *( [str(sp.get("person_uid")).strip()] if sp.get("person_uid") else [] )]
+            if sp_key in current_deleted_keys or any(f"org:social_posts:{o}" in current_deleted_keys for o in sp_orgs):
+                continue
+            sp_rev_chs = {
+                str(ch).strip()
+                for op in (revocations or ())
+                if _op_applies(op, "social_post", pid, sp_targets)
+                or _op_applies(op, "social_posts", pid, sp_targets)
+                for ch in (op.get("channels") or ("mcp_public", "public_site"))
+                if str(ch).strip()
+            }
+            if sp_rev_chs:
+                current_revoked_channels.setdefault(sp_key, set()).update(sp_rev_chs)
+            sp_vis = _doc_visibility(sp)
+            if "mcp_public" in sp_rev_chs and sp_vis == "public_safe":
+                current_item_visibility[sp_key] = "club_media"
+            else:
+                current_item_visibility[sp_key] = sp_vis
+            cur_digest = _record_digest(sp)
+            prev_digest = prior_social_hashes.get(pid)
+            if prev_digest == cur_digest:
+                continue
+            is_correction = prev_digest is not None
+            occ = sp.get("published_at") or sp.get("occurred_at") or sp.get("created_at")
+            ing = sp.get("ingested_at") or sp.get("captured_at") or occ
+            ck = (
+                "HISTORICAL_BACKFILL"
+                if is_correction
+                else _classify_change_temporal(
+                    occurred_raw=occ,
+                    ingested_raw=ing,
+                    prev_observed_until=prior_observed_until,
+                    cur_observed_until=current_observed_until,
+                )
+            )
+            sp_grade, sp_badge, _ = classify_evidence_grade_and_badge(sp, domain="social_posts")
+            _append_change(
+                {
+                    "change_id": f"social_posts:{pid}" + (f":correction:{cur_digest[:8]}" if is_correction else ""),
+                    "domain": "social_posts",
+                    "item_id": pid,
+                    "post_id": pid,
+                    "record_id": pid,
+                    "person_uid": sp.get("person_uid"),
+                    "platform": sp.get("platform"),
+                    "title": str(sp.get("content") or pid)[:120],
+                    "organization_ids": sp_orgs,
+                    "occurred_at": occ,
+                    "ingested_at": ing,
+                    "visibility": current_item_visibility.get(sp_key, sp_vis),
+                    "evidence_grade": sp_grade,
+                    "source_badge": sp_badge,
+                    "epistemic_status": "SELF_STATEMENT",
+                    "change_type": "CORRECTION" if is_correction else "ADDED",
+                    "change_kind": ck,
+                    "classification": ck,
+                    "since_generation_id": prior_generation_id,
+                }
+            )
 
     if (
         previous_dir is not None
@@ -1965,8 +2252,20 @@ def query_changes_ledger(
         selected_newly = [dict(x) for x in (ledger.get("newly_occurred_changes") or ()) if isinstance(x, Mapping) and _keep(x)]
         selected_backfills = [dict(x) for x in (ledger.get("historical_backfills_and_corrections") or ()) if isinstance(x, Mapping) and _keep(x)]
 
-    newly_page = selected_newly[off : off + lim]
-    backfill_page = selected_backfills[off : off + lim]
+    def _enrich_item_grade(item: Dict[str, Any]) -> Dict[str, Any]:
+        if not (
+            item.get("evidence_grade")
+            and item.get("source_badge")
+            and item.get("epistemic_status")
+        ):
+            g, b, ep = classify_evidence_grade_and_badge(item, domain=item.get("domain"))
+            item.setdefault("evidence_grade", g)
+            item.setdefault("source_badge", b)
+            item.setdefault("epistemic_status", ep)
+        return item
+
+    newly_page = [_enrich_item_grade(x) for x in selected_newly[off : off + lim]]
+    backfill_page = [_enrich_item_grade(x) for x in selected_backfills[off : off + lim]]
     has_more = (off + lim) < max(len(selected_newly), len(selected_backfills))
     next_cursor = str(off + lim) if has_more else None
 

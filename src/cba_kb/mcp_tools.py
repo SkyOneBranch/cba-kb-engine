@@ -187,8 +187,8 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["season_stats", "game_logs", "matches"],
-                    "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）或 matches（场次赛果）。",
+                    "enum": ["season_stats", "game_logs", "matches", "standings"],
+                    "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）、matches（场次赛果与赛程）或 standings（俱乐部积分榜）。",
                 },
                 "person_uid": {
                     "type": "string",
@@ -491,6 +491,188 @@ def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
                 return True
         return False
     return True
+
+
+_UPSTREAM_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s]+|/(?:[^\s/]+/)+[^\s]*)")
+_UPSTREAM_FILE_EXT_RE = re.compile(
+    r"\.(?:jsonl|json|csv|txt|py|db|sqlite|log|env|key)\b", re.IGNORECASE
+)
+
+
+def _sanitize_upstream_error_token(raw: Any) -> Optional[str]:
+    """Strip host absolute paths and internal file extensions from upstream error strings."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    text = _UPSTREAM_ABS_PATH_RE.sub(" ", text)
+    kept_tokens = [
+        tok
+        for tok in text.split()
+        if not _UPSTREAM_FILE_EXT_RE.search(tok)
+    ]
+    cleaned = " ".join(kept_tokens).strip()
+    return cleaned or None
+
+
+def _read_bounded_tail_jsonl(path: Path, *, max_bytes: int = 65536) -> List[Dict[str, Any]]:
+    """Read tail lines of a JSONL file in O(1) bounded memory, ignoring malformed lines."""
+    try:
+        if not path.is_file():
+            return []
+        size = path.stat().st_size
+        if size <= 0:
+            return []
+        offset = max(0, size - max_bytes)
+        with path.open("rb") as fh:
+            if offset > 0:
+                fh.seek(offset)
+            raw_bytes = fh.read(max_bytes)
+        text = raw_bytes.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if offset > 0 and lines:
+            lines = lines[1:]
+        rows: List[Dict[str, Any]] = []
+        for ln in lines:
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(obj, Mapping):
+                rows.append(dict(obj))
+        return rows
+    except OSError:
+        return []
+
+
+def probe_upstream_collector_health(
+    *,
+    approved_dir: Optional[Path] = None,
+    shard_dir: Optional[Path] = None,
+    instance_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Live read-only probe of upstream collector runs.jsonl and source_health.json."""
+    default_health: Dict[str, Any] = {
+        "last_status": "UNKNOWN",
+        "consecutive_failures": 0,
+        "last_attempt_at": None,
+        "last_success_at": None,
+        "last_error_class": None,
+        "last_error_detail": None,
+        "is_degraded": False,
+    }
+
+    candidates: List[Path] = []
+    env_dir = os.environ.get("CBA_KB_APPROVED_RUNTIME_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    else:
+        if approved_dir is not None:
+            candidates.append(Path(approved_dir))
+        if instance_dir is not None:
+            inst = Path(instance_dir)
+            candidates.append(inst)
+            candidates.append(inst.parent.parent)
+        if shard_dir is not None:
+            sd = Path(shard_dir)
+            candidates.append(sd.parent.parent / "approved")
+            candidates.append(sd.parent / "approved")
+
+    resolved_dir: Optional[Path] = None
+    for cand in candidates:
+        try:
+            if cand.is_dir() and (
+                (cand / "runs.jsonl").is_file() or (cand / "source_health.json").is_file()
+            ):
+                resolved_dir = cand
+                break
+        except OSError:
+            continue
+
+    if resolved_dir is None:
+        return default_health
+
+    health_doc: Dict[str, Any] = {}
+    sh_path = resolved_dir / "source_health.json"
+    try:
+        if sh_path.is_file() and sh_path.stat().st_size <= 262144:
+            parsed = json.loads(sh_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(parsed, Mapping):
+                health_doc = dict(parsed)
+    except (OSError, ValueError):
+        health_doc = {}
+
+    runs = _read_bounded_tail_jsonl(resolved_dir / "runs.jsonl")
+    if not runs and not health_doc:
+        return default_health
+
+    last_status = str(health_doc.get("last_status") or "UNKNOWN").strip().upper() or "UNKNOWN"
+    consecutive_failures = int(health_doc.get("consecutive_failures") or 0)
+    last_attempt_at = health_doc.get("last_attempt_at") or None
+    last_success_at = health_doc.get("last_success_at") or None
+    last_error_class = _sanitize_upstream_error_token(health_doc.get("last_error_class"))
+    last_error_detail = _sanitize_upstream_error_token(health_doc.get("last_error_detail"))
+
+    if runs:
+        latest = runs[-1]
+        run_status = str(latest.get("status") or "").strip().upper()
+        if run_status:
+            last_status = run_status
+        last_attempt_at = (
+            latest.get("finished_at")
+            or latest.get("completed_at")
+            or latest.get("started_at")
+            or last_attempt_at
+        )
+        for row in reversed(runs):
+            if str(row.get("status") or "").strip().upper() == "SUCCEEDED":
+                last_success_at = (
+                    row.get("finished_at")
+                    or row.get("completed_at")
+                    or row.get("started_at")
+                    or last_success_at
+                )
+                break
+        tail_failures = 0
+        for row in reversed(runs):
+            if str(row.get("status") or "").strip().upper() == "FAILED":
+                tail_failures += 1
+            else:
+                break
+        if tail_failures > 0:
+            consecutive_failures = max(tail_failures, consecutive_failures)
+            last_error_class = _sanitize_upstream_error_token(
+                latest.get("failure_class") or latest.get("error_class") or last_error_class
+            )
+            last_error_detail = _sanitize_upstream_error_token(
+                latest.get("error_detail") or latest.get("detail") or last_error_detail
+            )
+        elif last_status == "SUCCEEDED":
+            consecutive_failures = 0
+            last_error_class = None
+            last_error_detail = None
+
+    is_degraded = bool(
+        health_doc.get("is_degraded") is True
+        or last_status == "FAILED"
+        or consecutive_failures > 0
+    )
+    if last_status == "SUCCEEDED" and consecutive_failures == 0:
+        is_degraded = False
+
+    return {
+        "last_status": last_status,
+        "consecutive_failures": consecutive_failures,
+        "last_attempt_at": last_attempt_at,
+        "last_success_at": last_success_at,
+        "last_error_class": last_error_class,
+        "last_error_detail": last_error_detail,
+        "is_degraded": is_degraded,
+    }
 
 
 def _scrub_stat_value(val: Any, blocked_keys: set[str]) -> Any:
@@ -1448,6 +1630,7 @@ class KnowledgeDataset:
         dataset = cls._from_file_map(files, demand_ledger_path=demand_ledger_path, audited_shards=audited)
         dataset.shard_manifest_sha256 = hashlib.sha256(blob).hexdigest()
         dataset._publication_rights_root = local_output
+        dataset._shard_dir = Path(shard_dir) if shard_dir is not None else None
         dataset._publication_rights_generation = manifest.get("public_rights_generation")
         if not dataset.public_rights_current():
             raise ValueError("PUBLIC_SCOPE_BLOCKED")
@@ -1622,6 +1805,9 @@ class KnowledgeDataset:
             "code_commit": self.code_commit,
             "observed_until": self.observed_until,
             "freshness": freshness,
+            "upstream_collector_health": probe_upstream_collector_health(
+                shard_dir=getattr(self, "_shard_dir", None),
+            ),
             "entity_counts": {
                 "persons": len(self.persons),
                 "organizations": len(self.organizations),
@@ -2614,11 +2800,104 @@ class KnowledgeDataset:
     ) -> Dict[str, Any]:
         tier = auth_context.effective_tier
         mode = str(arguments.get("mode") or "").strip()
-        if mode not in ("season_stats", "game_logs", "matches"):
+        if mode not in ("season_stats", "game_logs", "matches", "standings"):
             raise ValueError(f"Invalid mode: {mode!r}")
 
         applicable_domain = str(arguments.get("applicable_domain") or "").strip() or None
         active_on_date = str(arguments.get("active_on_date") or "").strip() or None
+
+        from .evidence_search import format_standing_brief
+
+        standings_by_org_season: Dict[Tuple[str, str], Mapping[str, Any]] = {}
+        for sr in getattr(self, "club_season_standings", ()) or ():
+            if not isinstance(sr, Mapping):
+                continue
+            oid_s = str(sr.get("organization_id") or "").strip().upper()
+            sea_s = str(sr.get("season") or "").strip()
+            if oid_s and sea_s:
+                standings_by_org_season[(oid_s, sea_s)] = sr
+
+        if mode == "standings":
+            club_q = str(arguments.get("club") or "").strip()
+            season_q = str(arguments.get("season") or "").strip()
+            all_standings = [
+                sr for sr in (getattr(self, "club_season_standings", ()) or ()) if isinstance(sr, Mapping)
+            ]
+            if not season_q and all_standings:
+                seasons_avail = sorted(
+                    {str(sr.get("season") or "").strip() for sr in all_standings if str(sr.get("season") or "").strip()}
+                )
+                if seasons_avail:
+                    season_q = seasons_avail[-1]
+            if not season_q:
+                season_q = str(self.operational_checkpoint.get("target_season") or "").strip()
+
+            standings_rows: List[Dict[str, Any]] = []
+            for sr in all_standings:
+                sr_season = str(sr.get("season") or "").strip()
+                if season_q and sr_season != season_q:
+                    continue
+                oid_s = str(sr.get("organization_id") or "").strip()
+                t_name = str(
+                    sr.get("season_team_name")
+                    or sr.get("canonical_club_name")
+                    or sr.get("club_name")
+                    or sr.get("club")
+                    or self.club_registry.display_name(oid_s)
+                    or oid_s
+                ).strip()
+                if club_q and not (
+                    self._club_matches(oid_s, club_q) or self._club_matches(t_name, club_q)
+                ):
+                    continue
+                wins_raw = sr.get("wins")
+                losses_raw = sr.get("losses")
+                wins_i = int(wins_raw) if wins_raw is not None else None
+                losses_i = int(losses_raw) if losses_raw is not None else None
+                win_rate_str: Optional[str] = None
+                win_pct = 0.0
+                if wins_i is not None and losses_i is not None and (wins_i + losses_i) > 0:
+                    win_pct = wins_i / (wins_i + losses_i)
+                    win_rate_str = f"{win_pct * 100:.1f}%"
+                rank_raw = sr.get("rank")
+                rank_i = int(rank_raw) if rank_raw is not None and int(rank_raw) > 0 else None
+                standings_rows.append(
+                    {
+                        "organization_id": oid_s,
+                        "team_name": t_name,
+                        "season": sr_season,
+                        "wins": wins_i,
+                        "losses": losses_i,
+                        "win_rate": win_rate_str,
+                        "rank": rank_i,
+                        "standing_brief": format_standing_brief(sr),
+                        "playoff_finish": sr.get("playoff_finish"),
+                        "_win_pct": win_pct,
+                    }
+                )
+
+            standings_rows.sort(
+                key=lambda r: (
+                    r["rank"] is None,
+                    r["rank"] if r["rank"] is not None else 999999,
+                    -r["_win_pct"],
+                    -(r["wins"] if r["wins"] is not None else -1),
+                    str(r["organization_id"] or ""),
+                )
+            )
+            for r in standings_rows:
+                r.pop("_win_pct", None)
+
+            res_s = {
+                "status": "FOUND" if standings_rows else "NOT_FOUND",
+                "mode": "standings",
+                "season": season_q,
+                "count": len(standings_rows),
+                "standings": standings_rows,
+                "records": standings_rows,
+                "effective_tier": tier,
+            }
+            return _sanitize_value_for_tier(res_s, tier)
 
         if mode == "matches":
             club_q = str(arguments.get("club") or "").strip()
@@ -2628,6 +2907,7 @@ class KnowledgeDataset:
             date_from = str(arguments.get("date_from") or "").strip()
             date_to = str(arguments.get("date_to") or "").strip()
             limit = arguments.get("limit")
+            visible_logs = [g for g in self.game_logs if stat_visible_to_tier(g, tier)]
             matched: List[Dict[str, Any]] = []
             for mr in getattr(self, "match_results", ()) or ():
                 if not isinstance(mr, Mapping):
@@ -2651,11 +2931,26 @@ class KnowledgeDataset:
                     if not (home_match or away_match):
                         continue
                 row_copy = copy.deepcopy(dict(mr)) if tier_allows_internal(tier) else project_public_stat_row(mr)
-                if tier_allows_internal(tier) and str(row_copy.get("status") or "").strip().upper() == "FINAL":
+                if str(row_copy.get("status") or "").strip().upper() == "FINAL":
                     from .game_stats import compute_match_key_players
-                    row_copy["key_players"] = compute_match_key_players(row_copy, self.game_logs)
+                    row_copy["key_players"] = compute_match_key_players(row_copy, visible_logs)
+                m_sea = str(row_copy.get("season") or "").strip()
+                h_oid = str(row_copy.get("home_org_id") or "").strip().upper()
+                a_oid = str(row_copy.get("away_org_id") or "").strip().upper()
+                row_copy["home_standing_brief"] = format_standing_brief(
+                    standings_by_org_season.get((h_oid, m_sea))
+                ) if h_oid else None
+                row_copy["away_standing_brief"] = format_standing_brief(
+                    standings_by_org_season.get((a_oid, m_sea))
+                ) if a_oid else None
+                row_copy["evidence_grade"] = "A"
+                row_copy["source_badge"] = "[A·CBA官方数据]"
+                row_copy["epistemic_status"] = "CANONICAL_FACT"
                 matched.append(row_copy)
-            matched.sort(key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")), reverse=True)
+            matched.sort(
+                key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")),
+                reverse=(status_q != "SCHEDULED"),
+            )
             if isinstance(limit, int) and limit > 0:
                 matched = matched[:limit]
             res_m = {
@@ -3214,7 +3509,11 @@ class KnowledgeDataset:
             "get_person_dossier": {"persons"},
             "get_club_roster": {"organizations", "roster_ledger", "registration_time_slices", "master_rows", "club_contexts"},
             "query_stats_and_games": {
-                "season_stats" if mode == "season_stats" else ("match_results" if mode == "matches" else "game_logs")
+                "season_stats" if mode == "season_stats" else (
+                    "match_results" if mode == "matches" else (
+                        "club_season_standings" if mode == "standings" else "game_logs"
+                    )
+                )
             },
             "verify_statement": set(),
         }[tool]
@@ -3472,6 +3771,15 @@ class KnowledgeDataset:
                 m_row["key_players"] = compute_match_key_players(m_row, pub_hist_games)
         view.match_results = dedup_hist_matches
         view.foreign_rows = available(self.foreign_rows, "foreign_rows")
+        view.club_season_standings = [
+            sr for sr in (getattr(self, "club_season_standings", ()) or ())
+            if isinstance(sr, Mapping)
+            and visible(sr)
+            and (
+                (sr.get("known_time") or sr.get("published_at") or sr.get("captured_at")) is None
+                or cutoff.includes(sr.get("known_time") or sr.get("published_at") or sr.get("captured_at"))
+            )
+        ]
         view.by_person_uid = MappingProxyType(view._person_by_uid)
         view.by_org_season = view._build_org_season_index()
         return view, gaps
@@ -3490,8 +3798,16 @@ class KnowledgeDataset:
         return next(iter(versions)) if len(versions) == 1 else "UNKNOWN"
 
     def tool_query_official_events(self, args: Mapping, auth_context: AuthContext) -> dict:
+        from .evidence_search import classify_evidence_grade_and_badge
+
         cutoff = parse_as_of(args["as_of"]) if "as_of" in args else None
         result = self.official_events.query(args, auth_context.effective_tier, self.release_id, cutoff)
+        for ev in result.get("events") or ():
+            if isinstance(ev, dict):
+                g, b, ep = classify_evidence_grade_and_badge(ev, domain="official_events")
+                ev.setdefault("evidence_grade", g)
+                ev.setdefault("source_badge", b)
+                ev.setdefault("epistemic_status", ep)
         return _sanitize_value_for_tier(result, auth_context.effective_tier)
 
     def tool_search_evidence(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:

@@ -3158,6 +3158,8 @@ def _build_refresh_output(
         social_posts = remapped_posts
     else:
         social_posts = filtered_posts
+        if social_posts and not (staging / "social_posts.jsonl").is_file():
+            atomic(staging / "social_posts.jsonl", jsonl_bytes(social_posts))
     roster_ledger = rewrite_rows_uid(roster_ledger, uid_remap)
     master_rows = rewrite_rows_uid(master_rows, uid_remap)
     foreign_rows = rewrite_rows_uid(foreign_rows, uid_remap)
@@ -4492,6 +4494,8 @@ def _build_refresh_output(
         current_season_stats=norm_season,
         current_match_results=match_results_list,
         current_game_logs=norm_games,
+        current_club_season_standings=_club_season_standings,
+        current_social_posts=social_posts,
         current_observed_until=observed_until,
         current_public_rights_generation=public_rights_generation,
         revocations=revocations,

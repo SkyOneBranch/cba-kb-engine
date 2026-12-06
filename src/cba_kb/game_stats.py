@@ -587,9 +587,13 @@ def compute_match_key_players(
             "milestones": _milestone_tags(pts, reb, ast, stl, blk),
         }
         tid = entry["team_id"]
-        if home_oid and tid == home_oid:
+        tname = str(row.get("team_name") or "").strip()
+        ha = str(row.get("home_away") or "").strip().upper()
+        h_team = str(match_row.get("home_team") or "").strip()
+        a_team = str(match_row.get("away_team") or "").strip()
+        if (home_oid and tid == home_oid) or (h_team and tname == h_team) or ha == "HOME":
             home_candidates.append(entry)
-        elif away_oid and tid == away_oid:
+        elif (away_oid and tid == away_oid) or (a_team and tname == a_team) or ha == "AWAY":
             away_candidates.append(entry)
 
     def _sort_key(e: Dict[str, Any]) -> tuple[float, float, float, str]:
