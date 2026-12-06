@@ -494,6 +494,15 @@ def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
     return True
 
 
+def standings_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
+    """Standings visibility: explicit public_export_allowed=False always denies non-internal tiers."""
+    if not tier_allows_internal(tier):
+        rights = row.get("rights")
+        if isinstance(rights, Mapping) and rights.get("public_export_allowed") is False:
+            return False
+    return stat_visible_to_tier(row, tier)
+
+
 _UPSTREAM_ABS_PATH_RE = re.compile(
     r"(?:file://[^\s]+|[A-Za-z]:\\[^\s]+|(?<!\w)/(?:[^\s/]+(?:/[^\s]*)*))"
 )
@@ -505,12 +514,18 @@ _UPSTREAM_CODE_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}\Z")
 
 
 def _sanitize_upstream_error_token(raw: Any) -> Optional[str]:
-    """Strip host paths (including single-segment /etc) and internal filenames from upstream errors."""
+    """Strip host paths (including single-segment /etc or spaces) and internal filenames from upstream errors."""
     if raw is None:
         return None
     text = str(raw).strip()
     if not text:
         return None
+    has_path_or_ext = bool(
+        "/" in text
+        or "\\" in text
+        or "file://" in text.lower()
+        or _UPSTREAM_FILE_EXT_RE.search(text)
+    )
     text = _UPSTREAM_ABS_PATH_RE.sub(" ", text)
     kept_tokens: List[str] = []
     for tok in text.split():
@@ -519,17 +534,17 @@ def _sanitize_upstream_error_token(raw: Any) -> Optional[str]:
         cleaned_tok = tok.replace("/", " ").replace("\\", " ").strip()
         if cleaned_tok:
             kept_tokens.append(cleaned_tok)
-    if not kept_tokens:
-        return None
     code_tokens = [t for t in kept_tokens if _UPSTREAM_CODE_TOKEN_RE.fullmatch(t)]
     if code_tokens:
         return " ".join(code_tokens)[:120]
+    if has_path_or_ext:
+        return "UPSTREAM_ERROR_REDACTED"
     cleaned = " ".join(kept_tokens).strip()
     return cleaned[:120] if cleaned else None
 
 
 def _parse_safe_nonneg_int(val: Any) -> Tuple[Optional[int], bool]:
-    """Parse non-negative int safely; returns (value, invalid_flag) without raising."""
+    """Parse ASCII non-negative int safely; returns (value, invalid_flag) without raising."""
     if val is None:
         return (None, False)
     if isinstance(val, bool):
@@ -540,8 +555,11 @@ def _parse_safe_nonneg_int(val: Any) -> Tuple[Optional[int], bool]:
         s = val.strip()
         if not s:
             return (None, False)
-        if s.isdigit():
-            return (int(s), False)
+        if re.fullmatch(r"[0-9]{1,18}", s):
+            try:
+                return (int(s), False)
+            except ValueError:
+                return (None, True)
         return (None, True)
     return (None, True)
 
@@ -553,12 +571,13 @@ def _read_regular_file_bounded(
     max_bytes: int,
     tail: bool = False,
 ) -> Tuple[Optional[bytes], bool]:
-    """Safely open a regular non-symlink file inside root_dir with O_NOFOLLOW + fstat."""
+    """Safely open a regular non-symlink file inside root_dir with O_NOFOLLOW + O_NONBLOCK + fstat."""
     try:
         root_real = root_dir.resolve(strict=True)
         target = root_real / filename
         o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(target), os.O_RDONLY | o_nofollow)
+        o_nonblock = getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(target), os.O_RDONLY | o_nofollow | o_nonblock)
     except OSError:
         return (None, False)
     try:
@@ -723,6 +742,8 @@ def probe_upstream_collector_health(
         last_attempt_at = (
             latest.get("finished_at")
             or latest.get("completed_at")
+            or latest.get("last_attempt_at")
+            or latest.get("checked_at")
             or latest.get("started_at")
             or last_attempt_at
         )
@@ -731,10 +752,14 @@ def probe_upstream_collector_health(
                 last_success_at = (
                     row.get("finished_at")
                     or row.get("completed_at")
+                    or row.get("last_success_at")
+                    or row.get("checked_at")
                     or row.get("started_at")
                     or last_success_at
                 )
                 break
+        if last_success_at is None:
+            last_success_at = latest.get("last_success_at") or None
         tail_failures = 0
         for row in reversed(runs):
             if str(row.get("status") or "").strip().upper() == "FAILED":
@@ -2925,7 +2950,7 @@ class KnowledgeDataset:
         visible_standings = [
             sr
             for sr in (getattr(self, "club_season_standings", ()) or ())
-            if isinstance(sr, Mapping) and stat_visible_to_tier(sr, tier)
+            if isinstance(sr, Mapping) and standings_visible_to_tier(sr, tier)
         ]
 
         standings_by_org_season: Dict[Tuple[str, str], Mapping[str, Any]] = {}
@@ -3626,13 +3651,19 @@ class KnowledgeDataset:
         relevant = {
             "get_person_dossier": {"persons"},
             "get_club_roster": {"organizations", "roster_ledger", "registration_time_slices", "master_rows", "club_contexts"},
-            "query_stats_and_games": {
-                "season_stats" if mode == "season_stats" else (
-                    "match_results" if mode == "matches" else (
-                        "club_season_standings" if mode == "standings" else "game_logs"
+            "query_stats_and_games": (
+                {"season_stats"}
+                if mode == "season_stats"
+                else (
+                    {"match_results", "club_season_standings"}
+                    if mode == "matches"
+                    else (
+                        {"club_season_standings"}
+                        if mode == "standings"
+                        else {"game_logs"}
                     )
                 )
-            },
+            ),
             "verify_statement": set(),
         }[tool]
         if tool == "get_person_dossier":
@@ -3676,7 +3707,11 @@ class KnowledgeDataset:
                 return False
             if season and row.get("season") != season and source not in ("organizations", "club_contexts"):
                 return False
-            return not args.get("match_type") or row.get("match_type") == args["match_type"]
+            return (
+                source == "club_season_standings"
+                or not args.get("match_type")
+                or row.get("match_type") == args["match_type"]
+            )
 
         def available(rows: Iterable[dict], source: str = "") -> list[dict]:
             nonlocal gaps
@@ -3891,7 +3926,7 @@ class KnowledgeDataset:
         view.foreign_rows = available(self.foreign_rows, "foreign_rows")
         hist_standings: List[Dict[str, Any]] = []
         for sr in getattr(self, "club_season_standings", ()) or ():
-            if not isinstance(sr, Mapping) or not stat_visible_to_tier(sr, tier):
+            if not isinstance(sr, Mapping) or not standings_visible_to_tier(sr, tier):
                 continue
             kt_sr = sr.get("known_time") or sr.get("published_at") or sr.get("captured_at")
             if kt_sr is None or not str(kt_sr).strip():

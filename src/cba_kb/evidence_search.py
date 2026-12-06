@@ -97,7 +97,12 @@ def extract_standing_fields(
         _first_not_none(row.get("reg_losses"), row.get("losses"), reg_nested.get("losses"))
     )
     rank_raw = _first_not_none(row.get("reg_rank"), row.get("rank"), reg_nested.get("rank"))
-    is_tied = bool(row.get("rank_is_tied") or reg_nested.get("rank_is_tied"))
+    is_tied = bool(
+        row.get("reg_rank_is_tied")
+        or row.get("rank_is_tied")
+        or reg_nested.get("rank_is_tied")
+        or reg_nested.get("is_tied")
+    )
     rank: Optional[int] = None
     if isinstance(rank_raw, bool):
         rank = None
@@ -115,6 +120,19 @@ def extract_standing_fields(
                 rv = int(m.group(1))
                 if rv > 0:
                     rank = rv
+    rank_end = _parse_nonneg_int(
+        _first_not_none(row.get("reg_rank_end"), row.get("rank_end"), reg_nested.get("rank_end"))
+    )
+    if rank is not None and rank_end is not None and rank_end > rank:
+        is_tied = True
+    rank_disp = str(
+        _first_not_none(
+            row.get("reg_rank_display"), row.get("rank_display"), reg_nested.get("rank_display")
+        )
+        or ""
+    ).strip()
+    if "并列" in rank_disp or rank_disp.upper().startswith("T"):
+        is_tied = True
     return (wins, losses, rank, is_tied)
 
 
@@ -286,6 +304,14 @@ def _stat_visibility(row: Mapping[str, Any]) -> str:
             return "public_safe"
         return "internal_full"
     return "public_safe" if raw_vis in ("", "public_safe") else "internal_full"
+
+
+def _standings_visibility(row: Mapping[str, Any]) -> str:
+    """Standings ledger visibility: explicit public_export_allowed=False always denies public_safe."""
+    rights = row.get("rights")
+    if isinstance(rights, Mapping) and rights.get("public_export_allowed") is False:
+        return "internal_full"
+    return _stat_visibility(row)
 
 
 def _op_applies(
@@ -1950,7 +1976,7 @@ def build_changes_ledger(
     for sr in current_club_season_standings or ():
         if not isinstance(sr, Mapping):
             continue
-        if _stat_visibility(sr) != "public_safe":
+        if _standings_visibility(sr) != "public_safe":
             continue
         oid_s = str(sr.get("organization_id") or "").strip().upper()
         sea_s = str(sr.get("season") or "").strip()
