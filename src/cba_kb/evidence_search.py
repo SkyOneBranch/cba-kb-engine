@@ -66,28 +66,87 @@ _OFFICIAL_URL_DOMAINS = (
 )
 
 
-def format_standing_brief(row: Optional[Mapping[str, Any]]) -> Optional[str]:
-    """Format compact Chinese standing brief without inventing 0 for unknown values."""
-    if not isinstance(row, Mapping):
-        return None
-    wins = row.get("wins")
-    losses = row.get("losses")
-    if wins is None or losses is None:
+def _first_not_none(*vals: Any) -> Any:
+    for v in vals:
+        if v is not None:
+            return v
+    return None
+
+
+def _parse_nonneg_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
         return None
     try:
-        w_int = int(wins)
-        l_int = int(losses)
+        iv = int(val)
     except (TypeError, ValueError):
         return None
-    rank_val = row.get("rank")
-    if rank_val is not None:
-        try:
-            r_int = int(rank_val)
-            if r_int > 0:
-                return f"{w_int}胜{l_int}负（第{r_int}名）"
-        except (TypeError, ValueError):
-            pass
-    return f"{w_int}胜{l_int}负"
+    return iv if iv >= 0 else None
+
+
+def extract_standing_fields(
+    row: Optional[Mapping[str, Any]],
+) -> Tuple[Optional[int], Optional[int], Optional[int], bool]:
+    """Normalize standings fields across reg_wins/wins/regular_season.* shapes."""
+    if not isinstance(row, Mapping):
+        return (None, None, None, False)
+    reg_nested = row.get("regular_season") if isinstance(row.get("regular_season"), Mapping) else {}
+    wins = _parse_nonneg_int(
+        _first_not_none(row.get("reg_wins"), row.get("wins"), reg_nested.get("wins"))
+    )
+    losses = _parse_nonneg_int(
+        _first_not_none(row.get("reg_losses"), row.get("losses"), reg_nested.get("losses"))
+    )
+    rank_raw = _first_not_none(row.get("reg_rank"), row.get("rank"), reg_nested.get("rank"))
+    is_tied = bool(row.get("rank_is_tied") or reg_nested.get("rank_is_tied"))
+    rank: Optional[int] = None
+    if isinstance(rank_raw, bool):
+        rank = None
+    elif isinstance(rank_raw, (int, float)):
+        rv = int(rank_raw)
+        if rv > 0:
+            rank = rv
+    elif isinstance(rank_raw, str):
+        rs = rank_raw.strip()
+        if rs:
+            if "并列" in rs or rs.upper().startswith("T"):
+                is_tied = True
+            m = re.search(r"(\d+)", rs)
+            if m:
+                rv = int(m.group(1))
+                if rv > 0:
+                    rank = rv
+    return (wins, losses, rank, is_tied)
+
+
+def format_standing_brief(row: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """Format compact Chinese standing brief without inventing 0 for unknown values."""
+    wins, losses, rank, is_tied = extract_standing_fields(row)
+    if wins is None or losses is None:
+        return None
+    if rank is not None:
+        return (
+            f"{wins}胜{losses}负（并列第{rank}名）"
+            if is_tied
+            else f"{wins}胜{losses}负（第{rank}名）"
+        )
+    return f"{wins}胜{losses}负"
+
+
+def _is_official_host(url_raw: Any) -> bool:
+    """Validate URL host strictly against official domain boundaries (prevents evil.example/cbaleague.com)."""
+    s = str(url_raw or "").strip()
+    if not s:
+        return False
+    try:
+        parsed = urlsplit(s)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("https", "http"):
+        return False
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in _OFFICIAL_URL_DOMAINS)
 
 
 def classify_evidence_grade_and_badge(
@@ -127,24 +186,21 @@ def classify_evidence_grade_and_badge(
     c_src = record.get("canonical_source") if isinstance(record.get("canonical_source"), Mapping) else {}
     publisher = str(c_src.get("publisher") or record.get("publisher") or "").strip()
     source_kind = str(c_src.get("source_kind") or record.get("source_kind") or "").strip().lower()
-    src_url = str(c_src.get("url") or record.get("source_url") or "").strip().lower()
+    src_url = str(c_src.get("url") or record.get("source_url") or "").strip()
     title = str(c_src.get("title") or record.get("title") or "").strip()
 
-    if (
+    if _is_official_host(src_url) or (
         source_kind in ("league_official", "official_notice", "official_stats", "cba_official")
-        or any(d in src_url for d in _OFFICIAL_URL_DOMAINS)
-        or any(k in publisher for k in ("CBA官方", "中国篮协", "FIBA", "国家体育总局"))
+        and not src_url
     ):
         if "注册" in title:
             return ("A", "[A·CBA注册公示]", "CANONICAL_FACT")
         return ("A", "[A·官方公告]", "CANONICAL_FACT")
 
     pub_low = publisher.lower()
-    title_low = title.lower()
     if (
         source_kind in ("authoritative_media", "state_media")
         or any(m in pub_low for m in _STATE_MEDIA_NAMES)
-        or any(m in title_low for m in _STATE_MEDIA_NAMES)
     ):
         return ("B", "[B·权威央媒]", "AUTHORITATIVE_MEDIA_REPORT")
 
@@ -1893,6 +1949,8 @@ def build_changes_ledger(
     standings_by_org_season: Dict[Tuple[str, str], Mapping[str, Any]] = {}
     for sr in current_club_season_standings or ():
         if not isinstance(sr, Mapping):
+            continue
+        if _stat_visibility(sr) != "public_safe":
             continue
         oid_s = str(sr.get("organization_id") or "").strip().upper()
         sea_s = str(sr.get("season") or "").strip()
