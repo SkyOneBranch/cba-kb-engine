@@ -726,18 +726,21 @@ def compute_match_key_players(
         ha = str(row.get("home_away") or "").strip().upper()
         h_team = str(match_row.get("home_team") or match_row.get("home_team_name") or "").strip()
         a_team = str(match_row.get("away_team") or match_row.get("away_team_name") or "").strip()
-        if (
-            (home_oid and (row_oid == home_oid or tid == home_oid))
-            or (h_team and (tname == h_team or cname == h_team))
-            or ha == "HOME"
+        if (home_oid and (row_oid == home_oid or tid == home_oid)) or (
+            not row_oid and h_team and (tname == h_team or cname == h_team)
         ):
             home_candidates.append(entry)
-        elif (
-            (away_oid and (row_oid == away_oid or tid == away_oid))
-            or (a_team and (tname == a_team or cname == a_team))
-            or ha == "AWAY"
+        elif (away_oid and (row_oid == away_oid or tid == away_oid)) or (
+            not row_oid and a_team and (tname == a_team or cname == a_team)
         ):
             away_candidates.append(entry)
+        elif (not row_oid and not tname and not cname) or not (
+            home_oid.startswith("ORG-CBA-") and away_oid.startswith("ORG-CBA-")
+        ):
+            if ha == "HOME":
+                home_candidates.append(entry)
+            elif ha == "AWAY":
+                away_candidates.append(entry)
 
     def _sort_key(e: Dict[str, Any]) -> tuple[float, float, float, str]:
         return (-float(e["eff"]), -float(e["points"]), -float(e["assists"]), str(e["person_uid"]))

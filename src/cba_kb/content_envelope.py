@@ -3,17 +3,21 @@
 100% Python stdlib.
 Strict invariants (Evidence != Fact):
 - Public short_excerpt is hard-truncated to <= 160 chars with source_url preserved.
+- Governance/rights metadata (visibility, visibility_policy, rights, public_export_allowed,
+  public_rights_revoked, revoked_channels) are always preserved across normalization.
 - 3 deterministic linking tiers only:
   1) EXACT_EXPLICIT (confidence 1.0)
   2) DETERMINISTIC_DUAL_CLUB_WINDOW (confidence 0.95)
-  3) DETERMINISTIC_SINGLE_CLUB_RECAP_WINDOW (confidence 0.85)
-- Missing published_at -> UNLINKED_MISSING_TIME (never attached to single game).
+  3) DETERMINISTIC_SINGLE_CLUB_RECAP_WINDOW (confidence 0.85, requires match/recap evidence)
+- Missing/unparseable published_at -> UNLINKED_MISSING_TIME (even if explicit_game_id is set).
 - >= 2 candidate games or back-to-back single-club ambiguity -> UNLINKED_AMBIGUOUS
   (never forced into single game's linked_content).
 """
 from __future__ import annotations
 
+import copy
 from datetime import date, datetime, time, timedelta, timezone
+import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .game_stats import build_team_org_resolver, resolve_team_org_id
@@ -24,6 +28,11 @@ _SINGLE_CLUB_ELIGIBLE_ACCOUNT_TYPES = frozenset({
     "official_league",
     "accredited_media",
 })
+_RECAP_SCORE_RE = re.compile(r"\b\d{2,3}\s*[:：\-比]\s*\d{2,3}\b")
+_RECAP_KEYWORDS_RE = re.compile(
+    r"(赛后|战报|客场|主场|惜败|战胜|击败|力克|逆转|比分|得分|篮板|助攻|加时|常规赛|季后赛|青年赛|本场|昨晚|今晚|复盘|赛果|比赛)"
+)
+_NON_MATCH_GENERIC_RE = re.compile(r"(公益|慈善|青训营|招募|招生|签名会|球迷日|周边|商城)")
 
 
 def _parse_published_dt(raw: Any) -> Optional[datetime]:
@@ -66,6 +75,26 @@ def truncate_public_excerpt(text: Any, max_chars: int = _PUBLIC_EXCERPT_MAX_CHAR
     return s[: max(0, max_chars - 1)] + "…"
 
 
+def _canonical_source_sig(src_url: str, pub_raw: Any) -> Optional[Tuple[str, str]]:
+    u = src_url.strip().rstrip("/").casefold()
+    if not u:
+        return None
+    dt = _parse_published_dt(pub_raw)
+    t_key = dt.strftime("%Y-%m-%dT%H:%M") if dt is not None else str(pub_raw or "").strip()
+    return (u, t_key)
+
+
+def _has_match_recap_evidence(env: Mapping[str, Any]) -> bool:
+    text = f"{env.get('title') or ''} {env.get('short_excerpt') or ''}".strip()
+    if not text:
+        return False
+    has_score = bool(_RECAP_SCORE_RE.search(text))
+    has_kw = bool(_RECAP_KEYWORDS_RE.search(text))
+    if _NON_MATCH_GENERIC_RE.search(text) and not (has_score or has_kw):
+        return False
+    return has_score or has_kw
+
+
 def normalize_content_envelopes(
     envelopes: Sequence[Mapping[str, Any]],
     *,
@@ -73,8 +102,8 @@ def normalize_content_envelopes(
     news_articles: Sequence[Mapping[str, Any]] = (),
 ) -> List[Dict[str, Any]]:
     """Normalize ContentEnvelope v1 rows and backwards-compatible social/news items."""
-    seen_ids: Set[str] = set()
-    seen_sigs: Set[Tuple[str, str, str]] = set()
+    by_id: Dict[str, Dict[str, Any]] = {}
+    by_sig: Dict[Tuple[str, str], Dict[str, Any]] = {}
     out: List[Dict[str, Any]] = []
 
     def _ingest(raw: Mapping[str, Any], *, default_channel: str) -> None:
@@ -87,13 +116,6 @@ def normalize_content_envelopes(
         pub_at = raw.get("published_at")
         pub_s = str(pub_at).strip() if pub_at is not None else ""
         title = str(raw.get("title") or "").strip()
-        sig = (src_url, pub_s, title) if (src_url or pub_s or title) else (env_id, "", "")
-        if env_id in seen_ids or (src_url and sig in seen_sigs):
-            return
-        seen_ids.add(env_id)
-        if src_url:
-            seen_sigs.add(sig)
-
         excerpt = str(
             raw.get("short_excerpt")
             or raw.get("summary")
@@ -101,6 +123,18 @@ def normalize_content_envelopes(
             or raw.get("content")
             or ""
         ).strip()
+
+        sig = _canonical_source_sig(src_url, pub_s)
+        existing = by_id.get(env_id) or (by_sig.get(sig) if sig is not None else None)
+        if existing is not None:
+            if not existing.get("title") and title:
+                existing["title"] = title
+            if not existing.get("short_excerpt") and excerpt:
+                existing["short_excerpt"] = excerpt
+            if not existing.get("explicit_game_id") and raw.get("explicit_game_id"):
+                existing["explicit_game_id"] = str(raw.get("explicit_game_id")).strip()
+            return
+
         item: Dict[str, Any] = {
             "envelope_id": env_id,
             "source_channel": str(raw.get("source_channel") or default_channel).strip(),
@@ -115,8 +149,21 @@ def normalize_content_envelopes(
             "explicit_game_id": str(raw.get("explicit_game_id") or "").strip() or None,
             "sensitivity_domain": str(raw.get("sensitivity_domain") or "public").strip() or "public",
         }
-        if "raw_full_text" in raw:
-            item["raw_full_text"] = raw.get("raw_full_text")
+        for gov_key in (
+            "visibility",
+            "visibility_policy",
+            "rights",
+            "public_export_allowed",
+            "public_rights_revoked",
+            "revoked_channels",
+            "raw_full_text",
+        ):
+            if gov_key in raw:
+                item[gov_key] = copy.deepcopy(raw[gov_key])
+
+        by_id[env_id] = item
+        if sig is not None:
+            by_sig[sig] = item
         out.append(item)
 
     for r in envelopes or ():
@@ -192,6 +239,15 @@ def link_envelopes_to_games(
         if not isinstance(raw, Mapping):
             continue
         env = dict(raw)
+        pub_dt = _parse_published_dt(env.get("published_at"))
+        if pub_dt is None:
+            env["link_status"] = "UNLINKED_MISSING_TIME"
+            env["linked_game_id"] = None
+            env["link_rule"] = None
+            env["link_confidence"] = 0.0
+            annotated.append(env)
+            continue
+
         explicit_gid = str(env.get("explicit_game_id") or "").strip()
         if explicit_gid and explicit_gid in matches_by_gid:
             env["link_status"] = "LINKED"
@@ -199,15 +255,6 @@ def link_envelopes_to_games(
             env["link_rule"] = "EXACT_EXPLICIT"
             env["link_confidence"] = 1.0
             linked_by_gid.setdefault(explicit_gid, []).append(env)
-            annotated.append(env)
-            continue
-
-        pub_dt = _parse_published_dt(env.get("published_at"))
-        if pub_dt is None:
-            env["link_status"] = "UNLINKED_MISSING_TIME"
-            env["linked_game_id"] = None
-            env["link_rule"] = None
-            env["link_confidence"] = 0.0
             annotated.append(env)
             continue
 
@@ -241,7 +288,11 @@ def link_envelopes_to_games(
 
         # Tier 3: DETERMINISTIC_SINGLE_CLUB_RECAP_WINDOW
         acct_type = str(env.get("account_type") or "").strip()
-        if acct_type in _SINGLE_CLUB_ELIGIBLE_ACCOUNT_TYPES and len(mentioned_orgs) == 1:
+        if (
+            acct_type in _SINGLE_CLUB_ELIGIBLE_ACCOUNT_TYPES
+            and len(mentioned_orgs) == 1
+            and _has_match_recap_evidence(env)
+        ):
             sole_org = next(iter(mentioned_orgs))
             single_hits = []
             for info in match_infos:
@@ -252,7 +303,6 @@ def link_envelopes_to_games(
                 start_dt, end_dt, gdate = info["window"]
                 if not (start_dt <= pub_dt <= end_dt):
                     continue
-                # Must have strictly 1 game for sole_org within [gdate - 1, gdate + 1]
                 nearby = [
                     d for d in club_dates.get(sole_org, ())
                     if abs((d - gdate).days) <= 1

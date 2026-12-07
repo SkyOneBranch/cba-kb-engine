@@ -66,18 +66,21 @@ def _partition_match_logs(
         tname = str(row.get("team_name") or "").strip()
         row_oid = resolve_team_org_id(tid, cname, tname, resolver=team_lookup)
         ha = str(row.get("home_away") or "").strip().upper()
-        if (
-            (home_oid and (row_oid == home_oid or tid == home_oid))
-            or (h_name and (tname == h_name or cname == h_name))
-            or ha == "HOME"
+        if (home_oid and (row_oid == home_oid or tid == home_oid)) or (
+            not row_oid and h_name and (tname == h_name or cname == h_name)
         ):
             home_rows.append(dict(row))
-        elif (
-            (away_oid and (row_oid == away_oid or tid == away_oid))
-            or (a_name and (tname == a_name or cname == a_name))
-            or ha == "AWAY"
+        elif (away_oid and (row_oid == away_oid or tid == away_oid)) or (
+            not row_oid and a_name and (tname == a_name or cname == a_name)
         ):
             away_rows.append(dict(row))
+        elif (not row_oid and not tname and not cname) or not (
+            home_oid.startswith("ORG-CBA-") and away_oid.startswith("ORG-CBA-")
+        ):
+            if ha == "HOME":
+                home_rows.append(dict(row))
+            elif ha == "AWAY":
+                away_rows.append(dict(row))
     return home_rows, away_rows
 
 
@@ -157,8 +160,11 @@ def compute_boxscore_and_top_players(
 def _sum_team_box(entries: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {"logged_players": len(entries)}
     for k in ("pts", "reb", "ast", "stl", "blk", "tov", "fg3m", "fg3a", "ftm", "fta"):
-        vals = [e[k] for e in entries if isinstance(e.get(k), (int, float))]
-        out[k] = int(sum(vals)) if vals and all(float(v).is_integer() for v in vals) else (round(sum(vals), 1) if vals else 0)
+        if not entries or any(not isinstance(e.get(k), (int, float)) for e in entries):
+            out[k] = None
+        else:
+            vals = [e[k] for e in entries]
+            out[k] = int(sum(vals)) if all(float(v).is_integer() for v in vals) else round(sum(vals), 1)
     return out
 
 
@@ -169,7 +175,7 @@ def compute_game_team_totals(
     organizations: Optional[Sequence[Mapping[str, Any]]] = None,
     team_lookup: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Sum team totals from full boxscore; refuse to fabricate 0 sums when < 5 logged players."""
+    """Sum team totals from full boxscore; refuse to fabricate 0 sums when < 5 logged players or missing metrics."""
     boxscore, _ = compute_boxscore_and_top_players(
         match_row, game_logs, organizations=organizations, team_lookup=team_lookup,
     )
@@ -183,12 +189,23 @@ def compute_game_team_totals(
             "home": None,
             "away": None,
         }
-    return {
+    home_tot = _sum_team_box(boxscore["home"])
+    away_tot = _sum_team_box(boxscore["away"])
+    hs, aws = match_row.get("home_score"), match_row.get("away_score")
+    out: Dict[str, Any] = {
         "status": "AVAILABLE",
         "roster_logged_counts": counts,
-        "home": _sum_team_box(boxscore["home"]),
-        "away": _sum_team_box(boxscore["away"]),
+        "home": home_tot,
+        "away": away_tot,
     }
+    if (
+        isinstance(hs, int)
+        and isinstance(aws, int)
+        and isinstance(home_tot.get("pts"), (int, float))
+        and isinstance(away_tot.get("pts"), (int, float))
+    ):
+        out["pts_reconciled"] = (home_tot["pts"] == hs and away_tot["pts"] == aws)
+    return out
 
 
 def _club_display_name(
@@ -337,39 +354,48 @@ def compute_causal_game_analytics(
             "claims": claims,
         })
 
-    # 1. TEAM_TOTALS_GAP
+    # 1. TEAM_TOTALS_GAP (guard None metrics so Unknown != 0)
     if team_totals.get("status") == "AVAILABLE" and isinstance(team_totals.get("home"), dict) and isinstance(team_totals.get("away"), dict):
         ht = team_totals["home"]
         at = team_totals["away"]
-        reb_diff = ht["reb"] - at["reb"]
-        ast_diff = ht["ast"] - at["ast"]
-        if abs(reb_diff) >= 10:
-            leader_name, leader_oid, leader_reb = (home_name, home_oid, ht["reb"]) if reb_diff > 0 else (away_name, away_oid, at["reb"])
+        h_reb, a_reb = ht.get("reb"), at.get("reb")
+        h_ast, a_ast = ht.get("ast"), at.get("ast")
+        h_fg3m, a_fg3m = ht.get("fg3m"), at.get("fg3m")
+        reb_diff = (h_reb - a_reb) if isinstance(h_reb, (int, float)) and isinstance(a_reb, (int, float)) else None
+        ast_diff = (h_ast - a_ast) if isinstance(h_ast, (int, float)) and isinstance(a_ast, (int, float)) else None
+        if reb_diff is not None and abs(reb_diff) >= 10:
+            leader_name, leader_oid = (home_name, home_oid) if reb_diff > 0 else (away_name, away_oid)
             _add_angle(
                 angle_id="ANG-TEAM-REB-GAP",
                 category="TEAM_TOTALS_GAP",
                 priority=2,
                 headline=f"{leader_name}篮板净胜 {abs(reb_diff)} 个",
-                summary=f"{home_name}全场篮板 {ht['reb']} 个，{away_name} {at['reb']} 个。",
+                summary=f"{home_name}全场篮板 {h_reb} 个，{away_name} {a_reb} 个。",
                 claims=[
-                    {"entity": home_name, "entity_id": home_oid, "metric": "reb", "value": ht["reb"]},
-                    {"entity": away_name, "entity_id": away_oid, "metric": "reb", "value": at["reb"]},
+                    {"entity": home_name, "entity_id": home_oid, "metric": "reb", "value": h_reb},
+                    {"entity": away_name, "entity_id": away_oid, "metric": "reb", "value": a_reb},
                     {"entity": leader_name, "entity_id": leader_oid, "metric": "reb_lead", "value": abs(reb_diff)},
                 ],
             )
-        elif abs(ast_diff) >= 8 or ht["fg3m"] >= 14 or at["fg3m"] >= 14:
-            _add_angle(
-                angle_id="ANG-TEAM-TOTALS-GAP",
-                category="TEAM_TOTALS_GAP",
-                priority=3,
-                headline=f"{home_name} vs {away_name} 团队数据对比",
-                summary=f"助攻 {ht['ast']}:{at['ast']}，三分命中 {ht['fg3m']}:{at['fg3m']}。",
-                claims=[
-                    {"entity": home_name, "entity_id": home_oid, "metric": "ast", "value": ht["ast"]},
-                    {"entity": away_name, "entity_id": away_oid, "metric": "ast", "value": at["ast"]},
-                    {"entity": home_name, "entity_id": home_oid, "metric": "fg3m", "value": ht["fg3m"]},
-                ],
-            )
+        elif (
+            (ast_diff is not None and abs(ast_diff) >= 8)
+            or (isinstance(h_fg3m, (int, float)) and isinstance(a_fg3m, (int, float)) and (h_fg3m >= 14 or a_fg3m >= 14))
+        ):
+            gap_claims: List[Dict[str, Any]] = []
+            if isinstance(h_ast, (int, float)) and isinstance(a_ast, (int, float)):
+                gap_claims.append({"entity": home_name, "entity_id": home_oid, "metric": "ast", "value": h_ast})
+                gap_claims.append({"entity": away_name, "entity_id": away_oid, "metric": "ast", "value": a_ast})
+            if isinstance(h_fg3m, (int, float)):
+                gap_claims.append({"entity": home_name, "entity_id": home_oid, "metric": "fg3m", "value": h_fg3m})
+            if gap_claims:
+                _add_angle(
+                    angle_id="ANG-TEAM-TOTALS-GAP",
+                    category="TEAM_TOTALS_GAP",
+                    priority=3,
+                    headline=f"{home_name} vs {away_name} 团队数据对比",
+                    summary=f"助攻 {h_ast}:{a_ast}，三分命中 {h_fg3m}:{a_fg3m}。",
+                    claims=gap_claims,
+                )
 
     # 2. STREAK & 3. RECENT_5_FORM
     for side_oid, side_name, side_tag in ((home_oid, home_name, "HOME"), (away_oid, away_name, "AWAY")):
@@ -418,13 +444,16 @@ def compute_causal_game_analytics(
                 ],
             )
 
-    # 4. STANDINGS_DELTA & 6. UPSET
+    # 4. STANDINGS_DELTA & 6. UPSET (respect as_of_date / observed_until / snapshot_date <= target_date)
     standings_by_org: Dict[str, Mapping[str, Any]] = {}
     for sr in standings or ():
         if not isinstance(sr, Mapping):
             continue
         sr_season = str(sr.get("season") or "").strip()
         if target_season and sr_season and sr_season != target_season:
+            continue
+        sr_as_of = str(sr.get("as_of_date") or sr.get("observed_until") or sr.get("snapshot_date") or "").strip()[:10]
+        if target_date and sr_as_of and sr_as_of > target_date:
             continue
         oid = str(sr.get("organization_id") or "").strip()
         if oid:
@@ -480,7 +509,12 @@ def compute_causal_game_analytics(
                         ],
                     )
 
-    # 5. PLAYER_MILESTONE (causal prior games strictly < target)
+    # 5. PLAYER_MILESTONE (causal prior games strictly < target; skip undated logs)
+    match_date_by_gid = {
+        str(mr.get("game_id") or "").strip(): str(mr.get("game_date") or "").strip()
+        for mr in all_matches or ()
+        if isinstance(mr, Mapping) and str(mr.get("game_id") or "").strip() and str(mr.get("game_date") or "").strip()
+    }
     prior_max_pts: Dict[str, Tuple[int, float]] = {}
     for row in game_logs or ():
         if not isinstance(row, Mapping):
@@ -490,7 +524,11 @@ def compute_causal_game_analytics(
         r_season = str(row.get("season") or "").strip()
         if target_season and r_season and r_season != target_season:
             continue
-        r_key = (str(row.get("game_date") or "").strip(), str(row.get("game_id") or "").strip())
+        r_gid = str(row.get("game_id") or "").strip()
+        r_date = str(row.get("game_date") or "").strip() or match_date_by_gid.get(r_gid, "")
+        if not r_date:
+            continue
+        r_key = (r_date, r_gid)
         if r_key >= (target_date, target_gid):
             continue
         uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()

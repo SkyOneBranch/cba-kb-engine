@@ -3166,6 +3166,9 @@ def _build_refresh_output(
     content_envelopes_list = normalize_content_envelopes(raw_envelopes)
     if content_envelopes_list or (staging / "content_envelopes.jsonl").is_file():
         atomic(staging / "content_envelopes.jsonl", jsonl_bytes(content_envelopes_list))
+    raw_news_articles = _load_table_rows(staging, ("news_articles.jsonl", "news_articles.json"), ())
+    if raw_news_articles or (staging / "news_articles.jsonl").is_file():
+        atomic(staging / "news_articles.jsonl", jsonl_bytes(raw_news_articles))
     roster_ledger = rewrite_rows_uid(roster_ledger, uid_remap)
     master_rows = rewrite_rows_uid(master_rows, uid_remap)
     foreign_rows = rewrite_rows_uid(foreign_rows, uid_remap)

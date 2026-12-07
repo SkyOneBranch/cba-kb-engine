@@ -843,10 +843,45 @@ _SENSITIVE_DOMAINS = frozenset({
     "minor_private_social",
 })
 _VALID_RECIPIENT_TIERS = frozenset({"public", "internal_ops", "privileged_research"})
+_RECIPIENT_TIER_RANK = {"public": 0, "internal_ops": 1, "privileged_research": 2}
+_AUTH_MAX_RECIPIENT_RANK = {"public": 0, "club_media": 0, "club_scout": 1, "owner": 2}
+_DOSSIER_INTERNAL_EXT_RE = re.compile(r"\.(json|jsonl|csv|parquet)\b", re.IGNORECASE)
+_PUBLIC_BLOCKED_VISIBILITIES = frozenset({"internal_full", "club_scout", "club_media", "private"})
+
+
+def _resolve_authorized_recipient_tier(auth_tier: str, requested_tier: Any) -> str:
+    """Enforce auth_context ceiling: requested recipient_tier may only narrow, never escalate."""
+    max_rank = _AUTH_MAX_RECIPIENT_RANK.get(str(auth_tier or "").strip().lower(), 0)
+    req_s = str(requested_tier or "public").strip().lower()
+    if req_s not in _RECIPIENT_TIER_RANK:
+        return "public"
+    eff_rank = min(max_rank, _RECIPIENT_TIER_RANK[req_s])
+    for name, rk in _RECIPIENT_TIER_RANK.items():
+        if rk == eff_rank:
+            return name
+    return "public"
+
+
+def _is_public_record_allowed(row: Mapping[str, Any]) -> bool:
+    domain = str(row.get("sensitivity_domain") or "public").strip().lower()
+    if domain in _SENSITIVE_DOMAINS:
+        return False
+    vis = str(row.get("visibility") or "").strip().lower()
+    if vis in _PUBLIC_BLOCKED_VISIBILITIES:
+        return False
+    if row.get("public_export_allowed") is False or row.get("public_rights_revoked") is True:
+        return False
+    vp = row.get("visibility_policy")
+    if isinstance(vp, Mapping) and vp.get("public_export_allowed") is False:
+        return False
+    rights = row.get("rights")
+    if isinstance(rights, Mapping) and rights.get("public_export_allowed") is False:
+        return False
+    return True
 
 
 def filter_by_recipient_tier(payload: Any, recipient_tier: str = "public") -> Any:
-    """Pre-filter sensitive domains and raw_full_text at Engine egress (Fail-Closed).
+    """Pre-filter sensitive domains, restricted visibilities, and raw_full_text at Engine egress (Fail-Closed).
 
     Sports-equality invariant: youth matches (CBDL/U-series), young players, and rotation
     players carry sensitivity_domain="public" and are 100% preserved across all tiers.
@@ -859,15 +894,19 @@ def filter_by_recipient_tier(payload: Any, recipient_tier: str = "public") -> An
 
     def _walk(node: Any) -> Any:
         if isinstance(node, Mapping):
-            domain = str(node.get("sensitivity_domain") or "public").strip().lower()
-            if domain in _SENSITIVE_DOMAINS:
+            if not _is_public_record_allowed(node):
                 return None
             out_d: Dict[str, Any] = {}
             for k, v in node.items():
                 if k == "raw_full_text":
                     continue
                 if k == "short_excerpt" and isinstance(v, str):
+                    if _DOSSIER_INTERNAL_EXT_RE.search(v):
+                        continue
                     out_d[k] = v if len(v) <= 160 else (v[:159] + "…")
+                    continue
+                if isinstance(v, str) and _DOSSIER_INTERNAL_EXT_RE.search(v):
+                    out_d[k] = None
                     continue
                 cleaned = _walk(v)
                 if cleaned is not None or v is None:
@@ -876,14 +915,14 @@ def filter_by_recipient_tier(payload: Any, recipient_tier: str = "public") -> An
         if isinstance(node, list):
             out_l: List[Any] = []
             for item in node:
-                if isinstance(item, Mapping):
-                    domain = str(item.get("sensitivity_domain") or "public").strip().lower()
-                    if domain in _SENSITIVE_DOMAINS:
-                        continue
+                if isinstance(item, Mapping) and not _is_public_record_allowed(item):
+                    continue
                 cleaned_item = _walk(item)
                 if cleaned_item is not None or item is None:
                     out_l.append(cleaned_item)
             return out_l
+        if isinstance(node, str) and _DOSSIER_INTERNAL_EXT_RE.search(node):
+            return None
         return copy.deepcopy(node)
 
     return _walk(payload)
@@ -1254,6 +1293,7 @@ class KnowledgeDataset:
         withheld_anomalies: Optional[List[Dict[str, Any]]] = None,
         verified_evidence_shas: Optional[Set[str]] = None,
         content_envelopes: Optional[List[Dict[str, Any]]] = None,
+        news_articles: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -1338,6 +1378,7 @@ class KnowledgeDataset:
         self.social_profiles = list(social_profiles or [])
         self.social_posts = list(social_posts or [])
         self.content_envelopes = list(content_envelopes or [])
+        self.news_articles = list(news_articles or [])
         self.club_season_standings = list(club_season_standings or [])
         self.club_honors = dict(club_honors or {})
         if demand_ledger_path is not None:
@@ -1556,6 +1597,7 @@ class KnowledgeDataset:
         unmerge_rows: List[Dict[str, Any]] = []
         withheld_anomalies: List[Dict[str, Any]] = []
         content_envelopes: List[Dict[str, Any]] = []
+        news_articles: List[Dict[str, Any]] = []
 
         for rel_path in sorted(files.keys()):
             data = files[rel_path]
@@ -1643,6 +1685,8 @@ class KnowledgeDataset:
                 social_posts.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("content_envelopes.jsonl", "content_envelopes.json"):
                 content_envelopes.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low in ("news_articles.jsonl", "news_articles.json"):
+                news_articles.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("foreign_rows.jsonl", "foreign_rows.json"):
                 foreign_rows.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low == "pinyin_lookup.json":
@@ -1758,6 +1802,7 @@ class KnowledgeDataset:
             unmerge_rows=unmerge_rows,
             withheld_anomalies=withheld_anomalies,
             content_envelopes=content_envelopes,
+            news_articles=news_articles,
             verified_evidence_shas=(
                 v_shas | {
                     str(s).strip().lower()
@@ -4113,17 +4158,14 @@ class KnowledgeDataset:
         from .game_stats import build_team_org_resolver, normalize_quarter_scores, resolve_team_org_id
 
         auth_tier = auth_context.effective_tier
-        req_tier = str(arguments.get("recipient_tier") or "public").strip().lower()
-        if auth_tier == "public" or req_tier not in _VALID_RECIPIENT_TIERS:
-            effective_recipient_tier = "public"
-        else:
-            effective_recipient_tier = req_tier
+        effective_recipient_tier = _resolve_authorized_recipient_tier(auth_tier, arguments.get("recipient_tier"))
+        effective_auth_tier = "public" if effective_recipient_tier == "public" else auth_tier
 
         gid = str(arguments.get("game_id") or "").strip()
         all_matches = [
             dict(mr)
             for mr in getattr(self, "match_results", ()) or ()
-            if isinstance(mr, Mapping) and stat_visible_to_tier(mr, auth_tier)
+            if isinstance(mr, Mapping) and stat_visible_to_tier(mr, effective_auth_tier)
         ]
         target_match = next((m for m in all_matches if str(m.get("game_id") or "").strip() == gid), None)
         if target_match is None:
@@ -4144,12 +4186,17 @@ class KnowledgeDataset:
                 "authoritative_claims_index": {},
             }
 
-        visible_logs = [g for g in self.game_logs if stat_visible_to_tier(g, auth_tier)]
+        visible_logs = [g for g in self.game_logs if stat_visible_to_tier(g, effective_auth_tier)]
+        authorized_standings = [
+            sr
+            for sr in getattr(self, "club_season_standings", ()) or ()
+            if isinstance(sr, Mapping) and standings_visible_to_tier(sr, effective_auth_tier)
+        ]
         analytics = compute_causal_game_analytics(
             target_match,
             all_matches,
             visible_logs,
-            getattr(self, "club_season_standings", ()),
+            authorized_standings,
             organizations=self.organizations,
         )
         norm_qs, qs_status = normalize_quarter_scores(
@@ -4200,10 +4247,12 @@ class KnowledgeDataset:
 
         m_season = str(target_match.get("season") or "").strip()
         standings_ctx: Dict[str, Any] = {"home": None, "away": None}
-        for sr in getattr(self, "club_season_standings", ()) or ():
-            if not isinstance(sr, Mapping) or not standings_visible_to_tier(sr, auth_tier):
-                continue
+        for sr in authorized_standings:
             if m_season and str(sr.get("season") or "").strip() != m_season:
+                continue
+            sr_as_of = str(sr.get("as_of_date") or sr.get("observed_until") or sr.get("snapshot_date") or "").strip()[:10]
+            t_date = str(target_match.get("game_date") or "").strip()
+            if t_date and sr_as_of and sr_as_of > t_date:
                 continue
             s_oid = str(sr.get("organization_id") or "").strip()
             if s_oid == home_oid:
@@ -4211,12 +4260,34 @@ class KnowledgeDataset:
             elif s_oid == away_oid:
                 standings_ctx["away"] = {k: sr.get(k) for k in ("organization_id", "wins", "losses", "rank") if k in sr}
 
+        def _row_authorized(row: Any) -> bool:
+            if not isinstance(row, Mapping):
+                return False
+            if not record_visible_to_tier(row, effective_auth_tier):
+                return False
+            if effective_recipient_tier == "public" and not _is_public_record_allowed(row):
+                return False
+            return True
+
+        vis_envelopes = [r for r in getattr(self, "content_envelopes", ()) or () if _row_authorized(r)]
+        vis_social = [r for r in getattr(self, "social_posts", ()) or () if _row_authorized(r)]
+        vis_news = [r for r in getattr(self, "news_articles", ()) or () if _row_authorized(r)]
+
         envelopes = normalize_content_envelopes(
-            getattr(self, "content_envelopes", ()),
-            social_posts=getattr(self, "social_posts", ()),
+            vis_envelopes,
+            social_posts=vis_social,
+            news_articles=vis_news,
         )
         linked_by_gid, _ = link_envelopes_to_games(envelopes, all_matches, organizations=self.organizations)
-        linked_items = linked_by_gid.get(gid, [])
+        linked_items = []
+        for item in linked_by_gid.get(gid, []):
+            item_copy = dict(item)
+            acct = str(item_copy.get("account_type") or "").strip().lower()
+            item_copy.setdefault(
+                "epistemic_status",
+                "SELF_STATEMENT" if acct in ("official_club", "official_league") else "ATTRIBUTED_STATEMENT",
+            )
+            linked_items.append(item_copy)
 
         raw_dossier = {
             "tool": "get_game_dossier",
@@ -4360,6 +4431,7 @@ class KnowledgeDataset:
             "search_evidence": "ATTRIBUTED_STATEMENT",
             "read_evidence": "ATTRIBUTED_STATEMENT",
             "list_changes": "FACT",
+            "get_game_dossier": "MIXED_FACT_AND_STATEMENT",
         }.get(tool_name, "FACT")
         out.setdefault("epistemic_status", default_ep)
         out.setdefault("truncated", bool(out.get("next_cursor") is not None))
