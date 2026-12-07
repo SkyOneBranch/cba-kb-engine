@@ -601,6 +601,14 @@ def main():
     q.add_argument('--reference-year',type=int,default=2026)
     q.add_argument('--production-floors',action='store_true',default=False)
     q.add_argument('--previous-output-dir',type=Path,default=None)
+    q.add_argument('--profile-config',type=Path,default=None)
+    q=sub.add_parser('prune-instance-runtime')
+    q.add_argument('--runtime-dir',type=Path,required=True)
+    q.add_argument('--keep-generations',type=int,default=3)
+    q.add_argument('--keep-backups',type=int,default=2)
+    q.add_argument('--apply',action='store_true',default=False)
+    q.add_argument('--include-legacy-collector-dirs',action='store_true',default=False)
+    q.add_argument('--json',action='store_true',default=False)
     q=sub.add_parser('assemble-history-seed')
     q.add_argument('--source',type=Path,required=True)
     q.add_argument('--output',type=Path,required=True)
@@ -2600,6 +2608,16 @@ def main():
                 reference_year=a.reference_year,
                 enforce_production_floors=bool(getattr(a, 'production_floors', False)),
                 previous_output_dir=getattr(a, 'previous_output_dir', None),
+                profile_config=getattr(a, 'profile_config', None),
+            )
+        elif a.command == 'prune-instance-runtime':
+            from .runtime_gc import prune_instance_runtime
+            result = prune_instance_runtime(
+                a.runtime_dir,
+                keep_generations=a.keep_generations,
+                keep_backups=a.keep_backups,
+                apply=bool(a.apply),
+                include_legacy_collector_dirs=bool(a.include_legacy_collector_dirs),
             )
         elif a.command == 'mcp-serve':
             if a.legacy_snowball or (a.data_dir is None and a.bundle_tarball is None and a.shard_dir is None and a.r2_shard_prefix is None):

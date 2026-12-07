@@ -21,8 +21,9 @@ import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .game_stats import build_team_org_resolver, resolve_team_org_id
+from .mcp_domains.tier_guardrails import PUBLIC_EXCERPT_MAX_CHARS
 
-_PUBLIC_EXCERPT_MAX_CHARS = 160
+_PUBLIC_EXCERPT_MAX_CHARS = PUBLIC_EXCERPT_MAX_CHARS
 _SINGLE_CLUB_ELIGIBLE_ACCOUNT_TYPES = frozenset({
     "official_club",
     "official_league",
@@ -79,9 +80,10 @@ def _parse_match_window(match_row: Mapping[str, Any]) -> Optional[Tuple[datetime
 
 def truncate_public_excerpt(text: Any, max_chars: int = _PUBLIC_EXCERPT_MAX_CHARS) -> str:
     s = str(text or "").strip()
-    if len(s) <= max_chars:
+    limit = min(max(0, int(max_chars)), PUBLIC_EXCERPT_MAX_CHARS)
+    if len(s) <= limit:
         return s
-    return s[: max(0, max_chars - 1)] + "…"
+    return s[: max(0, limit - 1)] + "…"
 
 
 def _canonical_source_sig(src_url: str, pub_raw: Any) -> Optional[Tuple[str, str]]:
@@ -167,7 +169,7 @@ def normalize_content_envelopes(
             if not existing.get("title") and title:
                 existing["title"] = title
             if not existing.get("short_excerpt") and excerpt:
-                existing["short_excerpt"] = excerpt
+                existing["short_excerpt"] = truncate_public_excerpt(excerpt)
             if not existing.get("explicit_game_id") and raw.get("explicit_game_id"):
                 existing["explicit_game_id"] = str(raw.get("explicit_game_id")).strip()
             return
@@ -179,7 +181,7 @@ def normalize_content_envelopes(
             "author_name": str(raw.get("author_name") or raw.get("author") or "").strip(),
             "published_at": pub_s or None,
             "title": title,
-            "short_excerpt": excerpt,
+            "short_excerpt": truncate_public_excerpt(excerpt),
             "source_url": src_url,
             "mentioned_clubs": list(raw.get("mentioned_clubs") or ()),
             "mentioned_persons": list(raw.get("mentioned_persons") or ()),

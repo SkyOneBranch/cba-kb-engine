@@ -1,0 +1,319 @@
+"""Upstream collector health probe with bounded tail reading (REQ-269 M2)."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+_UPSTREAM_ABS_PATH_RE = re.compile(
+    r"(?:file://[^\s]+|[A-Za-z]:\\[^\s]+|(?<!\w)/(?:[^\s/]+(?:/[^\s]*)*))"
+)
+_UPSTREAM_FILE_EXT_RE = re.compile(
+    r"\.(?:jsonl|json|csv|txt|py|db|sqlite|log|env|key|yaml|yml|toml|ini|conf|sh)\b",
+    re.IGNORECASE,
+)
+_UPSTREAM_CODE_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}\Z")
+
+
+def _sanitize_upstream_error_token(raw: Any) -> Optional[str]:
+    """Strip host paths (including single-segment /etc or spaces) and internal filenames from upstream errors."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    has_path_or_ext = bool(
+        "/" in text
+        or "\\" in text
+        or "file://" in text.lower()
+        or _UPSTREAM_FILE_EXT_RE.search(text)
+    )
+    text = _UPSTREAM_ABS_PATH_RE.sub(" ", text)
+    kept_tokens: List[str] = []
+    for tok in text.split():
+        if _UPSTREAM_FILE_EXT_RE.search(tok):
+            continue
+        cleaned_tok = tok.replace("/", " ").replace("\\", " ").strip()
+        if cleaned_tok:
+            kept_tokens.append(cleaned_tok)
+    code_tokens = [t for t in kept_tokens if _UPSTREAM_CODE_TOKEN_RE.fullmatch(t)]
+    if code_tokens:
+        return " ".join(code_tokens)[:120]
+    if has_path_or_ext:
+        return "UPSTREAM_ERROR_REDACTED"
+    cleaned = " ".join(kept_tokens).strip()
+    return cleaned[:120] if cleaned else None
+
+
+def _parse_safe_nonneg_int(val: Any) -> Tuple[Optional[int], bool]:
+    """Parse ASCII non-negative int safely; returns (value, invalid_flag) without raising."""
+    if val is None:
+        return (None, False)
+    if isinstance(val, bool):
+        return (None, True)
+    if isinstance(val, int):
+        return (val, False) if val >= 0 else (None, True)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return (None, False)
+        if re.fullmatch(r"[0-9]{1,18}", s):
+            try:
+                return (int(s), False)
+            except ValueError:
+                return (None, True)
+        return (None, True)
+    return (None, True)
+
+
+def _read_regular_file_bounded(
+    root_dir: Path,
+    filename: str,
+    *,
+    max_bytes: int,
+    tail: bool = False,
+) -> Tuple[Optional[bytes], bool]:
+    """Safely open a regular non-symlink file inside root_dir with O_NOFOLLOW + O_NONBLOCK + fstat."""
+    try:
+        root_real = root_dir.resolve(strict=True)
+        target = root_real / filename
+        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+        o_nonblock = getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(target), os.O_RDONLY | o_nofollow | o_nonblock)
+    except OSError:
+        return (None, False)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return (None, False)
+        try:
+            if not target.resolve(strict=True).is_relative_to(root_real):
+                return (None, False)
+        except OSError:
+            return (None, False)
+        size = st.st_size
+        if size <= 0:
+            return (b"", False)
+        if not tail:
+            if size > max_bytes:
+                return (None, True)
+            chunks: List[bytes] = []
+            remaining = size
+            while remaining > 0:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return (b"".join(chunks), False)
+        truncated = size > max_bytes
+        offset = max(0, size - max_bytes)
+        if offset > 0:
+            os.lseek(fd, offset, os.SEEK_SET)
+        chunks = []
+        remaining = min(size, max_bytes)
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return (b"".join(chunks), truncated)
+    except OSError:
+        return (None, False)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_bounded_tail_jsonl(path_dir: Path, filename: str = "runs.jsonl", *, max_bytes: int = 65536) -> Tuple[List[Dict[str, Any]], bool]:
+    """Read tail lines of a regular JSONL file in O(1) bounded memory, ignoring malformed lines."""
+    raw_bytes, truncated = _read_regular_file_bounded(path_dir, filename, max_bytes=max_bytes, tail=True)
+    if not raw_bytes:
+        return ([], truncated)
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if truncated and lines:
+        lines = lines[1:]
+    rows: List[Dict[str, Any]] = []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, Mapping):
+            rows.append(dict(obj))
+    return (rows, truncated)
+
+
+def probe_upstream_collector_health(
+    *,
+    approved_dir: Optional[Path] = None,
+    shard_dir: Optional[Path] = None,
+    instance_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Live read-only probe of upstream collector runs.jsonl and source_health.json."""
+    default_health: Dict[str, Any] = {
+        "last_status": "UNKNOWN",
+        "consecutive_failures": 0,
+        "last_attempt_at": None,
+        "last_success_at": None,
+        "last_error_class": None,
+        "last_error_detail": None,
+        "is_degraded": False,
+    }
+
+    candidates: List[Path] = []
+    env_dir = os.environ.get("CBA_KB_APPROVED_RUNTIME_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    else:
+        if approved_dir is not None:
+            candidates.append(Path(approved_dir))
+        if instance_dir is not None:
+            inst = Path(instance_dir)
+            candidates.append(inst)
+            candidates.append(inst.parent.parent)
+        if shard_dir is not None:
+            sd = Path(shard_dir)
+            candidates.append(sd.parent.parent / "approved")
+            candidates.append(sd.parent / "approved")
+
+    resolved_dir: Optional[Path] = None
+    for cand in candidates:
+        try:
+            if cand.is_dir() and (
+                (cand / "runs.jsonl").is_file() or (cand / "source_health.json").is_file()
+            ):
+                resolved_dir = cand
+                break
+        except OSError:
+            continue
+
+    if resolved_dir is None:
+        return default_health
+
+    health_doc: Dict[str, Any] = {}
+    sh_bytes, _ = _read_regular_file_bounded(resolved_dir, "source_health.json", max_bytes=262144, tail=False)
+    if sh_bytes:
+        try:
+            parsed = json.loads(sh_bytes.decode("utf-8", errors="replace"))
+            if isinstance(parsed, Mapping):
+                health_doc = dict(parsed)
+        except ValueError:
+            health_doc = {}
+
+    runs, runs_truncated = _read_bounded_tail_jsonl(resolved_dir, "runs.jsonl")
+    if not runs and not health_doc:
+        return default_health
+
+    last_status = str(health_doc.get("last_status") or health_doc.get("status") or "UNKNOWN").strip().upper() or "UNKNOWN"
+    health_cf, cf_invalid = _parse_safe_nonneg_int(health_doc.get("consecutive_failures"))
+    consecutive_failures: Optional[int] = health_cf if health_cf is not None else (1 if last_status == "FAILED" else 0)
+    consecutive_failures_truncated = False
+    consecutive_failures_lower_bound: Optional[int] = None
+
+    last_attempt_at = (
+        health_doc.get("last_attempt_at")
+        or health_doc.get("checked_at")
+        or health_doc.get("updated_at")
+        or None
+    )
+    last_success_at = health_doc.get("last_success_at") or None
+    last_error_class = _sanitize_upstream_error_token(
+        health_doc.get("last_error_class")
+        or health_doc.get("failure_class")
+        or health_doc.get("error_class")
+    )
+    last_error_detail = _sanitize_upstream_error_token(
+        health_doc.get("last_error_detail")
+        or health_doc.get("error_detail")
+        or health_doc.get("detail")
+    )
+
+    if runs:
+        latest = runs[-1]
+        run_status = str(latest.get("status") or "").strip().upper()
+        if run_status:
+            last_status = run_status
+        last_attempt_at = (
+            latest.get("finished_at")
+            or latest.get("completed_at")
+            or latest.get("last_attempt_at")
+            or latest.get("checked_at")
+            or latest.get("started_at")
+            or last_attempt_at
+        )
+        for row in reversed(runs):
+            if str(row.get("status") or "").strip().upper() == "SUCCEEDED":
+                last_success_at = (
+                    row.get("finished_at")
+                    or row.get("completed_at")
+                    or row.get("last_success_at")
+                    or row.get("checked_at")
+                    or row.get("started_at")
+                    or last_success_at
+                )
+                break
+        if last_success_at is None:
+            last_success_at = latest.get("last_success_at") or None
+        tail_failures = 0
+        for row in reversed(runs):
+            if str(row.get("status") or "").strip().upper() == "FAILED":
+                tail_failures += 1
+            else:
+                break
+        if tail_failures > 0:
+            if runs_truncated and tail_failures == len(runs):
+                if health_cf is not None and health_cf >= tail_failures:
+                    consecutive_failures = health_cf
+                else:
+                    consecutive_failures = None
+                    consecutive_failures_truncated = True
+                    consecutive_failures_lower_bound = tail_failures
+            else:
+                consecutive_failures = max(tail_failures, health_cf or 0)
+            last_error_class = _sanitize_upstream_error_token(
+                latest.get("failure_class") or latest.get("error_class") or last_error_class
+            )
+            last_error_detail = _sanitize_upstream_error_token(
+                latest.get("error_detail") or latest.get("detail") or last_error_detail
+            )
+        elif last_status == "SUCCEEDED":
+            consecutive_failures = 0
+            last_error_class = None
+            last_error_detail = None
+
+    if cf_invalid:
+        last_error_class = last_error_class or "INVALID_HEALTH_SUMMARY"
+    is_degraded = bool(
+        cf_invalid
+        or health_doc.get("is_degraded") is True
+        or last_status == "FAILED"
+        or (consecutive_failures is not None and consecutive_failures > 0)
+        or consecutive_failures_truncated
+    )
+    if not cf_invalid and last_status == "SUCCEEDED" and consecutive_failures == 0:
+        is_degraded = False
+
+    out: Dict[str, Any] = {
+        "last_status": last_status,
+        "consecutive_failures": consecutive_failures,
+        "last_attempt_at": last_attempt_at,
+        "last_success_at": last_success_at,
+        "last_error_class": last_error_class,
+        "last_error_detail": last_error_detail,
+        "is_degraded": is_degraded,
+    }
+    if consecutive_failures_truncated:
+        out["consecutive_failures_truncated"] = True
+        out["consecutive_failures_lower_bound"] = consecutive_failures_lower_bound
+    return out

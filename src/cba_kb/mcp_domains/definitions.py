@@ -1,0 +1,359 @@
+"""MCP tool definitions & shared constants (REQ-269 M2)."""
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, List, Tuple
+
+from ..official_events import FILTERS
+
+DEFAULT_MAX_COMPRESSED_BYTES = 32 * 1024 * 1024
+DEFAULT_MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
+DEFAULT_MAX_MEMBERS = 5000
+DEFAULT_PUBLIC_GAME_LOGS_CAP = 5
+
+_FORBIDDEN_BUNDLE_KEYWORDS = ("mcp_acl", "secret", "token")
+_INTERNAL_FILE_EXT_RE = re.compile(r"\.(csv|jsonl)\b", re.IGNORECASE)
+_INTERNAL_MARKER_SUBSTRINGS = (
+    "NEEDS_SOURCE",
+    "INTERNAL_CLUE",
+    "INTERNAL_ONLY_NOTE",
+)
+_SEASON_RE = re.compile(r"20\d{2}-20\d{2}")
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?;\n]+")
+
+_YOUTH_STAGE_LABELS_ZH: Dict[str, str] = {
+    "TRAINING_CAMP_CALLUP": "入选集训",
+    "WARMUP_APPEARANCE": "热身赛出场",
+    "FINAL_TOURNAMENT_ROSTER": "正赛最终名单",
+    "OFFICIAL_TOURNAMENT_STATS": "正赛技术统计",
+}
+
+_ALL_DOSSIER_SECTIONS: Tuple[str, ...] = (
+    "summary",
+    "bio",
+    "career_stats",
+    "recent_games",
+    "youth_national",
+    "overseas",
+    "stories",
+    "social",
+    "references",
+    "official_events",
+)
+
+TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
+    {
+        "name": "kb_status",
+        "description": (
+            "查询当前 CBA 知识库快照版本、观测地平线（observed_until）、实体与故事统计数量、"
+            "以及当前调用者的有效权限等级与能力范围（只读）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "resolve_entity",
+        "description": (
+            "按中文全名、英文名、姓氏、别名或俱乐部简称解析唯一人物或俱乐部实体 ID。"
+            "遇到重名或共用姓氏（如“史密斯”）时返回 AMBIGUOUS 与候选列表，绝不擅自猜测。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "待解析的人物姓名、别名、person_uid 或俱乐部名称/简称。",
+                },
+                "entity_kind": {
+                    "type": "string",
+                    "enum": ["any", "person", "organization"],
+                    "default": "any",
+                    "description": "限定实体类型：any（默认）、person 或 organization。",
+                },
+                "club_hint": {
+                    "type": "string",
+                    "description": "可选俱乐部提示，用于在重名候选间辅助消歧。",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_person_dossier",
+        "description": (
+            "按 person_uid 或姓名获取人物结构化档案，并支持按需切片返回指定板块"
+            "（summary、bio、career_stats、recent_games、youth_national、overseas、stories、social、references）。"
+            "严格执行三级可见性物理隔离。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "person_uid": {
+                    "type": "string",
+                    "description": "人物唯一标识符（推荐优先使用 resolve_entity 返回的 entity_id）。",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "人物姓名或别名（当未提供 person_uid 时用于解析）。",
+                },
+                "club_hint": {
+                    "type": "string",
+                    "description": "可选俱乐部提示，配合 name 消歧。",
+                },
+                "sections": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": list(_ALL_DOSSIER_SECTIONS),
+                    },
+                    "description": "需要返回的档案板块列表；省略则返回全部板块。",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_club_roster",
+        "description": (
+            "查询指定 CBA 俱乐部与赛季的五向人员变动台账（留队、新签外援/内援、离队、租借、青训上调）、"
+            "现役内外援名单、合同分布以及教练组三面视图（官方注册/俱乐部官宣/临场执教）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "club": {
+                    "type": "string",
+                    "description": "俱乐部名称、简称或 organization_id（多俱乐部数据集下必填）。",
+                },
+                "season": {
+                    "type": "string",
+                    "description": "目标赛季，例如 2025-2026 或 2026-2027。",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "query_stats_and_games",
+        "description": (
+            "在 Python 引擎内执行确定性的赛季统计聚合（season_stats）或单场技术统计多维筛选（game_logs），"
+            "诚实标注生涯覆盖模式（FULL_CBA_CAREER / PARTIAL_SEASONS_OBSERVED）。"
+            "public 档位仅返回近期公开摘要，club_scout/owner 档位解锁全量多维条件筛选。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["season_stats", "game_logs", "matches", "standings"],
+                    "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）、matches（场次赛果与赛程）或 standings（俱乐部积分榜）。",
+                },
+                "person_uid": {
+                    "type": "string",
+                    "description": "按人物 person_uid 筛选。",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "按球员姓名筛选。",
+                },
+                "season": {
+                    "type": "string",
+                    "description": "按赛季筛选，例如 2025-2026。",
+                },
+                "match_type": {
+                    "type": "string",
+                    "description": "按赛事阶段筛选，例如 常规赛 / 季后赛。",
+                },
+                "club": {
+                    "type": "string",
+                    "description": "按所属俱乐部筛选。",
+                },
+                "status": {
+                    "type": "string",
+                    "description": "按比赛状态筛选（matches 模式），例如 FINAL / SCHEDULED / POSTPONED。",
+                },
+                "applicable_domain": {
+                    "type": "string",
+                    "description": "按适用域筛选政策（例如 CBA / MULTI_SPORT）。",
+                },
+                "active_on_date": {
+                    "type": "string",
+                    "description": "按生效日期 YYYY-MM-DD 筛选政策。",
+                },
+                "opponent": {
+                    "type": "string",
+                    "description": "按对手俱乐部筛选（game_logs 模式）。",
+                },
+                "date_from": {
+                    "type": "string",
+                    "description": "起始比赛日期 YYYY-MM-DD（game_logs 模式）。",
+                },
+                "date_to": {
+                    "type": "string",
+                    "description": "截止比赛日期 YYYY-MM-DD（game_logs 模式）。",
+                },
+                "min_points": {
+                    "type": "number",
+                    "description": "单场最低得分阈值（game_logs 模式）。",
+                },
+                "min_rebounds": {
+                    "type": "number",
+                    "description": "单场最低篮板阈值（game_logs 模式）。",
+                },
+                "min_assists": {
+                    "type": "number",
+                    "description": "单场最低助攻阈值（game_logs 模式）。",
+                },
+                "sort_by": {
+                    "type": "string",
+                    "enum": ["game_date", "points", "rebounds", "assists", "season"],
+                    "description": "排序字段。",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "description": "最大返回条数。",
+                },
+            },
+            "required": ["mode"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "verify_statement",
+        "description": (
+            "对输入陈述按句拆分并与权威注册名单、赛季统计、教练三面视图、公开故事、国字号经历与核验社媒动态逐句核验，"
+            "输出核验结论（VERIFIED_MATCH / MULTI_SOURCE_DISCREPANCY / CONTRADICTS_CANONICAL_DATA / "
+            "SELF_CLAIM_MATCH / UNVERIFIED_NO_BASIS）及溯源链接。仅 club_media 及以上档位返回受控原文引文锚点。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "statement": {
+                    "type": "string",
+                    "description": "待核验的中文或双语事实陈述文本。",
+                },
+                "person_hint": {
+                    "type": "string",
+                    "description": "可选人物提示（姓名或 person_uid）。",
+                },
+                "club_hint": {
+                    "type": "string",
+                    "description": "可选俱乐部提示。",
+                },
+                "season": {
+                    "type": "string",
+                    "description": "可选赛季提示，例如 2025-2026。",
+                },
+            },
+            "required": ["statement"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+_HISTORICAL_TOOLS = frozenset({
+    "get_person_dossier", "get_club_roster", "query_stats_and_games", "verify_statement",
+})
+for definition in TIERED_TOOL_DEFINITIONS:
+    if definition["name"] in _HISTORICAL_TOOLS:
+        definition["inputSchema"]["properties"]["as_of"] = {"type": "string"}
+TIERED_TOOL_DEFINITIONS.extend([
+    {
+        "name": "query_official_events",
+        "description": "查询带出处、修订记录和公开权利校验的官方事件。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                **{field: {"type": "string"} for field in (*FILTERS, "as_of", "cursor")},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "search_evidence",
+        "description": (
+            "基于中文篮球专名增强与 ClubRegistry 同义词扩展的全文检索（SQLite FTS5/BM25），"
+            "在候选评分前即严格按权限过滤，返回 source_id、snippet、epistemic_status、paragraph_index 与分页游标。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "检索关键词（支持球队别名、历史冠名、球员与事件词）。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+                "cursor": {"type": "string", "description": "分页游标（由上一页 next_cursor 返回）。"},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "read_evidence",
+        "description": (
+            "按 source_id 与 paragraph_index（或 page_number）及 context_window 展开阅读原文相邻完整段落、"
+            "epistemic_status 与原始出处 URL；严格校验权限。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_id": {"type": "string", "description": "证据文档唯一标识符（由 search_evidence 返回）。"},
+                "paragraph_index": {"type": "integer", "minimum": 0, "description": "目标自然段下标（从 0 开始）。"},
+                "page_number": {"type": "integer", "minimum": 1, "description": "目标页码/段落序号（从 1 开始）。"},
+                "context_window": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1, "description": "前后展开段落数（0~5，默认 1）。"},
+            },
+            "required": ["source_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_changes",
+        "description": (
+            "对比跨代次增量变化并基于四时间模型严格拆分为 newly_occurred_changes（近期新发事件）"
+            "与 historical_backfills_and_corrections（历史补档与勘误）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since_generation_id": {"type": "string", "description": "基线代次 generation_id。"},
+                "domain": {"type": "string", "description": "可选领域过滤（stories/official_events/domestic_registrations/foreign_registrations/season_stats）。"},
+                "club": {"type": "string", "description": "可选俱乐部过滤（名称、简称或 organization_id）。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "cursor": {"type": "string", "description": "分页游标。"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_game_dossier",
+        "description": (
+            "按 game_id 返回单场赛事的完整只读档案袋：赛果头部、可选四节小分、团队统计、"
+            "主客各 Top 3 核心球员、全员不截断出场名单、积分榜背景、6 类确定性看点候选池"
+            "angle_candidates[]、确定性挂载的合规内容信封 linked_content 及权威查表字典。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "game_id": {"type": "string", "description": "目标比赛唯一标识 game_id。"},
+                "recipient_tier": {
+                    "type": "string",
+                    "description": "受众可见性级别：public（默认）、internal_ops 或 privileged_research。",
+                    "default": "public",
+                },
+            },
+            "required": ["game_id"],
+            "additionalProperties": False,
+        },
+    },
+])
+for definition in TIERED_TOOL_DEFINITIONS:
+    definition["inputSchema"].setdefault("properties", {})["expected_generation_id"] = {
+        "type": "string",
+        "description": "可选：多跳会话代次锁定，传入预期 generation_id；若发生撤权更新则立即报错。",
+    }
