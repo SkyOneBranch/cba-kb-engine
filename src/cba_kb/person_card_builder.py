@@ -1251,7 +1251,7 @@ def _match_season_stats(
     season: str,
     provider_player_ids: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
-    uids = {_norm_key(person.get("player_uid"))}
+    uids = {_norm_key(person.get("player_uid")), _norm_key(person.get("person_uid"))}
     uids.discard("")
     provider_ids = _extract_provider_player_ids(person, provider_player_ids)
     pname = _norm_key(person.get("player_name"))
@@ -1276,7 +1276,7 @@ def _match_prior_season_stats(
     provider_player_ids: Sequence[str] = (),
 ) -> tuple[Optional[str], List[Dict[str, Any]]]:
     """Find the latest prior season (< target_season) stats records for a resolved person."""
-    uids = {_norm_key(person.get("player_uid"))}
+    uids = {_norm_key(person.get("player_uid")), _norm_key(person.get("person_uid"))}
     uids.discard("")
     provider_ids = _extract_provider_player_ids(person, provider_player_ids)
     pname = _norm_key(person.get("player_name"))
@@ -1569,7 +1569,7 @@ def _match_game_stats(
     season: str,
     provider_player_ids: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
-    uids = {_norm_key(person.get("player_uid"))}
+    uids = {_norm_key(person.get("player_uid")), _norm_key(person.get("person_uid"))}
     uids.discard("")
     provider_ids = _extract_provider_player_ids(person, provider_player_ids)
     pname = _norm_key(person.get("player_name"))
