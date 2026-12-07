@@ -4343,13 +4343,22 @@ def _build_refresh_output(
         })
 
     # story_candidates.jsonl -> CANDIDATE_HELD (never publicly promoted)
-    story_cand_rows: List[Dict[str, Any]] = []
+    story_cand_by_id: Dict[str, Dict[str, Any]] = {}
+    story_cand_anon: List[Dict[str, Any]] = []
     for item in [*history, source]:
         item_files = item.expanded_files() if hasattr(item, "expanded_files") else item.files
         if "story_candidates.jsonl" in item_files:
-            story_cand_rows.extend(json_objects(item_files["story_candidates.jsonl"], "STORY_CANDIDATES_INVALID"))
-    for idx_sc, sc in enumerate(story_cand_rows):
-        sc_id = str(sc.get("candidate_id") or f"CAND-{idx_sc}")
+            for sc in json_objects(item_files["story_candidates.jsonl"], "STORY_CANDIDATES_INVALID"):
+                cid = str(sc.get("candidate_id") or "").strip()
+                if cid:
+                    story_cand_by_id[cid] = sc
+                else:
+                    story_cand_anon.append(sc)
+    for idx_sc, sc in enumerate([*story_cand_by_id.values(), *story_cand_anon]):
+        sc_id = str(sc.get("candidate_id") or "").strip() or f"CAND-{idx_sc}"
+        if sc_id in seen_reg_input_ids:
+            continue
+        seen_reg_input_ids.add(sc_id)
         lineage_inputs.append({
             "input_id": sc_id,
             "domain": "story_candidates",
@@ -4360,13 +4369,22 @@ def _build_refresh_output(
     (staging / "story_candidates.jsonl").unlink(missing_ok=True)
 
     # negative_receipts.jsonl -> EXPIRED_TTL vs RESTRICTED
-    neg_rows: List[Dict[str, Any]] = []
+    neg_by_id: Dict[str, Dict[str, Any]] = {}
+    neg_anon: List[Dict[str, Any]] = []
     for item in [*history, source]:
         item_files = item.expanded_files() if hasattr(item, "expanded_files") else item.files
         if "negative_receipts.jsonl" in item_files:
-            neg_rows.extend(json_objects(item_files["negative_receipts.jsonl"], "NEGATIVE_RECEIPTS_INVALID"))
-    for idx_nr, nr in enumerate(neg_rows):
-        nr_id = str(nr.get("receipt_id") or f"NEG-{idx_nr}")
+            for nr in json_objects(item_files["negative_receipts.jsonl"], "NEGATIVE_RECEIPTS_INVALID"):
+                rid = str(nr.get("receipt_id") or "").strip()
+                if rid:
+                    neg_by_id[rid] = nr
+                else:
+                    neg_anon.append(nr)
+    for idx_nr, nr in enumerate([*neg_by_id.values(), *neg_anon]):
+        nr_id = str(nr.get("receipt_id") or "").strip() or f"NEG-{idx_nr}"
+        if nr_id in seen_reg_input_ids:
+            continue
+        seen_reg_input_ids.add(nr_id)
         exp_str = str(nr.get("expires_at") or "").strip()
         is_expired = bool(exp_str and exp_str[:10] <= observed_until[:10])
         lineage_inputs.append({
