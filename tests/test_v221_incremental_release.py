@@ -1314,4 +1314,4 @@ def test_req221_hard_guardrails_frozen_files_untouched():
     assert actual_sha == FROZEN_PREPARE_PRODUCTION_SHA256
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.6.7"
+    assert pyproject["project"]["version"] == "2.6.8"

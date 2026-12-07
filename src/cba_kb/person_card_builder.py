@@ -1575,14 +1575,24 @@ def _match_game_stats(
     pname = _norm_key(person.get("player_name"))
 
     matched: List[Dict[str, Any]] = []
+    all_person_games: List[Dict[str, Any]] = []
     for rec in game_stats_records or ():
         if not isinstance(rec, dict):
             continue
-        if season and rec.get("season") and str(rec["season"]) != str(season):
-            continue
         if _stats_record_matches_person(rec, uids=uids, provider_ids=provider_ids, pname=pname):
-            matched.append(rec)
-    return matched
+            all_person_games.append(rec)
+            if not season or not rec.get("season") or str(rec["season"]) == str(season):
+                matched.append(rec)
+    if matched:
+        return matched
+    if not all_person_games:
+        return []
+    # Cross-season fallback: pick the latest available season with public game_logs
+    available_seasons = [str(r.get("season") or "").strip() for r in all_person_games if str(r.get("season") or "").strip()]
+    if not available_seasons:
+        return all_person_games
+    latest_season = max(available_seasons)
+    return [r for r in all_person_games if str(r.get("season") or "").strip() == latest_season]
 
 
 def _is_club_adjacent_to_name(text: str, player_name: str, club: str) -> bool:
@@ -2281,6 +2291,14 @@ def build_person_card(
     payload["registration_profile"] = reg_profile
 
     if recent_summary is not None:
+        if isinstance(recent_summary, dict):
+            seasons_seen = [str(g.get("season") or "").strip() for g in (recent_summary.get("games") or ()) if isinstance(g, Mapping) and str(g.get("season") or "").strip()]
+            if seasons_seen:
+                recent_summary["display_season"] = seasons_seen[0]
+            elif matched_games:
+                m_seasons = [str(r.get("season") or "").strip() for r in matched_games if isinstance(r, Mapping) and str(r.get("season") or "").strip()]
+                if m_seasons:
+                    recent_summary["display_season"] = m_seasons[0]
         if isinstance(recent_summary, dict) and match_results:
             match_by_gid = {
                 str(mr.get("game_id") or "").strip(): mr

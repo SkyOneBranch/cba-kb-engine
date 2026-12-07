@@ -253,9 +253,50 @@ CONSUMABLE_DOMAIN_CONTRACTS: dict[str, dict[str, Any]] = {
     "match_results.jsonl": {
         "contract_family": "0.2.x",
         "required_fields": (),
-        "optional_fields": ("game_id", "season", "game_date", "status", "home_team", "away_team", "home_score", "away_score"),
+        "optional_fields": ("game_id", "season", "game_date", "status", "home_team", "away_team", "home_score", "away_score", "quarter_scores"),
         "merge_strategy": "table_by_key",
         "key_field": "game_id",
+        "historical": True,
+    },
+    "content_envelopes.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": (
+            "envelope_id",
+            "source_channel",
+            "account_type",
+            "author_name",
+            "published_at",
+            "title",
+            "short_excerpt",
+            "source_url",
+            "mentioned_clubs",
+            "mentioned_persons",
+            "explicit_game_id",
+            "sensitivity_domain",
+        ),
+        "merge_strategy": "table_by_key",
+        "key_field": "envelope_id",
+        "historical": True,
+    },
+    "news_articles.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": (
+            "record_id",
+            "envelope_id",
+            "title",
+            "summary",
+            "short_excerpt",
+            "published_at",
+            "source_url",
+            "url",
+            "author_name",
+            "mentioned_clubs",
+            "sensitivity_domain",
+        ),
+        "merge_strategy": "table_by_key",
+        "key_field": "record_id",
         "historical": True,
     },
     "physical_combine_metrics": {
@@ -1422,7 +1463,8 @@ def deduplicate_match_results(rows, *, organizations=None):
         for side in ("home", "away"):
             oid_key = f"{side}_org_id"
             team_key = f"{side}_team"
-            cand = str(row.get(oid_key) or row.get(team_key) or "").strip()
+            name_key = f"{side}_team_name"
+            cand = str(row.get(oid_key) or row.get(team_key) or row.get(name_key) or "").strip()
             if cand:
                 res = registry.resolve_strict(cand, season=season)
                 if res.status == "RESOLVED" and res.organization_id:
@@ -1431,6 +1473,18 @@ def deduplicate_match_results(rows, *, organizations=None):
         if status in ("SCHEDULED", "POSTPONED"):
             row["home_score"] = None
             row["away_score"] = None
+            row["quarter_scores"] = None
+            row["quarter_scores_status"] = "MISSING"
+        elif row.get("quarter_scores") is not None:
+            from .game_stats import normalize_quarter_scores
+
+            norm_qs, qs_status = normalize_quarter_scores(
+                row.get("quarter_scores"),
+                home_score=row.get("home_score"),
+                away_score=row.get("away_score"),
+            )
+            row["quarter_scores"] = norm_qs
+            row["quarter_scores_status"] = qs_status
         prev = by_gid.get(gid)
         if prev is None:
             by_gid[gid] = row

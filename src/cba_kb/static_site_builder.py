@@ -1684,6 +1684,7 @@ def build_public_site(
                     "value": p_obs,
                 }
             ]
+        p_article_html = re.sub(r'<a href="\.\./clubs/[^"]+">([^<]+)</a>', r"\1", p_article_html)
         person_html = _render_html_document(
             title=f"{person['person_name']} - {resolved_site_title}",
             site_title=resolved_site_title,
