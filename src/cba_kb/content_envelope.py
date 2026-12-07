@@ -29,10 +29,19 @@ _SINGLE_CLUB_ELIGIBLE_ACCOUNT_TYPES = frozenset({
     "accredited_media",
 })
 _RECAP_SCORE_RE = re.compile(r"\b\d{2,3}\s*[:：\-比]\s*\d{2,3}\b")
+_RECAP_STRONG_OUTCOME_RE = re.compile(r"(赛后|战报|比分|战胜|击败|力克|惜败|逆转|加时|赛果)")
 _RECAP_KEYWORDS_RE = re.compile(
-    r"(赛后|战报|客场|主场|惜败|战胜|击败|力克|逆转|比分|得分|篮板|助攻|加时|常规赛|季后赛|青年赛|本场|昨晚|今晚|复盘|赛果|比赛)"
+    r"(赛后|战报|客场|主场|惜败|战胜|击败|力克|逆转|比分|得分|篮板|助攻|加时|常规赛|季后赛|青年赛|本场|复盘|赛果|比赛)"
 )
 _NON_MATCH_GENERIC_RE = re.compile(r"(公益|慈善|青训营|招募|招生|签名会|球迷日|周边|商城)")
+_VISIBILITY_STRICTNESS = {
+    "internal_full": 4,
+    "private": 4,
+    "club_scout": 3,
+    "club_media": 2,
+    "public_safe": 1,
+    "public": 1,
+}
 
 
 def _parse_published_dt(raw: Any) -> Optional[datetime]:
@@ -89,10 +98,9 @@ def _has_match_recap_evidence(env: Mapping[str, Any]) -> bool:
     if not text:
         return False
     has_score = bool(_RECAP_SCORE_RE.search(text))
-    has_kw = bool(_RECAP_KEYWORDS_RE.search(text))
-    if _NON_MATCH_GENERIC_RE.search(text) and not (has_score or has_kw):
-        return False
-    return has_score or has_kw
+    if _NON_MATCH_GENERIC_RE.search(text):
+        return has_score or bool(_RECAP_STRONG_OUTCOME_RE.search(text))
+    return has_score or bool(_RECAP_KEYWORDS_RE.search(text))
 
 
 def normalize_content_envelopes(
@@ -127,6 +135,35 @@ def normalize_content_envelopes(
         sig = _canonical_source_sig(src_url, pub_s)
         existing = by_id.get(env_id) or (by_sig.get(sig) if sig is not None else None)
         if existing is not None:
+            # Strictest-wins governance merge BEFORE merging any text fields (B1)
+            raw_domain = str(raw.get("sensitivity_domain") or "public").strip().lower()
+            if raw_domain and raw_domain != "public":
+                existing["sensitivity_domain"] = raw_domain
+            raw_vis = str(raw.get("visibility") or "").strip().lower()
+            cur_vis = str(existing.get("visibility") or "").strip().lower()
+            if _VISIBILITY_STRICTNESS.get(raw_vis, 0) > _VISIBILITY_STRICTNESS.get(cur_vis, 0):
+                existing["visibility"] = raw_vis
+            if raw.get("public_export_allowed") is False:
+                existing["public_export_allowed"] = False
+            if raw.get("public_rights_revoked") is True:
+                existing["public_rights_revoked"] = True
+            raw_vp = raw.get("visibility_policy")
+            if isinstance(raw_vp, Mapping) and raw_vp.get("public_export_allowed") is False:
+                cur_vp = existing.get("visibility_policy")
+                existing["visibility_policy"] = {**(dict(cur_vp) if isinstance(cur_vp, Mapping) else {}), "public_export_allowed": False}
+            raw_rights = raw.get("rights")
+            if isinstance(raw_rights, Mapping) and raw_rights.get("public_export_allowed") is False:
+                cur_rights = existing.get("rights")
+                existing["rights"] = {**(dict(cur_rights) if isinstance(cur_rights, Mapping) else {}), "public_export_allowed": False}
+            if raw.get("revoked_channels"):
+                merged_ch = list(dict.fromkeys([
+                    *(str(c).strip() for c in (existing.get("revoked_channels") or ()) if str(c).strip()),
+                    *(str(c).strip() for c in (raw.get("revoked_channels") or ()) if str(c).strip()),
+                ]))
+                existing["revoked_channels"] = merged_ch
+            if "raw_full_text" in raw and "raw_full_text" not in existing:
+                existing["raw_full_text"] = copy.deepcopy(raw["raw_full_text"])
+
             if not existing.get("title") and title:
                 existing["title"] = title
             if not existing.get("short_excerpt") and excerpt:
