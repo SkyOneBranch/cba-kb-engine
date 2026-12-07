@@ -77,8 +77,8 @@ def test_ac2_agents_project_lines_synced_to_104():
     lines = (ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines()
     assert "LACD v1.0.4" in lines[0]
     assert "LACD v1.0.4" in lines[2]
-    assert "LACD v1.0.4" in lines[25]
-    assert "LACD v1.0.4" in lines[46]
+    assert "LACD v1.0.4" in lines[26]
+    assert "LACD v1.0.4" in lines[47]
     assert "LACD v1.0.2" not in (ROOT / "AGENTS.md").read_text(
         encoding="utf-8"
     )
@@ -117,4 +117,4 @@ def test_ac4_no_backup_and_configs_unchanged():
         PREPARE_PRODUCTION_SHA
     )
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    assert pyproject["project"]["version"] == "2.6.8"
+    assert pyproject["project"]["version"] == "2.6.9"

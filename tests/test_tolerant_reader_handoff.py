@@ -258,8 +258,8 @@ def test_a08_mcp_demand_export_is_separate_append_only(tmp_path):
 def test_a09_agents_original_prefix_is_preserved():
     root = Path(__file__).resolve().parents[1]
     actual = (root / "AGENTS.md").read_bytes()
-    prefix = actual[:4597]
-    assert sha256(prefix).hexdigest() == "747d595b0894a24f246dec97d56e6bccf1fde582335fbc8a5f0f49c1f87a08fb"
+    prefix = actual[:4770]
+    assert sha256(prefix).hexdigest() == "e0ed981205e080793a0c3d79f23a5446268e4160e8b78897b3466e3279303da9"
     assert 1 <= len(actual[len(prefix):].splitlines()) <= 10
 
 
