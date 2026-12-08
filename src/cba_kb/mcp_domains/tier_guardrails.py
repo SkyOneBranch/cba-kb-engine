@@ -1,0 +1,281 @@
+"""Tier visibility guardrails and hard-locked public excerpt limit (REQ-269 M2/M3)."""
+from __future__ import annotations
+
+import copy
+import re
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+
+from ..mcp_auth import tier_allows_internal, tier_allows_quote_spans
+from .definitions import _INTERNAL_FILE_EXT_RE, _INTERNAL_MARKER_SUBSTRINGS
+
+PUBLIC_EXCERPT_MAX_CHARS = 80
+HARD_LOCKED_GUARDRAIL_KEYS = frozenset({
+    "public_excerpt_max_chars",
+    "disable_semantic_invariants",
+    "allow_unverified_public",
+    "recipient_tier_override",
+    "bypass_tier_guardrails",
+    "disable_cleanroom_audit",
+    "allow_media_files",
+    "allow_minor_private_export",
+    "epistemic_override",
+    "hard_locked_guardrails",
+})
+
+def record_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
+    """Apply declared rights while preserving older rows without a rights envelope."""
+    visibility = row.get("visibility")
+    if visibility not in (None, "public_safe", "club_media", "internal_full"):
+        return False
+    if tier_allows_internal(tier):
+        return True
+    if visibility == "internal_full" or (visibility == "club_media" and tier == "public"):
+        return False
+    if "rights" in row:
+        rights = row["rights"]
+        return isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
+    return True
+
+
+def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
+    """Objective game/season stats are publicly projectable unless restricted or revoked."""
+    visibility = row.get("visibility")
+    if visibility not in (None, "public_safe", "club_media", "internal_full"):
+        return False
+    if tier_allows_internal(tier):
+        return True
+    if visibility == "internal_full" or (visibility == "club_media" and tier == "public"):
+        return False
+    if row.get("public_rights_revoked") is True:
+        return False
+    if "rights" in row:
+        rights = row["rights"]
+        if not isinstance(rights, Mapping):
+            return False
+        raw_cls = rights.get("classification")
+        if raw_cls is not None and not isinstance(raw_cls, str):
+            return False
+        classification = str(raw_cls or "").strip().upper()
+        if classification in ("RESTRICTED", "REVOKED", "PRIVATE"):
+            return False
+        if rights.get("public_export_allowed") is True:
+            return True
+        if classification in ("PUBLIC_FACTUAL_STATS", "UNKNOWN_FOR_REDISTRIBUTION"):
+            return True
+        if classification == "COPYRIGHTED":
+            has_narrative = any(
+                isinstance(row.get(k), str) and len(str(row.get(k)).strip()) > 0
+                for k in ("body", "content", "narrative", "article_text", "full_text")
+            )
+            if not has_narrative:
+                return True
+        return False
+    return True
+
+
+def standings_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
+    """Standings visibility: explicit public_export_allowed=False always denies non-internal tiers."""
+    if not tier_allows_internal(tier):
+        rights = row.get("rights")
+        if isinstance(rights, Mapping) and rights.get("public_export_allowed") is False:
+            return False
+    return stat_visible_to_tier(row, tier)
+
+
+_SENSITIVE_DOMAINS = frozenset({
+    "contract_financial",
+    "medical_private",
+    "internal_scouting",
+    "unverified_rumor",
+    "minor_private_social",
+})
+_VALID_RECIPIENT_TIERS = frozenset({"public", "internal_ops", "privileged_research"})
+_RECIPIENT_TIER_RANK = {"public": 0, "internal_ops": 1, "privileged_research": 2}
+_AUTH_MAX_RECIPIENT_RANK = {"public": 0, "club_media": 0, "club_scout": 1, "owner": 2}
+_DOSSIER_INTERNAL_EXT_RE = re.compile(r"\.(json|jsonl|csv|parquet)\b", re.IGNORECASE)
+_PUBLIC_BLOCKED_VISIBILITIES = frozenset({"internal_full", "club_scout", "club_media", "private"})
+
+
+def _resolve_authorized_recipient_tier(auth_tier: str, requested_tier: Any) -> str:
+    """Enforce auth_context ceiling: requested recipient_tier may only narrow, never escalate."""
+    max_rank = _AUTH_MAX_RECIPIENT_RANK.get(str(auth_tier or "").strip().lower(), 0)
+    req_s = str(requested_tier or "public").strip().lower()
+    if req_s not in _RECIPIENT_TIER_RANK:
+        return "public"
+    eff_rank = min(max_rank, _RECIPIENT_TIER_RANK[req_s])
+    for name, rk in _RECIPIENT_TIER_RANK.items():
+        if rk == eff_rank:
+            return name
+    return "public"
+
+
+def _is_public_record_allowed(row: Mapping[str, Any]) -> bool:
+    domain = str(row.get("sensitivity_domain") or "public").strip().lower()
+    if domain in _SENSITIVE_DOMAINS:
+        return False
+    vis = str(row.get("visibility") or "").strip().lower()
+    if vis in _PUBLIC_BLOCKED_VISIBILITIES:
+        return False
+    if row.get("public_export_allowed") is False or row.get("public_rights_revoked") is True:
+        return False
+    vp = row.get("visibility_policy")
+    if isinstance(vp, Mapping) and vp.get("public_export_allowed") is False:
+        return False
+    rights = row.get("rights")
+    if isinstance(rights, Mapping) and rights.get("public_export_allowed") is False:
+        return False
+    return True
+
+
+def filter_by_recipient_tier(payload: Any, recipient_tier: str = "public") -> Any:
+    """Pre-filter sensitive domains, restricted visibilities, and raw_full_text at Engine egress (Fail-Closed).
+
+    Sports-equality invariant: youth matches (CBDL/U-series), young players, and rotation
+    players carry sensitivity_domain="public" and are 100% preserved across all tiers.
+    """
+    norm_tier = str(recipient_tier or "").strip().lower()
+    if norm_tier not in _VALID_RECIPIENT_TIERS:
+        norm_tier = "public"
+    if norm_tier != "public":
+        return copy.deepcopy(payload)
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, Mapping):
+            if not _is_public_record_allowed(node):
+                return None
+            out_d: Dict[str, Any] = {}
+            for k, v in node.items():
+                if k in ("raw_full_text", "_linking_excerpt"):
+                    continue
+                if k == "short_excerpt" and isinstance(v, str):
+                    if _DOSSIER_INTERNAL_EXT_RE.search(v):
+                        continue
+                    out_d[k] = v if len(v) <= PUBLIC_EXCERPT_MAX_CHARS else (v[: PUBLIC_EXCERPT_MAX_CHARS - 1] + "…")
+                    continue
+                if isinstance(v, str) and _DOSSIER_INTERNAL_EXT_RE.search(v):
+                    out_d[k] = None
+                    continue
+                cleaned = _walk(v)
+                if cleaned is not None or v is None:
+                    out_d[k] = cleaned
+            return out_d
+        if isinstance(node, list):
+            out_l: List[Any] = []
+            for item in node:
+                if isinstance(item, Mapping) and not _is_public_record_allowed(item):
+                    continue
+                cleaned_item = _walk(item)
+                if cleaned_item is not None or item is None:
+                    out_l.append(cleaned_item)
+            return out_l
+        if isinstance(node, str) and _DOSSIER_INTERNAL_EXT_RE.search(node):
+            return None
+        return copy.deepcopy(node)
+
+    return _walk(payload)
+
+
+def _scrub_stat_value(val: Any, blocked_keys: set[str]) -> Any:
+    if isinstance(val, Mapping):
+        return {
+            sk: _scrub_stat_value(sv, blocked_keys)
+            for sk, sv in val.items()
+            if sk not in blocked_keys and not str(sk).endswith("_sha256")
+        }
+    if isinstance(val, list):
+        return [_scrub_stat_value(item, blocked_keys) for item in val]
+    if isinstance(val, tuple):
+        return [_scrub_stat_value(item, blocked_keys) for item in val]
+    return copy.deepcopy(val)
+
+
+def project_public_stat_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """Strip internal provenance, hashes, raw_metrics, and identity_resolution from stats."""
+    blocked_keys = {"provenance", "raw_metrics", "identity_resolution", "rights"}
+    return _scrub_stat_value(row, blocked_keys)
+
+
+def _sanitize_value_for_tier(value: Any, tier: str) -> Any:
+    """Recursively scrub internal-only fields, filenames, and quote spans per tier."""
+    if tier_allows_internal(tier):
+        return copy.deepcopy(value)
+
+    allow_quotes = tier_allows_quote_spans(tier)
+
+    if isinstance(value, str):
+        if _INTERNAL_FILE_EXT_RE.search(value):
+            return None
+        for marker in _INTERNAL_MARKER_SUBSTRINGS:
+            if marker in value:
+                return None
+        return value
+
+    if isinstance(value, list):
+        cleaned_list = []
+        for item in value:
+            cleaned = _sanitize_value_for_tier(item, tier)
+            if cleaned is not None:
+                cleaned_list.append(cleaned)
+        return cleaned_list
+
+    if isinstance(value, dict):
+        # Drop objects explicitly tagged as NEEDS_SOURCE / INTERNAL_CLUE
+        status_val = str(value.get("status") or value.get("verification_status") or "").strip().upper()
+        if status_val in ("NEEDS_SOURCE", "INTERNAL_CLUE"):
+            return None
+
+        cleaned_dict: Dict[str, Any] = {}
+        for k, v in value.items():
+            k_low = str(k).lower()
+            if k_low in (
+                "internal_verbatim_or_note",
+                "internal_clue",
+                "needs_source_note",
+                "attribute_provenance",
+                "provenance",
+                "source_file",
+                "raw_full_text",
+                "_linking_excerpt",
+            ):
+                continue
+            if "internal" in k_low or "needs_source" in k_low:
+                continue
+            if not allow_quotes and k_low in ("quote_anchors", "quote_span"):
+                continue
+
+            cleaned_v = _sanitize_value_for_tier(v, tier)
+            if (
+                str(tier or "").strip().lower() == "public"
+                and k_low == "short_excerpt"
+                and isinstance(cleaned_v, str)
+                and len(cleaned_v) > PUBLIC_EXCERPT_MAX_CHARS
+            ):
+                cleaned_v = cleaned_v[: PUBLIC_EXCERPT_MAX_CHARS - 1] + "…"
+            if cleaned_v is None and isinstance(v, (str, dict)):
+                # Stripped internal/filename string or NEEDS_SOURCE/INTERNAL_CLUE nested dict
+                continue
+            cleaned_dict[k] = cleaned_v
+        return cleaned_dict
+
+    return value
+
+
+def _extract_https_urls(obj: Any) -> List[str]:
+    urls: List[str] = []
+    seen: Set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            s = node.strip()
+            if s.startswith("https://") and s not in seen:
+                seen.add(s)
+                urls.append(s)
+        elif isinstance(node, Mapping):
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(item)
+
+    _walk(obj)
+    return urls

@@ -1,0 +1,540 @@
+"""Stats/games queries, official events, and single-game dossier handlers (REQ-269 M2)."""
+from __future__ import annotations
+
+import copy
+from types import MappingProxyType
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from ..known_time import known_instant, parse_as_of
+from ..mcp_auth import AuthContext, tier_allows_internal
+from .definitions import DEFAULT_PUBLIC_GAME_LOGS_CAP
+from .stats_bridge import _normalize_text
+from .tier_guardrails import (
+    _is_public_record_allowed,
+    _resolve_authorized_recipient_tier,
+    _sanitize_value_for_tier,
+    filter_by_recipient_tier,
+    project_public_stat_row,
+    record_visible_to_tier,
+    standings_visible_to_tier,
+    stat_visible_to_tier,
+)
+
+
+class _GamesAndDossierMixin:
+    """Domain methods for stats/games querying, official events, and game dossiers."""
+
+    def tool_query_stats_and_games(
+        self,
+        arguments: Mapping[str, Any],
+        auth_context: AuthContext,
+    ) -> Dict[str, Any]:
+        tier = auth_context.effective_tier
+        mode = str(arguments.get("mode") or "").strip()
+        if mode not in ("season_stats", "game_logs", "matches", "standings"):
+            raise ValueError(f"Invalid mode: {mode!r}")
+
+        applicable_domain = str(arguments.get("applicable_domain") or "").strip() or None
+        active_on_date = str(arguments.get("active_on_date") or "").strip() or None
+
+        from ..evidence_search import extract_standing_fields, format_standing_brief
+
+        visible_standings = [
+            sr
+            for sr in (getattr(self, "club_season_standings", ()) or ())
+            if isinstance(sr, Mapping) and standings_visible_to_tier(sr, tier)
+        ]
+
+        standings_by_org_season: Dict[Tuple[str, str], Mapping[str, Any]] = {}
+        for sr in visible_standings:
+            oid_s = str(sr.get("organization_id") or "").strip().upper()
+            sea_s = str(sr.get("season") or "").strip()
+            if oid_s and sea_s:
+                standings_by_org_season[(oid_s, sea_s)] = sr
+
+        if mode == "standings":
+            club_q = str(arguments.get("club") or "").strip()
+            season_q = str(arguments.get("season") or "").strip()
+            if not season_q and visible_standings:
+                seasons_avail = sorted(
+                    {str(sr.get("season") or "").strip() for sr in visible_standings if str(sr.get("season") or "").strip()}
+                )
+                if seasons_avail:
+                    season_q = seasons_avail[-1]
+            if not season_q:
+                season_q = str(self.operational_checkpoint.get("target_season") or "").strip()
+
+            standings_rows: List[Dict[str, Any]] = []
+            for sr in visible_standings:
+                sr_season = str(sr.get("season") or "").strip()
+                if season_q and sr_season != season_q:
+                    continue
+                oid_s = str(sr.get("organization_id") or "").strip()
+                org_rec = self.by_org_id.get(oid_s) if oid_s else None
+                spec = self.club_registry.get_spec(oid_s) if oid_s else None
+                fallback_name = (
+                    (org_rec.get("short_name") or org_rec.get("canonical_name"))
+                    if isinstance(org_rec, Mapping)
+                    else None
+                ) or (spec.short_name if spec is not None else None)
+                t_name = str(
+                    sr.get("season_team_name")
+                    or sr.get("canonical_club_name")
+                    or sr.get("club_name")
+                    or sr.get("club")
+                    or fallback_name
+                    or oid_s
+                ).strip()
+                if club_q and not (
+                    self._club_matches(oid_s, club_q) or self._club_matches(t_name, club_q)
+                ):
+                    continue
+                wins_i, losses_i, rank_i, is_tied = extract_standing_fields(sr)
+                win_rate_str: Optional[str] = None
+                win_pct = 0.0
+                if wins_i is not None and losses_i is not None and (wins_i + losses_i) > 0:
+                    win_pct = wins_i / (wins_i + losses_i)
+                    win_rate_str = f"{win_pct * 100:.1f}%"
+                row_out: Dict[str, Any] = {
+                    "organization_id": oid_s,
+                    "team_name": t_name,
+                    "season": sr_season,
+                    "wins": wins_i,
+                    "losses": losses_i,
+                    "win_rate": win_rate_str,
+                    "rank": rank_i,
+                    "standing_brief": format_standing_brief(sr),
+                    "playoff_finish": sr.get("playoff_finish"),
+                    "_win_pct": win_pct,
+                }
+                if is_tied:
+                    row_out["rank_is_tied"] = True
+                standings_rows.append(row_out)
+
+            standings_rows.sort(
+                key=lambda r: (
+                    r["rank"] is None,
+                    r["rank"] if r["rank"] is not None else 999999,
+                    -r["_win_pct"],
+                    -(r["wins"] if r["wins"] is not None else -1),
+                    str(r["organization_id"] or ""),
+                )
+            )
+            for r in standings_rows:
+                r.pop("_win_pct", None)
+
+            res_s = {
+                "status": "FOUND" if standings_rows else "NOT_FOUND",
+                "mode": "standings",
+                "season": season_q,
+                "count": len(standings_rows),
+                "standings": standings_rows,
+                "records": standings_rows,
+                "effective_tier": tier,
+            }
+            return _sanitize_value_for_tier(res_s, tier)
+
+        if mode == "matches":
+            club_q = str(arguments.get("club") or "").strip()
+            season_q = str(arguments.get("season") or "").strip()
+            match_type_q = str(arguments.get("match_type") or "").strip()
+            status_q = str(arguments.get("status") or "").strip().upper()
+            date_from = str(arguments.get("date_from") or "").strip()
+            date_to = str(arguments.get("date_to") or "").strip()
+            limit = arguments.get("limit")
+            visible_logs = [g for g in self.game_logs if stat_visible_to_tier(g, tier)]
+            matched: List[Dict[str, Any]] = []
+            for mr in getattr(self, "match_results", ()) or ():
+                if not isinstance(mr, Mapping):
+                    continue
+                if not stat_visible_to_tier(mr, tier):
+                    continue
+                if season_q and str(mr.get("season") or "").strip() != season_q:
+                    continue
+                if match_type_q and str(mr.get("match_type") or "").strip() != match_type_q:
+                    continue
+                if status_q and str(mr.get("status") or "").strip().upper() != status_q:
+                    continue
+                gdate = str(mr.get("game_date") or "").strip()
+                if date_from and gdate < date_from:
+                    continue
+                if date_to and gdate > date_to:
+                    continue
+                if club_q:
+                    home_match = self._club_matches(mr.get("home_org_id") or mr.get("home_team"), club_q) or self._club_matches(mr.get("home_team"), club_q)
+                    away_match = self._club_matches(mr.get("away_org_id") or mr.get("away_team"), club_q) or self._club_matches(mr.get("away_team"), club_q)
+                    if not (home_match or away_match):
+                        continue
+                row_copy = copy.deepcopy(dict(mr)) if tier_allows_internal(tier) else project_public_stat_row(mr)
+                if str(row_copy.get("status") or "").strip().upper() == "FINAL":
+                    from ..game_stats import compute_match_key_players, normalize_quarter_scores
+                    row_copy["key_players"] = compute_match_key_players(
+                        row_copy, visible_logs, organizations=self.organizations,
+                    )
+                    norm_qs, qs_status = normalize_quarter_scores(
+                        row_copy.get("quarter_scores"),
+                        home_score=row_copy.get("home_score"),
+                        away_score=row_copy.get("away_score"),
+                    )
+                    row_copy["quarter_scores"] = norm_qs
+                    row_copy["quarter_scores_status"] = qs_status
+                else:
+                    row_copy["quarter_scores"] = None
+                m_sea = str(row_copy.get("season") or "").strip()
+                h_oid = str(row_copy.get("home_org_id") or "").strip().upper()
+                a_oid = str(row_copy.get("away_org_id") or "").strip().upper()
+                row_copy["home_standing_brief"] = format_standing_brief(
+                    standings_by_org_season.get((h_oid, m_sea))
+                ) if h_oid else None
+                row_copy["away_standing_brief"] = format_standing_brief(
+                    standings_by_org_season.get((a_oid, m_sea))
+                ) if a_oid else None
+                row_copy["evidence_grade"] = "A"
+                row_copy["source_badge"] = "[A·CBA官方数据]"
+                row_copy["epistemic_status"] = "CANONICAL_FACT"
+                matched.append(row_copy)
+            matched.sort(
+                key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")),
+                reverse=(status_q != "SCHEDULED"),
+            )
+            if isinstance(limit, int) and limit > 0:
+                matched = matched[:limit]
+            res_m = {
+                "status": "FOUND" if matched else "NOT_FOUND",
+                "mode": "matches",
+                "count": len(matched),
+                "matches": matched,
+                "records": matched,
+                "effective_tier": tier,
+            }
+            return _sanitize_value_for_tier(res_m, tier)
+
+        person_uid = str(arguments.get("person_uid") or "").strip()
+        name = str(arguments.get("name") or "").strip()
+        if not person_uid and name:
+            person, unresolved = self._resolve_single_person(person_uid=None, name=name)
+            if person is not None:
+                person_uid = str(person["person_uid"])
+            elif unresolved is not None and unresolved["status"] == "AMBIGUOUS":
+                return {**unresolved, "rows": [], "count": 0}
+
+        season = str(arguments.get("season") or "").strip()
+        match_type = str(arguments.get("match_type") or "").strip()
+        club = str(arguments.get("club") or "").strip()
+        limit = arguments.get("limit")
+
+        if mode == "season_stats":
+            rows: List[Dict[str, Any]] = []
+            for s in self.season_stats:
+                if not stat_visible_to_tier(s, tier):
+                    continue
+                if person_uid and str(s.get("person_uid") or "") != person_uid:
+                    continue
+                if not person_uid and name and _normalize_text(name) not in _normalize_text(s.get("player_name")):
+                    continue
+                if season and str(s.get("season") or "").strip() != season:
+                    continue
+                if match_type and str(s.get("match_type") or "").strip() != match_type:
+                    continue
+                if club and not self._club_matches(s.get("club"), club):
+                    continue
+                rows.append(copy.deepcopy(s) if tier_allows_internal(tier) else project_public_stat_row(s))
+
+            sort_by = str(arguments.get("sort_by") or "season")
+            if sort_by == "season":
+                rows.sort(key=lambda r: str(r.get("season") or ""), reverse=True)
+            if isinstance(limit, int) and limit > 0:
+                rows = rows[:limit]
+
+            modes = {str(r.get("career_coverage_mode") or "") for r in rows if r.get("career_coverage_mode")}
+            if not rows:
+                coverage_mode = "NO_STATS_OBSERVED"
+            elif modes == {"FULL_CBA_CAREER"}:
+                coverage_mode = "FULL_CBA_CAREER"
+            else:
+                coverage_mode = "PARTIAL_SEASONS_OBSERVED"
+
+            total_games = sum(int(r.get("games_played") or 0) for r in rows)
+            if total_games > 0:
+                weighted_ppg = round(
+                    sum(float(r.get("points_per_game") or 0.0) * int(r.get("games_played") or 0) for r in rows)
+                    / total_games,
+                    2,
+                )
+                weighted_rpg = round(
+                    sum(float(r.get("rebounds_per_game") or 0.0) * int(r.get("games_played") or 0) for r in rows)
+                    / total_games,
+                    2,
+                )
+                weighted_apg = round(
+                    sum(float(r.get("assists_per_game") or 0.0) * int(r.get("games_played") or 0) for r in rows)
+                    / total_games,
+                    2,
+                )
+            else:
+                weighted_ppg = weighted_rpg = weighted_apg = None
+
+            result = {
+                "status": "FOUND" if rows else "NOT_FOUND",
+                "mode": "season_stats",
+                "career_coverage_mode": coverage_mode,
+                "count": len(rows),
+                "rows": rows,
+                "records": rows,
+                "aggregate": {
+                    "total_games_played": total_games,
+                    "weighted_points_per_game": weighted_ppg,
+                    "weighted_rebounds_per_game": weighted_rpg,
+                    "weighted_assists_per_game": weighted_apg,
+                },
+                "effective_tier": tier,
+                "ruleset_version": self._ruleset_version(season),
+            }
+            if applicable_domain or active_on_date:
+                from ..phase2_guardrails import filter_policies_by_domain_and_date
+
+                result["policies"] = filter_policies_by_domain_and_date(
+                    self.rulesets,
+                    applicable_domain=applicable_domain,
+                    active_on_date=active_on_date,
+                )
+            return _sanitize_value_for_tier(result, tier)
+
+        # mode == "game_logs"
+        is_public_tier = not tier_allows_internal(tier) and tier == "public"
+        opponent = str(arguments.get("opponent") or "").strip()
+        date_from = str(arguments.get("date_from") or "").strip()
+        date_to = str(arguments.get("date_to") or "").strip()
+        min_points = arguments.get("min_points")
+        min_rebounds = arguments.get("min_rebounds")
+        min_assists = arguments.get("min_assists")
+        sort_by = str(arguments.get("sort_by") or "game_date")
+
+        games: List[Dict[str, Any]] = []
+        for g in self.game_logs:
+            if not stat_visible_to_tier(g, tier):
+                continue
+            if person_uid and str(g.get("person_uid") or "") != person_uid:
+                continue
+            if not person_uid and name and _normalize_text(name) not in _normalize_text(g.get("player_name")):
+                continue
+            if season and str(g.get("season") or "").strip() != season:
+                continue
+            if match_type and str(g.get("match_type") or "").strip() != match_type:
+                continue
+            if club and not self._club_matches(g.get("club"), club):
+                continue
+
+            if not is_public_tier:
+                if opponent and _normalize_text(opponent) not in _normalize_text(g.get("opponent")):
+                    continue
+                gdate = str(g.get("game_date") or "")
+                if date_from and gdate < date_from:
+                    continue
+                if date_to and gdate > date_to:
+                    continue
+                if min_points is not None and float(g.get("points") or 0) < float(min_points):
+                    continue
+                if min_rebounds is not None and float(g.get("rebounds") or 0) < float(min_rebounds):
+                    continue
+                if min_assists is not None and float(g.get("assists") or 0) < float(min_assists):
+                    continue
+
+            games.append(copy.deepcopy(g) if tier_allows_internal(tier) else project_public_stat_row(g))
+
+        if sort_by in ("points", "rebounds", "assists"):
+            games.sort(key=lambda r: float(r.get(sort_by) or 0.0), reverse=True)
+        else:
+            games.sort(key=lambda r: str(r.get("game_date") or ""), reverse=True)
+
+        if is_public_tier:
+            eff_limit = min(int(limit) if isinstance(limit, int) and limit > 0 else DEFAULT_PUBLIC_GAME_LOGS_CAP, DEFAULT_PUBLIC_GAME_LOGS_CAP)
+            games = games[:eff_limit]
+        elif isinstance(limit, int) and limit > 0:
+            games = games[:limit]
+
+        result = {
+            "status": "FOUND" if games else "NOT_FOUND",
+            "mode": "game_logs",
+            "count": len(games),
+            "games": games,
+            "records": games,
+            "public_capped": is_public_tier,
+            "effective_tier": tier,
+        }
+        return _sanitize_value_for_tier(result, tier)
+
+    def tool_query_official_events(self, args: Mapping, auth_context: AuthContext) -> dict:
+        from ..evidence_search import classify_evidence_grade_and_badge
+
+        cutoff = parse_as_of(args["as_of"]) if "as_of" in args else None
+        result = self.official_events.query(args, auth_context.effective_tier, self.release_id, cutoff)
+        for ev in result.get("events") or ():
+            if isinstance(ev, dict):
+                g, b, ep = classify_evidence_grade_and_badge(ev, domain="official_events")
+                ev.setdefault("evidence_grade", g)
+                ev.setdefault("source_badge", b)
+                ev.setdefault("epistemic_status", ep)
+        return _sanitize_value_for_tier(result, auth_context.effective_tier)
+
+    def tool_get_game_dossier(
+        self,
+        arguments: Mapping[str, Any],
+        auth_context: AuthContext,
+    ) -> Dict[str, Any]:
+        """Return complete read-only dossier for a single game_id (ENG-268-M4)."""
+        from ..  import __version__
+        from ..content_envelope import link_envelopes_to_games, normalize_content_envelopes
+        from ..game_analytics import compute_causal_game_analytics
+        from ..game_stats import build_team_org_resolver, normalize_quarter_scores, resolve_team_org_id
+
+        auth_tier = auth_context.effective_tier
+        effective_recipient_tier = _resolve_authorized_recipient_tier(auth_tier, arguments.get("recipient_tier"))
+        effective_auth_tier = "public" if effective_recipient_tier == "public" else auth_tier
+
+        gid = str(arguments.get("game_id") or "").strip()
+        all_matches = [
+            dict(mr)
+            for mr in getattr(self, "match_results", ()) or ()
+            if isinstance(mr, Mapping) and stat_visible_to_tier(mr, effective_auth_tier)
+        ]
+        target_match = next((m for m in all_matches if str(m.get("game_id") or "").strip() == gid), None)
+        if target_match is None:
+            return {
+                "tool": "get_game_dossier",
+                "version": __version__,
+                "found": False,
+                "recipient_tier": effective_recipient_tier,
+                "game_id": gid,
+                "match_header": None,
+                "quarter_scores": None,
+                "team_totals": None,
+                "top_players": {"home": [], "away": []},
+                "boxscore": {"home": [], "away": []},
+                "standings_context": {"home": None, "away": None},
+                "angle_candidates": [],
+                "linked_content": [],
+                "authoritative_claims_index": {},
+            }
+
+        visible_logs = [g for g in self.game_logs if stat_visible_to_tier(g, effective_auth_tier)]
+        authorized_standings = [
+            sr
+            for sr in getattr(self, "club_season_standings", ()) or ()
+            if isinstance(sr, Mapping) and standings_visible_to_tier(sr, effective_auth_tier)
+        ]
+        analytics = compute_causal_game_analytics(
+            target_match,
+            all_matches,
+            visible_logs,
+            authorized_standings,
+            organizations=self.organizations,
+        )
+        norm_qs, qs_status = normalize_quarter_scores(
+            target_match.get("quarter_scores"),
+            home_score=target_match.get("home_score"),
+            away_score=target_match.get("away_score"),
+        )
+        if norm_qs is None and target_match.get("quarter_scores_status"):
+            qs_status = str(target_match.get("quarter_scores_status"))
+        team_lookup = build_team_org_resolver(self.organizations)
+        home_oid = resolve_team_org_id(
+            target_match.get("home_org_id"), target_match.get("home_team"), target_match.get("home_team_name"),
+            resolver=team_lookup,
+        ) or str(target_match.get("home_org_id") or "").strip()
+        away_oid = resolve_team_org_id(
+            target_match.get("away_org_id"), target_match.get("away_team"), target_match.get("away_team_name"),
+            resolver=team_lookup,
+        ) or str(target_match.get("away_org_id") or "").strip()
+
+        def _org_display(oid: str, fallback: Any) -> str:
+            for o in self.organizations or ():
+                if isinstance(o, Mapping) and str(o.get("organization_id") or "").strip() == oid:
+                    return str(o.get("short_name") or o.get("canonical_name") or oid).strip()
+            return str(fallback or oid).strip()
+
+        logged_counts = analytics["team_totals"]["roster_logged_counts"]
+        total_logged = logged_counts["home"] + logged_counts["away"]
+        completeness = "FULL" if total_logged >= 10 else ("PARTIAL" if total_logged > 0 else "MISSING")
+
+        match_header: Dict[str, Any] = {
+            "game_id": gid,
+            "season": target_match.get("season"),
+            "stage": target_match.get("match_type"),
+            "round": target_match.get("round_label"),
+            "match_date": target_match.get("game_date"),
+            "status": target_match.get("status"),
+            "home_org_id": home_oid,
+            "home_team_name": _org_display(home_oid, target_match.get("home_team_name") or target_match.get("home_team")),
+            "home_score": target_match.get("home_score"),
+            "away_org_id": away_oid,
+            "away_team_name": _org_display(away_oid, target_match.get("away_team_name") or target_match.get("away_team")),
+            "away_score": target_match.get("away_score"),
+            "venue": target_match.get("venue"),
+            "roster_completeness": completeness,
+        }
+        if qs_status != "AVAILABLE":
+            match_header["quarter_scores_status"] = qs_status
+
+        m_season = str(target_match.get("season") or "").strip()
+        standings_ctx: Dict[str, Any] = {"home": None, "away": None}
+        for sr in authorized_standings:
+            if m_season and str(sr.get("season") or "").strip() != m_season:
+                continue
+            sr_as_of = str(sr.get("as_of_date") or sr.get("observed_until") or sr.get("snapshot_date") or "").strip()[:10]
+            t_date = str(target_match.get("game_date") or "").strip()
+            if t_date and sr_as_of and sr_as_of > t_date:
+                continue
+            s_oid = str(sr.get("organization_id") or "").strip()
+            if s_oid == home_oid:
+                standings_ctx["home"] = {k: sr.get(k) for k in ("organization_id", "wins", "losses", "rank") if k in sr}
+            elif s_oid == away_oid:
+                standings_ctx["away"] = {k: sr.get(k) for k in ("organization_id", "wins", "losses", "rank") if k in sr}
+
+        def _row_authorized(row: Any) -> bool:
+            if not isinstance(row, Mapping):
+                return False
+            if not record_visible_to_tier(row, effective_auth_tier):
+                return False
+            if effective_recipient_tier == "public" and not _is_public_record_allowed(row):
+                return False
+            return True
+
+        vis_envelopes = [r for r in getattr(self, "content_envelopes", ()) or () if _row_authorized(r)]
+        vis_social = [r for r in getattr(self, "social_posts", ()) or () if _row_authorized(r)]
+        vis_news = [r for r in getattr(self, "news_articles", ()) or () if _row_authorized(r)]
+
+        envelopes = normalize_content_envelopes(
+            vis_envelopes,
+            social_posts=vis_social,
+            news_articles=vis_news,
+        )
+        linked_by_gid, _ = link_envelopes_to_games(envelopes, all_matches, organizations=self.organizations)
+        linked_items = []
+        for item in linked_by_gid.get(gid, []):
+            item_copy = dict(item)
+            acct = str(item_copy.get("account_type") or "").strip().lower()
+            item_copy.setdefault(
+                "epistemic_status",
+                "SELF_STATEMENT" if acct in ("official_club", "official_league") else "ATTRIBUTED_STATEMENT",
+            )
+            linked_items.append(item_copy)
+
+        raw_dossier = {
+            "tool": "get_game_dossier",
+            "version": __version__,
+            "found": True,
+            "recipient_tier": effective_recipient_tier,
+            "game_id": gid,
+            "match_header": match_header,
+            "quarter_scores": norm_qs,
+            "team_totals": analytics["team_totals"],
+            "top_players": analytics["top_players"],
+            "boxscore": analytics["boxscore"],
+            "standings_context": standings_ctx,
+            "angle_candidates": analytics["angle_candidates"],
+            "linked_content": linked_items,
+            "authoritative_claims_index": analytics["authoritative_claims_index"],
+        }
+        filtered = filter_by_recipient_tier(raw_dossier, effective_recipient_tier)
+        return _sanitize_value_for_tier(filtered, "public" if effective_recipient_tier == "public" else auth_tier)

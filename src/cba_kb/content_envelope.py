@@ -2,7 +2,7 @@
 
 100% Python stdlib.
 Strict invariants (Evidence != Fact):
-- Public short_excerpt is hard-truncated to <= 160 chars with source_url preserved.
+- Public short_excerpt is hard-truncated to <= 80 chars with source_url preserved.
 - Governance/rights metadata (visibility, visibility_policy, rights, public_export_allowed,
   public_rights_revoked, revoked_channels) are always preserved across normalization.
 - 3 deterministic linking tiers only:
@@ -21,8 +21,9 @@ import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .game_stats import build_team_org_resolver, resolve_team_org_id
+from .mcp_domains.tier_guardrails import PUBLIC_EXCERPT_MAX_CHARS
 
-_PUBLIC_EXCERPT_MAX_CHARS = 160
+_PUBLIC_EXCERPT_MAX_CHARS = PUBLIC_EXCERPT_MAX_CHARS
 _SINGLE_CLUB_ELIGIBLE_ACCOUNT_TYPES = frozenset({
     "official_club",
     "official_league",
@@ -79,9 +80,10 @@ def _parse_match_window(match_row: Mapping[str, Any]) -> Optional[Tuple[datetime
 
 def truncate_public_excerpt(text: Any, max_chars: int = _PUBLIC_EXCERPT_MAX_CHARS) -> str:
     s = str(text or "").strip()
-    if len(s) <= max_chars:
+    limit = min(max(0, int(max_chars)), PUBLIC_EXCERPT_MAX_CHARS)
+    if len(s) <= limit:
         return s
-    return s[: max(0, max_chars - 1)] + "…"
+    return s[: max(0, limit - 1)] + "…"
 
 
 def _canonical_source_sig(src_url: str, pub_raw: Any) -> Optional[Tuple[str, str]]:
@@ -94,7 +96,8 @@ def _canonical_source_sig(src_url: str, pub_raw: Any) -> Optional[Tuple[str, str
 
 
 def _has_match_recap_evidence(env: Mapping[str, Any]) -> bool:
-    text = f"{env.get('title') or ''} {env.get('short_excerpt') or ''}".strip()
+    excerpt_text = env.get("_linking_excerpt") or env.get("short_excerpt") or ""
+    text = f"{env.get('title') or ''} {excerpt_text}".strip()
     if not text:
         return False
     has_score = bool(_RECAP_SCORE_RE.search(text))
@@ -131,6 +134,14 @@ def normalize_content_envelopes(
             or raw.get("content")
             or ""
         ).strip()
+        raw_linking = str(raw.get("_linking_excerpt") or "").strip()
+        is_trusted_continuation = (
+            bool(raw_linking)
+            and len(excerpt) == PUBLIC_EXCERPT_MAX_CHARS
+            and excerpt.endswith("…")
+            and raw_linking.startswith(excerpt[:-1])
+        )
+        linking_val = raw_linking if is_trusted_continuation else (excerpt if len(excerpt) > PUBLIC_EXCERPT_MAX_CHARS else "")
 
         sig = _canonical_source_sig(src_url, pub_s)
         existing = by_id.get(env_id) or (by_sig.get(sig) if sig is not None else None)
@@ -167,7 +178,9 @@ def normalize_content_envelopes(
             if not existing.get("title") and title:
                 existing["title"] = title
             if not existing.get("short_excerpt") and excerpt:
-                existing["short_excerpt"] = excerpt
+                existing["short_excerpt"] = truncate_public_excerpt(excerpt)
+                if linking_val:
+                    existing["_linking_excerpt"] = linking_val
             if not existing.get("explicit_game_id") and raw.get("explicit_game_id"):
                 existing["explicit_game_id"] = str(raw.get("explicit_game_id")).strip()
             return
@@ -179,13 +192,15 @@ def normalize_content_envelopes(
             "author_name": str(raw.get("author_name") or raw.get("author") or "").strip(),
             "published_at": pub_s or None,
             "title": title,
-            "short_excerpt": excerpt,
+            "short_excerpt": truncate_public_excerpt(excerpt),
             "source_url": src_url,
             "mentioned_clubs": list(raw.get("mentioned_clubs") or ()),
             "mentioned_persons": list(raw.get("mentioned_persons") or ()),
             "explicit_game_id": str(raw.get("explicit_game_id") or "").strip() or None,
             "sensitivity_domain": str(raw.get("sensitivity_domain") or "public").strip() or "public",
         }
+        if linking_val:
+            item["_linking_excerpt"] = linking_val
         for gov_key in (
             "visibility",
             "visibility_policy",
@@ -222,7 +237,8 @@ def _extract_mentioned_orgs(
         oid = resolve_team_org_id(c, resolver=team_lookup)
         if oid:
             orgs.add(oid)
-    hay = f"{env.get('title') or ''} {env.get('short_excerpt') or ''}".casefold()
+    excerpt_text = env.get("_linking_excerpt") or env.get("short_excerpt") or ""
+    hay = f"{env.get('title') or ''} {excerpt_text}".casefold()
     if hay.strip():
         for tok, oid in team_lookup.items():
             if len(tok) >= 2 and not tok.isdigit() and tok in hay:
@@ -276,6 +292,10 @@ def link_envelopes_to_games(
         if not isinstance(raw, Mapping):
             continue
         env = dict(raw)
+        linking_excerpt = env.pop("_linking_excerpt", None)
+        eval_env = dict(env)
+        if linking_excerpt:
+            eval_env["_linking_excerpt"] = linking_excerpt
         pub_dt = _parse_published_dt(env.get("published_at"))
         if pub_dt is None:
             env["link_status"] = "UNLINKED_MISSING_TIME"
@@ -295,7 +315,7 @@ def link_envelopes_to_games(
             annotated.append(env)
             continue
 
-        mentioned_orgs = _extract_mentioned_orgs(env, team_lookup=team_lookup)
+        mentioned_orgs = _extract_mentioned_orgs(eval_env, team_lookup=team_lookup)
 
         # Tier 2: DETERMINISTIC_DUAL_CLUB_WINDOW
         dual_hits = [
@@ -328,7 +348,7 @@ def link_envelopes_to_games(
         if (
             acct_type in _SINGLE_CLUB_ELIGIBLE_ACCOUNT_TYPES
             and len(mentioned_orgs) == 1
-            and _has_match_recap_evidence(env)
+            and _has_match_recap_evidence(eval_env)
         ):
             sole_org = next(iter(mentioned_orgs))
             single_hits = []

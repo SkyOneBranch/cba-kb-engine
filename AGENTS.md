@@ -9,7 +9,7 @@ Engine 仓库公开；Private Instance（私有数据/凭证/生产）严格分�
 
 ## 结构
 
-- `src/cba_kb/` — 引擎包
+- `src/cba_kb/` — 引擎包（含 `refresh_stages/` 刷新流水线子包、`mcp_domains/` MCP 领域子包与 `runtime_gc.py` 安全 GC）
 - `automation/` — 自动化辅助（`drive_io.py`、`git_io.py`、`verify.py`…；`drive_io.py` 改动 = T2）
 - `scripts/` — 运维脚本（`prepare_production.py` 改动 = T2；`check_secrets.py` 敏感扫描）
 - `tests/` — pytest 全量；`tests/fixtures/` 合成/脱敏 fixture；`tests/acceptance/` Web 验收测试落盘处（受保护，见 CODEOWNERS）
@@ -18,10 +18,11 @@ Engine 仓库公开；Private Instance（私有数据/凭证/生产）严格分�
 
 ## 常用命令
 
-- 全量测试：`pytest tests/ -q`（与 CI 一致）
-- 单文件：`pytest tests/test_<name>.py -q`
-- 敏感扫描：`python scripts/check_secrets.py`
-- lint/类型：以 `pyproject.toml` 为准（TODO：与 CI 对齐后回填具体命令）
+- 全量测试：`PYTHONPATH=. pytest tests/ -q`（与 CI 一致）
+- 单文件：`PYTHONPATH=. pytest tests/test_<name>.py -q`
+- 字节码编译：`python -m compileall -q src scripts automation`
+- 敏感扫描：`python scripts/check_secrets.py --tracked`
+- LACD 门禁：`lacd verify --local --strict`
 
 ## 规范（LACD v1.0.4）
 
