@@ -1392,6 +1392,26 @@ def _run_refresh_instance_shards(
             )
             previous = transaction.previous()
             ledger_previous = _resolve_ledger_previous_dir(out, previous, previous_output_dir)
+            if previous_output_dir is not None and ledger_previous is not None:
+                try:
+                    parent_res = out.parent.resolve()
+                    lp_res = ledger_previous.resolve()
+                    if lp_res.parent == parent_res:
+                        pin_path = out.parent / ".gc_pinned_predecessors.json"
+                        if not pin_path.is_symlink():
+                            existing_pins: List[str] = []
+                            if pin_path.is_file():
+                                try:
+                                    loaded_pins = json.loads(pin_path.read_text(encoding="utf-8"))
+                                    if isinstance(loaded_pins, list):
+                                        existing_pins = [str(x) for x in loaded_pins if isinstance(x, str)]
+                                except (OSError, ValueError):
+                                    existing_pins = []
+                            if lp_res.name not in existing_pins:
+                                existing_pins.append(lp_res.name)
+                                atomic(pin_path, json.dumps(existing_pins, ensure_ascii=False, indent=2).encode("utf-8") + b"\n")
+                except OSError:
+                    pass
             with TemporaryDirectory(prefix=f".{out.name}.candidate-", dir=out.parent) as scratch:
                 candidate = Path(scratch)
                 files = assemble_business_files(source, [item.files for item in history], [_old_business(previous)])

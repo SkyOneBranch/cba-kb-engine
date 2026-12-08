@@ -608,6 +608,7 @@ def main():
     q.add_argument('--keep-backups',type=int,default=2)
     q.add_argument('--apply',action='store_true',default=False)
     q.add_argument('--include-legacy-collector-dirs',action='store_true',default=False)
+    q.add_argument('--protect-dir',type=Path,action='append',default=[])
     q.add_argument('--json',action='store_true',default=False)
     q=sub.add_parser('assemble-history-seed')
     q.add_argument('--source',type=Path,required=True)
@@ -2618,6 +2619,7 @@ def main():
                 keep_backups=a.keep_backups,
                 apply=bool(a.apply),
                 include_legacy_collector_dirs=bool(a.include_legacy_collector_dirs),
+                protect_dirs=getattr(a, 'protect_dir', ()),
             )
         elif a.command == 'mcp-serve':
             if a.legacy_snowball or (a.data_dir is None and a.bundle_tarball is None and a.shard_dir is None and a.r2_shard_prefix is None):

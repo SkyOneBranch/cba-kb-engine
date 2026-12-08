@@ -1,21 +1,22 @@
 """Safe runtime directory GC with 5-layer whitelist and dry-run default (REQ-269 M4).
 
 100% Python stdlib.
-Never deletes symlinks or their resolved targets (at any depth, with per-item
-re-verification and fail-closed on incomplete scan), ``approved``, ``snapshots``,
-``v260_shards``, ``briefing_state``, ``engine_current``, ``seed_*``, recent N
-valid refresh generations (preserving active cross-generation ledger
-predecessors), recent M backups, or foreign/collector/unknown directories.
+Never deletes symlinks or their resolved targets (at any depth, using atomic
+rename-tombstone + post-rename re-verification + rollback under flock),
+``approved``, ``snapshots``, ``v260_shards``, ``briefing_state``,
+``engine_current``, ``seed_*``, recent N valid refresh generations, explicit/
+pinned ledger predecessors, recent M backups, or foreign/collector directories.
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .refresh_stages.freshness_and_noop import (
     _is_valid_ledger_dir,
@@ -40,6 +41,7 @@ _COLLECTOR_MARKERS = (
     "runs.jsonl",
     "collector_receipt.json",
 )
+_PINNED_PREDECESSORS_FILE = ".gc_pinned_predecessors.json"
 
 
 def _receipt_epoch(entry: Path) -> Optional[float]:
@@ -73,22 +75,31 @@ def _collect_symlink_protected_top_names(runtime_dir: Path) -> Tuple[Set[str], b
     except OSError:
         return protected, True
 
-    def _mark_path(p: Path) -> None:
-        nonlocal scan_incomplete
+    def _record_under_root(candidate_path: Path) -> None:
         try:
-            rel = p.relative_to(runtime_dir)
+            rel = candidate_path.relative_to(runtime_dir)
             if rel.parts:
                 protected.add(rel.parts[0])
         except ValueError:
             pass
         try:
-            rel_res = p.resolve().relative_to(runtime_resolved)
+            rel_res = candidate_path.relative_to(runtime_resolved)
             if rel_res.parts:
                 protected.add(rel_res.parts[0])
-        except OSError:
-            scan_incomplete = True
         except ValueError:
             pass
+
+    def _mark_path(p: Path) -> None:
+        nonlocal scan_incomplete
+        _record_under_root(p)
+        try:
+            raw_link = os.readlink(p)
+            link_target = Path(raw_link) if os.path.isabs(raw_link) else (p.parent / raw_link)
+            normalized_target = Path(os.path.normpath(str(link_target)))
+            _record_under_root(normalized_target)
+            _record_under_root(p.resolve(strict=False))
+        except OSError:
+            scan_incomplete = True
 
     def _on_walk_error(_err: OSError) -> None:
         nonlocal scan_incomplete
@@ -108,6 +119,38 @@ def _collect_symlink_protected_top_names(runtime_dir: Path) -> Tuple[Set[str], b
     return protected, scan_incomplete
 
 
+def _collect_pinned_predecessors(
+    runtime_dir: Path,
+    protect_dirs: Sequence[Path | str] = (),
+) -> Set[str]:
+    pinned: Set[str] = set()
+    try:
+        runtime_resolved = runtime_dir.resolve()
+    except OSError:
+        return pinned
+
+    pin_file = runtime_dir / _PINNED_PREDECESSORS_FILE
+    if pin_file.is_file() and not pin_file.is_symlink():
+        try:
+            data = json.loads(pin_file.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, str) and item.strip():
+                        pinned.add(item.strip())
+        except (OSError, ValueError):
+            pass
+
+    for raw in protect_dirs or ():
+        p = Path(raw)
+        try:
+            rel = p.resolve(strict=False).relative_to(runtime_resolved)
+            if rel.parts:
+                pinned.add(rel.parts[0])
+        except (OSError, ValueError):
+            pass
+    return pinned
+
+
 def _is_engine_owned_legacy_dir(entry: Path) -> bool:
     """Return True only if entry has clear Engine publication artifacts and zero Collector markers."""
     if not entry.is_dir() or entry.is_symlink():
@@ -123,6 +166,26 @@ def _is_engine_owned_legacy_dir(entry: Path) -> bool:
     return has_receipt and has_pub
 
 
+def _is_refresh_lock_held(runtime_dir: Path, name: str) -> bool:
+    lock_path = runtime_dir / f".{name}.refresh-lock"
+    if not lock_path.exists() or lock_path.is_symlink():
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+                return False
+            except BlockingIOError:
+                return True
+    except OSError:
+        return False
+
+
 def prune_instance_runtime(
     runtime_dir: Path | str,
     *,
@@ -130,6 +193,7 @@ def prune_instance_runtime(
     keep_backups: int = 2,
     apply: bool = False,
     include_legacy_collector_dirs: bool = False,
+    protect_dirs: Sequence[Path | str] = (),
 ) -> Dict[str, Any]:
     """Safely prune stale refresh_out and .bak_* directories under runtime_dir."""
     if int(keep_generations) < 1:
@@ -142,7 +206,11 @@ def prune_instance_runtime(
         raise ValueError("RUNTIME_DIR_NOT_FOUND")
 
     symlink_protected, scan_incomplete = _collect_symlink_protected_top_names(root)
-    children = sorted(root.iterdir(), key=lambda p: p.name)
+    pinned_predecessors = _collect_pinned_predecessors(root, protect_dirs=protect_dirs)
+    children = sorted(
+        (p for p in root.iterdir() if not p.name.startswith(".")),
+        key=lambda p: p.name,
+    )
     probe_sentinel = root / ".gc_ledger_probe_sentinel"
     active_ledger_prev = _resolve_ledger_previous_dir(probe_sentinel, root / ".nonexistent_tx_prev", None)
     active_ledger_prev_name: Optional[str] = None
@@ -163,10 +231,16 @@ def prune_instance_runtime(
         if (
             entry.is_symlink()
             or name in symlink_protected
+            or name in pinned_predecessors
             or name in _CORE_PROTECTED_NAMES
             or name.startswith("seed_")
         ):
-            reason = "symlink_or_target" if (entry.is_symlink() or name in symlink_protected) else "core_protected"
+            if entry.is_symlink() or name in symlink_protected:
+                reason = "symlink_or_target"
+            elif name in pinned_predecessors:
+                reason = "pinned_ledger_predecessor"
+            else:
+                reason = "core_protected"
             entries_by_name[name] = {"name": name, "action": "PROTECTED", "reason": reason}
             continue
 
@@ -286,28 +360,57 @@ def prune_instance_runtime(
             name for name, item in sorted(entries_by_name.items())
             if item["action"] == "CANDIDATE_DELETE"
         ]
-        for name in candidate_names:
-            fresh_protected, fresh_incomplete = _collect_symlink_protected_top_names(root)
-            if fresh_incomplete:
-                scan_incomplete = True
-                for rem_name in candidate_names:
-                    if rem_name not in deleted and entries_by_name[rem_name]["action"] == "CANDIDATE_DELETE":
-                        entries_by_name[rem_name]["action"] = "PROTECTED"
-                        entries_by_name[rem_name]["reason"] = "incomplete_reference_scan_fail_closed"
-                break
-            if name in fresh_protected:
-                entries_by_name[name]["action"] = "PROTECTED"
-                entries_by_name[name]["reason"] = "symlink_or_target_reverified"
-                continue
-            target = root / name
-            if target.is_symlink() or not target.exists():
-                continue
-            if target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink()
-            entries_by_name[name]["deleted"] = True
-            deleted.append(name)
+        gc_lock_path = root / ".runtime-gc.lock"
+        gc_fd = os.open(gc_lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(gc_fd, "wb") as gc_lock:
+            fcntl.flock(gc_lock, fcntl.LOCK_EX)
+            for name in candidate_names:
+                fresh_protected, fresh_incomplete = _collect_symlink_protected_top_names(root)
+                if fresh_incomplete:
+                    scan_incomplete = True
+                    for rem_name in candidate_names:
+                        if rem_name not in deleted and entries_by_name[rem_name]["action"] == "CANDIDATE_DELETE":
+                            entries_by_name[rem_name]["action"] = "PROTECTED"
+                            entries_by_name[rem_name]["reason"] = "incomplete_reference_scan_fail_closed"
+                    break
+                if name in fresh_protected:
+                    entries_by_name[name]["action"] = "PROTECTED"
+                    entries_by_name[name]["reason"] = "symlink_or_target_reverified"
+                    continue
+                if _is_refresh_lock_held(root, name):
+                    entries_by_name[name]["action"] = "PROTECTED"
+                    entries_by_name[name]["reason"] = "active_refresh_lock_held"
+                    continue
+                target = root / name
+                if target.is_symlink() or not target.exists():
+                    continue
+                tombstone = root / f".gc-trash-{name}-{os.getpid()}"
+                try:
+                    os.rename(target, tombstone)
+                except OSError:
+                    continue
+                post_protected, post_incomplete = _collect_symlink_protected_top_names(root)
+                if post_incomplete or name in post_protected:
+                    try:
+                        os.rename(tombstone, target)
+                    except OSError:
+                        pass
+                    if post_incomplete:
+                        scan_incomplete = True
+                        for rem_name in candidate_names:
+                            if rem_name not in deleted and entries_by_name[rem_name]["action"] == "CANDIDATE_DELETE":
+                                entries_by_name[rem_name]["action"] = "PROTECTED"
+                                entries_by_name[rem_name]["reason"] = "incomplete_reference_scan_fail_closed"
+                        break
+                    entries_by_name[name]["action"] = "PROTECTED"
+                    entries_by_name[name]["reason"] = "symlink_or_target_reverified"
+                    continue
+                if tombstone.is_dir() and not tombstone.is_symlink():
+                    shutil.rmtree(tombstone)
+                elif tombstone.exists():
+                    tombstone.unlink()
+                entries_by_name[name]["deleted"] = True
+                deleted.append(name)
 
     ordered_entries = [entries_by_name[k] for k in sorted(entries_by_name)]
     summary = {
