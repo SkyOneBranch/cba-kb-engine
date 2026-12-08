@@ -1,9 +1,11 @@
 """Safe runtime directory GC with 5-layer whitelist and dry-run default (REQ-269 M4).
 
 100% Python stdlib.
-Never deletes symlinks or their resolved targets, ``approved``, ``snapshots``,
-``v260_shards``, ``briefing_state``, ``engine_current``, ``seed_*``, recent N
-refresh generations, recent M backups, or foreign/collector/unknown directories.
+Never deletes symlinks or their resolved targets (at any depth, fail-closed on
+incomplete scan), ``approved``, ``snapshots``, ``v260_shards``, ``briefing_state``,
+``engine_current``, ``seed_*``, recent N valid refresh generations (preserving
+cross-generation ledger predecessors), recent M backups, or foreign/collector/
+unknown directories.
 """
 from __future__ import annotations
 
@@ -13,7 +15,9 @@ import os
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+
+from .refresh_stages.freshness_and_noop import _is_valid_ledger_dir, _parse_iso_epoch
 
 _CORE_PROTECTED_NAMES = frozenset({
     "approved",
@@ -25,6 +29,8 @@ _CORE_PROTECTED_NAMES = frozenset({
 _REFRESH_OUT_RE = re.compile(r"^v[0-9A-Za-z._-]+_refresh_out$")
 _BACKUP_DIR_RE = re.compile(r"^(?:v[0-9A-Za-z._-]+_refresh_out|v260_shards)\.bak_.*$")
 _LEGACY_COLLECTOR_RE = re.compile(r"^v0\d+(?:[._-].*)?$")
+_COLLECTOR_MARKERS = ("collector_state.json", "collector_shard_manifest.json", "runs")
+_ENGINE_MARKERS = ("refresh_receipt.json", "published_projection_view.json")
 
 
 def _receipt_epoch(entry: Path) -> Optional[float]:
@@ -49,11 +55,17 @@ def _receipt_epoch(entry: Path) -> Optional[float]:
     return dt.timestamp()
 
 
-def _collect_symlink_protected_top_names(runtime_dir: Path) -> Set[str]:
+def _collect_symlink_protected_top_names(runtime_dir: Path) -> Tuple[Set[str], bool]:
+    """Scan all depths under runtime_dir for symlinks and return (protected_top_names, scan_incomplete)."""
     protected: Set[str] = set()
-    runtime_resolved = runtime_dir.resolve()
+    scan_incomplete = False
+    try:
+        runtime_resolved = runtime_dir.resolve()
+    except OSError:
+        return protected, True
 
     def _mark_path(p: Path) -> None:
+        nonlocal scan_incomplete
         try:
             rel = p.relative_to(runtime_dir)
             if rel.parts:
@@ -64,23 +76,37 @@ def _collect_symlink_protected_top_names(runtime_dir: Path) -> Set[str]:
             rel_res = p.resolve().relative_to(runtime_resolved)
             if rel_res.parts:
                 protected.add(rel_res.parts[0])
-        except (OSError, ValueError):
+        except OSError:
+            scan_incomplete = True
+        except ValueError:
             pass
 
-    for root, dirs, files in os.walk(runtime_dir, topdown=True, followlinks=False):
+    def _on_walk_error(_err: OSError) -> None:
+        nonlocal scan_incomplete
+        scan_incomplete = True
+
+    for root, dirs, files in os.walk(
+        runtime_dir,
+        topdown=True,
+        followlinks=False,
+        onerror=_on_walk_error,
+    ):
         root_p = Path(root)
         for name in list(dirs) + list(files):
             candidate = root_p / name
             if candidate.is_symlink():
                 _mark_path(candidate)
-        # Do not descend too deep into large shard trees; 2 levels covers approved/current, etc.
-        try:
-            depth = len(root_p.relative_to(runtime_dir).parts)
-        except ValueError:
-            depth = 0
-        if depth >= 2:
-            dirs[:] = []
-    return protected
+    return protected, scan_incomplete
+
+
+def _is_engine_owned_legacy_dir(entry: Path) -> bool:
+    """Return True only if entry has Engine artifacts and zero Collector ownership markers."""
+    if not entry.is_dir() or entry.is_symlink():
+        return False
+    for marker in _COLLECTOR_MARKERS:
+        if (entry / marker).exists() or (entry / marker).is_symlink():
+            return False
+    return any((entry / m).is_file() and not (entry / m).is_symlink() for m in _ENGINE_MARKERS)
 
 
 def prune_instance_runtime(
@@ -101,10 +127,12 @@ def prune_instance_runtime(
     if not root.is_dir() or root.is_symlink():
         raise ValueError("RUNTIME_DIR_NOT_FOUND")
 
-    symlink_protected = _collect_symlink_protected_top_names(root)
+    symlink_protected, scan_incomplete = _collect_symlink_protected_top_names(root)
     children = sorted(root.iterdir(), key=lambda p: p.name)
+    probe_sentinel = root / ".gc_ledger_probe_sentinel"
 
-    generations: List[Tuple[Tuple[float, float, str], Path]] = []
+    valid_generations: List[Tuple[Tuple[float, float, str], Path]] = []
+    incomplete_generations: List[Tuple[Tuple[float, float, str], Path]] = []
     backups: List[Tuple[Tuple[float, str], Path]] = []
     entries_by_name: Dict[str, Dict[str, Any]] = {}
 
@@ -122,9 +150,17 @@ def prune_instance_runtime(
 
         if _REFRESH_OUT_RE.match(name) and entry.is_dir():
             mtime = entry.stat().st_mtime
-            rec_ts = _receipt_epoch(entry)
-            sort_key = (rec_ts if rec_ts is not None else mtime, mtime, name)
-            generations.append((sort_key, entry))
+            valid_info = _is_valid_ledger_dir(entry, probe_sentinel)
+            if valid_info is not None:
+                _, cp_obj, cand_mtime = valid_info
+                freshness = cp_obj.get("freshness") if isinstance(cp_obj.get("freshness"), Mapping) else {}
+                cp_ts = _parse_iso_epoch(cp_obj.get("refreshed_at") or freshness.get("checked_at"))
+                rec_ts = _receipt_epoch(entry)
+                primary_ts = cp_ts if cp_ts is not None else (rec_ts if rec_ts is not None else cand_mtime)
+                valid_generations.append(((primary_ts, cand_mtime, name), entry))
+            else:
+                rec_ts = _receipt_epoch(entry)
+                incomplete_generations.append(((rec_ts if rec_ts is not None else mtime, mtime, name), entry))
             continue
 
         if _BACKUP_DIR_RE.match(name) and entry.is_dir():
@@ -133,11 +169,18 @@ def prune_instance_runtime(
             continue
 
         if include_legacy_collector_dirs and _LEGACY_COLLECTOR_RE.match(name) and entry.is_dir():
-            entries_by_name[name] = {
-                "name": name,
-                "action": "CANDIDATE_DELETE",
-                "reason": "legacy_collector_dir_opted_in",
-            }
+            if _is_engine_owned_legacy_dir(entry):
+                entries_by_name[name] = {
+                    "name": name,
+                    "action": "CANDIDATE_DELETE",
+                    "reason": "legacy_engine_owned_dir_opted_in",
+                }
+            else:
+                entries_by_name[name] = {
+                    "name": name,
+                    "action": "SKIPPED_FOREIGN_DOMAIN",
+                    "reason": "collector_owned_directory_protected",
+                }
             continue
 
         entries_by_name[name] = {
@@ -146,20 +189,42 @@ def prune_instance_runtime(
             "reason": "collector_or_unrecognized_entry",
         }
 
-    generations.sort(key=lambda item: item[0], reverse=True)
-    for idx, (_, entry) in enumerate(generations):
-        if idx < int(keep_generations):
-            entries_by_name[entry.name] = {
-                "name": entry.name,
-                "action": "KEEP_RECENT",
-                "reason": f"recent_generation_rank_{idx + 1}",
-            }
-        else:
+    if valid_generations:
+        valid_generations.sort(key=lambda item: item[0], reverse=True)
+        for idx, (_, entry) in enumerate(valid_generations):
+            if idx < int(keep_generations):
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "KEEP_RECENT",
+                    "reason": f"recent_valid_generation_rank_{idx + 1}",
+                }
+            else:
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "CANDIDATE_DELETE",
+                    "reason": f"stale_valid_generation_rank_{idx + 1}",
+                }
+        for _, entry in incomplete_generations:
             entries_by_name[entry.name] = {
                 "name": entry.name,
                 "action": "CANDIDATE_DELETE",
-                "reason": f"stale_generation_rank_{idx + 1}",
+                "reason": "incomplete_generation_superseded_by_valid",
             }
+    else:
+        incomplete_generations.sort(key=lambda item: item[0], reverse=True)
+        for idx, (_, entry) in enumerate(incomplete_generations):
+            if idx < int(keep_generations):
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "KEEP_RECENT",
+                    "reason": f"recent_generation_rank_{idx + 1}",
+                }
+            else:
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "CANDIDATE_DELETE",
+                    "reason": f"stale_generation_rank_{idx + 1}",
+                }
 
     backups.sort(key=lambda item: item[0], reverse=True)
     for idx, (_, entry) in enumerate(backups):
@@ -176,20 +241,32 @@ def prune_instance_runtime(
                 "reason": f"stale_backup_rank_{idx + 1}",
             }
 
+    if scan_incomplete:
+        for item in entries_by_name.values():
+            if item["action"] == "CANDIDATE_DELETE":
+                item["action"] = "PROTECTED"
+                item["reason"] = "incomplete_reference_scan_fail_closed"
+
     deleted: List[str] = []
-    if apply:
-        for name, item in sorted(entries_by_name.items()):
-            if item["action"] != "CANDIDATE_DELETE":
-                continue
-            target = root / name
-            if target.is_symlink() or not target.exists():
-                continue
-            if target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink()
-            item["deleted"] = True
-            deleted.append(name)
+    if apply and not scan_incomplete:
+        fresh_protected, fresh_incomplete = _collect_symlink_protected_top_names(root)
+        if not fresh_incomplete:
+            for name, item in sorted(entries_by_name.items()):
+                if item["action"] != "CANDIDATE_DELETE":
+                    continue
+                if name in fresh_protected:
+                    item["action"] = "PROTECTED"
+                    item["reason"] = "symlink_or_target_reverified"
+                    continue
+                target = root / name
+                if target.is_symlink() or not target.exists():
+                    continue
+                if target.is_dir():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+                item["deleted"] = True
+                deleted.append(name)
 
     ordered_entries = [entries_by_name[k] for k in sorted(entries_by_name)]
     summary = {
@@ -203,6 +280,7 @@ def prune_instance_runtime(
     return {
         "runtime_dir": str(root),
         "applied": bool(apply),
+        "scan_incomplete": scan_incomplete,
         "keep_generations": int(keep_generations),
         "keep_backups": int(keep_backups),
         "deleted": deleted,

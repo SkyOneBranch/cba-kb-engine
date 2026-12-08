@@ -145,7 +145,7 @@ def filter_by_recipient_tier(payload: Any, recipient_tier: str = "public") -> An
                 return None
             out_d: Dict[str, Any] = {}
             for k, v in node.items():
-                if k == "raw_full_text":
+                if k in ("raw_full_text", "_linking_excerpt"):
                     continue
                 if k == "short_excerpt" and isinstance(v, str):
                     if _DOSSIER_INTERNAL_EXT_RE.search(v):
@@ -234,6 +234,8 @@ def _sanitize_value_for_tier(value: Any, tier: str) -> Any:
                 "attribute_provenance",
                 "provenance",
                 "source_file",
+                "raw_full_text",
+                "_linking_excerpt",
             ):
                 continue
             if "internal" in k_low or "needs_source" in k_low:
@@ -242,6 +244,13 @@ def _sanitize_value_for_tier(value: Any, tier: str) -> Any:
                 continue
 
             cleaned_v = _sanitize_value_for_tier(v, tier)
+            if (
+                str(tier or "").strip().lower() == "public"
+                and k_low == "short_excerpt"
+                and isinstance(cleaned_v, str)
+                and len(cleaned_v) > PUBLIC_EXCERPT_MAX_CHARS
+            ):
+                cleaned_v = cleaned_v[: PUBLIC_EXCERPT_MAX_CHARS - 1] + "…"
             if cleaned_v is None and isinstance(v, (str, dict)):
                 # Stripped internal/filename string or NEEDS_SOURCE/INTERNAL_CLUE nested dict
                 continue

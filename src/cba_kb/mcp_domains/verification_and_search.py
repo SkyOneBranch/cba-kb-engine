@@ -787,7 +787,7 @@ class _VerificationAndSearchMixin:
                 revoked_override.setdefault(skey, set()).add("mcp_public")
             _set_stricter_vis(skey, st.get("visibility"))
 
-        return query_changes_ledger(
+        result = query_changes_ledger(
             self.changes_ledger,
             tier=auth_context.effective_tier,
             current_generation_id=self.generation_id,
@@ -801,6 +801,7 @@ class _VerificationAndSearchMixin:
             visibility_override=vis_override,
             deleted_keys_override=del_override,
         )
+        return _sanitize_value_for_tier(result, auth_context.effective_tier)
 
     def list_evidence_resources(self, auth_context: AuthContext) -> List[Dict[str, Any]]:
         from ..evidence_search import tier_can_access_doc
