@@ -134,6 +134,8 @@ def normalize_content_envelopes(
             or raw.get("content")
             or ""
         ).strip()
+        raw_linking = str(raw.get("_linking_excerpt") or "").strip()
+        full_excerpt = raw_linking or excerpt
 
         sig = _canonical_source_sig(src_url, pub_s)
         existing = by_id.get(env_id) or (by_sig.get(sig) if sig is not None else None)
@@ -169,10 +171,10 @@ def normalize_content_envelopes(
 
             if not existing.get("title") and title:
                 existing["title"] = title
-            if not existing.get("short_excerpt") and excerpt:
-                existing["short_excerpt"] = truncate_public_excerpt(excerpt)
-            if not existing.get("_linking_excerpt") and len(excerpt) > PUBLIC_EXCERPT_MAX_CHARS:
-                existing["_linking_excerpt"] = excerpt
+            if not existing.get("short_excerpt") and full_excerpt:
+                existing["short_excerpt"] = truncate_public_excerpt(full_excerpt)
+                if len(full_excerpt) > PUBLIC_EXCERPT_MAX_CHARS:
+                    existing["_linking_excerpt"] = full_excerpt
             if not existing.get("explicit_game_id") and raw.get("explicit_game_id"):
                 existing["explicit_game_id"] = str(raw.get("explicit_game_id")).strip()
             return
@@ -184,15 +186,15 @@ def normalize_content_envelopes(
             "author_name": str(raw.get("author_name") or raw.get("author") or "").strip(),
             "published_at": pub_s or None,
             "title": title,
-            "short_excerpt": truncate_public_excerpt(excerpt),
+            "short_excerpt": truncate_public_excerpt(full_excerpt),
             "source_url": src_url,
             "mentioned_clubs": list(raw.get("mentioned_clubs") or ()),
             "mentioned_persons": list(raw.get("mentioned_persons") or ()),
             "explicit_game_id": str(raw.get("explicit_game_id") or "").strip() or None,
             "sensitivity_domain": str(raw.get("sensitivity_domain") or "public").strip() or "public",
         }
-        if len(excerpt) > PUBLIC_EXCERPT_MAX_CHARS:
-            item["_linking_excerpt"] = excerpt
+        if len(full_excerpt) > PUBLIC_EXCERPT_MAX_CHARS:
+            item["_linking_excerpt"] = full_excerpt
         for gov_key in (
             "visibility",
             "visibility_policy",

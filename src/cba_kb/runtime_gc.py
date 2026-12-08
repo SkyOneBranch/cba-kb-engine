@@ -1,11 +1,11 @@
 """Safe runtime directory GC with 5-layer whitelist and dry-run default (REQ-269 M4).
 
 100% Python stdlib.
-Never deletes symlinks or their resolved targets (at any depth, fail-closed on
-incomplete scan), ``approved``, ``snapshots``, ``v260_shards``, ``briefing_state``,
-``engine_current``, ``seed_*``, recent N valid refresh generations (preserving
-cross-generation ledger predecessors), recent M backups, or foreign/collector/
-unknown directories.
+Never deletes symlinks or their resolved targets (at any depth, with per-item
+re-verification and fail-closed on incomplete scan), ``approved``, ``snapshots``,
+``v260_shards``, ``briefing_state``, ``engine_current``, ``seed_*``, recent N
+valid refresh generations (preserving active cross-generation ledger
+predecessors), recent M backups, or foreign/collector/unknown directories.
 """
 from __future__ import annotations
 
@@ -17,7 +17,11 @@ import re
 import shutil
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
-from .refresh_stages.freshness_and_noop import _is_valid_ledger_dir, _parse_iso_epoch
+from .refresh_stages.freshness_and_noop import (
+    _is_valid_ledger_dir,
+    _parse_iso_epoch,
+    _resolve_ledger_previous_dir,
+)
 
 _CORE_PROTECTED_NAMES = frozenset({
     "approved",
@@ -29,8 +33,13 @@ _CORE_PROTECTED_NAMES = frozenset({
 _REFRESH_OUT_RE = re.compile(r"^v[0-9A-Za-z._-]+_refresh_out$")
 _BACKUP_DIR_RE = re.compile(r"^(?:v[0-9A-Za-z._-]+_refresh_out|v260_shards)\.bak_.*$")
 _LEGACY_COLLECTOR_RE = re.compile(r"^v0\d+(?:[._-].*)?$")
-_COLLECTOR_MARKERS = ("collector_state.json", "collector_shard_manifest.json", "runs")
-_ENGINE_MARKERS = ("refresh_receipt.json", "published_projection_view.json")
+_COLLECTOR_MARKERS = (
+    "collector_state.json",
+    "collector_shard_manifest.json",
+    "runs",
+    "runs.jsonl",
+    "collector_receipt.json",
+)
 
 
 def _receipt_epoch(entry: Path) -> Optional[float]:
@@ -100,13 +109,18 @@ def _collect_symlink_protected_top_names(runtime_dir: Path) -> Tuple[Set[str], b
 
 
 def _is_engine_owned_legacy_dir(entry: Path) -> bool:
-    """Return True only if entry has Engine artifacts and zero Collector ownership markers."""
+    """Return True only if entry has clear Engine publication artifacts and zero Collector markers."""
     if not entry.is_dir() or entry.is_symlink():
         return False
     for marker in _COLLECTOR_MARKERS:
         if (entry / marker).exists() or (entry / marker).is_symlink():
             return False
-    return any((entry / m).is_file() and not (entry / m).is_symlink() for m in _ENGINE_MARKERS)
+    has_receipt = (entry / "refresh_receipt.json").is_file() and not (entry / "refresh_receipt.json").is_symlink()
+    has_pub = (
+        ((entry / "published_projection_view.json").is_file() and not (entry / "published_projection_view.json").is_symlink())
+        or ((entry / "shards" / "shard_manifest.json").is_file() and not (entry / "shards" / "shard_manifest.json").is_symlink())
+    )
+    return has_receipt and has_pub
 
 
 def prune_instance_runtime(
@@ -130,6 +144,14 @@ def prune_instance_runtime(
     symlink_protected, scan_incomplete = _collect_symlink_protected_top_names(root)
     children = sorted(root.iterdir(), key=lambda p: p.name)
     probe_sentinel = root / ".gc_ledger_probe_sentinel"
+    active_ledger_prev = _resolve_ledger_previous_dir(probe_sentinel, root / ".nonexistent_tx_prev", None)
+    active_ledger_prev_name: Optional[str] = None
+    if active_ledger_prev is not None:
+        try:
+            if active_ledger_prev.parent.resolve() == root.resolve():
+                active_ledger_prev_name = active_ledger_prev.name
+        except OSError:
+            pass
 
     valid_generations: List[Tuple[Tuple[float, float, str], Path]] = []
     incomplete_generations: List[Tuple[Tuple[float, float, str], Path]] = []
@@ -150,13 +172,16 @@ def prune_instance_runtime(
 
         if _REFRESH_OUT_RE.match(name) and entry.is_dir():
             mtime = entry.stat().st_mtime
-            valid_info = _is_valid_ledger_dir(entry, probe_sentinel)
+            valid_info = (
+                _is_valid_ledger_dir(entry, probe_sentinel.resolve(strict=False))
+                if name.startswith("v2")
+                else None
+            )
             if valid_info is not None:
                 _, cp_obj, cand_mtime = valid_info
                 freshness = cp_obj.get("freshness") if isinstance(cp_obj.get("freshness"), Mapping) else {}
                 cp_ts = _parse_iso_epoch(cp_obj.get("refreshed_at") or freshness.get("checked_at"))
-                rec_ts = _receipt_epoch(entry)
-                primary_ts = cp_ts if cp_ts is not None else (rec_ts if rec_ts is not None else cand_mtime)
+                primary_ts = cp_ts if cp_ts is not None else cand_mtime
                 valid_generations.append(((primary_ts, cand_mtime, name), entry))
             else:
                 rec_ts = _receipt_epoch(entry)
@@ -226,6 +251,14 @@ def prune_instance_runtime(
                     "reason": f"stale_generation_rank_{idx + 1}",
                 }
 
+    if active_ledger_prev_name and active_ledger_prev_name in entries_by_name:
+        if entries_by_name[active_ledger_prev_name]["action"] == "CANDIDATE_DELETE":
+            entries_by_name[active_ledger_prev_name] = {
+                "name": active_ledger_prev_name,
+                "action": "KEEP_RECENT",
+                "reason": "active_ledger_predecessor_protected",
+            }
+
     backups.sort(key=lambda item: item[0], reverse=True)
     for idx, (_, entry) in enumerate(backups):
         if idx < int(keep_backups):
@@ -249,24 +282,32 @@ def prune_instance_runtime(
 
     deleted: List[str] = []
     if apply and not scan_incomplete:
-        fresh_protected, fresh_incomplete = _collect_symlink_protected_top_names(root)
-        if not fresh_incomplete:
-            for name, item in sorted(entries_by_name.items()):
-                if item["action"] != "CANDIDATE_DELETE":
-                    continue
-                if name in fresh_protected:
-                    item["action"] = "PROTECTED"
-                    item["reason"] = "symlink_or_target_reverified"
-                    continue
-                target = root / name
-                if target.is_symlink() or not target.exists():
-                    continue
-                if target.is_dir():
-                    shutil.rmtree(target)
-                else:
-                    target.unlink()
-                item["deleted"] = True
-                deleted.append(name)
+        candidate_names = [
+            name for name, item in sorted(entries_by_name.items())
+            if item["action"] == "CANDIDATE_DELETE"
+        ]
+        for name in candidate_names:
+            fresh_protected, fresh_incomplete = _collect_symlink_protected_top_names(root)
+            if fresh_incomplete:
+                scan_incomplete = True
+                for rem_name in candidate_names:
+                    if rem_name not in deleted and entries_by_name[rem_name]["action"] == "CANDIDATE_DELETE":
+                        entries_by_name[rem_name]["action"] = "PROTECTED"
+                        entries_by_name[rem_name]["reason"] = "incomplete_reference_scan_fail_closed"
+                break
+            if name in fresh_protected:
+                entries_by_name[name]["action"] = "PROTECTED"
+                entries_by_name[name]["reason"] = "symlink_or_target_reverified"
+                continue
+            target = root / name
+            if target.is_symlink() or not target.exists():
+                continue
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+            entries_by_name[name]["deleted"] = True
+            deleted.append(name)
 
     ordered_entries = [entries_by_name[k] for k in sorted(entries_by_name)]
     summary = {
