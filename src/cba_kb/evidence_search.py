@@ -382,6 +382,9 @@ def tier_can_access_doc(doc: Mapping[str, Any], tier: str) -> bool:
             return False
         if ep in ("INTERNAL_CLUE", "NEEDS_SOURCE"):
             return False
+        urs_cm = str(doc.get("usage_rights_stage") or "").strip().upper()
+        if urs_cm and urs_cm != "PUBLIC_QUOTE_ALLOWED":
+            return False
         if doc.get("original_verified") is False:
             return False
     return True
@@ -721,8 +724,17 @@ def build_evidence_corpus_records(
         c_sha = str(chunk.get("raw_sha256") or "").strip().lower()
         if c_sha:
             seen_shas.add(c_sha)
+        chunk_puids = [str(u).strip() for u in (chunk.get("person_uids") or ()) if str(u).strip()]
+        has_grass_or_minor = bool(chunk.get("is_minor")) or any(
+            u.upper().startswith("PERS-GRASS-") for u in chunk_puids
+        )
         orig_ok = _sha_is_verified(c_sha, chunk) if c_sha else True
-        is_pub = bool(c_vis_raw == "public_safe" and c_urs == "PUBLIC_QUOTE_ALLOWED" and orig_ok)
+        is_pub = bool(
+            c_vis_raw == "public_safe"
+            and c_urs == "PUBLIC_QUOTE_ALLOWED"
+            and orig_ok
+            and not has_grass_or_minor
+        )
         c_vis = "public_safe" if is_pub else ("club_media" if c_vis_raw == "club_media" else "internal_full")
         s_page_raw = chunk.get("source_page")
         s_page = int(s_page_raw) if isinstance(s_page_raw, int) and not isinstance(s_page_raw, bool) else None
@@ -1321,16 +1333,26 @@ def read_evidence_paragraphs(
     target_page_req = source_page if source_page is not None else page_number
 
     cw = max(0, min(5, int(context_window if context_window is not None else 1)))
-    if paragraph_index is not None:
-        if int(paragraph_index) in pi_list:
+    if target_page_req is not None and sp_list:
+        t_page_int = int(target_page_req)
+        if t_page_int not in sp_list:
+            raise ValueError(f"EVIDENCE_PAGE_NOT_FOUND:{sid}:{t_page_int}")
+        page_idx = sp_list.index(t_page_int)
+        if paragraph_index is not None:
+            p_req_int = int(paragraph_index)
+            expected_p = pi_list[page_idx] if page_idx < len(pi_list) and isinstance(pi_list[page_idx], int) else page_idx
+            if p_req_int != expected_p:
+                raise ValueError(f"EVIDENCE_COORDINATE_CONFLICT:{sid}:page={t_page_int}:para={p_req_int}")
+        idx = page_idx
+    elif paragraph_index is not None:
+        if pi_list:
+            if int(paragraph_index) not in pi_list:
+                raise ValueError(f"EVIDENCE_PARAGRAPH_NOT_FOUND:{sid}:{int(paragraph_index)}")
             idx = pi_list.index(int(paragraph_index))
         else:
             idx = max(0, min(len(paras) - 1, int(paragraph_index))) if paras else 0
     elif target_page_req is not None:
-        if int(target_page_req) in sp_list:
-            idx = sp_list.index(int(target_page_req))
-        else:
-            idx = max(0, min(len(paras) - 1, int(target_page_req) - 1)) if paras else 0
+        idx = max(0, min(len(paras) - 1, int(target_page_req) - 1)) if paras else 0
     else:
         idx = 0
 
@@ -2031,10 +2053,8 @@ def build_changes_ledger(
                     if (
                         not prev_uid
                         and cur_uid.startswith("PERS-")
-                        and str(prev_mr.get("season") or "") == str(r.get("season") or "")
-                        and str(prev_mr.get("organization_id") or "") == str(r.get("organization_id") or "")
-                        and str(prev_mr.get("player_name") or "") == str(r.get("player_name") or "")
-                        and str(prev_mr.get("contract_category") or "") == str(r.get("contract_category") or "")
+                        and {k: v for k, v in prev_mr.items() if k not in ("person_uid", "player_uid")}
+                        == {k: v for k, v in r.items() if k not in ("person_uid", "player_uid")}
                     ):
                         is_anchor_binding = True
                         uid_redirect_map[rk] = cur_uid

@@ -1,6 +1,7 @@
 """Stage 4 (REQ-270 E1) ten-year veteran dual-channel bridges & coach seat backfill."""
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -20,7 +21,7 @@ def collect_attested_history_seed_shas(
     *,
     extra_shas: Sequence[str] = (),
 ) -> Set[str]:
-    """Collect attested 64-hex SHAs from seed_v260_history directories and attested constants."""
+    """Collect attested 64-hex SHAs from seed_v260_history directories (recomputing content digest)."""
     out: Set[str] = set(ATTESTED_SEED_HISTORY_SHAS)
     for s in extra_shas:
         norm = str(s or "").strip().lower()
@@ -30,11 +31,16 @@ def collect_attested_history_seed_shas(
         files = getattr(item, "files", None)
         if not isinstance(files, Mapping):
             continue
-        for rel in files.keys():
+        for rel, blob in files.items():
             rel_s = str(rel or "").replace("\\", "/")
-            if rel_s.startswith("evidence/"):
-                stem = Path(rel_s).stem.strip().lower()
-                if _SHA64_RE.fullmatch(stem):
+            if not rel_s.startswith("evidence/"):
+                continue
+            p_rel = Path(rel_s)
+            if p_rel.suffix.lower() not in (".txt", ".json", ".csv"):
+                continue
+            stem = p_rel.stem.strip().lower()
+            if _SHA64_RE.fullmatch(stem) and isinstance(blob, (bytes, bytearray)):
+                if hashlib.sha256(blob).hexdigest() == stem:
                     out.add(stem)
     return out
 
@@ -148,7 +154,7 @@ def apply_ten_year_veteran_bridges(
                 },
             )
 
-    # Bidirectional coach seat backfill (never overwrite conflicting existing PERS-*)
+    # Bidirectional coach seat backfill (never overwrite conflicting existing PERS-* or absorb homonyms)
     name_to_uid: Dict[str, str] = {}
     ambiguous_names: Set[str] = set()
     for uid in coach_eligible_uids:
@@ -157,6 +163,20 @@ def apply_ten_year_veteran_bridges(
                 ambiguous_names.add(nm)
             else:
                 name_to_uid[nm] = uid
+    for p in persons:
+        if not isinstance(p, Mapping):
+            continue
+        puid = str(p.get("person_uid") or "").strip()
+        pnm = str(p.get("canonical_name") or "").strip()
+        if pnm and puid and pnm in name_to_uid and name_to_uid[pnm] != puid:
+            ambiguous_names.add(pnm)
+    for mrow in master_rows:
+        if not isinstance(mrow, Mapping):
+            continue
+        mnm = str(mrow.get("player_name") or "").strip()
+        muid = str(mrow.get("person_uid") or "").strip()
+        if mnm and mnm in name_to_uid and muid != name_to_uid[mnm]:
+            ambiguous_names.add(mnm)
     for nm in ambiguous_names:
         name_to_uid.pop(nm, None)
 

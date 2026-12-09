@@ -2,25 +2,39 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+import re
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _valid_sourced_sha(raw_sha: Any, verified_shas: Optional[Set[str] | frozenset[str]]) -> bool:
+    sha = str(raw_sha or "").strip().lower()
+    if not _HEX64_RE.fullmatch(sha):
+        return False
+    if verified_shas is not None:
+        return sha in {str(s).strip().lower() for s in verified_shas}
+    return True
 
 
 def build_club_honest_slots(
     org_id: str,
     club_honor_entry: Optional[Mapping[str, Any]],
+    *,
+    verified_shas: Optional[Set[str] | frozenset[str]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Build 21-club honest slots for retired_jerseys and historical_head_coaches."""
     entry = club_honor_entry if isinstance(club_honor_entry, Mapping) else {}
     rj_items = [
         copy.deepcopy(dict(x))
         for x in (entry.get("retired_jerseys") or ())
-        if isinstance(x, Mapping) and str(x.get("raw_sha256") or "").strip()
+        if isinstance(x, Mapping) and _valid_sourced_sha(x.get("raw_sha256"), verified_shas)
     ]
     hhc_items = [
         copy.deepcopy(dict(x))
         for x in (entry.get("historical_head_coaches") or ())
         if isinstance(x, Mapping)
-        and str(x.get("raw_sha256") or "").strip()
+        and _valid_sourced_sha(x.get("raw_sha256"), verified_shas)
         and str(x.get("quote_span") or "").strip()
     ]
 
@@ -53,6 +67,7 @@ def filter_public_relationships(
     *,
     person_uid: str,
     minor_uids: set[str] | frozenset[str] = frozenset(),
+    minor_names: set[str] | frozenset[str] = frozenset(),
 ) -> List[Dict[str, Any]]:
     """Return sourced relationships excluding any involving minors."""
     out: List[Dict[str, Any]] = []
@@ -64,10 +79,33 @@ def filter_public_relationships(
         if bool(r.get("related_is_minor")) or bool(r.get("is_minor")):
             continue
         rel_uid = str(r.get("related_person_uid") or "").strip()
-        if rel_uid and (rel_uid in minor_uids or rel_uid.startswith("PERS-GRASS-")):
+        if rel_uid and (rel_uid in minor_uids or rel_uid.upper().startswith("PERS-GRASS-")):
+            continue
+        rel_name = str(r.get("related_person_name") or "").strip()
+        if rel_name and rel_name in minor_names:
             continue
         out.append(copy.deepcopy(dict(r)))
     return out
+
+
+def redact_minor_roster_entries(
+    entries: List[Dict[str, Any]],
+    *,
+    minor_uids: set[str] | frozenset[str] = frozenset(),
+    minor_names: set[str] | frozenset[str] = frozenset(),
+) -> List[Dict[str, Any]]:
+    """Strip exact birth_date from minor/grassroots roster ledger entries in public tier."""
+    cleaned: List[Dict[str, Any]] = []
+    for entry in entries:
+        e_copy = copy.deepcopy(entry)
+        puid = str(e_copy.get("person_uid") or "").strip()
+        pname = str(e_copy.get("player_name") or e_copy.get("canonical_name") or "").strip()
+        if bool(e_copy.get("is_minor")) or puid.upper().startswith("PERS-GRASS-") or puid in minor_uids or (pname and pname in minor_names):
+            bd = str(e_copy.pop("birth_date", "") or "").strip()
+            if bd and len(bd) >= 4 and bd[:4].isdigit() and "birth_year" not in e_copy:
+                e_copy["birth_year"] = int(bd[:4])
+        cleaned.append(e_copy)
+    return cleaned
 
 
 def compute_recent5_vs_season_delta(
@@ -75,7 +113,7 @@ def compute_recent5_vs_season_delta(
 ) -> Dict[str, Optional[float]]:
     """Compute deterministic recent-5 vs full-season average deltas (None if insufficient)."""
     rows = [g for g in (game_logs or ()) if isinstance(g, Mapping)]
-    if not rows:
+    if len(rows) <= 5:
         return {"pts_delta": None, "min_delta": None, "fg_pct_delta": None}
 
     sorted_rows = sorted(

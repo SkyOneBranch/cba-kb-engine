@@ -433,6 +433,28 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             _club_honors_doc = None
     _club_honors_doc = _synthesize_retired_jerseys_into_honors(staging, _club_honors_doc, clubs)
     _club_honors_doc = _synthesize_historical_head_coaches_into_honors(staging, _club_honors_doc, clubs)
+    _early_verified_shas = {
+        Path(_fk).stem.lower()
+        for _fk, _fblob in files.items()
+        if isinstance(_fk, str) and _fk.startswith("evidence/") and isinstance(_fblob, (bytes, bytearray))
+        and len(Path(_fk).stem) == 64 and hashlib.sha256(_fblob).hexdigest() == Path(_fk).stem.lower()
+    }
+    if isinstance(_club_honors_doc, dict) and isinstance(_club_honors_doc.get("clubs"), dict):
+        from ..mcp_domains.comparisons_and_slots import build_club_honest_slots
+
+        _honors_mutated = False
+        for _hk, _hv in list(_club_honors_doc["clubs"].items()):
+            if not isinstance(_hv, dict):
+                continue
+            _slots_chk = build_club_honest_slots(_hk, _hv, verified_shas=_early_verified_shas)
+            if _hv.get("retired_jerseys") != _slots_chk["retired_jerseys"]["items"]:
+                _hv["retired_jerseys"] = _slots_chk["retired_jerseys"]["items"]
+                _honors_mutated = True
+            if _hv.get("historical_head_coaches") != _slots_chk["historical_head_coaches"]["items"]:
+                _hv["historical_head_coaches"] = _slots_chk["historical_head_coaches"]["items"]
+                _honors_mutated = True
+        if _honors_mutated:
+            atomic(staging / "club_honors.json", json.dumps(_club_honors_doc, ensure_ascii=False, indent=2).encode("utf-8"))
 
     club_entries: List[Dict[str, Any]] = []
     for org in clubs:
@@ -637,6 +659,9 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "registration_method": m_row.get("registration_method"),
             "former_club_raw": m_row.get("former_club_raw"),
         }
+    from ..mcp_domains.comparisons_and_slots import build_club_honest_slots as _ppv_honest_slots
+
+    _honors_clubs_map = (_club_honors_doc.get("clubs") or {}) if isinstance(_club_honors_doc, Mapping) else {}
     projected_clubs = tuple(
         {
             "organization_id": str(c.get("organization_id") or ""),
@@ -644,6 +669,11 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "short_name": str(c.get("short_name") or ""),
             "status": str(c.get("status") or "ACTIVE"),
             "aliases": list(c.get("aliases") or ()),
+            **_ppv_honest_slots(
+                str(c.get("organization_id") or ""),
+                _honors_clubs_map.get(str(c.get("organization_id") or "")) if isinstance(_honors_clubs_map, Mapping) else None,
+                verified_shas=_early_verified_shas,
+            ),
         }
         for c in organizations
         if isinstance(c, Mapping) and c.get("organization_id")
