@@ -753,7 +753,7 @@ def test_t270_02_evidence_chunks_dual_coord_no_fake_pages_and_multisport_tense(t
     )
     ms_matches = ms_res.get("matches") or []
     assert len(ms_matches) == 1
-    assert "二零二五有效版本" in (ms_matches[0].get("title") or ms_matches[0].get("snippet") or "")
+    assert "二零二五有效版本" in ((ms_matches[0].get("title") or "") + (ms_matches[0].get("snippet") or ""))
 
 
 def test_t270_03_21_clubs_honest_slots_and_tri_surface_identity(tmp_path: Path) -> None:

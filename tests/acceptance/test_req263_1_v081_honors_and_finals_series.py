@@ -344,8 +344,8 @@ def test_ac263_1_h1_club_honors_section_and_championship_signal(tmp_path: Path) 
     assert "朱芳雨" in gd_html
     assert "总决赛MVP" in gd_html
     assert "胡明轩" in gd_html
-    # Empty retired_jerseys sub-table must not render
-    assert "退役球衣" not in gd_html
+    # Empty retired_jerseys sub-table must render honest UNCOLLECTED notice (v2.7.0 E3)
+    assert "暂未收录官方出处" in gd_html and "无退役球衣" not in gd_html
 
     # 0-title & 0-award club hides honors section entirely (Unknown != 0)
     assert "队史荣誉与官方奖项" not in qd_html
