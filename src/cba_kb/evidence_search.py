@@ -729,7 +729,7 @@ def build_evidence_corpus_records(
         has_grass_or_minor = (
             bool(chunk.get("is_minor"))
             or any(u.upper().startswith("PERS-GRASS-") for u in chunk_puids)
-            or bool(re.search(r"\bPERS-GRASS-[A-Za-z0-9_-]+\b", f"{chunk_title}\n{txt}", re.IGNORECASE))
+            or bool(re.search(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", f"{chunk_title}\n{txt}", re.IGNORECASE))
         )
         orig_ok = _sha_is_verified(c_sha, chunk) if c_sha else True
         is_pub = bool(

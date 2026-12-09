@@ -1587,12 +1587,27 @@ def run_semantic_invariants(
         _pub_vals = _public_stat_vals_by_uid.get(_p_stem_u, ())
         for _cv in _combine_vals_by_uid.get(_p_stem_u, ()):
             _scan_txt = _p_txt
+            _num_pat = _combine_num_re(_cv)
             if round(_cv, 4) in _pub_vals:
                 if _p_txt_non_stats is None:
                     _p_txt_non_stats = _html_stats_strip_re.sub(" ", _p_txt)
                 _scan_txt = _p_txt_non_stats
-            if _combine_num_re(_cv).search(_scan_txt):
+                if re.search(_num_pat.pattern + r"\s*%", _p_txt):
+                    _add_violation("INV-17", f"public_html_raw_combine_pct_leak:{_p_path.name}:{_cv:g}")
+            if _num_pat.search(_scan_txt):
                 _add_violation("INV-17", f"public_html_raw_combine_value_leak:{_p_path.name}:{_cv:g}")
+    def _collect_str_values(obj: Any) -> List[str]:
+        out_strs: List[str] = []
+        if isinstance(obj, str):
+            out_strs.append(obj)
+        elif isinstance(obj, Mapping):
+            for _v in obj.values():
+                out_strs.extend(_collect_str_values(_v))
+        elif isinstance(obj, (list, tuple)):
+            for _it in obj:
+                out_strs.extend(_collect_str_values(_it))
+        return out_strs
+
     for _pp in ppv_persons_list:
         _pp_json = json.dumps(_pp, ensure_ascii=False)
         if _pp.get("combine_metrics") or _combine_leak_re.search(_pp_json):
@@ -1603,6 +1618,12 @@ def run_semantic_invariants(
             if _k not in ("season_stats", "career_stats", "game_logs", "recent_games", "deterministic_comparisons")
         }
         _pp_non_stats_json = json.dumps(_pp_non_stats, ensure_ascii=False)
+        _pp_stat_notes_txt = "\n".join(
+            _s
+            for _sk in ("season_stats", "career_stats", "game_logs", "recent_games")
+            if _sk in _pp
+            for _s in _collect_str_values(_pp.get(_sk))
+        )
         _pp_bio_vals = {
             round(float(_pp[_bk]), 4)
             for _bk in ("height_cm", "weight_kg")
@@ -1611,7 +1632,8 @@ def run_semantic_invariants(
         for _cv in _combine_vals_by_uid.get(_pp_u, ()):
             if round(_cv, 4) in _pp_bio_vals:
                 continue
-            if _combine_num_re(_cv).search(_pp_non_stats_json):
+            _num_pat = _combine_num_re(_cv)
+            if _num_pat.search(_pp_non_stats_json) or (_pp_stat_notes_txt and _num_pat.search(_pp_stat_notes_txt)):
                 _add_violation("INV-17", f"ppv_raw_combine_value_leak:{_pp.get('person_uid')}:{_cv:g}")
     for _p in ds.persons:
         if isinstance(_p, Mapping) and _p.get("person_uid"):
@@ -1664,14 +1686,31 @@ def run_semantic_invariants(
         if str(_act_uid).startswith("PERS-GRASS-"):
             _add_violation("INV-18", f"grassroots_in_active_club_roster:{_act_uid}")
     _BIRTHDATE_KEYS = ("birth_date", "birthDate", "dob", "date_of_birth", "dateOfBirth", "birthday")
-    _grass_uid_text_re = re.compile(r"\bPERS-GRASS-[A-Za-z0-9_-]+\b", re.IGNORECASE)
+    _grass_uid_text_re = re.compile(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", re.IGNORECASE)
+
+    def _find_nested_iso_birthdate(obj: Any) -> Optional[str]:
+        if isinstance(obj, Mapping):
+            for _bdk in _BIRTHDATE_KEYS:
+                _bdv = str(obj.get(_bdk) or "").strip()
+                if _bdv and _iso_date_re.search(_bdv):
+                    return _bdk
+            for _v in obj.values():
+                _hit = _find_nested_iso_birthdate(_v)
+                if _hit:
+                    return _hit
+        elif isinstance(obj, (list, tuple)):
+            for _it in obj:
+                _hit = _find_nested_iso_birthdate(_it)
+                if _hit:
+                    return _hit
+        return None
+
     for _pp in ppv_persons_list:
         _pp_uid = str(_pp.get("person_uid") or "").strip()
         if _pp_uid in _minor_uids or _pp_uid.startswith("PERS-GRASS-"):
-            for _bdk in _BIRTHDATE_KEYS:
-                _bd = str(_pp.get(_bdk) or "").strip()
-                if _bd and _iso_date_re.search(_bd):
-                    _add_violation("INV-18", f"minor_exact_birthdate_in_ppv:{_pp_uid}:{_bdk}")
+            _hit_bdk = _find_nested_iso_birthdate(_pp)
+            if _hit_bdk:
+                _add_violation("INV-18", f"minor_exact_birthdate_in_ppv:{_pp_uid}:{_hit_bdk}")
     for _p in ds.persons:
         if isinstance(_p, Mapping) and _p.get("person_uid"):
             _puid = str(_p["person_uid"]).strip()
@@ -1692,10 +1731,9 @@ def run_semantic_invariants(
                         continue
                     _le_uid = str(_le.get("person_uid") or "").strip()
                     if bool(_le.get("is_minor")) or _le_uid in _minor_uids or _le_uid.startswith("PERS-GRASS-"):
-                        for _bdk in _BIRTHDATE_KEYS:
-                            _bdv = _le.get(_bdk)
-                            if _bdv and _iso_date_re.search(str(_bdv)):
-                                _add_violation("INV-18", f"minor_birthdate_in_club_{_le_field}:{_org.get('organization_id')}:{_le_uid}:{_bdk}")
+                        _hit_bdk = _find_nested_iso_birthdate(_le)
+                        if _hit_bdk:
+                            _add_violation("INV-18", f"minor_birthdate_in_club_{_le_field}:{_org.get('organization_id')}:{_le_uid}:{_hit_bdk}")
     for _edoc in getattr(ds, "evidence_docs", ()) or ():
         if not isinstance(_edoc, Mapping) or not (tier_can_access_doc(_edoc, "public") or tier_can_access_doc(_edoc, "club_media")):
             continue

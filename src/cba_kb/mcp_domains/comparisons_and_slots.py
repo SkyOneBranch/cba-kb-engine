@@ -96,19 +96,35 @@ def redact_minor_roster_entries(
     minor_uids: set[str] | frozenset[str] = frozenset(),
     minor_names: set[str] | frozenset[str] = frozenset(),
 ) -> List[Dict[str, Any]]:
-    """Strip exact birth_date variants from minor/grassroots roster ledger entries in public tier."""
+    """Strip exact birth_date variants (recursively) from minor/grassroots roster ledger entries."""
     birthdate_keys = ("birth_date", "birthDate", "dob", "date_of_birth", "dateOfBirth", "birthday")
+
+    def _strip_nested_birthdates(obj: Any) -> str:
+        first_found = ""
+        if isinstance(obj, dict):
+            for bdk in birthdate_keys:
+                if bdk in obj:
+                    val = str(obj.pop(bdk, "") or "").strip()
+                    if val and not first_found:
+                        first_found = val
+            for v in list(obj.values()):
+                nested = _strip_nested_birthdates(v)
+                if nested and not first_found:
+                    first_found = nested
+        elif isinstance(obj, list):
+            for item in obj:
+                nested = _strip_nested_birthdates(item)
+                if nested and not first_found:
+                    first_found = nested
+        return first_found
+
     cleaned: List[Dict[str, Any]] = []
     for entry in entries:
         e_copy = copy.deepcopy(entry)
         puid = str(e_copy.get("person_uid") or "").strip()
         pname = str(e_copy.get("player_name") or e_copy.get("canonical_name") or "").strip()
         if bool(e_copy.get("is_minor")) or puid.upper().startswith("PERS-GRASS-") or puid in minor_uids or (pname and pname in minor_names):
-            first_bd = ""
-            for bdk in birthdate_keys:
-                val = str(e_copy.pop(bdk, "") or "").strip()
-                if val and not first_bd:
-                    first_bd = val
+            first_bd = _strip_nested_birthdates(e_copy)
             if first_bd and len(first_bd) >= 4 and first_bd[:4].isdigit() and "birth_year" not in e_copy:
                 e_copy["birth_year"] = int(first_bd[:4])
         cleaned.append(e_copy)

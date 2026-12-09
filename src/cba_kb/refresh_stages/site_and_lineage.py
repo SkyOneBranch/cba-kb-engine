@@ -1215,6 +1215,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     verified_unmerge_credit_rows = [
         u for u in unmerge_rows
         if isinstance(u, Mapping)
+        and not str(u.get("decision_id") or "").strip()
         and any(
             verified_evidence(item, str(u.get(pk) or "").strip().lower())
             for pk in ("authority_proof_sha256", "raw_sha256", "evidence_sha256")
