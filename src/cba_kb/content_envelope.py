@@ -209,6 +209,8 @@ def normalize_content_envelopes(
             "public_rights_revoked",
             "revoked_channels",
             "raw_full_text",
+            "origin_source_key",
+            "usage_rights_stage",
         ):
             if gov_key in raw:
                 item[gov_key] = copy.deepcopy(raw[gov_key])

@@ -406,8 +406,43 @@ CONSUMABLE_DOMAIN_CONTRACTS: dict[str, dict[str, Any]] = {
     "retired_jerseys_sourced.jsonl": {
         "contract_family": "0.2.x",
         "required_fields": ("organization_id", "jersey_number", "player_name", "source_url", "raw_sha256"),
-        "optional_fields": ("schema", "note", "retired_year"),
+        "optional_fields": ("schema", "note", "retired_year", "quote_span", "record_id"),
         "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "historical_head_coaches_sourced.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": ("organization_id", "coach_name", "raw_sha256", "quote_span"),
+        "optional_fields": (
+            "schema", "record_id", "tenure_season_start", "tenure_season_end",
+            "role_code", "person_uid", "source_url", "source_page",
+        ),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
+    "evidence_chunks.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": ("chunk_id", "text", "visibility"),
+        "optional_fields": (
+            "schema", "doc_uid", "revision_family_id", "title", "raw_sha256", "text_sha256",
+            "source_page", "paragraph_index", "published_at", "captured_at", "source_url",
+            "authority_tier", "epistemic_status", "usage_rights_stage", "origin_source_key",
+            "organization_ids", "person_uids", "applicable_domains", "effective_from", "effective_to",
+        ),
+        "merge_strategy": "table_by_key",
+        "key_field": "chunk_id",
+        "historical": True,
+    },
+    "grassroots_registrations_2025.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": ("person_uid", "canonical_name"),
+        "optional_fields": (
+            "schema", "record_id", "gender", "birth_year", "birth_date", "is_minor",
+            "discipline", "season", "registering_unit", "dual_registering_unit",
+            "visibility", "raw_sha256", "source_page",
+        ),
+        "merge_strategy": "table_by_key",
+        "key_field": "person_uid",
         "historical": True,
     },
     "active_status_reconcile_signals.json": {

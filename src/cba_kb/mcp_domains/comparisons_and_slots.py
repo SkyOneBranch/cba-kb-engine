@@ -1,0 +1,179 @@
+"""Stage 4 (REQ-270 E3/E4/E5) 21-club honest slots, privacy filters & deterministic comparisons."""
+from __future__ import annotations
+
+import copy
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+
+def build_club_honest_slots(
+    org_id: str,
+    club_honor_entry: Optional[Mapping[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """Build 21-club honest slots for retired_jerseys and historical_head_coaches."""
+    entry = club_honor_entry if isinstance(club_honor_entry, Mapping) else {}
+    rj_items = [
+        copy.deepcopy(dict(x))
+        for x in (entry.get("retired_jerseys") or ())
+        if isinstance(x, Mapping) and str(x.get("raw_sha256") or "").strip()
+    ]
+    hhc_items = [
+        copy.deepcopy(dict(x))
+        for x in (entry.get("historical_head_coaches") or ())
+        if isinstance(x, Mapping)
+        and str(x.get("raw_sha256") or "").strip()
+        and str(x.get("quote_span") or "").strip()
+    ]
+
+    retired_jerseys = (
+        {"coverage_status": "SOURCED", "notice_zh": None, "items": rj_items}
+        if rj_items
+        else {
+            "coverage_status": "UNCOLLECTED_PENDING_SOURCE_ACQUISITION",
+            "notice_zh": "暂未收录官方出处",
+            "items": [],
+        }
+    )
+    historical_head_coaches = (
+        {"coverage_status": "SOURCED", "notice_zh": None, "items": hhc_items}
+        if hhc_items
+        else {
+            "coverage_status": "UNCOLLECTED_PENDING_SOURCE_ACQUISITION",
+            "notice_zh": "暂未收录官方出处",
+            "items": [],
+        }
+    )
+    return {
+        "retired_jerseys": retired_jerseys,
+        "historical_head_coaches": historical_head_coaches,
+    }
+
+
+def filter_public_relationships(
+    relationships: Sequence[Mapping[str, Any]],
+    *,
+    person_uid: str,
+    minor_uids: set[str] | frozenset[str] = frozenset(),
+) -> List[Dict[str, Any]]:
+    """Return sourced relationships excluding any involving minors."""
+    out: List[Dict[str, Any]] = []
+    for r in relationships or ():
+        if not isinstance(r, Mapping):
+            continue
+        if str(r.get("person_uid") or "").strip() != person_uid:
+            continue
+        if bool(r.get("related_is_minor")) or bool(r.get("is_minor")):
+            continue
+        rel_uid = str(r.get("related_person_uid") or "").strip()
+        if rel_uid and (rel_uid in minor_uids or rel_uid.startswith("PERS-GRASS-")):
+            continue
+        out.append(copy.deepcopy(dict(r)))
+    return out
+
+
+def compute_recent5_vs_season_delta(
+    game_logs: Sequence[Mapping[str, Any]],
+) -> Dict[str, Optional[float]]:
+    """Compute deterministic recent-5 vs full-season average deltas (None if insufficient)."""
+    rows = [g for g in (game_logs or ()) if isinstance(g, Mapping)]
+    if not rows:
+        return {"pts_delta": None, "min_delta": None, "fg_pct_delta": None}
+
+    sorted_rows = sorted(
+        rows,
+        key=lambda g: str(g.get("game_date") or g.get("date") or ""),
+        reverse=True,
+    )
+    recent5 = sorted_rows[:5]
+
+    def _agg(items: Sequence[Mapping[str, Any]]) -> tuple[Optional[float], Optional[float], Optional[float]]:
+        pts_vals: List[float] = []
+        min_vals: List[float] = []
+        fgm_sum = 0.0
+        fga_sum = 0.0
+        for it in items:
+            m = it.get("metrics") if isinstance(it.get("metrics"), Mapping) else it
+            p = next((v for k in ("points", "pts") for v in (m.get(k), it.get(k)) if v is not None), None)
+            if p is None:
+                fgm_v = m.get("field_goals_made")
+                tpm_v = m.get("three_point_made")
+                ftm_v = m.get("free_throws_made")
+                if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (fgm_v, tpm_v, ftm_v)):
+                    p = 2.0 * float(fgm_v) + float(tpm_v) + float(ftm_v)
+            if isinstance(p, (int, float)) and not isinstance(p, bool):
+                pts_vals.append(float(p))
+            mp = next((v for k in ("minutes_played", "minutes", "min") for v in (m.get(k), it.get(k)) if v is not None), None)
+            if isinstance(mp, (int, float)) and not isinstance(mp, bool):
+                min_vals.append(float(mp))
+            fgm = m.get("field_goals_made")
+            fga = m.get("field_goals_attempted")
+            if (
+                isinstance(fgm, (int, float))
+                and not isinstance(fgm, bool)
+                and isinstance(fga, (int, float))
+                and not isinstance(fga, bool)
+            ):
+                fgm_sum += float(fgm)
+                fga_sum += float(fga)
+        pts_avg = (sum(pts_vals) / len(pts_vals)) if pts_vals else None
+        min_avg = (sum(min_vals) / len(min_vals)) if min_vals else None
+        fg_pct = (fgm_sum / fga_sum) if fga_sum > 0 else None
+        return pts_avg, min_avg, fg_pct
+
+    s_pts, s_min, s_fg = _agg(sorted_rows)
+    r_pts, r_min, r_fg = _agg(recent5)
+    return {
+        "pts_delta": round(r_pts - s_pts, 3) if (r_pts is not None and s_pts is not None) else None,
+        "min_delta": round(r_min - s_min, 3) if (r_min is not None and s_min is not None) else None,
+        "fg_pct_delta": round(r_fg - s_fg, 4) if (r_fg is not None and s_fg is not None) else None,
+    }
+
+
+def enrich_standing_context(sr: Mapping[str, Any]) -> Dict[str, Any]:
+    """Build inline structured standings_context.{home, away} with brief & streak_label."""
+    wins = sr.get("wins")
+    losses = sr.get("losses")
+    rank = sr.get("rank")
+    streak = sr.get("streak_label")
+    brief: Optional[str] = None
+    if isinstance(wins, int) and isinstance(losses, int):
+        brief = f"{wins}胜{losses}负" + (f"（第{rank}名）" if isinstance(rank, int) else "")
+    return {
+        "organization_id": sr.get("organization_id"),
+        "wins": wins,
+        "losses": losses,
+        "rank": rank,
+        "streak_label": streak,
+        "brief": brief,
+    }
+
+
+def compute_opponent_strength_context(
+    home_ctx: Optional[Mapping[str, Any]],
+    away_ctx: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Compute deterministic opponent strength context without runtime LLM arithmetic."""
+    def _wpct(ctx: Optional[Mapping[str, Any]]) -> Optional[float]:
+        if not isinstance(ctx, Mapping):
+            return None
+        w = ctx.get("wins")
+        l = ctx.get("losses")
+        if isinstance(w, int) and isinstance(l, int) and (w + l) > 0:
+            return round(w / (w + l), 3)
+        return None
+
+    h_pct = _wpct(home_ctx)
+    a_pct = _wpct(away_ctx)
+    label = "常规赛对阵"
+    if isinstance(home_ctx, Mapping) and isinstance(away_ctx, Mapping):
+        hr = home_ctx.get("rank")
+        ar = away_ctx.get("rank")
+        if isinstance(hr, int) and isinstance(ar, int):
+            if hr <= 12 and ar <= 12:
+                label = "季后赛卡位直接对话"
+            elif abs(hr - ar) >= 8:
+                label = "强弱悬殊对阵"
+    return {
+        "home_win_pct": h_pct,
+        "away_win_pct": a_pct,
+        "tier_gap_label": label,
+    }

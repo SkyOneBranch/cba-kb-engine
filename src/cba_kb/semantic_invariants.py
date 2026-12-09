@@ -26,7 +26,7 @@ from .mcp_tools import KnowledgeDataset, stat_visible_to_tier
 INVARIANT_REPORT_SCHEMA = "cba-kb.semantic-invariant-report.v1"
 
 PRODUCTION_COUNTER_BASELINES: Dict[str, int] = {
-    "enabled_invariants": 16,
+    "enabled_invariants": 18,
     "ppv_persons_count": 330,
     "html_persons_count": 400,
     "active_20_clubs_registered_total": 250,
@@ -299,7 +299,19 @@ def _verified_reduction_reasons(
                 continue
             proof = _proof(row)
             op_id = str(row.get("operation_id") or "").strip()
+            did = str(row.get("decision_id") or "").strip()
+            st_u = str(row.get("status") or "").strip().upper()
             explicit_rk = str(row.get("record_key") or "").strip()
+            if st_u in ("REVOKED", "UNMERGED") and (did or op_id) and explicit_rk in actual_removed_bound:
+                _add(
+                    "identity_unmerge",
+                    op_id or did,
+                    "identity_unmerge",
+                    explicit_rk,
+                    proof or "revoked_decision",
+                    target_key=f"bound:{explicit_rk}",
+                )
+                continue
             if not (proof and op_id):
                 continue
             if explicit_rk:
@@ -377,7 +389,7 @@ def run_semantic_invariants(
 
     invariants: Dict[str, Dict[str, Any]] = {
         f"INV-{i:02d}": {"violations": 0, "samples": []}
-        for i in range(1, 17)
+        for i in range(1, 19)
     }
 
     def _add_violation(inv_id: str, detail: str) -> None:
@@ -620,7 +632,7 @@ def run_semantic_invariants(
                 for t in tenures_p
             )
         )
-        if not is_retired_only:
+        if not is_retired_only and not p_uid_cf.startswith("pers-grass-") and not bool(p.get("is_minor")):
             expected_html_persons += 1
 
     # INV-10: structural completeness & non-empty integrity
@@ -707,7 +719,7 @@ def run_semantic_invariants(
                 and bool(tenures_p)
                 and all(str(t.get("season_end") or "") < "2025-2026" and str(t.get("season_end") or "") for t in tenures_p)
             )
-            if not is_retired_only:
+            if not is_retired_only and not uid.upper().startswith("PERS-GRASS-") and not bool(p.get("is_minor")):
                 _add_violation("INV-07", f"{uid}:missing_in_html")
         elif _is_chr_inv:
             if html_info.get("current_club") is not None:
@@ -884,7 +896,7 @@ def run_semantic_invariants(
         )
         _ptxt = html_text_by_uid.get(_uid.casefold())
         if _ptxt is None:
-            if not _is_pure_pre2025_retired:
+            if not _is_pure_pre2025_retired and not _uid.upper().startswith("PERS-GRASS-") and not bool(_p.get("is_minor")):
                 _add_violation("INV-12", f"{_uid}:missing_person_html_page")
             continue
         if not _p.get("current_club"):
@@ -1184,7 +1196,16 @@ def run_semantic_invariants(
                 or ("历年成绩" in _h2_plain and _ch_has_sourced_standings)
                 or ("队史荣誉" in _h2_plain and _ch_has_sourced_honors)
                 or ("长期效力" in _h2_plain and _ch_has_sourced_stats)
-                or ("缺证沿革按规范列为未知" not in _sec_block and "未附带可核验原件链接" not in _sec_block and "待补充逐条原件引用" not in _sec_block)
+                or ("退役球衣" in _h2_plain and bool(_ch_honor_entry.get("retired_jerseys") if isinstance(_ch_honor_entry, Mapping) else False))
+                or ("历任主教练" in _h2_plain and bool(_ch_honor_entry.get("historical_head_coaches") if isinstance(_ch_honor_entry, Mapping) else False))
+                or (
+                    "退役球衣" not in _h2_plain
+                    and "历任主教练" not in _h2_plain
+                    and "暂未收录官方出处" not in _sec_block
+                    and "缺证沿革按规范列为未知" not in _sec_block
+                    and "未附带可核验原件链接" not in _sec_block
+                    and "待补充逐条原件引用" not in _sec_block
+                )
             )
             if _sec_requires_fn and not _anchor_fn_ids:
                 _add_violation("INV-15", f"{_ch_label}:missing_fn_citation:{_h2_plain}")
@@ -1509,6 +1530,51 @@ def run_semantic_invariants(
                     if _dossier.get("linked_content"):
                         linked_content_games_count += 1
 
+    # INV-17: Single-player physical combine metrics & internal_full chunks zero-byte public leak gate
+    _combine_leak_re = re.compile(r"\b(?:wingspan_cm|body_fat_pct|standing_reach_cm)\b", re.IGNORECASE)
+    for _p_path in sorted((site_dir / "persons").glob("*.html")):
+        _p_txt = _p_path.read_text(encoding="utf-8", errors="replace")
+        if _combine_leak_re.search(_p_txt):
+            _add_violation("INV-17", f"public_html_combine_leak:{_p_path.name}")
+    for _pp in ppv_persons_list:
+        if _pp.get("combine_metrics") or _combine_leak_re.search(json.dumps(_pp, ensure_ascii=False)):
+            _add_violation("INV-17", f"ppv_combine_leak:{_pp.get('person_uid')}")
+    for _p in ds.persons:
+        if isinstance(_p, Mapping) and _p.get("person_uid"):
+            _puid = str(_p["person_uid"]).strip()
+            _pd_pub = ds.tool_get_person_dossier({"person_uid": _puid, "sections": ["summary", "bio"]}, auth)
+            if _pd_pub.get("combine_metrics"):
+                _add_violation("INV-17", f"mcp_public_combine_leak:{_puid}")
+
+    # INV-18: Unbridged PERS-GRASS-* & is_minor privacy isolation gate
+    _minor_uids: Set[str] = {
+        str(_g.get("person_uid") or "").strip()
+        for _g in (getattr(ds, "grassroots_registrations_2025", ()) or ())
+        if isinstance(_g, Mapping) and (bool(_g.get("is_minor")) or str(_g.get("person_uid") or "").startswith("PERS-GRASS-"))
+    } | {
+        str(_p.get("person_uid") or "").strip()
+        for _p in ds.persons
+        if isinstance(_p, Mapping) and bool(_p.get("is_minor"))
+    }
+    _iso_date_re = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
+    for _p_path in sorted((site_dir / "persons").glob("*.html")):
+        _stem_l = _p_path.stem.lower()
+        if _stem_l.startswith("pers-grass-") or _stem_l in {m.lower() for m in _minor_uids}:
+            _add_violation("INV-18", f"minor_or_grassroots_public_page:{_p_path.name}")
+        _p_txt = _p_path.read_text(encoding="utf-8", errors="replace")
+        for _muid in _minor_uids:
+            if _muid and _muid in _p_txt:
+                _add_violation("INV-18", f"minor_uid_in_public_html:{_muid}:{_p_path.name}")
+    for _act_uid in active_by_uid_from_clubs:
+        if str(_act_uid).startswith("PERS-GRASS-"):
+            _add_violation("INV-18", f"grassroots_in_active_club_roster:{_act_uid}")
+    for _pp in ppv_persons_list:
+        _pp_uid = str(_pp.get("person_uid") or "").strip()
+        if _pp_uid in _minor_uids or _pp_uid.startswith("PERS-GRASS-"):
+            _bd = str(_pp.get("birth_date") or "").strip()
+            if _bd and _iso_date_re.search(_bd):
+                _add_violation("INV-18", f"minor_exact_birthdate_in_ppv:{_pp_uid}")
+
     counter_metrics: Dict[str, int] = {
         "ppv_persons_count": len(ppv_persons_list),
         "html_persons_count": len(person_htmls),
@@ -1697,7 +1763,8 @@ def run_semantic_invariants(
 
     if fail_closed and not passed:
         failed_invs = [k for k, v in invariants.items() if v["violations"] > 0]
+        sample_msgs = [s for k in failed_invs for s in (invariants[k].get("samples") or ())][:5]
         raise ValueError(
-            f"SEMANTIC_INVARIANT_GATE_FAILED:violations={total_violations}:failed={failed_invs}:counter_failures={counter_lock_failures}"
+            f"SEMANTIC_INVARIANT_GATE_FAILED:violations={total_violations}:failed={failed_invs}:counter_failures={counter_lock_failures}:samples={sample_msgs}"
         )
     return report

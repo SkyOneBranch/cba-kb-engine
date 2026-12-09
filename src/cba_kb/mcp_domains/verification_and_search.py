@@ -729,6 +729,10 @@ class _VerificationAndSearchMixin:
             pinyin_lookup=self.pinyin_lookup,
             limit=int(args.get("limit") or 10),
             cursor=args.get("cursor"),
+            applicable_domain=args.get("applicable_domain"),
+            active_on_date=args.get("active_on_date"),
+            authority_tier=args.get("authority_tier"),
+            club=args.get("club"),
         )
 
     def tool_read_evidence(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
@@ -739,6 +743,7 @@ class _VerificationAndSearchMixin:
             source_id=str(args.get("source_id") or ""),
             tier=auth_context.effective_tier,
             paragraph_index=args.get("paragraph_index"),
+            source_page=args.get("source_page"),
             page_number=args.get("page_number"),
             context_window=int(args.get("context_window") if args.get("context_window") is not None else 1),
         )

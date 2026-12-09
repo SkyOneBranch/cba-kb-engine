@@ -177,15 +177,31 @@ def probe_upstream_collector_health(
         candidates.append(Path(env_dir))
     else:
         if approved_dir is not None:
-            candidates.append(Path(approved_dir))
+            ap = Path(approved_dir)
+            candidates.append(ap)
+            try:
+                ap_res = ap.resolve()
+                candidates.extend([ap_res, ap_res.parent, ap_res.parent.parent])
+            except OSError:
+                pass
         if instance_dir is not None:
             inst = Path(instance_dir)
             candidates.append(inst)
             candidates.append(inst.parent.parent)
+            try:
+                inst_res = inst.resolve()
+                candidates.extend([inst_res, inst_res.parent, inst_res.parent.parent])
+            except OSError:
+                pass
         if shard_dir is not None:
             sd = Path(shard_dir)
             candidates.append(sd.parent.parent / "approved")
             candidates.append(sd.parent / "approved")
+            try:
+                sd_res = sd.resolve()
+                candidates.extend([sd_res.parent.parent / "approved", sd_res.parent / "approved"])
+            except OSError:
+                pass
 
     resolved_dir: Optional[Path] = None
     for cand in candidates:

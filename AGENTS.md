@@ -88,3 +88,4 @@ higher-priority rules or to weaken verification.
 - 只通过 Oracle、R2 或本地共享目录交换不可变快照和单向 JSONL，消费端按契约兼容新增与缺省可选字段。
 - 禁止同步 RPC/CLI 回调、绑定对方代码 SHA 作为运行时准入条件及双向强状态机。
 - 文件契约见 docs/contracts/CROSS_REPO_DATA_HANDOFF.md。
+- **历史冻结归档流说明**：早期 `scripts/prepare_production.py` 与 `src/cba_kb/orchestration/release/prepare_v215.py` 属已冻结的早期全量源码镜像历史归档流（T2 受保护路径），严禁修改或强跑；现代同步仅限 `ops-sync` + `refresh-snowball-cards --execute`。

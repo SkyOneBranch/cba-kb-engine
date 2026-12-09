@@ -664,6 +664,8 @@ class _EntityAndRosterMixin:
                     for f in person_facts
                 ],
             }
+            result["person"] = dict(result["summary"])
+            result["role_tenures"] = _dedup_tenures
             from ..canonical_projection import collect_person_registration_history
             result["registration_history"] = collect_person_registration_history(
                 uid,
@@ -706,17 +708,37 @@ class _EntityAndRosterMixin:
                 else [project_public_stat_row(g) for g in rg_slice]
             )
 
-        combine_rows = [
-            copy.deepcopy(c) if tier_allows_internal(tier) else project_public_stat_row(c)
-            for c in getattr(self, "physical_combine_metrics", ()) or ()
-            if str(c.get("person_uid") or "") == uid and stat_visible_to_tier(c, tier)
-        ]
-        if combine_rows:
-            result["combine_metrics"] = combine_rows
-        rel_rows = [
-            copy.deepcopy(r) for r in getattr(self, "person_relationships", ()) or ()
-            if str(r.get("person_uid") or "") == uid
-        ]
+        if tier_allows_internal(tier):
+            combine_rows = [
+                copy.deepcopy(c)
+                for c in getattr(self, "physical_combine_metrics", ()) or ()
+                if str(c.get("person_uid") or "") == uid and stat_visible_to_tier(c, tier)
+            ]
+            if combine_rows:
+                result["combine_metrics"] = combine_rows
+
+        from .comparisons_and_slots import filter_public_relationships
+
+        if tier_allows_internal(tier):
+            rel_rows = [
+                copy.deepcopy(r) for r in getattr(self, "person_relationships", ()) or ()
+                if str(r.get("person_uid") or "") == uid
+            ]
+        else:
+            minor_uids = {
+                str(g.get("person_uid") or "").strip()
+                for g in (getattr(self, "grassroots_registrations_2025", ()) or ())
+                if isinstance(g, Mapping) and (bool(g.get("is_minor")) or str(g.get("person_uid") or "").startswith("PERS-GRASS-"))
+            } | {
+                str(p.get("person_uid") or "").strip()
+                for p in (self.persons or ())
+                if isinstance(p, Mapping) and bool(p.get("is_minor"))
+            }
+            rel_rows = filter_public_relationships(
+                getattr(self, "person_relationships", ()) or (),
+                person_uid=uid,
+                minor_uids=minor_uids,
+            )
         if rel_rows:
             result["relationships"] = rel_rows
         bridge_rows = (getattr(self, "grassroots_bridges", {}) or {}).get(uid) or []
@@ -761,6 +783,12 @@ class _EntityAndRosterMixin:
                             and row.get("source_url")]
             ref_sources = [person, bio, stats_rows, overseas_rows, youth_rows, person_stories, registration]
             result["references"] = _extract_https_urls(ref_sources)
+
+        from .comparisons_and_slots import compute_recent5_vs_season_delta
+
+        result["deterministic_comparisons"] = {
+            "recent5_vs_season_delta": compute_recent5_vs_season_delta(game_rows),
+        }
 
         return _sanitize_value_for_tier(result, tier)
 
@@ -1066,7 +1094,9 @@ class _EntityAndRosterMixin:
         )
 
         from ..game_analytics import compute_club_recent_form
+        from .comparisons_and_slots import build_club_honest_slots
 
+        honest_slots = build_club_honest_slots(org_id, club_honor_entry)
         recent_form = compute_club_recent_form(
             org_id,
             season,
@@ -1089,6 +1119,8 @@ class _EntityAndRosterMixin:
             "coaching_staff": coaching_staff,
             "standings": club_standings,
             "club_honors": club_honor_entry,
+            "retired_jerseys": honest_slots["retired_jerseys"],
+            "historical_head_coaches": honest_slots["historical_head_coaches"],
             "recent_form": recent_form,
             "ruleset_version": self._ruleset_version(season),
             "freshness": freshness,

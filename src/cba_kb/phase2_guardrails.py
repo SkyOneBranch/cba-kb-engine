@@ -399,6 +399,65 @@ def resolve_grassroots_bridges(
     return bridges
 
 
+def resolve_ten_year_master_row_bridges(
+    resolver_decisions: Sequence[Mapping[str, Any]],
+    unmerge_rows: Sequence[Mapping[str, Any]],
+    verified_shas: Set[str] | frozenset[str] = frozenset(),
+) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
+    """Return (active_decisions_by_record_key, revoked_record_keys) for TEN_YEAR_MASTER_ROW."""
+    if not verified_shas:
+        return {}, set()
+    normalized_verified = {str(s).strip().lower() for s in verified_shas if isinstance(s, str)}
+
+    revoked_ids: Set[str] = set()
+    revoked_rks: Set[str] = set()
+    revoked_pairs: Set[Tuple[str, str]] = set()
+    for u in unmerge_rows or ():
+        if not isinstance(u, Mapping):
+            continue
+        st = str(u.get("status") or "").strip().upper()
+        if st in ("REVOKED", "UNMERGED") or "operated_at" in u:
+            did = str(u.get("decision_id") or "").strip()
+            if did:
+                revoked_ids.add(did)
+            rk = str(u.get("record_key") or "").strip()
+            dst = str(u.get("target_uid") or "").strip()
+            src = str(u.get("source_uid") or "").strip()
+            if rk:
+                revoked_rks.add(rk)
+                if dst:
+                    revoked_pairs.add((rk, dst))
+            if src and dst:
+                revoked_pairs.add((src, dst))
+
+    active: Dict[str, Dict[str, Any]] = {}
+    all_revoked_rks: Set[str] = set(revoked_rks)
+    for row in resolver_decisions or ():
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("bridge_scope") or "").strip().upper() != "TEN_YEAR_MASTER_ROW":
+            continue
+        if str(row.get("decision") or "").strip().upper() != "CONFIRMED_SAME_PERSON":
+            continue
+        did = str(row.get("decision_id") or "").strip()
+        rk = str(row.get("record_key") or "").strip()
+        dst = str(row.get("target_uid") or "").strip()
+        ev_sha = str(row.get("evidence_sha256") or "").strip().lower()
+        signed_by = str(row.get("signed_by") or "").strip()
+        signed_at = str(row.get("signed_at") or "").strip()
+        if not (did and rk and dst.startswith("PERS-")):
+            continue
+        if not (_SIGNED_BY_RE.fullmatch(signed_by) and known_instant(signed_at) is not None):
+            continue
+        if not _SHA256_RE.fullmatch(ev_sha) or ev_sha not in normalized_verified:
+            continue
+        if did in revoked_ids or rk in revoked_rks or (rk, dst) in revoked_pairs:
+            all_revoked_rks.add(rk)
+            continue
+        active[rk] = dict(row)
+    return active, all_revoked_rks
+
+
 def filter_sourced_relationships(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Admit only OFFICIAL_ANNOUNCEMENT / SELF_STATEMENT relationships with raw_sha256 + quote_span."""
     admitted: List[Dict[str, Any]] = []
