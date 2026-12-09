@@ -403,13 +403,15 @@ def resolve_ten_year_master_row_bridges(
     resolver_decisions: Sequence[Mapping[str, Any]],
     unmerge_rows: Sequence[Mapping[str, Any]],
     verified_shas: Set[str] | frozenset[str] = frozenset(),
+    *,
+    matched_revocations: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
     """Return (active_decisions_by_record_key, verified_revoked_record_keys) for TEN_YEAR_MASTER_ROW."""
     if not verified_shas:
         return {}, set()
     normalized_verified = {str(s).strip().lower() for s in verified_shas if isinstance(s, str)}
 
-    revoked_entries: List[Dict[str, str]] = []
+    revoked_entries: List[Dict[str, Any]] = []
     for u in unmerge_rows or ():
         if not isinstance(u, Mapping):
             continue
@@ -425,7 +427,7 @@ def resolve_ten_year_master_row_bridges(
         dst = str(u.get("target_uid") or "").strip() if isinstance(u.get("target_uid"), str) else ""
         src = str(u.get("source_uid") or "").strip() if isinstance(u.get("source_uid"), str) else ""
         if did or rk or (src and dst):
-            revoked_entries.append({"did": did, "rk": rk, "dst": dst, "src": src})
+            revoked_entries.append({"did": did, "rk": rk, "dst": dst, "src": src, "raw": dict(u)})
 
     active: Dict[str, Dict[str, Any]] = {}
     verified_revoked_rks: Set[str] = set()
@@ -456,17 +458,19 @@ def resolve_ten_year_master_row_bridges(
             continue
         if not _SHA256_RE.fullmatch(ev_sha) or ev_sha not in normalized_verified:
             continue
-        is_revoked = False
+        matched_rev: Optional[Dict[str, Any]] = None
         for rev in revoked_entries:
             if rev["did"]:
                 if rev["did"] == did:
-                    is_revoked = True
+                    matched_rev = rev["raw"]
                     break
             elif rev["rk"] and rev["rk"] == rk and (not rev["dst"] or rev["dst"] == dst):
-                is_revoked = True
+                matched_rev = rev["raw"]
                 break
-        if is_revoked:
+        if matched_rev is not None:
             verified_revoked_rks.add(rk)
+            if matched_revocations is not None:
+                matched_revocations.append(matched_rev)
             continue
         active[rk] = dict(row)
     return active, verified_revoked_rks

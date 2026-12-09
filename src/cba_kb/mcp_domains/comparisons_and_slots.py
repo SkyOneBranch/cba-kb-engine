@@ -28,7 +28,9 @@ def build_club_honest_slots(
     rj_items = [
         copy.deepcopy(dict(x))
         for x in (entry.get("retired_jerseys") or ())
-        if isinstance(x, Mapping) and _valid_sourced_sha(x.get("raw_sha256"), verified_shas)
+        if isinstance(x, Mapping)
+        and _valid_sourced_sha(x.get("raw_sha256"), verified_shas)
+        and str(x.get("quote_span") or "").strip()
     ]
     hhc_items = [
         copy.deepcopy(dict(x))
@@ -94,16 +96,21 @@ def redact_minor_roster_entries(
     minor_uids: set[str] | frozenset[str] = frozenset(),
     minor_names: set[str] | frozenset[str] = frozenset(),
 ) -> List[Dict[str, Any]]:
-    """Strip exact birth_date from minor/grassroots roster ledger entries in public tier."""
+    """Strip exact birth_date variants from minor/grassroots roster ledger entries in public tier."""
+    birthdate_keys = ("birth_date", "birthDate", "dob", "date_of_birth", "dateOfBirth", "birthday")
     cleaned: List[Dict[str, Any]] = []
     for entry in entries:
         e_copy = copy.deepcopy(entry)
         puid = str(e_copy.get("person_uid") or "").strip()
         pname = str(e_copy.get("player_name") or e_copy.get("canonical_name") or "").strip()
         if bool(e_copy.get("is_minor")) or puid.upper().startswith("PERS-GRASS-") or puid in minor_uids or (pname and pname in minor_names):
-            bd = str(e_copy.pop("birth_date", "") or "").strip()
-            if bd and len(bd) >= 4 and bd[:4].isdigit() and "birth_year" not in e_copy:
-                e_copy["birth_year"] = int(bd[:4])
+            first_bd = ""
+            for bdk in birthdate_keys:
+                val = str(e_copy.pop(bdk, "") or "").strip()
+                if val and not first_bd:
+                    first_bd = val
+            if first_bd and len(first_bd) >= 4 and first_bd[:4].isdigit() and "birth_year" not in e_copy:
+                e_copy["birth_year"] = int(first_bd[:4])
         cleaned.append(e_copy)
     return cleaned
 
@@ -111,7 +118,7 @@ def redact_minor_roster_entries(
 def compute_recent5_vs_season_delta(
     game_logs: Sequence[Mapping[str, Any]],
 ) -> Dict[str, Optional[float]]:
-    """Compute deterministic recent-5 vs full-season average deltas (None if insufficient)."""
+    """Compute deterministic recent-5 vs full-season average deltas (None if <=5 valid observations per metric)."""
     rows = [g for g in (game_logs or ()) if isinstance(g, Mapping)]
     if len(rows) <= 5:
         return {"pts_delta": None, "min_delta": None, "fg_pct_delta": None}
@@ -123,11 +130,10 @@ def compute_recent5_vs_season_delta(
     )
     recent5 = sorted_rows[:5]
 
-    def _agg(items: Sequence[Mapping[str, Any]]) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    def _extract(items: Sequence[Mapping[str, Any]]) -> tuple[List[float], List[float], List[tuple[float, float]]]:
         pts_vals: List[float] = []
         min_vals: List[float] = []
-        fgm_sum = 0.0
-        fga_sum = 0.0
+        fg_pairs: List[tuple[float, float]] = []
         for it in items:
             m = it.get("metrics") if isinstance(it.get("metrics"), Mapping) else it
             p = next((v for k in ("points", "pts") for v in (m.get(k), it.get(k)) if v is not None), None)
@@ -149,20 +155,35 @@ def compute_recent5_vs_season_delta(
                 and not isinstance(fgm, bool)
                 and isinstance(fga, (int, float))
                 and not isinstance(fga, bool)
+                and float(fga) > 0
             ):
-                fgm_sum += float(fgm)
-                fga_sum += float(fga)
-        pts_avg = (sum(pts_vals) / len(pts_vals)) if pts_vals else None
-        min_avg = (sum(min_vals) / len(min_vals)) if min_vals else None
-        fg_pct = (fgm_sum / fga_sum) if fga_sum > 0 else None
-        return pts_avg, min_avg, fg_pct
+                fg_pairs.append((float(fgm), float(fga)))
+        return pts_vals, min_vals, fg_pairs
 
-    s_pts, s_min, s_fg = _agg(sorted_rows)
-    r_pts, r_min, r_fg = _agg(recent5)
+    s_pts, s_min, s_fg = _extract(sorted_rows)
+    r_pts, r_min, r_fg = _extract(recent5)
+
+    pts_delta: Optional[float] = None
+    if len(s_pts) > 5 and r_pts:
+        pts_delta = round((sum(r_pts) / len(r_pts)) - (sum(s_pts) / len(s_pts)), 3)
+
+    min_delta: Optional[float] = None
+    if len(s_min) > 5 and r_min:
+        min_delta = round((sum(r_min) / len(r_min)) - (sum(s_min) / len(s_min)), 3)
+
+    fg_pct_delta: Optional[float] = None
+    if len(s_fg) > 5 and r_fg:
+        s_fgm = sum(x[0] for x in s_fg)
+        s_fga = sum(x[1] for x in s_fg)
+        r_fgm = sum(x[0] for x in r_fg)
+        r_fga = sum(x[1] for x in r_fg)
+        if s_fga > 0 and r_fga > 0:
+            fg_pct_delta = round((r_fgm / r_fga) - (s_fgm / s_fga), 4)
+
     return {
-        "pts_delta": round(r_pts - s_pts, 3) if (r_pts is not None and s_pts is not None) else None,
-        "min_delta": round(r_min - s_min, 3) if (r_min is not None and s_min is not None) else None,
-        "fg_pct_delta": round(r_fg - s_fg, 4) if (r_fg is not None and s_fg is not None) else None,
+        "pts_delta": pts_delta,
+        "min_delta": min_delta,
+        "fg_pct_delta": fg_pct_delta,
     }
 
 

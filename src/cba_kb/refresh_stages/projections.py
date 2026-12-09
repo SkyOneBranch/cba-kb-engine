@@ -841,7 +841,13 @@ def _synthesize_retired_jerseys_into_honors(
         raw_sha = str(row.get("raw_sha256") or "").strip().lower()
         jersey_num = str(row.get("jersey_number") or "").strip()
         player_name = str(row.get("player_name") or "").strip()
-        if _url_host(url) is None or not _HEX64_RE_REFRESH.fullmatch(raw_sha) or not jersey_num or not player_name:
+        explicit_quote = str(row.get("quote_span") or "").strip()
+        explicit_note = str(row.get("note") or "").strip()
+        if not explicit_quote:
+            if not (str(row.get("schema") or "").strip() == "cba-kb.retired-jersey-sourced.v1" and "quote_span" not in row and explicit_note):
+                continue
+        effective_quote = explicit_quote or explicit_note
+        if _url_host(url) is None or not _HEX64_RE_REFRESH.fullmatch(raw_sha) or not jersey_num or not player_name or not effective_quote:
             continue
         raw_org = str(row.get("organization_id") or row.get("club") or row.get("club_name") or "").strip()
         if not raw_org:
@@ -868,7 +874,8 @@ def _synthesize_retired_jerseys_into_honors(
             existing_rj.append({
                 "jersey_number": jersey_num,
                 "player_name": player_name,
-                "note": str(row.get("note") or "").strip() or "官方公告退役球衣",
+                "note": explicit_note or effective_quote,
+                "quote_span": effective_quote,
                 "source_url": url,
                 "raw_sha256": raw_sha,
             })

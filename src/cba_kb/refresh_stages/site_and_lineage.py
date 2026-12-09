@@ -180,6 +180,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     pre_revocation_person_orgs = _unpack['pre_revocation_person_orgs']
     undecided_by_org = _unpack['undecided_by_org']
     blocked_ten_year_targets = _unpack['blocked_ten_year_targets']
+    verified_ten_year_revocations = _unpack.get('verified_ten_year_revocations') or ()
     req260_canonical_facts = _unpack['req260_canonical_facts']
     req260_reg_dispositions = _unpack['req260_reg_dispositions']
     ten_year_lineage_inputs = _unpack['ten_year_lineage_inputs']
@@ -1214,20 +1215,25 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     verified_unmerge_credit_rows = [
         u for u in unmerge_rows
         if isinstance(u, Mapping)
-        and (
-            any(
-                verified_evidence(item, str(u.get(pk) or "").strip().lower())
-                for pk in ("authority_proof_sha256", "raw_sha256", "evidence_sha256")
-                if str(u.get(pk) or "").strip()
-                for item in (source, *history)
-                if getattr(item, "manifest_sha", None) is not None
-            )
-            or (
-                str(u.get("status") or "").strip().upper() in ("REVOKED", "UNMERGED")
-                and str(u.get("record_key") or "").strip() in blocked_ten_year_targets
-            )
+        and any(
+            verified_evidence(item, str(u.get(pk) or "").strip().lower())
+            for pk in ("authority_proof_sha256", "raw_sha256", "evidence_sha256")
+            if str(u.get(pk) or "").strip()
+            for item in (source, *history)
+            if getattr(item, "manifest_sha", None) is not None
         )
     ]
+    _seen_credit_keys = {
+        (str(r.get("decision_id") or "").strip(), str(r.get("record_key") or "").strip())
+        for r in verified_unmerge_credit_rows
+        if isinstance(r, Mapping)
+    }
+    for _vrev in verified_ten_year_revocations:
+        if isinstance(_vrev, Mapping):
+            _vk = (str(_vrev.get("decision_id") or "").strip(), str(_vrev.get("record_key") or "").strip())
+            if _vk not in _seen_credit_keys:
+                _seen_credit_keys.add(_vk)
+                verified_unmerge_credit_rows.append(dict(_vrev))
     invariant_report = run_semantic_invariants(
         out,
         counter_baselines=_auto_baselines,

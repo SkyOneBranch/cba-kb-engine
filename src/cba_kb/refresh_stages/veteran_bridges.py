@@ -79,13 +79,17 @@ def apply_ten_year_veteran_bridges(
     verified_shas: Set[str] | frozenset[str],
     organizations: Optional[Sequence[Mapping[str, Any]]] = None,
     person_state_by_uid: Optional[Dict[str, Dict[str, Any]]] = None,
+    matched_revocations: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[int, Set[str]]:
     """Apply signed TEN_YEAR_MASTER_ROW bridges, mint PERS-HIST-*, and backfill coach seats.
 
     Returns ``(bound_count, revoked_master_record_keys)``.
     """
     active_by_rk, revoked_rks = resolve_ten_year_master_row_bridges(
-        resolver_decisions, unmerge_rows, verified_shas
+        resolver_decisions,
+        unmerge_rows,
+        verified_shas,
+        matched_revocations=matched_revocations,
     )
     if not active_by_rk and not revoked_rks:
         return 0, set()
@@ -177,6 +181,14 @@ def apply_ten_year_veteran_bridges(
         muid = str(mrow.get("person_uid") or "").strip()
         if mnm and mnm in name_to_uid and muid != name_to_uid[mnm]:
             ambiguous_names.add(mnm)
+    for collection in (staff_snapshots, coach_facets):
+        for rec in collection:
+            if not isinstance(rec, Mapping):
+                continue
+            rnm = str(rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or "").strip()
+            ruid = str(rec.get("person_uid") or "").strip()
+            if rnm and ruid and rnm in name_to_uid and ruid != name_to_uid[rnm]:
+                ambiguous_names.add(rnm)
     for nm in ambiguous_names:
         name_to_uid.pop(nm, None)
 
@@ -263,6 +275,7 @@ def wire_ten_year_veteran_bridges(
     verified_originals_shas: Sequence[str] = (),
     organizations: Optional[Sequence[Mapping[str, Any]]] = None,
     person_state_by_uid: Optional[Dict[str, Dict[str, Any]]] = None,
+    verified_ten_year_revocations: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[int, Set[str]]:
     """Load resolver_decisions + coach_role_facets from staging/inputs and apply E1 bridges."""
     import json
@@ -324,6 +337,7 @@ def wire_ten_year_veteran_bridges(
         verified_shas=verified_shas,
         organizations=organizations,
         person_state_by_uid=person_state_by_uid,
+        matched_revocations=verified_ten_year_revocations,
     )
     if revoked_rks:
         blocked_ten_year_targets.update(revoked_rks)

@@ -1244,6 +1244,7 @@ def _build_refresh_output(
     # REQ-263 Module A2: 3-tier deterministic 10-year registration anchoring & role_tenures backfill
     from .veteran_bridges import wire_ten_year_veteran_bridges
 
+    verified_ten_year_revocations: List[Dict[str, Any]] = []
     wire_ten_year_veteran_bridges(
         staging=staging,
         source=source,
@@ -1256,6 +1257,7 @@ def _build_refresh_output(
         blocked_ten_year_targets=blocked_ten_year_targets,
         organizations=clubs,
         person_state_by_uid=_person_state_by_uid,
+        verified_ten_year_revocations=verified_ten_year_revocations,
     )
     if master_rows:
         _newly_anchored_cnt = _anchor_ten_year_registrations(

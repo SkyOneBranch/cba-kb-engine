@@ -725,8 +725,11 @@ def build_evidence_corpus_records(
         if c_sha:
             seen_shas.add(c_sha)
         chunk_puids = [str(u).strip() for u in (chunk.get("person_uids") or ()) if str(u).strip()]
-        has_grass_or_minor = bool(chunk.get("is_minor")) or any(
-            u.upper().startswith("PERS-GRASS-") for u in chunk_puids
+        chunk_title = str(chunk.get("title") or "").strip()
+        has_grass_or_minor = (
+            bool(chunk.get("is_minor"))
+            or any(u.upper().startswith("PERS-GRASS-") for u in chunk_puids)
+            or bool(re.search(r"\bPERS-GRASS-[A-Za-z0-9_-]+\b", f"{chunk_title}\n{txt}", re.IGNORECASE))
         )
         orig_ok = _sha_is_verified(c_sha, chunk) if c_sha else True
         is_pub = bool(
@@ -735,7 +738,7 @@ def build_evidence_corpus_records(
             and orig_ok
             and not has_grass_or_minor
         )
-        c_vis = "public_safe" if is_pub else ("club_media" if c_vis_raw == "club_media" else "internal_full")
+        c_vis = "internal_full" if has_grass_or_minor else ("public_safe" if is_pub else ("club_media" if c_vis_raw == "club_media" else "internal_full"))
         s_page_raw = chunk.get("source_page")
         s_page = int(s_page_raw) if isinstance(s_page_raw, int) and not isinstance(s_page_raw, bool) else None
         p_idx_raw = chunk.get("paragraph_index")
@@ -1333,17 +1336,25 @@ def read_evidence_paragraphs(
     target_page_req = source_page if source_page is not None else page_number
 
     cw = max(0, min(5, int(context_window if context_window is not None else 1)))
-    if target_page_req is not None and sp_list:
+    if target_page_req is not None:
         t_page_int = int(target_page_req)
-        if t_page_int not in sp_list:
+        if not sp_list or all(sp is None for sp in sp_list):
             raise ValueError(f"EVIDENCE_PAGE_NOT_FOUND:{sid}:{t_page_int}")
-        page_idx = sp_list.index(t_page_int)
+        matching_page_indices = [i for i, sp in enumerate(sp_list) if sp == t_page_int]
+        if not matching_page_indices:
+            raise ValueError(f"EVIDENCE_PAGE_NOT_FOUND:{sid}:{t_page_int}")
         if paragraph_index is not None:
             p_req_int = int(paragraph_index)
-            expected_p = pi_list[page_idx] if page_idx < len(pi_list) and isinstance(pi_list[page_idx], int) else page_idx
-            if p_req_int != expected_p:
+            matched = [
+                i
+                for i in matching_page_indices
+                if (pi_list[i] if i < len(pi_list) and isinstance(pi_list[i], int) else i) == p_req_int
+            ]
+            if not matched:
                 raise ValueError(f"EVIDENCE_COORDINATE_CONFLICT:{sid}:page={t_page_int}:para={p_req_int}")
-        idx = page_idx
+            idx = matched[0]
+        else:
+            idx = matching_page_indices[0]
     elif paragraph_index is not None:
         if pi_list:
             if int(paragraph_index) not in pi_list:
@@ -1351,8 +1362,6 @@ def read_evidence_paragraphs(
             idx = pi_list.index(int(paragraph_index))
         else:
             idx = max(0, min(len(paras) - 1, int(paragraph_index))) if paras else 0
-    elif target_page_req is not None:
-        idx = max(0, min(len(paras) - 1, int(target_page_req) - 1)) if paras else 0
     else:
         idx = 0
 
