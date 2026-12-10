@@ -36,7 +36,7 @@ _STUB_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "STUB_FAKE_MARKER",
-        re.compile(r"(?i)(?:^|[^a-z0-9])fake(?:\d+|[_-][a-z0-9_-]*|$|(?![a-z0-9]))"),
+        re.compile(r"(?:(?i:(?:^|[^a-z0-9])fake(?:\d+|[_-][a-z0-9_-]+)))|(?:(?:^|[^a-zA-Z0-9])FAKE(?=$|[^a-zA-Z0-9]))"),
     ),
     (
         "STUB_SYNTH_ID",
