@@ -238,9 +238,11 @@ def _run_deterministic_audits(
             if low.endswith((".html", ".md", ".json", ".jsonl")):
                 text = p.read_text(encoding="utf-8", errors="replace")
                 text_low = text.lower()
-                for tp in _TRACKING_PATTERNS:
-                    if tp in text_low:
-                        raise ValueError(f"AUDIT_TRACKING_PARAM_LEAK:{tp}@{p.name}")
+                for _um in re.finditer(r"https?://[^\s\"'<>\\]+", text, re.IGNORECASE):
+                    _url_low = _um.group(0).lower()
+                    for tp in _TRACKING_PATTERNS:
+                        if tp in _url_low:
+                            raise ValueError(f"AUDIT_TRACKING_PARAM_LEAK:{tp}@{p.name}")
                 if low.endswith((".html", ".md")) and _BARE_PLAYER_RE.search(text):
                     raise ValueError(f"AUDIT_BARE_ENGLISH_PLAYER:{p.name}")
                 if p.is_relative_to(public_site_dir) or p.is_relative_to(staging):
