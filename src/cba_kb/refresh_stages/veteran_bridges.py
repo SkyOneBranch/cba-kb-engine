@@ -125,9 +125,16 @@ def apply_ten_year_veteran_bridges(
         org_id = str(mrow.get("organization_id") or dec.get("organization_id") or "").strip()
         season = str(mrow.get("season") or dec.get("season") or "").strip()
         dec_class = str(dec.get("class") or "").strip().upper()
+        dec_scope = str(dec.get("bridge_scope") or "").strip().upper()
+        dec_act = str(dec.get("decision") or "").strip().upper()
         if pname:
             bridged_names_by_uid.setdefault(target_uid, set()).add(pname)
-        if dec_class == "HISTORICAL_VETERAN_CROSS_CLUB_OR_COACH" or target_uid.startswith("PERS-HIST-"):
+        if (
+            dec_class in ("HISTORICAL_VETERAN_CROSS_CLUB_OR_COACH", "EXISTING_REGISTRY_PERS", "A", "B1")
+            or dec_scope in ("HISTORICAL_VETERAN_CROSS_CLUB_OR_COACH", "EXISTING_REGISTRY_PERS")
+            or dec_act == "BRIDGE_EXISTING_PERS"
+            or target_uid.startswith("PERS-HIST-")
+        ):
             coach_eligible_uids.add(target_uid)
 
         person = persons_by_uid.get(target_uid)

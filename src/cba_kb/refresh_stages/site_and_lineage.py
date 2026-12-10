@@ -1040,6 +1040,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         revocations=revocations,
         deletions=deletions,
         evidence_chunks=_ev_chunks_rows,
+        chunks_manifest_attested=bool(getattr(source, "manifest_sha", None)),
     )
     atomic(staging / "evidence_corpus.jsonl", jsonl_bytes(_evidence_docs))
     _effective_ledger_prev = (

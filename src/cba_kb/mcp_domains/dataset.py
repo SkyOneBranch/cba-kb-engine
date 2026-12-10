@@ -553,6 +553,18 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             from ..evidence_search import build_evidence_corpus_records
 
             ev_rows = _parse_json_or_jsonl_bytes(files["official_events.jsonl"]) if "official_events.jsonl" in files else []
+            ev_chunks = _parse_json_or_jsonl_bytes(files["evidence_chunks.jsonl"]) if "evidence_chunks.jsonl" in files else []
+            chunks_attested = bool(audited_shards)
+            if not chunks_attested and "manifest.json" in files and "evidence_chunks.jsonl" in files:
+                try:
+                    m_doc = json.loads(files["manifest.json"])
+                    m_shas = m_doc.get("files_sha256") if isinstance(m_doc, Mapping) else None
+                    if isinstance(m_shas, Mapping):
+                        exp_sha = str(m_shas.get("evidence_chunks.jsonl") or "").strip().lower()
+                        if exp_sha and hashlib.sha256(files["evidence_chunks.jsonl"]).hexdigest() == exp_sha:
+                            chunks_attested = True
+                except Exception:
+                    pass
             evidence_docs = build_evidence_corpus_records(
                 stories=stories,
                 official_events_rows=ev_rows,
@@ -560,6 +572,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 club_honors=club_honors,
                 verified_shas=v_shas,
                 validated_rows=verified,
+                evidence_chunks=ev_chunks,
+                chunks_manifest_attested=chunks_attested,
             )
 
         dataset = cls(

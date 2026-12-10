@@ -458,12 +458,22 @@ class _GamesAndDossierMixin:
         total_logged = logged_counts["home"] + logged_counts["away"]
         completeness = "FULL" if total_logged >= 10 else ("PARTIAL" if total_logged > 0 else "MISSING")
 
+        _raw_phase = str(target_match.get("phase") or "").strip()
+        _raw_match_type = str(target_match.get("match_type") or "").strip()
+        _phase_val = _raw_phase or _raw_match_type or None
+        _stage_val = _raw_match_type or _phase_val
+        _raw_round = target_match.get("round")
+        _round_val = (
+            _raw_round
+            if (_raw_round is not None and str(_raw_round).strip() != "")
+            else target_match.get("round_label")
+        )
         match_header: Dict[str, Any] = {
             "game_id": gid,
             "season": target_match.get("season"),
-            "phase": target_match.get("match_type"),
-            "stage": target_match.get("match_type"),
-            "round": target_match.get("round_label"),
+            "phase": _phase_val,
+            "stage": _stage_val,
+            "round": _round_val,
             "match_date": target_match.get("game_date"),
             "status": target_match.get("status"),
             "home_org_id": home_oid,
@@ -478,15 +488,26 @@ class _GamesAndDossierMixin:
         if qs_status != "AVAILABLE":
             match_header["quarter_scores_status"] = qs_status
 
-        from .comparisons_and_slots import compute_opponent_strength_context, enrich_standing_context
+        from .comparisons_and_slots import (
+            compute_opponent_strength_context,
+            derive_causal_standing_from_matches,
+            enrich_standing_context,
+        )
 
         m_season = str(target_match.get("season") or "").strip()
+        t_date = str(target_match.get("game_date") or "").strip()[:10]
+        restricted_standing_orgs = {
+            str(sr.get("organization_id") or "").strip()
+            for sr in (getattr(self, "club_season_standings", ()) or ())
+            if isinstance(sr, Mapping)
+            and (not m_season or str(sr.get("season") or "").strip() == m_season)
+            and not standings_visible_to_tier(sr, effective_auth_tier)
+        }
         standings_ctx: Dict[str, Any] = {"home": None, "away": None}
         for sr in authorized_standings:
             if m_season and str(sr.get("season") or "").strip() != m_season:
                 continue
             sr_as_of = str(sr.get("as_of_date") or sr.get("observed_until") or sr.get("snapshot_date") or "").strip()[:10]
-            t_date = str(target_match.get("game_date") or "").strip()
             if t_date and sr_as_of and sr_as_of > t_date:
                 continue
             s_oid = str(sr.get("organization_id") or "").strip()
@@ -494,6 +515,16 @@ class _GamesAndDossierMixin:
                 standings_ctx["home"] = enrich_standing_context(sr)
             elif s_oid == away_oid:
                 standings_ctx["away"] = enrich_standing_context(sr)
+        for _side, _oid in (("home", home_oid), ("away", away_oid)):
+            if standings_ctx[_side] is None and _oid and _oid not in restricted_standing_orgs:
+                standings_ctx[_side] = derive_causal_standing_from_matches(
+                    all_matches,
+                    org_id=_oid,
+                    season=m_season,
+                    target_game_date=t_date,
+                    target_game_id=gid,
+                    team_lookup=team_lookup,
+                )
 
         def _row_authorized(row: Any) -> bool:
             if not isinstance(row, Mapping):
