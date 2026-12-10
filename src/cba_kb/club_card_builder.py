@@ -742,6 +742,7 @@ def build_club_panorama_card(
         if isinstance(_club_honor_entry, Mapping) else ()
     )
     _retired_list = list(_club_honor_entry.get("retired_jerseys") or ()) if isinstance(_club_honor_entry, Mapping) else []
+    _hist_coaches_list = list(_club_honor_entry.get("historical_head_coaches") or ()) if isinstance(_club_honor_entry, Mapping) else []
     _champ_count = int(_champ_count_raw) if isinstance(_champ_count_raw, int) else len(_championships_list)
 
     # Collect club standings early so current_team_name & team-name history share one source
@@ -1495,17 +1496,38 @@ def build_club_panorama_card(
                         a_pl = _sanitize_public_free_text(a_pl, fallback="—")
                         a_tm = _sanitize_public_free_text(a_tm, fallback="—")
                     lines.append(f"| {a_ss} | {a_nm} | {a_pl} | {a_tm} |")
-            if _retired_list:
-                lines.extend([
-                    "",
-                    "### 退役球衣",
-                    "| 球衣号码 | 球员 | 备注 |",
-                    "| --- | --- | --- |",
-                ])
-                for rj in _retired_list:
-                    if not isinstance(rj, Mapping):
-                        continue
-                    lines.append(f"| {rj.get('jersey_number') or '—'} | {rj.get('player_name') or '—'} | {rj.get('note') or '—'} |")
+        _rj_refs = _register_section_refs(_retired_list, default_label=f"{club_name} 退役球衣官方公告") if _retired_list else ""
+        lines.extend(["", "## 退役球衣"])
+        if _retired_list:
+            lines.extend([
+                f"来源：官方公告{_rj_refs}。" if _rj_refs else "来源：官方公告。",
+                "| 球衣号码 | 球员 | 备注 |",
+                "| --- | --- | --- |",
+            ])
+            for rj in _retired_list:
+                if not isinstance(rj, Mapping):
+                    continue
+                lines.append(f"| {rj.get('jersey_number') or '—'} | {rj.get('player_name') or '—'} | {rj.get('note') or '—'} |")
+        else:
+            lines.append("暂未收录官方出处。")
+
+        _hhc_refs = _register_section_refs(_hist_coaches_list, default_label=f"{club_name} 历任主教练官方档案") if _hist_coaches_list else ""
+        lines.extend(["", "## 历任主教练"])
+        if _hist_coaches_list:
+            lines.extend([
+                f"来源：官方档案{_hhc_refs}。" if _hhc_refs else "来源：官方档案。",
+                "| 任期 | 主教练 | 职务 |",
+                "| --- | --- | --- |",
+            ])
+            for hhc in _hist_coaches_list:
+                if not isinstance(hhc, Mapping):
+                    continue
+                t_span = f"{hhc.get('tenure_season_start') or '—'} ~ {hhc.get('tenure_season_end') or '—'}"
+                r_code = str(hhc.get("role_code") or "HEAD_COACH").strip().upper()
+                r_zh = {"HEAD_COACH": "主教练", "ACTING_HEAD_COACH": "代理主教练", "ASSISTANT_COACH": "助理教练"}.get(r_code, "主教练")
+                lines.append(f"| {t_span} | {hhc.get('coach_name') or '—'} | {r_zh} |")
+        else:
+            lines.append("暂未收录官方出处。")
 
         if current_staff_facets:
             _staff_refs = _register_section_refs(

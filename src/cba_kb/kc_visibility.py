@@ -170,6 +170,8 @@ _HISTORICAL_ARCHIVE_BANNER_PREFIX = "> [HISTORICAL_SEASON_ARCHIVE] "
 
 
 def _is_public_safe_drive_like_token(token: str, is_raw_drive_token_fn: Any) -> bool:
+    if re.fullmatch(r"PERS-(?:HIST|GRASS)-[0-9a-f]{16}", token, re.IGNORECASE):
+        return False
     if is_raw_drive_token_fn(token):
         return True
     if _PASCAL_CASE_WORDS_RE.match(token):

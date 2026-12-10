@@ -91,6 +91,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         verified_evidence_shas: Optional[Set[str]] = None,
         content_envelopes: Optional[List[Dict[str, Any]]] = None,
         news_articles: Optional[List[Dict[str, Any]]] = None,
+        grassroots_registrations_2025: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -176,6 +177,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         self.social_posts = list(social_posts or [])
         self.content_envelopes = list(content_envelopes or [])
         self.news_articles = list(news_articles or [])
+        self.grassroots_registrations_2025 = list(grassroots_registrations_2025 or [])
         self.club_season_standings = list(club_season_standings or [])
         self.club_honors = dict(club_honors or {})
         if demand_ledger_path is not None:
@@ -395,6 +397,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         withheld_anomalies: List[Dict[str, Any]] = []
         content_envelopes: List[Dict[str, Any]] = []
         news_articles: List[Dict[str, Any]] = []
+        grassroots_registrations_2025: List[Dict[str, Any]] = []
 
         for rel_path in sorted(files.keys()):
             data = files[rel_path]
@@ -515,6 +518,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 match_results.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("physical_combine_metrics.jsonl", "physical_combine_metrics.json"):
                 physical_combine_metrics.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low in ("grassroots_registrations_2025.jsonl", "grassroots_registrations_2025.json"):
+                grassroots_registrations_2025.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("person_relationships.jsonl", "person_relationships.json"):
                 person_relationships.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("resolver_decisions.jsonl", "resolver_decisions.json"):
@@ -600,6 +605,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             withheld_anomalies=withheld_anomalies,
             content_envelopes=content_envelopes,
             news_articles=news_articles,
+            grassroots_registrations_2025=grassroots_registrations_2025,
             verified_evidence_shas=(
                 v_shas | {
                     str(s).strip().lower()

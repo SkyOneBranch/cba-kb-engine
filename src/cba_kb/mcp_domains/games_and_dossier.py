@@ -358,6 +358,7 @@ class _GamesAndDossierMixin:
             "mode": "game_logs",
             "count": len(games),
             "games": games,
+            "game_logs": games,
             "records": games,
             "public_capped": is_public_tier,
             "effective_tier": tier,
@@ -460,6 +461,7 @@ class _GamesAndDossierMixin:
         match_header: Dict[str, Any] = {
             "game_id": gid,
             "season": target_match.get("season"),
+            "phase": target_match.get("match_type"),
             "stage": target_match.get("match_type"),
             "round": target_match.get("round_label"),
             "match_date": target_match.get("game_date"),
@@ -476,6 +478,8 @@ class _GamesAndDossierMixin:
         if qs_status != "AVAILABLE":
             match_header["quarter_scores_status"] = qs_status
 
+        from .comparisons_and_slots import compute_opponent_strength_context, enrich_standing_context
+
         m_season = str(target_match.get("season") or "").strip()
         standings_ctx: Dict[str, Any] = {"home": None, "away": None}
         for sr in authorized_standings:
@@ -487,9 +491,9 @@ class _GamesAndDossierMixin:
                 continue
             s_oid = str(sr.get("organization_id") or "").strip()
             if s_oid == home_oid:
-                standings_ctx["home"] = {k: sr.get(k) for k in ("organization_id", "wins", "losses", "rank") if k in sr}
+                standings_ctx["home"] = enrich_standing_context(sr)
             elif s_oid == away_oid:
-                standings_ctx["away"] = {k: sr.get(k) for k in ("organization_id", "wins", "losses", "rank") if k in sr}
+                standings_ctx["away"] = enrich_standing_context(sr)
 
         def _row_authorized(row: Any) -> bool:
             if not isinstance(row, Mapping):
@@ -532,6 +536,11 @@ class _GamesAndDossierMixin:
             "top_players": analytics["top_players"],
             "boxscore": analytics["boxscore"],
             "standings_context": standings_ctx,
+            "deterministic_comparisons": {
+                "opponent_strength_context": compute_opponent_strength_context(
+                    standings_ctx["home"], standings_ctx["away"]
+                ),
+            },
             "angle_candidates": analytics["angle_candidates"],
             "linked_content": linked_items,
             "authoritative_claims_index": analytics["authoritative_claims_index"],

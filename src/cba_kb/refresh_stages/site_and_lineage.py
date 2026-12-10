@@ -116,7 +116,13 @@ from .audits_and_gates import (
     _write_single_bundle_tarball,
 )
 from .freshness_and_noop import _compute_freshness_summary
-from .projections import _append_notices, _append_registration_sources, _synthesize_retired_jerseys_into_honors, _verified_notices
+from .projections import (
+    _append_notices,
+    _append_registration_sources,
+    _synthesize_historical_head_coaches_into_honors,
+    _synthesize_retired_jerseys_into_honors,
+    _verified_notices,
+)
 
 
 def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
@@ -174,6 +180,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     pre_revocation_person_orgs = _unpack['pre_revocation_person_orgs']
     undecided_by_org = _unpack['undecided_by_org']
     blocked_ten_year_targets = _unpack['blocked_ten_year_targets']
+    verified_ten_year_revocations = _unpack.get('verified_ten_year_revocations') or ()
     req260_canonical_facts = _unpack['req260_canonical_facts']
     req260_reg_dispositions = _unpack['req260_reg_dispositions']
     ten_year_lineage_inputs = _unpack['ten_year_lineage_inputs']
@@ -212,6 +219,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
 
     def _add_query(q: Any) -> None:
         sq = str(q or "").strip()
+        if sq.upper().startswith("PERS-GRASS-"):
+            return
         # Rebuild previously published historical cards from current, audited inputs.
         old_page = previous / "public_site" / "persons" / f"{sq.lower()}.html"
         published = bool(re.fullmatch(r"PERS-[A-Za-z0-9-]+", sq) and old_page.is_file() and not old_page.is_symlink())
@@ -224,7 +233,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             _add_query(p.get("person_uid") or p.get("canonical_name"))
     for row in master_rows:
         if isinstance(row, Mapping) and row.get("identity_track") != "UNDECIDED":
-            _add_query(row.get("player_uid") or row.get("player") or row.get("player_name"))
+            _add_query(row.get("person_uid") or row.get("player_uid") or row.get("player") or row.get("player_name"))
     for row in foreign_rows:
         if isinstance(row, Mapping) and row.get("identity_track") != "UNDECIDED":
             _add_query(row.get("player_uid") or row.get("player_zh") or row.get("player_en"))
@@ -316,13 +325,17 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             social_posts=social_posts or None,
             roster_ledger=local_roster or None,
             resolved_candidate=resolved,
-            managed_current_club=(registry_by_uid.get(q) or {}).get("current_club") if q in registry_by_uid else "",
+            managed_current_club=(
+                (registry_by_uid.get(q if q in registry_by_uid else str((resolved or {}).get("person_uid") or "").strip()) or {}).get("current_club")
+                if (q in registry_by_uid or str((resolved or {}).get("person_uid") or "").strip() in registry_by_uid)
+                else ""
+            ),
             visibility="public_safe",
             card_style="wiki_v241",
             output_dir=cards_dir / "persons",
             precomputed_pool=shared_candidate_pool,
             match_results=public_match_results or None,
-            combine_metrics=public_combine_rows or None,
+            combine_metrics=None,
             withheld_anomalies=withheld_anomalies_all or None,
             data_quality_flags=sorted({
                 str(a.get("flag") or "")
@@ -420,6 +433,29 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         except (ValueError, UnicodeDecodeError):
             _club_honors_doc = None
     _club_honors_doc = _synthesize_retired_jerseys_into_honors(staging, _club_honors_doc, clubs)
+    _club_honors_doc = _synthesize_historical_head_coaches_into_honors(staging, _club_honors_doc, clubs)
+    _early_verified_shas = {
+        Path(_fk).stem.lower()
+        for _fk, _fblob in files.items()
+        if isinstance(_fk, str) and _fk.startswith("evidence/") and isinstance(_fblob, (bytes, bytearray))
+        and len(Path(_fk).stem) == 64 and hashlib.sha256(_fblob).hexdigest() == Path(_fk).stem.lower()
+    }
+    if isinstance(_club_honors_doc, dict) and isinstance(_club_honors_doc.get("clubs"), dict):
+        from ..mcp_domains.comparisons_and_slots import build_club_honest_slots
+
+        _honors_mutated = False
+        for _hk, _hv in list(_club_honors_doc["clubs"].items()):
+            if not isinstance(_hv, dict):
+                continue
+            _slots_chk = build_club_honest_slots(_hk, _hv, verified_shas=_early_verified_shas)
+            if _hv.get("retired_jerseys") != _slots_chk["retired_jerseys"]["items"]:
+                _hv["retired_jerseys"] = _slots_chk["retired_jerseys"]["items"]
+                _honors_mutated = True
+            if _hv.get("historical_head_coaches") != _slots_chk["historical_head_coaches"]["items"]:
+                _hv["historical_head_coaches"] = _slots_chk["historical_head_coaches"]["items"]
+                _honors_mutated = True
+        if _honors_mutated:
+            atomic(staging / "club_honors.json", json.dumps(_club_honors_doc, ensure_ascii=False, indent=2).encode("utf-8"))
 
     club_entries: List[Dict[str, Any]] = []
     for org in clubs:
@@ -624,6 +660,9 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "registration_method": m_row.get("registration_method"),
             "former_club_raw": m_row.get("former_club_raw"),
         }
+    from ..mcp_domains.comparisons_and_slots import build_club_honest_slots as _ppv_honest_slots
+
+    _honors_clubs_map = (_club_honors_doc.get("clubs") or {}) if isinstance(_club_honors_doc, Mapping) else {}
     projected_clubs = tuple(
         {
             "organization_id": str(c.get("organization_id") or ""),
@@ -631,6 +670,11 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "short_name": str(c.get("short_name") or ""),
             "status": str(c.get("status") or "ACTIVE"),
             "aliases": list(c.get("aliases") or ()),
+            **_ppv_honest_slots(
+                str(c.get("organization_id") or ""),
+                _honors_clubs_map.get(str(c.get("organization_id") or "")) if isinstance(_honors_clubs_map, Mapping) else None,
+                verified_shas=_early_verified_shas,
+            ),
         }
         for c in organizations
         if isinstance(c, Mapping) and c.get("organization_id")
@@ -662,7 +706,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 key=lambda g: str(g.get("game_date") or ""),
                 reverse=True,
             )[:5],
-            "combine_metrics": public_combines_by_uid.get(str(p.get("person_uid") or ""), []),
+            "combine_metrics": [],
         }
         for p in persons
         if isinstance(p, Mapping) and p.get("person_uid")
@@ -980,6 +1024,12 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             }
         except (OSError, ValueError):
             _validated_ev_fps = set()
+    _ev_chunks_rows: List[Mapping[str, Any]] = []
+    _ev_chunks_path = staging / "evidence_chunks.jsonl"
+    if _ev_chunks_path.is_file():
+        _ev_chunks_rows = [
+            r for r in _parse_json_or_jsonl_bytes(_ev_chunks_path.read_bytes()) if isinstance(r, Mapping)
+        ]
     _evidence_docs = build_evidence_corpus_records(
         stories=shard_stories,
         official_events_rows=_raw_event_rows,
@@ -989,6 +1039,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         validated_rows=frozenset(_validated_ev_fps),
         revocations=revocations,
         deletions=deletions,
+        evidence_chunks=_ev_chunks_rows,
     )
     atomic(staging / "evidence_corpus.jsonl", jsonl_bytes(_evidence_docs))
     _effective_ledger_prev = (
@@ -1007,6 +1058,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         current_game_logs=norm_games,
         current_club_season_standings=_club_season_standings,
         current_social_posts=social_posts,
+        current_evidence_chunks=_ev_chunks_rows,
         current_observed_until=observed_until,
         current_public_rights_generation=public_rights_generation,
         revocations=revocations,
@@ -1081,6 +1133,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         str(p.get("person_uid") or "").strip()
         for p in persons
         if isinstance(p, Mapping) and p.get("person_uid")
+        and not str(p.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-")
+        and not bool(p.get("is_minor"))
         and not (
             not str(p.get("current_club") or "").strip()
             and bool([t for t in (p.get("role_tenures") or ()) if isinstance(t, Mapping)])
@@ -1161,6 +1215,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     verified_unmerge_credit_rows = [
         u for u in unmerge_rows
         if isinstance(u, Mapping)
+        and not str(u.get("decision_id") or "").strip()
         and any(
             verified_evidence(item, str(u.get(pk) or "").strip().lower())
             for pk in ("authority_proof_sha256", "raw_sha256", "evidence_sha256")
@@ -1169,6 +1224,17 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             if getattr(item, "manifest_sha", None) is not None
         )
     ]
+    _seen_credit_keys = {
+        (str(r.get("decision_id") or "").strip(), str(r.get("record_key") or "").strip())
+        for r in verified_unmerge_credit_rows
+        if isinstance(r, Mapping)
+    }
+    for _vrev in verified_ten_year_revocations:
+        if isinstance(_vrev, Mapping):
+            _vk = (str(_vrev.get("decision_id") or "").strip(), str(_vrev.get("record_key") or "").strip())
+            if _vk not in _seen_credit_keys:
+                _seen_credit_keys.add(_vk)
+                verified_unmerge_credit_rows.append(dict(_vrev))
     invariant_report = run_semantic_invariants(
         out,
         counter_baselines=_auto_baselines,

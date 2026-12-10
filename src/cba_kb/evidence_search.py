@@ -368,6 +368,9 @@ def tier_can_access_doc(doc: Mapping[str, Any], tier: str) -> bool:
             return False
         if doc.get("schema") == "cba-kb.evidence-doc.v1" and explicit_allowed is not True:
             return False
+        urs = str(doc.get("usage_rights_stage") or "").strip().upper()
+        if urs and urs != "PUBLIC_QUOTE_ALLOWED":
+            return False
         if doc.get("original_verified") is not True:
             return False
         if ep in _BLOCKED_PUBLIC_EPISTEMIC:
@@ -378,6 +381,9 @@ def tier_can_access_doc(doc: Mapping[str, Any], tier: str) -> bool:
         if "club_media" in rev_channels:
             return False
         if ep in ("INTERNAL_CLUE", "NEEDS_SOURCE"):
+            return False
+        urs_cm = str(doc.get("usage_rights_stage") or "").strip().upper()
+        if urs_cm and urs_cm != "PUBLIC_QUOTE_ALLOWED":
             return False
         if doc.get("original_verified") is False:
             return False
@@ -407,6 +413,7 @@ def build_evidence_corpus_records(
     validated_rows: frozenset[str] = frozenset(),
     revocations: Sequence[Mapping[str, Any]] = (),
     deletions: Sequence[Mapping[str, Any]] = (),
+    evidence_chunks: Sequence[Mapping[str, Any]] = (),
 ) -> List[Dict[str, Any]]:
     """Build tier-tagged, paragraph-indexed evidence corpus records for sharded MCP search/read."""
     ev_by_sha: Dict[str, str] = {}
@@ -703,6 +710,67 @@ def build_evidence_corpus_records(
                         "person_uids": [],
                         "paragraphs": [txt],
                     }
+
+    # First-class evidence_chunks.jsonl indexing (with dual-coord source_page + paragraph_index)
+    for c_idx, chunk in enumerate(evidence_chunks or ()):
+        if not isinstance(chunk, Mapping):
+            continue
+        cid = str(chunk.get("chunk_id") or f"CHK-{c_idx}").strip()
+        txt = str(chunk.get("text") or "").strip()
+        if not txt:
+            continue
+        c_vis_raw = str(chunk.get("visibility") or "internal_full").strip().lower()
+        c_urs = str(chunk.get("usage_rights_stage") or "INTERNAL_MODEL_ALLOWED").strip().upper()
+        c_sha = str(chunk.get("raw_sha256") or "").strip().lower()
+        if c_sha:
+            seen_shas.add(c_sha)
+        chunk_puids = [str(u).strip() for u in (chunk.get("person_uids") or ()) if str(u).strip()]
+        chunk_title = str(chunk.get("title") or "").strip()
+        has_grass_or_minor = (
+            bool(chunk.get("is_minor"))
+            or any(u.upper().startswith("PERS-GRASS-") for u in chunk_puids)
+            or bool(re.search(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", f"{chunk_title}\n{txt}", re.IGNORECASE))
+        )
+        orig_ok = _sha_is_verified(c_sha, chunk) if c_sha else True
+        is_pub = bool(
+            c_vis_raw == "public_safe"
+            and c_urs == "PUBLIC_QUOTE_ALLOWED"
+            and orig_ok
+            and not has_grass_or_minor
+        )
+        c_vis = "internal_full" if has_grass_or_minor else ("public_safe" if is_pub else ("club_media" if c_vis_raw == "club_media" else "internal_full"))
+        s_page_raw = chunk.get("source_page")
+        s_page = int(s_page_raw) if isinstance(s_page_raw, int) and not isinstance(s_page_raw, bool) else None
+        p_idx_raw = chunk.get("paragraph_index")
+        p_idx = int(p_idx_raw) if isinstance(p_idx_raw, int) and not isinstance(p_idx_raw, bool) else 0
+        src_id = f"chunk:{cid}"
+        docs_by_id[src_id] = {
+            "schema": "cba-kb.evidence-doc.v1",
+            "source_id": src_id,
+            "chunk_id": cid,
+            "doc_uid": chunk.get("doc_uid"),
+            "revision_family_id": chunk.get("revision_family_id"),
+            "title": str(chunk.get("title") or cid).strip(),
+            "published_at": chunk.get("published_at"),
+            "source_url": chunk.get("source_url"),
+            "source_kind": "evidence_chunk",
+            "authority_tier": chunk.get("authority_tier"),
+            "usage_rights_stage": c_urs,
+            "origin_source_key": chunk.get("origin_source_key"),
+            "applicable_domains": [str(d).strip() for d in (chunk.get("applicable_domains") or ()) if str(d).strip()],
+            "effective_from": chunk.get("effective_from"),
+            "effective_to": chunk.get("effective_to"),
+            "raw_sha256": c_sha or None,
+            "original_verified": orig_ok,
+            "public_export_allowed": is_pub,
+            "visibility": c_vis,
+            "epistemic_status": str(chunk.get("epistemic_status") or ("OFFICIAL_FACT" if is_pub else "INTERNAL_RECORD")),
+            "organization_ids": [str(o).strip() for o in (chunk.get("organization_ids") or ()) if str(o).strip()],
+            "person_uids": [str(u).strip() for u in (chunk.get("person_uids") or ()) if str(u).strip()],
+            "paragraphs": [txt],
+            "source_pages": [s_page],
+            "paragraph_indices": [p_idx],
+        }
 
     # Remaining unlinked raw evidence files -> internal_full only (never leaked to public)
     for sha, text in sorted(ev_by_sha.items()):
@@ -1010,6 +1078,10 @@ def search_evidence_corpus(
     pinyin_lookup: Mapping[str, Any] | None = None,
     limit: int = 10,
     cursor: Optional[str] = None,
+    applicable_domain: Optional[str] = None,
+    active_on_date: Optional[str] = None,
+    authority_tier: Optional[str] = None,
+    club: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Search evidence corpus with Pre-Scoring Tier Gate and stdlib FTS5/BM25 ranking."""
     q_clean = str(query or "").strip()
@@ -1026,6 +1098,35 @@ def search_evidence_corpus(
 
     # P0 PRE-SCORING TIER GATE: physically drop all inadmissible documents BEFORE indexing/scoring
     visible_docs = [d for d in docs if isinstance(d, Mapping) and tier_can_access_doc(d, tier)]
+    dom_f = str(applicable_domain or "").strip().upper()
+    date_f = str(active_on_date or "").strip()
+    tier_f = str(authority_tier or "").strip().upper()
+    club_f_oid = ""
+    if club:
+        res_c = club_registry.resolve_strict(str(club).strip())
+        club_f_oid = str(res_c.organization_id or str(club).strip()).strip()
+    if dom_f or date_f or tier_f or club_f_oid:
+        filtered_docs: List[Mapping[str, Any]] = []
+        for d in visible_docs:
+            if dom_f:
+                d_doms = [str(x).strip().upper() for x in (d.get("applicable_domains") or ()) if str(x).strip()]
+                if dom_f not in d_doms:
+                    continue
+            if date_f:
+                eff_from = str(d.get("effective_from") or "").strip()
+                eff_to = str(d.get("effective_to") or "").strip()
+                if eff_from and date_f < eff_from:
+                    continue
+                if eff_to and date_f > eff_to:
+                    continue
+            if tier_f and str(d.get("authority_tier") or "").strip().upper() != tier_f:
+                continue
+            if club_f_oid:
+                d_orgs = [str(x).strip() for x in (d.get("organization_ids") or ()) if str(x).strip()]
+                if club_f_oid not in d_orgs:
+                    continue
+            filtered_docs.append(d)
+        visible_docs = filtered_docs
     if not visible_docs:
         return {
             "query": q_clean,
@@ -1061,13 +1162,18 @@ def search_evidence_corpus(
             title_fb = str(doc.get("title") or "").strip()
             if title_fb:
                 paras = [title_fb]
+        sp_list = list(doc.get("source_pages") or ())
+        pi_list = list(doc.get("paragraph_indices") or ())
         for p_idx, p_txt in enumerate(paras):
             combined_txt = f"{doc.get('title') or ''} {p_txt}" if p_idx == 0 else p_txt
             toks = tokenize_zh_basketball(combined_txt, domain_entities=domain_entities)
+            real_p_idx = pi_list[p_idx] if p_idx < len(pi_list) and isinstance(pi_list[p_idx], int) else p_idx
+            real_s_page = sp_list[p_idx] if p_idx < len(sp_list) else doc.get("source_page")
             para_records.append(
                 {
                     "doc": doc,
-                    "paragraph_index": p_idx,
+                    "paragraph_index": real_p_idx,
+                    "source_page": real_s_page,
                     "text": p_txt,
                     "tokens": toks,
                     "tok_str": " ".join(toks),
@@ -1172,9 +1278,16 @@ def search_evidence_corpus(
                 "epistemic_status": d_ep or "ATTRIBUTED_STATEMENT",
                 "evidence_grade": d_grade,
                 "source_badge": d_badge,
+                "authority_tier": doc.get("authority_tier"),
+                "usage_rights_stage": doc.get("usage_rights_stage"),
+                "origin_source_key": doc.get("origin_source_key"),
+                "applicable_domains": doc.get("applicable_domains"),
+                "effective_from": doc.get("effective_from"),
+                "effective_to": doc.get("effective_to"),
                 "snippet": snippet,
+                "source_page": rec.get("source_page"),
                 "paragraph_index": rec["paragraph_index"],
-                "page_number": rec["paragraph_index"] + 1,
+                "page_number": rec.get("source_page"),
                 "source_url": doc.get("source_url"),
                 "score": round(float(score), 4),
             }
@@ -1196,6 +1309,7 @@ def read_evidence_paragraphs(
     source_id: str,
     tier: str,
     paragraph_index: Optional[int] = None,
+    source_page: Optional[int] = None,
     page_number: Optional[int] = None,
     context_window: int = 1,
 ) -> Dict[str, Any]:
@@ -1217,20 +1331,57 @@ def read_evidence_paragraphs(
     if not paras and target_doc.get("title"):
         paras = [str(target_doc["title"])]
 
+    sp_list = list(target_doc.get("source_pages") or ())
+    pi_list = list(target_doc.get("paragraph_indices") or ())
+    target_page_req = source_page if source_page is not None else page_number
+
     cw = max(0, min(5, int(context_window if context_window is not None else 1)))
-    if paragraph_index is not None:
-        idx = max(0, min(len(paras) - 1, int(paragraph_index))) if paras else 0
-    elif page_number is not None:
-        idx = max(0, min(len(paras) - 1, int(page_number) - 1)) if paras else 0
+    if target_page_req is not None:
+        t_page_int = int(target_page_req)
+        if not sp_list or all(sp is None for sp in sp_list):
+            raise ValueError(f"EVIDENCE_PAGE_NOT_FOUND:{sid}:{t_page_int}")
+        matching_page_indices = [i for i, sp in enumerate(sp_list) if sp == t_page_int]
+        if not matching_page_indices:
+            raise ValueError(f"EVIDENCE_PAGE_NOT_FOUND:{sid}:{t_page_int}")
+        if paragraph_index is not None:
+            p_req_int = int(paragraph_index)
+            matched = [
+                i
+                for i in matching_page_indices
+                if (pi_list[i] if i < len(pi_list) and isinstance(pi_list[i], int) else i) == p_req_int
+            ]
+            if not matched:
+                raise ValueError(f"EVIDENCE_COORDINATE_CONFLICT:{sid}:page={t_page_int}:para={p_req_int}")
+            idx = matched[0]
+        else:
+            idx = matching_page_indices[0]
+    elif paragraph_index is not None:
+        if pi_list:
+            if int(paragraph_index) not in pi_list:
+                raise ValueError(f"EVIDENCE_PARAGRAPH_NOT_FOUND:{sid}:{int(paragraph_index)}")
+            idx = pi_list.index(int(paragraph_index))
+        else:
+            idx = max(0, min(len(paras) - 1, int(paragraph_index))) if paras else 0
     else:
         idx = 0
 
     if paras:
         lo = max(0, idx - cw)
         hi = min(len(paras) - 1, idx + cw)
-        out_paras = [{"paragraph_index": i, "text": paras[i]} for i in range(lo, hi + 1)]
+        out_paras = [
+            {
+                "paragraph_index": pi_list[i] if i < len(pi_list) and isinstance(pi_list[i], int) else i,
+                "source_page": sp_list[i] if i < len(sp_list) else target_doc.get("source_page"),
+                "page_number": sp_list[i] if i < len(sp_list) else target_doc.get("source_page"),
+                "text": paras[i],
+            }
+            for i in range(lo, hi + 1)
+        ]
     else:
         out_paras = []
+
+    top_s_page = sp_list[idx] if idx < len(sp_list) else target_doc.get("source_page")
+    top_p_idx = pi_list[idx] if idx < len(pi_list) and isinstance(pi_list[idx], int) else idx
 
     d_grade = target_doc.get("evidence_grade")
     d_badge = target_doc.get("source_badge")
@@ -1249,8 +1400,9 @@ def read_evidence_paragraphs(
         "evidence_grade": d_grade,
         "source_badge": d_badge,
         "source_url": target_doc.get("source_url"),
-        "paragraph_index": idx,
-        "page_number": idx + 1,
+        "source_page": top_s_page,
+        "paragraph_index": top_p_idx,
+        "page_number": top_s_page,
         "context_window": cw,
         "total_paragraphs": len(paras),
         "paragraphs": out_paras,
@@ -1449,6 +1601,7 @@ def build_changes_ledger(
     current_game_logs: Sequence[Mapping[str, Any]] = (),
     current_club_season_standings: Sequence[Mapping[str, Any]] = (),
     current_social_posts: Sequence[Mapping[str, Any]] = (),
+    current_evidence_chunks: Sequence[Mapping[str, Any]] = (),
     revocations: Sequence[Mapping[str, Any]] = (),
     deletions: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
@@ -1590,9 +1743,17 @@ def build_changes_ledger(
         for st in _read_prev_jsonl("story_records.jsonl"):
             if st.get("story_id"):
                 prior_story_hashes[str(st["story_id"])] = _record_digest(st)
+        prior_master_rows_by_key: Dict[str, Dict[str, Any]] = {}
+        prior_chunk_ids: Set[str] = set()
         for mr in _read_prev_jsonl("master_rows.jsonl"):
             if mr.get("record_key"):
-                prior_master_hashes[str(mr["record_key"])] = _record_digest(mr)
+                rk_p = str(mr["record_key"])
+                prior_master_hashes[rk_p] = _record_digest(mr)
+                prior_master_rows_by_key[rk_p] = mr
+        for ch_p in _read_prev_jsonl("evidence_chunks.jsonl"):
+            cid_p = str(ch_p.get("chunk_id") or "").strip()
+            if cid_p:
+                prior_chunk_ids.add(cid_p)
         for fr in _read_prev_jsonl("foreign_rows.jsonl"):
             if fr.get("record_key"):
                 prior_foreign_hashes[str(fr["record_key"])] = _record_digest(fr)
@@ -1873,6 +2034,8 @@ def build_changes_ledger(
                 }
             )
 
+        uid_redirect_map: Dict[str, str] = {}
+        suppressed_anchor_bindings_count = 0
         for dom_name, rows, prev_hashes in (
             ("domestic_registrations", current_master_rows, prior_master_hashes),
             ("foreign_registrations", current_foreign_rows, prior_foreign_hashes),
@@ -1891,12 +2054,26 @@ def build_changes_ledger(
                 prev_digest = prev_hashes.get(rk)
                 if prev_digest == cur_digest:
                     continue
+                is_anchor_binding = False
+                if dom_name == "domestic_registrations" and rk in prior_master_rows_by_key:
+                    prev_mr = prior_master_rows_by_key[rk]
+                    prev_uid = str(prev_mr.get("person_uid") or "").strip()
+                    cur_uid = str(r.get("person_uid") or "").strip()
+                    if (
+                        not prev_uid
+                        and cur_uid.startswith("PERS-")
+                        and {k: v for k, v in prev_mr.items() if k not in ("person_uid", "player_uid")}
+                        == {k: v for k, v in r.items() if k not in ("person_uid", "player_uid")}
+                    ):
+                        is_anchor_binding = True
+                        uid_redirect_map[rk] = cur_uid
+                        suppressed_anchor_bindings_count += 1
                 is_correction = prev_digest is not None
                 occ = r.get("occurred_at") or r.get("effective_at")
                 ing = r.get("ingested_at")
                 ck = (
                     "HISTORICAL_BACKFILL"
-                    if is_correction
+                    if (is_correction or is_anchor_binding)
                     else _classify_change_temporal(
                         occurred_raw=occ,
                         ingested_raw=ing,
@@ -1904,22 +2081,24 @@ def build_changes_ledger(
                         cur_observed_until=current_observed_until,
                     )
                 )
-                _append_change(
-                    {
-                        "change_id": f"{dom_name}:{rk}" + (f":correction:{cur_digest[:8]}" if is_correction else ""),
-                        "domain": dom_name,
-                        "item_id": rk,
-                        "title": str(r.get("player_zh") or r.get("player") or r.get("canonical_name") or rk),
-                        "organization_ids": [oid] if oid else [],
-                        "occurred_at": occ,
-                        "ingested_at": ing,
-                        "visibility": "public_safe",
-                        "change_type": "CORRECTION" if is_correction else "ADDED",
-                        "change_kind": ck,
-                        "classification": ck,
-                        "since_generation_id": prior_generation_id,
-                    }
-                )
+                entry_payload: Dict[str, Any] = {
+                    "change_id": f"{dom_name}:{rk}" + (f":correction:{cur_digest[:8]}" if is_correction else ""),
+                    "domain": dom_name,
+                    "item_id": rk,
+                    "title": str(r.get("player_zh") or r.get("player") or r.get("canonical_name") or rk),
+                    "organization_ids": [oid] if oid else [],
+                    "occurred_at": occ,
+                    "ingested_at": ing,
+                    "visibility": "public_safe",
+                    "change_type": "CORRECTION" if is_correction else "ADDED",
+                    "change_kind": ck,
+                    "classification": ck,
+                    "since_generation_id": prior_generation_id,
+                }
+                if is_anchor_binding:
+                    entry_payload["change_reason"] = "IDENTITY_ANCHOR_BINDING"
+                    entry_payload["person_uid"] = str(r.get("person_uid") or "").strip()
+                _append_change(entry_payload)
 
         club_reg_stats = ClubRegistry.builtin()
         for sr in current_season_stats or ():
@@ -2161,6 +2340,18 @@ def build_changes_ledger(
                 }
             )
 
+    new_chunks_count = sum(
+        1
+        for ch in (current_evidence_chunks or ())
+        if isinstance(ch, Mapping)
+        and str(ch.get("chunk_id") or "").strip()
+        and (previous_dir is None or str(ch.get("chunk_id") or "").strip() not in prior_chunk_ids)
+    )
+    generation_kind = "BULK_HISTORICAL_INGEST" if new_chunks_count >= 100 else "INCREMENTAL"
+    if previous_dir is None:
+        uid_redirect_map = {}
+        suppressed_anchor_bindings_count = 0
+
     if (
         previous_dir is not None
         and isinstance(prev_ledger, Mapping)
@@ -2171,6 +2362,8 @@ def build_changes_ledger(
         and prior_rights_gen == current_public_rights_generation
         and not current_deleted_keys
         and not current_revoked_channels
+        and not uid_redirect_map
+        and new_chunks_count == 0
     ):
         return dict(prev_ledger)
 
@@ -2186,6 +2379,9 @@ def build_changes_ledger(
 
     return {
         "schema": "cba-kb.changes-ledger.v1",
+        "generation_kind": generation_kind,
+        "uid_redirect_map": uid_redirect_map,
+        "suppressed_anchor_bindings_count": suppressed_anchor_bindings_count,
         "prior_generation_id": prior_generation_id,
         "prior_observed_until": prior_observed_until,
         "current_observed_until": current_observed_until,
@@ -2357,6 +2553,9 @@ def query_changes_ledger(
         "since_generation_id": effective_since,
         "current_generation_id": current_generation_id,
         "prior_observed_until": effective_prior_obs,
+        "generation_kind": ledger.get("generation_kind") or "INCREMENTAL",
+        "uid_redirect_map": dict(ledger.get("uid_redirect_map") or {}),
+        "suppressed_anchor_bindings_count": int(ledger.get("suppressed_anchor_bindings_count") or 0),
         "newly_occurred_changes": newly_page,
         "historical_backfills_and_corrections": backfill_page,
         "total_newly_occurred": len(selected_newly),

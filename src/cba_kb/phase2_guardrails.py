@@ -399,6 +399,83 @@ def resolve_grassroots_bridges(
     return bridges
 
 
+def resolve_ten_year_master_row_bridges(
+    resolver_decisions: Sequence[Mapping[str, Any]],
+    unmerge_rows: Sequence[Mapping[str, Any]],
+    verified_shas: Set[str] | frozenset[str] = frozenset(),
+    *,
+    matched_revocations: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
+    """Return (active_decisions_by_record_key, verified_revoked_record_keys) for TEN_YEAR_MASTER_ROW."""
+    if not verified_shas:
+        return {}, set()
+    normalized_verified = {str(s).strip().lower() for s in verified_shas if isinstance(s, str)}
+
+    revoked_entries: List[Dict[str, Any]] = []
+    for u in unmerge_rows or ():
+        if not isinstance(u, Mapping):
+            continue
+        st = str(u.get("status") or "").strip().upper()
+        if st not in ("REVOKED", "UNMERGED") and "operated_at" not in u:
+            continue
+        op_by = u.get("operated_by")
+        op_at = u.get("operated_at")
+        if not (isinstance(op_by, str) and _SIGNED_BY_RE.fullmatch(op_by.strip()) and isinstance(op_at, str) and known_instant(op_at) is not None):
+            continue
+        did = str(u.get("decision_id") or "").strip() if isinstance(u.get("decision_id"), str) else ""
+        rk = str(u.get("record_key") or "").strip() if isinstance(u.get("record_key"), str) else ""
+        dst = str(u.get("target_uid") or "").strip() if isinstance(u.get("target_uid"), str) else ""
+        src = str(u.get("source_uid") or "").strip() if isinstance(u.get("source_uid"), str) else ""
+        if did or rk or (src and dst):
+            revoked_entries.append({"did": did, "rk": rk, "dst": dst, "src": src, "raw": dict(u)})
+
+    active: Dict[str, Dict[str, Any]] = {}
+    verified_revoked_rks: Set[str] = set()
+    for row in resolver_decisions or ():
+        if not isinstance(row, Mapping):
+            continue
+        if not isinstance(row.get("bridge_scope"), str) or row.get("bridge_scope").strip().upper() != "TEN_YEAR_MASTER_ROW":
+            continue
+        if not isinstance(row.get("decision"), str) or row.get("decision").strip().upper() != "CONFIRMED_SAME_PERSON":
+            continue
+        did_raw = row.get("decision_id")
+        rk_raw = row.get("record_key")
+        dst_raw = row.get("target_uid")
+        ev_sha_raw = row.get("evidence_sha256")
+        signed_by_raw = row.get("signed_by")
+        signed_at_raw = row.get("signed_at")
+        if not all(isinstance(v, str) for v in (did_raw, rk_raw, dst_raw, ev_sha_raw, signed_by_raw, signed_at_raw)):
+            continue
+        did = did_raw.strip()
+        rk = rk_raw.strip()
+        dst = dst_raw.strip()
+        ev_sha = ev_sha_raw.strip().lower()
+        signed_by = signed_by_raw.strip()
+        signed_at = signed_at_raw.strip()
+        if not (did and rk and dst.startswith("PERS-")):
+            continue
+        if not (_SIGNED_BY_RE.fullmatch(signed_by) and known_instant(signed_at) is not None):
+            continue
+        if not _SHA256_RE.fullmatch(ev_sha) or ev_sha not in normalized_verified:
+            continue
+        matched_rev: Optional[Dict[str, Any]] = None
+        for rev in revoked_entries:
+            if rev["did"]:
+                if rev["did"] == did:
+                    matched_rev = rev["raw"]
+                    break
+            elif rev["rk"] and rev["rk"] == rk and (not rev["dst"] or rev["dst"] == dst):
+                matched_rev = rev["raw"]
+                break
+        if matched_rev is not None:
+            verified_revoked_rks.add(rk)
+            if matched_revocations is not None:
+                matched_revocations.append(matched_rev)
+            continue
+        active[rk] = dict(row)
+    return active, verified_revoked_rks
+
+
 def filter_sourced_relationships(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Admit only OFFICIAL_ANNOUNCEMENT / SELF_STATEMENT relationships with raw_sha256 + quote_span."""
     admitted: List[Dict[str, Any]] = []

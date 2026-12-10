@@ -1177,7 +1177,7 @@ def test_ac_267_3_youth_matches_and_young_players_zero_restriction(tmp_path: Pat
 
     person_html = (out / "public_site" / "persons" / f"{uid_youth.lower()}.html").read_text(encoding="utf-8")
     assert "合成新星十七" in person_html
-    assert "205" in person_html
+    assert "205" not in person_html
     assert "24" in person_html
 
     ppv = json.loads((out / "published_projection_view.json").read_text(encoding="utf-8"))

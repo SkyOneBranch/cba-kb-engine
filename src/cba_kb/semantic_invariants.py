@@ -26,7 +26,7 @@ from .mcp_tools import KnowledgeDataset, stat_visible_to_tier
 INVARIANT_REPORT_SCHEMA = "cba-kb.semantic-invariant-report.v1"
 
 PRODUCTION_COUNTER_BASELINES: Dict[str, int] = {
-    "enabled_invariants": 16,
+    "enabled_invariants": 18,
     "ppv_persons_count": 330,
     "html_persons_count": 400,
     "active_20_clubs_registered_total": 250,
@@ -299,7 +299,19 @@ def _verified_reduction_reasons(
                 continue
             proof = _proof(row)
             op_id = str(row.get("operation_id") or "").strip()
+            did = str(row.get("decision_id") or "").strip()
+            st_u = str(row.get("status") or "").strip().upper()
             explicit_rk = str(row.get("record_key") or "").strip()
+            if st_u in ("REVOKED", "UNMERGED") and (did or op_id) and explicit_rk in actual_removed_bound:
+                _add(
+                    "identity_unmerge",
+                    op_id or did,
+                    "identity_unmerge",
+                    explicit_rk,
+                    proof or "revoked_decision",
+                    target_key=f"bound:{explicit_rk}",
+                )
+                continue
             if not (proof and op_id):
                 continue
             if explicit_rk:
@@ -377,7 +389,7 @@ def run_semantic_invariants(
 
     invariants: Dict[str, Dict[str, Any]] = {
         f"INV-{i:02d}": {"violations": 0, "samples": []}
-        for i in range(1, 17)
+        for i in range(1, 19)
     }
 
     def _add_violation(inv_id: str, detail: str) -> None:
@@ -620,7 +632,7 @@ def run_semantic_invariants(
                 for t in tenures_p
             )
         )
-        if not is_retired_only:
+        if not is_retired_only and not p_uid_cf.startswith("pers-grass-") and not bool(p.get("is_minor")):
             expected_html_persons += 1
 
     # INV-10: structural completeness & non-empty integrity
@@ -707,7 +719,7 @@ def run_semantic_invariants(
                 and bool(tenures_p)
                 and all(str(t.get("season_end") or "") < "2025-2026" and str(t.get("season_end") or "") for t in tenures_p)
             )
-            if not is_retired_only:
+            if not is_retired_only and not uid.upper().startswith("PERS-GRASS-") and not bool(p.get("is_minor")):
                 _add_violation("INV-07", f"{uid}:missing_in_html")
         elif _is_chr_inv:
             if html_info.get("current_club") is not None:
@@ -884,7 +896,7 @@ def run_semantic_invariants(
         )
         _ptxt = html_text_by_uid.get(_uid.casefold())
         if _ptxt is None:
-            if not _is_pure_pre2025_retired:
+            if not _is_pure_pre2025_retired and not _uid.upper().startswith("PERS-GRASS-") and not bool(_p.get("is_minor")):
                 _add_violation("INV-12", f"{_uid}:missing_person_html_page")
             continue
         if not _p.get("current_club"):
@@ -1002,6 +1014,8 @@ def run_semantic_invariants(
         "队史长期效力与代表性在档人物",
         "历年成绩",
         "队史荣誉与官方奖项",
+        "退役球衣",
+        "历任主教练",
     )
     for _ch_path in _club_scan_files:
         _ch_txt = _ch_path.read_text(encoding="utf-8")
@@ -1184,7 +1198,16 @@ def run_semantic_invariants(
                 or ("历年成绩" in _h2_plain and _ch_has_sourced_standings)
                 or ("队史荣誉" in _h2_plain and _ch_has_sourced_honors)
                 or ("长期效力" in _h2_plain and _ch_has_sourced_stats)
-                or ("缺证沿革按规范列为未知" not in _sec_block and "未附带可核验原件链接" not in _sec_block and "待补充逐条原件引用" not in _sec_block)
+                or ("退役球衣" in _h2_plain and bool(_ch_honor_entry.get("retired_jerseys") if isinstance(_ch_honor_entry, Mapping) else False))
+                or ("历任主教练" in _h2_plain and bool(_ch_honor_entry.get("historical_head_coaches") if isinstance(_ch_honor_entry, Mapping) else False))
+                or (
+                    "退役球衣" not in _h2_plain
+                    and "历任主教练" not in _h2_plain
+                    and "暂未收录官方出处" not in _sec_block
+                    and "缺证沿革按规范列为未知" not in _sec_block
+                    and "未附带可核验原件链接" not in _sec_block
+                    and "待补充逐条原件引用" not in _sec_block
+                )
             )
             if _sec_requires_fn and not _anchor_fn_ids:
                 _add_violation("INV-15", f"{_ch_label}:missing_fn_citation:{_h2_plain}")
@@ -1509,6 +1532,231 @@ def run_semantic_invariants(
                     if _dossier.get("linked_content"):
                         linked_content_games_count += 1
 
+    # INV-17: Single-player physical combine metrics & internal_full chunks zero-byte public leak gate
+    def _combine_num_re(val: float) -> re.Pattern[str]:
+        if val == int(val):
+            return re.compile(rf"(?<![0-9.]){re.escape(str(int(val)))}(?:\.0+)?(?![0-9.])")
+        s_val = f"{val:g}"
+        return re.compile(rf"(?<![0-9.]){re.escape(s_val)}0*(?![0-9.])")
+
+    _combine_leak_re = re.compile(r"\b(?:wingspan_cm|body_fat_pct|standing_reach_cm)\b", re.IGNORECASE)
+    _combine_vals_by_uid: Dict[str, Set[float]] = defaultdict(set)
+    for _rc in getattr(ds, "_raw_physical_combine_metrics", ()) or ():
+        if not isinstance(_rc, Mapping):
+            continue
+        _rc_uid = str(_rc.get("person_uid") or "").strip().upper()
+        if not _rc_uid:
+            continue
+        for _cfk in ("wingspan_cm", "standing_reach_cm", "body_fat_pct"):
+            _cfv = _rc.get(_cfk)
+            if isinstance(_cfv, (int, float)) and not isinstance(_cfv, bool) and _cfv > 0:
+                _s_val = f"{_cfv:g}" if isinstance(_cfv, float) else str(_cfv)
+                if "." in _s_val or len(_s_val) >= 3:
+                    _combine_vals_by_uid[_rc_uid].add(float(_cfv))
+
+    _public_stat_vals_by_uid: Dict[str, Set[float]] = defaultdict(set)
+    for _srow in (*_ds_logs, *(s for s in (getattr(ds, "season_stats", ()) or ()) if isinstance(s, Mapping) and stat_visible_to_tier(s, "public"))):
+        _suid = str(_srow.get("person_uid") or "").strip().upper()
+        if not _suid:
+            continue
+        _containers = [_srow]
+        if isinstance(_srow.get("metrics"), Mapping):
+            _containers.append(_srow["metrics"])
+        for _cnt in _containers:
+            for _sk, _sv in _cnt.items():
+                if _sk not in ("season", "game_id", "person_uid") and isinstance(_sv, (int, float)) and not isinstance(_sv, bool):
+                    _public_stat_vals_by_uid[_suid].add(round(float(_sv), 4))
+    for _p in ds.persons:
+        if isinstance(_p, Mapping) and _p.get("person_uid"):
+            _suid = str(_p["person_uid"]).strip().upper()
+            for _bk in ("height_cm", "weight_kg"):
+                _bv = _p.get(_bk)
+                if isinstance(_bv, (int, float)) and not isinstance(_bv, bool):
+                    _public_stat_vals_by_uid[_suid].add(round(float(_bv), 4))
+
+    _html_stats_strip_re = re.compile(
+        r"<table\b[^>]*>.*?</table>|<section\b[^>]*class=\"[^\"]*\bstats\b[^\"]*\"[^>]*>.*?</section>",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for _p_path in sorted((site_dir / "persons").glob("*.html")):
+        _p_txt = _p_path.read_text(encoding="utf-8", errors="replace")
+        if _combine_leak_re.search(_p_txt):
+            _add_violation("INV-17", f"public_html_combine_leak:{_p_path.name}")
+        _p_stem_u = _p_path.stem.upper()
+        _p_txt_non_stats: Optional[str] = None
+        _pub_vals = _public_stat_vals_by_uid.get(_p_stem_u, ())
+        for _cv in _combine_vals_by_uid.get(_p_stem_u, ()):
+            _scan_txt = _p_txt
+            _num_pat = _combine_num_re(_cv)
+            if round(_cv, 4) in _pub_vals:
+                if _p_txt_non_stats is None:
+                    _p_txt_non_stats = _html_stats_strip_re.sub(" ", _p_txt)
+                _scan_txt = _p_txt_non_stats
+                if re.search(_num_pat.pattern + r"\s*%", _p_txt):
+                    _add_violation("INV-17", f"public_html_raw_combine_pct_leak:{_p_path.name}:{_cv:g}")
+            if _num_pat.search(_scan_txt):
+                _add_violation("INV-17", f"public_html_raw_combine_value_leak:{_p_path.name}:{_cv:g}")
+    def _collect_str_values(obj: Any) -> List[str]:
+        out_strs: List[str] = []
+        if isinstance(obj, str):
+            out_strs.append(obj)
+        elif isinstance(obj, Mapping):
+            for _v in obj.values():
+                out_strs.extend(_collect_str_values(_v))
+        elif isinstance(obj, (list, tuple)):
+            for _it in obj:
+                out_strs.extend(_collect_str_values(_it))
+        return out_strs
+
+    for _pp in ppv_persons_list:
+        _pp_json = json.dumps(_pp, ensure_ascii=False)
+        if _pp.get("combine_metrics") or _combine_leak_re.search(_pp_json):
+            _add_violation("INV-17", f"ppv_combine_leak:{_pp.get('person_uid')}")
+        _pp_u = str(_pp.get("person_uid") or "").strip().upper()
+        _pp_non_stats = {
+            _k: _v for _k, _v in _pp.items()
+            if _k not in ("season_stats", "career_stats", "game_logs", "recent_games", "deterministic_comparisons")
+        }
+        _pp_non_stats_json = json.dumps(_pp_non_stats, ensure_ascii=False)
+        _pp_stat_notes_txt = "\n".join(
+            _s
+            for _sk in ("season_stats", "career_stats", "game_logs", "recent_games")
+            if _sk in _pp
+            for _s in _collect_str_values(_pp.get(_sk))
+        )
+        _pp_bio_vals = {
+            round(float(_pp[_bk]), 4)
+            for _bk in ("height_cm", "weight_kg")
+            if isinstance(_pp.get(_bk), (int, float)) and not isinstance(_pp.get(_bk), bool)
+        }
+        for _cv in _combine_vals_by_uid.get(_pp_u, ()):
+            if round(_cv, 4) in _pp_bio_vals:
+                continue
+            _num_pat = _combine_num_re(_cv)
+            if _num_pat.search(_pp_non_stats_json) or (_pp_stat_notes_txt and _num_pat.search(_pp_stat_notes_txt)):
+                _add_violation("INV-17", f"ppv_raw_combine_value_leak:{_pp.get('person_uid')}:{_cv:g}")
+    for _p in ds.persons:
+        if isinstance(_p, Mapping) and _p.get("person_uid"):
+            _puid = str(_p["person_uid"]).strip()
+            _pd_pub = ds.tool_get_person_dossier({"person_uid": _puid, "sections": ["summary", "bio"]}, auth)
+            if _pd_pub.get("combine_metrics"):
+                _add_violation("INV-17", f"mcp_public_combine_leak:{_puid}")
+
+    from .evidence_search import tier_can_access_doc
+
+    for _edoc in getattr(ds, "evidence_docs", ()) or ():
+        if not isinstance(_edoc, Mapping):
+            continue
+        _e_vis = str(_edoc.get("visibility") or "").strip().lower()
+        _e_urs = str(_edoc.get("usage_rights_stage") or "").strip().upper()
+        if _e_vis == "internal_full" and (tier_can_access_doc(_edoc, "public") or tier_can_access_doc(_edoc, "club_media")):
+            _add_violation("INV-17", f"internal_full_doc_exposed:{_edoc.get('source_id')}")
+        if _e_urs and _e_urs != "PUBLIC_QUOTE_ALLOWED" and (tier_can_access_doc(_edoc, "public") or tier_can_access_doc(_edoc, "club_media")):
+            _add_violation("INV-17", f"restricted_usage_rights_exposed:{_edoc.get('source_id')}")
+
+    # INV-18: Unbridged PERS-GRASS-* & is_minor privacy isolation gate
+    _minor_uids: Set[str] = {
+        str(_g.get("person_uid") or "").strip()
+        for _g in (getattr(ds, "grassroots_registrations_2025", ()) or ())
+        if isinstance(_g, Mapping) and (bool(_g.get("is_minor")) or str(_g.get("person_uid") or "").startswith("PERS-GRASS-"))
+    } | {
+        str(_p.get("person_uid") or "").strip()
+        for _p in ds.persons
+        if isinstance(_p, Mapping) and bool(_p.get("is_minor"))
+    }
+    _minor_names: Set[str] = {
+        str(_g.get("canonical_name") or "").strip()
+        for _g in (getattr(ds, "grassroots_registrations_2025", ()) or ())
+        if isinstance(_g, Mapping) and (bool(_g.get("is_minor")) or str(_g.get("person_uid") or "").startswith("PERS-GRASS-")) and _g.get("canonical_name")
+    } | {
+        str(_p.get("canonical_name") or "").strip()
+        for _p in ds.persons
+        if isinstance(_p, Mapping) and bool(_p.get("is_minor")) and _p.get("canonical_name")
+    }
+    _iso_date_re = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
+    for _p_path in sorted((site_dir / "persons").glob("*.html")):
+        _stem_l = _p_path.stem.lower()
+        if _stem_l.startswith("pers-grass-") or _stem_l in {m.lower() for m in _minor_uids}:
+            _add_violation("INV-18", f"minor_or_grassroots_public_page:{_p_path.name}")
+        _p_txt = _p_path.read_text(encoding="utf-8", errors="replace")
+        for _muid in _minor_uids:
+            if _muid and _muid in _p_txt:
+                _add_violation("INV-18", f"minor_uid_in_public_html:{_muid}:{_p_path.name}")
+    for _act_uid in active_by_uid_from_clubs:
+        if str(_act_uid).startswith("PERS-GRASS-"):
+            _add_violation("INV-18", f"grassroots_in_active_club_roster:{_act_uid}")
+    _BIRTHDATE_KEYS = ("birth_date", "birthDate", "dob", "date_of_birth", "dateOfBirth", "birthday")
+    _grass_uid_text_re = re.compile(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", re.IGNORECASE)
+
+    def _find_nested_iso_birthdate(obj: Any) -> Optional[str]:
+        if isinstance(obj, Mapping):
+            for _bdk in _BIRTHDATE_KEYS:
+                _bdv = str(obj.get(_bdk) or "").strip()
+                if _bdv and _iso_date_re.search(_bdv):
+                    return _bdk
+            for _v in obj.values():
+                _hit = _find_nested_iso_birthdate(_v)
+                if _hit:
+                    return _hit
+        elif isinstance(obj, (list, tuple)):
+            for _it in obj:
+                _hit = _find_nested_iso_birthdate(_it)
+                if _hit:
+                    return _hit
+        return None
+
+    for _pp in ppv_persons_list:
+        _pp_uid = str(_pp.get("person_uid") or "").strip()
+        if _pp_uid in _minor_uids or _pp_uid.startswith("PERS-GRASS-"):
+            _hit_bdk = _find_nested_iso_birthdate(_pp)
+            if _hit_bdk:
+                _add_violation("INV-18", f"minor_exact_birthdate_in_ppv:{_pp_uid}:{_hit_bdk}")
+    for _p in ds.persons:
+        if isinstance(_p, Mapping) and _p.get("person_uid"):
+            _puid = str(_p["person_uid"]).strip()
+            _pd_rel = ds.tool_get_person_dossier({"person_uid": _puid, "sections": ["summary"]}, auth)
+            for _rel in _pd_rel.get("relationships") or ():
+                if not isinstance(_rel, Mapping):
+                    continue
+                _ruid = str(_rel.get("related_person_uid") or "").strip()
+                _rname = str(_rel.get("related_person_name") or "").strip()
+                if bool(_rel.get("related_is_minor")) or _ruid in _minor_uids or _ruid.startswith("PERS-GRASS-") or (_rname and _rname in _minor_names):
+                    _add_violation("INV-18", f"minor_relationship_exposed:{_puid}:{_ruid or _rname}")
+    for _org in ds.organizations:
+        if isinstance(_org, Mapping) and _org.get("organization_id"):
+            _cr = ds.tool_get_club_roster({"club": str(_org["organization_id"])}, auth)
+            for _le_field in ("ledger_entries", "movement_ledger"):
+                _raw_field = _cr.get(_le_field)
+                if isinstance(_raw_field, Mapping):
+                    _le_items = [
+                        _it
+                        for _grp in _raw_field.values()
+                        if isinstance(_grp, (list, tuple))
+                        for _it in _grp
+                    ]
+                elif isinstance(_raw_field, (list, tuple)):
+                    _le_items = list(_raw_field)
+                else:
+                    _le_items = []
+                for _le in _le_items:
+                    if not isinstance(_le, Mapping):
+                        continue
+                    _le_uid = str(_le.get("person_uid") or "").strip()
+                    if bool(_le.get("is_minor")) or _le_uid in _minor_uids or _le_uid.startswith("PERS-GRASS-"):
+                        _hit_bdk = _find_nested_iso_birthdate(_le)
+                        if _hit_bdk:
+                            _add_violation("INV-18", f"minor_birthdate_in_club_{_le_field}:{_org.get('organization_id')}:{_le_uid}:{_hit_bdk}")
+    for _edoc in getattr(ds, "evidence_docs", ()) or ():
+        if not isinstance(_edoc, Mapping) or not (tier_can_access_doc(_edoc, "public") or tier_can_access_doc(_edoc, "club_media")):
+            continue
+        _epuids = [str(u).strip() for u in (_edoc.get("person_uids") or ()) if str(u).strip()]
+        _ebody = " ".join([str(_edoc.get("title") or ""), *(str(p) for p in (_edoc.get("paragraphs") or ()))])
+        if _grass_uid_text_re.search(_ebody):
+            _add_violation("INV-18", f"grassroots_uid_in_public_evidence:{_edoc.get('source_id')}")
+        if any(u in _minor_uids or u.startswith("PERS-GRASS-") for u in _epuids):
+            if _iso_date_re.search(_ebody):
+                _add_violation("INV-18", f"minor_birthdate_in_public_evidence:{_edoc.get('source_id')}")
+
     counter_metrics: Dict[str, int] = {
         "ppv_persons_count": len(ppv_persons_list),
         "html_persons_count": len(person_htmls),
@@ -1697,7 +1945,8 @@ def run_semantic_invariants(
 
     if fail_closed and not passed:
         failed_invs = [k for k, v in invariants.items() if v["violations"] > 0]
+        sample_msgs = [s for k in failed_invs for s in (invariants[k].get("samples") or ())][:5]
         raise ValueError(
-            f"SEMANTIC_INVARIANT_GATE_FAILED:violations={total_violations}:failed={failed_invs}:counter_failures={counter_lock_failures}"
+            f"SEMANTIC_INVARIANT_GATE_FAILED:violations={total_violations}:failed={failed_invs}:counter_failures={counter_lock_failures}:samples={sample_msgs}"
         )
     return report

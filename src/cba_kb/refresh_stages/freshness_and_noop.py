@@ -395,12 +395,16 @@ def _compute_freshness_summary(source: Any, observed_until: str) -> Dict[str, An
             from datetime import date as _date
             try:
                 d_basis = _date.fromisoformat(date_basis[:10])
+                try:
+                    ref_date = _date.fromisoformat(observed_until[:10]) if observed_until else _date.today()
+                except ValueError:
+                    ref_date = _date.today()
                 crit_h = dc_fr.get("stale_critical_hours")
                 try:
                     max_days = max(1, int(float(crit_h) // 24)) if crit_h is not None else 14
                 except (TypeError, ValueError):
                     max_days = 14
-                if (_date.today() - d_basis).days > max_days:
+                if (ref_date - d_basis).days > max_days:
                     elapsed_stale = True
             except ValueError:
                 pass

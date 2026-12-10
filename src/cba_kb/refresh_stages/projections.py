@@ -841,7 +841,13 @@ def _synthesize_retired_jerseys_into_honors(
         raw_sha = str(row.get("raw_sha256") or "").strip().lower()
         jersey_num = str(row.get("jersey_number") or "").strip()
         player_name = str(row.get("player_name") or "").strip()
-        if _url_host(url) is None or not _HEX64_RE_REFRESH.fullmatch(raw_sha) or not jersey_num or not player_name:
+        explicit_quote = str(row.get("quote_span") or "").strip()
+        explicit_note = str(row.get("note") or "").strip()
+        if not explicit_quote:
+            if not (str(row.get("schema") or "").strip() == "cba-kb.retired-jersey-sourced.v1" and "quote_span" not in row and explicit_note):
+                continue
+        effective_quote = explicit_quote or explicit_note
+        if _url_host(url) is None or not _HEX64_RE_REFRESH.fullmatch(raw_sha) or not jersey_num or not player_name or not effective_quote:
             continue
         raw_org = str(row.get("organization_id") or row.get("club") or row.get("club_name") or "").strip()
         if not raw_org:
@@ -868,7 +874,8 @@ def _synthesize_retired_jerseys_into_honors(
             existing_rj.append({
                 "jersey_number": jersey_num,
                 "player_name": player_name,
-                "note": str(row.get("note") or "").strip() or "官方公告退役球衣",
+                "note": explicit_note or effective_quote,
+                "quote_span": effective_quote,
                 "source_url": url,
                 "raw_sha256": raw_sha,
             })
@@ -887,6 +894,108 @@ def _synthesize_retired_jerseys_into_honors(
         summary_block["sourced_retired_jerseys_count"] = max(
             int(summary_block.get("sourced_retired_jerseys_count") or 0),
             total_rj,
+        )
+        doc["summary"] = summary_block
+        atomic(staging / "club_honors.json", json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"))
+    return doc
+
+
+def _synthesize_historical_head_coaches_into_honors(
+    staging: Path,
+    club_honors_doc: Optional[Dict[str, Any]],
+    organizations: Sequence[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Incrementally merge verified historical_head_coaches_sourced.jsonl rows into club_honors.json."""
+    sourced_path = staging / "historical_head_coaches_sourced.jsonl"
+    if not sourced_path.is_file():
+        return club_honors_doc
+    rows = _parse_json_or_jsonl_bytes(sourced_path.read_bytes())
+    if not rows:
+        return club_honors_doc
+
+    from ..club_registry import ClubRegistry
+    registry = ClubRegistry(organizations=organizations) if organizations else ClubRegistry.builtin()
+    org_names = {
+        str(o.get("organization_id") or "").strip(): str(o.get("canonical_name") or o.get("short_name") or "")
+        for o in organizations
+        if isinstance(o, Mapping) and o.get("organization_id")
+    }
+
+    doc: Dict[str, Any] = dict(club_honors_doc) if isinstance(club_honors_doc, Mapping) else {
+        "schema": "cba-kb.club-honors.v1",
+        "clubs": {},
+        "summary": {},
+    }
+    clubs_map: Dict[str, Any] = dict(doc.get("clubs") or {}) if isinstance(doc.get("clubs"), Mapping) else {}
+    added_count = 0
+
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        raw_sha = str(row.get("raw_sha256") or "").strip().lower()
+        quote_span = str(row.get("quote_span") or "").strip()
+        coach_name = str(row.get("coach_name") or "").strip()
+        if not _HEX64_RE_REFRESH.fullmatch(raw_sha) or not quote_span or not coach_name:
+            continue
+        url = str(row.get("source_url") or "").strip()
+        if url and _url_host(url) is None:
+            continue
+        raw_org = str(row.get("organization_id") or row.get("club") or row.get("club_name") or "").strip()
+        if not raw_org:
+            continue
+        res = registry.resolve_strict(raw_org)
+        oid = res.organization_id if (res.status == "RESOLVED" and res.organization_id) else raw_org
+        if not oid.startswith("ORG-"):
+            continue
+        club_entry = dict(clubs_map.get(oid) or {
+            "organization_id": oid,
+            "canonical_club_name": org_names.get(oid, oid),
+            "championship_count": 0,
+            "championships": [],
+            "major_individual_awards": [],
+            "retired_jerseys": [],
+            "historical_head_coaches": [],
+        })
+        existing_hhc = list(club_entry.get("historical_head_coaches") or ())
+        seen_hhc = {
+            (
+                str(x.get("coach_name") or "").strip(),
+                str(x.get("tenure_season_start") or "").strip(),
+                str(x.get("tenure_season_end") or "").strip(),
+            )
+            for x in existing_hhc
+            if isinstance(x, Mapping)
+        }
+        key = (
+            coach_name,
+            str(row.get("tenure_season_start") or "").strip(),
+            str(row.get("tenure_season_end") or "").strip(),
+        )
+        if key not in seen_hhc:
+            existing_hhc.append({
+                "record_id": row.get("record_id"),
+                "organization_id": oid,
+                "coach_name": coach_name,
+                "person_uid": row.get("person_uid"),
+                "tenure_season_start": row.get("tenure_season_start"),
+                "tenure_season_end": row.get("tenure_season_end"),
+                "role_code": str(row.get("role_code") or "HEAD_COACH").strip().upper(),
+                "quote_span": quote_span,
+                "source_url": url or None,
+                "raw_sha256": raw_sha,
+                "source_page": row.get("source_page"),
+            })
+            club_entry["historical_head_coaches"] = existing_hhc
+            clubs_map[oid] = club_entry
+            added_count += 1
+
+    if added_count > 0 or sourced_path.is_file():
+        doc["clubs"] = clubs_map
+        summary_block = dict(doc.get("summary") or {}) if isinstance(doc.get("summary"), Mapping) else {}
+        summary_block["sourced_historical_head_coaches_count"] = sum(
+            len(c.get("historical_head_coaches") or ())
+            for c in clubs_map.values()
+            if isinstance(c, Mapping)
         )
         doc["summary"] = summary_block
         atomic(staging / "club_honors.json", json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"))
