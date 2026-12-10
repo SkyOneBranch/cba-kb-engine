@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 
@@ -209,10 +210,13 @@ def _safe_int(val: Any) -> Optional[int]:
     if isinstance(val, int):
         return val
     if isinstance(val, float):
-        return int(val)
+        return int(val) if math.isfinite(val) and val.is_integer() else None
     if isinstance(val, str) and val.strip():
         try:
-            return int(val.strip())
+            s = val.strip()
+            if "." in s or "e" in s.lower():
+                return None
+            return int(s)
         except ValueError:
             return None
     return None
@@ -256,11 +260,18 @@ def derive_causal_standing_from_matches(
     target_game_date: str,
     target_game_id: str,
     team_lookup: Mapping[str, str],
+    target_competition: str = "",
+    target_phase: str = "",
+    target_timestamp: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Derive causal wins/losses/streak from <= target_game_date FINAL matches when snapshot row absent."""
+    """Derive causal wins/losses/streak from <= target_game_date FINAL matches (same competition/phase)."""
     if not org_id or not target_game_date:
         return None
     from ..game_stats import resolve_team_org_id
+
+    t_comp_l = target_competition.strip().lower()
+    t_phase_l = target_phase.strip().lower()
+    t_ts = target_timestamp.strip() if len(target_timestamp.strip()) > 10 else ""
 
     relevant: List[tuple[str, str, bool]] = []
     for m in all_matches or ():
@@ -270,12 +281,25 @@ def derive_causal_standing_from_matches(
             continue
         if str(m.get("status") or "").strip().upper() != "FINAL":
             continue
+        if t_comp_l:
+            m_comp = str(m.get("competition") or m.get("competition_type") or "").strip().lower()
+            if m_comp and m_comp != t_comp_l:
+                continue
+        if t_phase_l:
+            m_phase = str(m.get("phase") or m.get("match_type") or "").strip().lower()
+            if m_phase and m_phase != t_phase_l:
+                continue
         m_date = str(m.get("game_date") or "").strip()[:10]
         if not m_date:
             continue
         m_gid = str(m.get("game_id") or "").strip()
-        if (m_date, m_gid) > (target_game_date, target_game_id):
+        if m_date > target_game_date:
             continue
+        if m_date == target_game_date and m_gid != target_game_id:
+            m_ts_raw = str(m.get("tipoff_at") or m.get("scheduled_at") or m.get("start_time") or m.get("game_date") or "").strip()
+            m_ts = m_ts_raw if len(m_ts_raw) > 10 else ""
+            if not (t_ts and m_ts and m_ts <= t_ts):
+                continue
         h_oid = resolve_team_org_id(
             m.get("home_org_id"), m.get("home_team"), m.get("home_team_name"), resolver=team_lookup
         ) or str(m.get("home_org_id") or "").strip()

@@ -1030,6 +1030,20 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         _ev_chunks_rows = [
             r for r in _parse_json_or_jsonl_bytes(_ev_chunks_path.read_bytes()) if isinstance(r, Mapping)
         ]
+    _src_files = getattr(source, "files", None)
+    _chunks_from_attested_source = bool(
+        getattr(source, "manifest_sha", None)
+        and isinstance(_src_files, Mapping)
+        and (
+            "evidence_chunks.jsonl" in _src_files
+            or "data/evidence_chunks.jsonl" in _src_files
+            or not any(
+                "evidence_chunks.jsonl" in (getattr(h, "files", None) or {})
+                for h in history
+                if getattr(h, "manifest_sha", None) is None
+            )
+        )
+    )
     _evidence_docs = build_evidence_corpus_records(
         stories=shard_stories,
         official_events_rows=_raw_event_rows,
@@ -1040,7 +1054,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         revocations=revocations,
         deletions=deletions,
         evidence_chunks=_ev_chunks_rows,
-        chunks_manifest_attested=bool(getattr(source, "manifest_sha", None)),
+        chunks_manifest_attested=_chunks_from_attested_source,
     )
     atomic(staging / "evidence_corpus.jsonl", jsonl_bytes(_evidence_docs))
     _effective_ledger_prev = (

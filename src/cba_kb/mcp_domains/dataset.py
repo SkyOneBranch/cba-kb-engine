@@ -363,6 +363,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         *,
         demand_ledger_path: Optional[Path | str] = None,
         audited_shards: bool = False,
+        chunks_manifest_attested: bool = False,
     ) -> "KnowledgeDataset":
         persons: List[Dict[str, Any]] = []
         bio_profiles: Dict[str, Dict[str, Any]] = {}
@@ -554,17 +555,15 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
 
             ev_rows = _parse_json_or_jsonl_bytes(files["official_events.jsonl"]) if "official_events.jsonl" in files else []
             ev_chunks = _parse_json_or_jsonl_bytes(files["evidence_chunks.jsonl"]) if "evidence_chunks.jsonl" in files else []
-            chunks_attested = bool(audited_shards)
-            if not chunks_attested and "manifest.json" in files and "evidence_chunks.jsonl" in files:
-                try:
-                    m_doc = json.loads(files["manifest.json"])
-                    m_shas = m_doc.get("files_sha256") if isinstance(m_doc, Mapping) else None
-                    if isinstance(m_shas, Mapping):
-                        exp_sha = str(m_shas.get("evidence_chunks.jsonl") or "").strip().lower()
-                        if exp_sha and hashlib.sha256(files["evidence_chunks.jsonl"]).hexdigest() == exp_sha:
-                            chunks_attested = True
-                except Exception:
-                    pass
+            rev_rows: List[Mapping[str, Any]] = []
+            for _rk in ("public_rights_revocations.jsonl", "revocations.jsonl"):
+                if _rk in files:
+                    rev_rows.extend(r for r in _parse_json_or_jsonl_bytes(files[_rk]) if isinstance(r, Mapping))
+            del_rows: List[Mapping[str, Any]] = []
+            for _dk in ("source_deletions.jsonl", "deletions.jsonl"):
+                if _dk in files:
+                    del_rows.extend(r for r in _parse_json_or_jsonl_bytes(files[_dk]) if isinstance(r, Mapping))
+            chunks_attested = bool(audited_shards or chunks_manifest_attested)
             evidence_docs = build_evidence_corpus_records(
                 stories=stories,
                 official_events_rows=ev_rows,
@@ -572,6 +571,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 club_honors=club_honors,
                 verified_shas=v_shas,
                 validated_rows=verified,
+                revocations=rev_rows,
+                deletions=del_rows,
                 evidence_chunks=ev_chunks,
                 chunks_manifest_attested=chunks_attested,
             )
@@ -674,7 +675,11 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         }
         legacy_collector_digest(files.get("collector_shard_manifest.json"))
         validate_originals(files, allow_legacy_txt_gap=source_manifest is None)
-        return cls._from_file_map(files, demand_ledger_path=demand_ledger_path)
+        return cls._from_file_map(
+            files,
+            demand_ledger_path=demand_ledger_path,
+            chunks_manifest_attested=bool(source_manifest and "evidence_chunks.jsonl" in verified),
+        )
 
     @classmethod
     def from_sharded_dir(

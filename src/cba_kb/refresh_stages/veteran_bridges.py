@@ -118,22 +118,26 @@ def apply_ten_year_veteran_bridges(
         target_uid = str(dec.get("target_uid") or "").strip()
         if not target_uid:
             continue
+        dec_class = str(dec.get("class") or "").strip().upper()
+        dec_scope = str(dec.get("bridge_scope") or "").strip().upper()
+        dec_act = str(dec.get("decision") or "").strip().upper()
+        if (dec_scope == "EXISTING_REGISTRY_PERS" or dec_act == "BRIDGE_EXISTING_PERS") and target_uid not in persons_by_uid:
+            continue
         mrow["person_uid"] = target_uid
         bound_count += 1
 
         pname = str(mrow.get("player_name") or dec.get("player_name") or "").strip()
         org_id = str(mrow.get("organization_id") or dec.get("organization_id") or "").strip()
         season = str(mrow.get("season") or dec.get("season") or "").strip()
-        dec_class = str(dec.get("class") or "").strip().upper()
-        dec_scope = str(dec.get("bridge_scope") or "").strip().upper()
-        dec_act = str(dec.get("decision") or "").strip().upper()
         if pname:
             bridged_names_by_uid.setdefault(target_uid, set()).add(pname)
-        if (
+        if dec_scope == "HISTORICAL_SHENZHEN_SINGLE_CLUB":
+            pass
+        elif (
             dec_class in ("HISTORICAL_VETERAN_CROSS_CLUB_OR_COACH", "EXISTING_REGISTRY_PERS", "A", "B1")
             or dec_scope in ("HISTORICAL_VETERAN_CROSS_CLUB_OR_COACH", "EXISTING_REGISTRY_PERS")
             or dec_act == "BRIDGE_EXISTING_PERS"
-            or target_uid.startswith("PERS-HIST-")
+            or (dec_scope == "TEN_YEAR_MASTER_ROW" and target_uid.startswith("PERS-HIST-"))
         ):
             coach_eligible_uids.add(target_uid)
 

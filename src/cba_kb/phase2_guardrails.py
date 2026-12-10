@@ -19,7 +19,7 @@ from .known_time import known_instant
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _SEASON_START_RE = re.compile(r"^(\d{4})-")
-_SIGNED_BY_RE = re.compile(r"^[A-Za-z0-9_.@-]{2,64}$")
+_SIGNED_BY_RE = re.compile(r"^(?=.*[A-Za-z0-9])[A-Za-z0-9_.@-]{2,64}$")
 
 _PLACEHOLDER_BIRTH_DATES = frozenset({"1900-01-01", "1970-01-01", "0000-00-00"})
 _ADMITTED_RELATIONSHIP_SOURCES = frozenset({"OFFICIAL_ANNOUNCEMENT", "SELF_STATEMENT"})
@@ -470,6 +470,12 @@ def resolve_ten_year_master_row_bridges(
         signed_at = signed_at_raw.strip()
         if not (did and rk and dst.startswith("PERS-")) or dst.startswith("PERS-GRASS-"):
             continue
+        if scope_u == "EXISTING_REGISTRY_PERS":
+            if dec_u not in ("BRIDGE_EXISTING_PERS", "CONFIRMED_SAME_PERSON") or dst.startswith("PERS-HIST-"):
+                continue
+        elif scope_u in ("HISTORICAL_VETERAN_CROSS_CLUB_OR_COACH", "HISTORICAL_SHENZHEN_SINGLE_CLUB"):
+            if dec_u not in ("MINT_HISTORICAL_SEED_AND_BRIDGE", "CONFIRMED_SAME_PERSON") or not dst.startswith("PERS-HIST-"):
+                continue
         if dec_u == "MINT_HISTORICAL_SEED_AND_BRIDGE" and not dst.startswith("PERS-HIST-"):
             continue
         if dec_u == "BRIDGE_EXISTING_PERS" and dst.startswith("PERS-HIST-"):

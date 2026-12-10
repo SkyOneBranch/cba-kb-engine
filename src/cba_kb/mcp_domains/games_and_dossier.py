@@ -515,6 +515,14 @@ class _GamesAndDossierMixin:
                 standings_ctx["home"] = enrich_standing_context(sr)
             elif s_oid == away_oid:
                 standings_ctx["away"] = enrich_standing_context(sr)
+        _t_comp = str(target_match.get("competition") or target_match.get("competition_type") or "").strip()
+        _t_ts = str(
+            target_match.get("tipoff_at")
+            or target_match.get("scheduled_at")
+            or target_match.get("start_time")
+            or target_match.get("game_date")
+            or ""
+        ).strip()
         for _side, _oid in (("home", home_oid), ("away", away_oid)):
             if standings_ctx[_side] is None and _oid and _oid not in restricted_standing_orgs:
                 standings_ctx[_side] = derive_causal_standing_from_matches(
@@ -524,6 +532,9 @@ class _GamesAndDossierMixin:
                     target_game_date=t_date,
                     target_game_id=gid,
                     team_lookup=team_lookup,
+                    target_competition=_t_comp,
+                    target_phase=str(_phase_val or "").strip(),
+                    target_timestamp=_t_ts,
                 )
 
         def _row_authorized(row: Any) -> bool:

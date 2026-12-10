@@ -754,8 +754,16 @@ def build_evidence_corpus_records(
 
         chunk_puids = [str(u).strip() for u in (chunk.get("person_uids") or ()) if str(u).strip()]
         chunk_title = str(chunk.get("title") or "").strip()
+        is_combine_chunk = any(
+            "physical_combine_metrics" in str(chunk.get(_dk) or "").lower()
+            for _dk in ("domain", "source_domain", "sensitivity_domain", "origin_source_key", "chunk_kind", "source_kind")
+        ) or any(
+            "physical_combine_metrics" in str(d).lower()
+            for d in (chunk.get("applicable_domains") or ())
+        )
         has_grass_or_minor = (
             bool(chunk.get("is_minor"))
+            or is_combine_chunk
             or any(u.upper().startswith("PERS-GRASS-") for u in chunk_puids)
             or bool(re.search(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", f"{chunk_title}\n{txt}", re.IGNORECASE))
         )
