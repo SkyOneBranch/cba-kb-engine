@@ -1045,6 +1045,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                         _attested_chunk_fps.add(
                             hashlib.sha256(canonical_json_bytes(dict(_crow))).hexdigest()
                         )
+    atomic(staging / "attested_evidence_chunks.json", canonical_json_bytes(sorted(_attested_chunk_fps)) + b"\n")
     _ev_chunks_tagged: List[Dict[str, Any]] = [
         {
             **dict(r),
