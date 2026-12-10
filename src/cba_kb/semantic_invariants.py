@@ -1726,7 +1726,19 @@ def run_semantic_invariants(
         if isinstance(_org, Mapping) and _org.get("organization_id"):
             _cr = ds.tool_get_club_roster({"club": str(_org["organization_id"])}, auth)
             for _le_field in ("ledger_entries", "movement_ledger"):
-                for _le in _cr.get(_le_field) or ():
+                _raw_field = _cr.get(_le_field)
+                if isinstance(_raw_field, Mapping):
+                    _le_items = [
+                        _it
+                        for _grp in _raw_field.values()
+                        if isinstance(_grp, (list, tuple))
+                        for _it in _grp
+                    ]
+                elif isinstance(_raw_field, (list, tuple)):
+                    _le_items = list(_raw_field)
+                else:
+                    _le_items = []
+                for _le in _le_items:
                     if not isinstance(_le, Mapping):
                         continue
                     _le_uid = str(_le.get("person_uid") or "").strip()
