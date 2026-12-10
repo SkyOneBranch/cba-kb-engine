@@ -496,7 +496,13 @@ def resolve_ten_year_master_row_bridges(
         if matched_rev is not None:
             verified_revoked_rks.add(rk)
             if matched_revocations is not None:
-                matched_revocations.append(matched_rev)
+                enriched = dict(matched_rev)
+                enriched.setdefault("decision_id", did)
+                enriched.setdefault("record_key", rk)
+                enriched.setdefault("target_uid", dst)
+                if isinstance(row.get("organization_id"), str) and row["organization_id"].strip():
+                    enriched.setdefault("organization_id", row["organization_id"].strip())
+                matched_revocations.append(enriched)
             continue
         active[rk] = dict(row)
     return active, verified_revoked_rks
