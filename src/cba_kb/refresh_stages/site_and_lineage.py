@@ -1030,6 +1030,31 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         _ev_chunks_rows = [
             r for r in _parse_json_or_jsonl_bytes(_ev_chunks_path.read_bytes()) if isinstance(r, Mapping)
         ]
+    _attested_chunk_fps: set[str] = set()
+    for _batch in [*(history or ()), source]:
+        if getattr(_batch, "manifest_sha", None) is None:
+            continue
+        _bfiles = getattr(_batch, "files", None)
+        if not isinstance(_bfiles, Mapping):
+            continue
+        for _ckey in ("evidence_chunks.jsonl", "data/evidence_chunks.jsonl"):
+            _cbytes = _bfiles.get(_ckey)
+            if isinstance(_cbytes, (bytes, bytearray)):
+                for _crow in _parse_json_or_jsonl_bytes(bytes(_cbytes)):
+                    if isinstance(_crow, Mapping):
+                        _attested_chunk_fps.add(
+                            hashlib.sha256(canonical_json_bytes(dict(_crow))).hexdigest()
+                        )
+    atomic(staging / "attested_evidence_chunks.json", canonical_json_bytes(sorted(_attested_chunk_fps)) + b"\n")
+    _ev_chunks_tagged: List[Dict[str, Any]] = [
+        {
+            **dict(r),
+            "_manifest_attested": (
+                hashlib.sha256(canonical_json_bytes(dict(r))).hexdigest() in _attested_chunk_fps
+            ),
+        }
+        for r in _ev_chunks_rows
+    ]
     _evidence_docs = build_evidence_corpus_records(
         stories=shard_stories,
         official_events_rows=_raw_event_rows,
@@ -1039,7 +1064,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         validated_rows=frozenset(_validated_ev_fps),
         revocations=revocations,
         deletions=deletions,
-        evidence_chunks=_ev_chunks_rows,
+        evidence_chunks=_ev_chunks_tagged,
+        chunks_manifest_attested=False,
     )
     atomic(staging / "evidence_corpus.jsonl", jsonl_bytes(_evidence_docs))
     _effective_ledger_prev = (
@@ -1066,7 +1092,9 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     )
     write_json(staging / "changes_ledger.json", _changes_ledger)
 
-    # 6. Build sharded bundle + optional single tarball
+    # 6. Publish validated effective control files & build sharded bundle + optional single tarball
+    atomic(staging / "public_rights_revocations.jsonl", jsonl_bytes(revocations or ()))
+    atomic(staging / "source_deletions.jsonl", jsonl_bytes(deletions or ()))
     shards_dir = out / "shards"
     build_sharded_bundle(
         staging, shards_dir, reject_synthetic_stubs=reject_synthetic_stubs, attestation_key=attestation_key,

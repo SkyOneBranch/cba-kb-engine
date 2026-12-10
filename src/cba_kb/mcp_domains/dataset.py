@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..club_registry import ClubRegistry
+from ..common import canonical_json_bytes
 from ..demand_ledger import DEMAND_LEDGER_SCHEMA, load_demand_ledger, normalize_demand_receipts
 from ..identity_links import EVIDENCE_RECEIPT, HEX_DIGEST, IdentityLinks, SYSTEMS, evidence_verified, jsonl_rows
 from ..known_time import HistoricalCutoff, parse_as_of
@@ -363,6 +364,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         *,
         demand_ledger_path: Optional[Path | str] = None,
         audited_shards: bool = False,
+        chunks_manifest_attested: bool = False,
+        from_engine_shard: Optional[bool] = None,
     ) -> "KnowledgeDataset":
         persons: List[Dict[str, Any]] = []
         bio_profiles: Dict[str, Dict[str, Any]] = {}
@@ -553,6 +556,57 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             from ..evidence_search import build_evidence_corpus_records
 
             ev_rows = _parse_json_or_jsonl_bytes(files["official_events.jsonl"]) if "official_events.jsonl" in files else []
+            ev_chunks = _parse_json_or_jsonl_bytes(files["evidence_chunks.jsonl"]) if "evidence_chunks.jsonl" in files else []
+            rev_rows: List[Mapping[str, Any]] = []
+            for _rk in ("public_rights_revocations.jsonl", "revocations.jsonl"):
+                if _rk in files:
+                    rev_rows.extend(r for r in _parse_json_or_jsonl_bytes(files[_rk]) if isinstance(r, Mapping))
+            del_rows: List[Mapping[str, Any]] = []
+            for _dk in ("source_deletions.jsonl", "deletions.jsonl"):
+                if _dk in files:
+                    del_rows.extend(r for r in _parse_json_or_jsonl_bytes(files[_dk]) if isinstance(r, Mapping))
+            has_rev_control = any(k in files for k in ("public_rights_revocations.jsonl", "revocations.jsonl"))
+            has_del_control = any(k in files for k in ("source_deletions.jsonl", "deletions.jsonl"))
+            is_engine_shard = (
+                bool(from_engine_shard)
+                if from_engine_shard is not None
+                else any(
+                    k in files
+                    for k in (
+                        "operational_checkpoint.json",
+                        "changes_ledger.json",
+                        "shard_manifest.json",
+                        "attested_evidence_chunks.json",
+                    )
+                )
+            )
+            controls_complete = (has_rev_control and has_del_control) if is_engine_shard else True
+            if is_engine_shard:
+                attested_fps: set[str] = set()
+                if audited_shards and controls_complete and "attested_evidence_chunks.json" in files:
+                    try:
+                        parsed_att = json.loads(files["attested_evidence_chunks.json"].decode("utf-8"))
+                        if isinstance(parsed_att, list) and all(
+                            isinstance(x, str) and HEX_DIGEST.fullmatch(x) for x in parsed_att
+                        ):
+                            attested_fps = set(parsed_att)
+                    except (UnicodeDecodeError, ValueError):
+                        attested_fps = set()
+                ev_chunks_for_build: List[Any] = [
+                    {
+                        **dict(r),
+                        "_manifest_attested": (
+                            hashlib.sha256(canonical_json_bytes(dict(r))).hexdigest() in attested_fps
+                        ),
+                    }
+                    if isinstance(r, Mapping)
+                    else r
+                    for r in ev_chunks
+                ]
+                chunks_attested = False
+            else:
+                ev_chunks_for_build = list(ev_chunks)
+                chunks_attested = bool((audited_shards or chunks_manifest_attested) and controls_complete)
             evidence_docs = build_evidence_corpus_records(
                 stories=stories,
                 official_events_rows=ev_rows,
@@ -560,6 +614,10 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 club_honors=club_honors,
                 verified_shas=v_shas,
                 validated_rows=verified,
+                revocations=rev_rows,
+                deletions=del_rows,
+                evidence_chunks=ev_chunks_for_build,
+                chunks_manifest_attested=chunks_attested,
             )
 
         dataset = cls(
@@ -660,7 +718,12 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         }
         legacy_collector_digest(files.get("collector_shard_manifest.json"))
         validate_originals(files, allow_legacy_txt_gap=source_manifest is None)
-        return cls._from_file_map(files, demand_ledger_path=demand_ledger_path)
+        return cls._from_file_map(
+            files,
+            demand_ledger_path=demand_ledger_path,
+            chunks_manifest_attested=bool(source_manifest and "evidence_chunks.jsonl" in verified),
+            from_engine_shard=False,
+        )
 
     @classmethod
     def from_sharded_dir(
@@ -695,7 +758,12 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         audited = _is_attested(manifest, key)
         if key is not None and not audited:
             raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
-        dataset = cls._from_file_map(files, demand_ledger_path=demand_ledger_path, audited_shards=audited)
+        dataset = cls._from_file_map(
+            files,
+            demand_ledger_path=demand_ledger_path,
+            audited_shards=audited,
+            from_engine_shard=True,
+        )
         dataset.shard_manifest_sha256 = hashlib.sha256(blob).hexdigest()
         dataset._publication_rights_root = local_output
         dataset._shard_dir = Path(shard_dir) if shard_dir is not None else None

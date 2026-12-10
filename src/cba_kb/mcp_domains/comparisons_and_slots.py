@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
+import math
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 
@@ -203,22 +205,166 @@ def compute_recent5_vs_season_delta(
     }
 
 
+def _safe_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) and val.is_integer() else None
+    if isinstance(val, str) and val.strip():
+        try:
+            s = val.strip()
+            if "." in s or "e" in s.lower():
+                return None
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
+
 def enrich_standing_context(sr: Mapping[str, Any]) -> Dict[str, Any]:
-    """Build inline structured standings_context.{home, away} with brief & streak_label."""
-    wins = sr.get("wins")
-    losses = sr.get("losses")
-    rank = sr.get("rank")
-    streak = sr.get("streak_label")
+    """Build inline structured standings_context.{home, away} with multi-schema support (0 != None)."""
+    reg = sr.get("regular_season") if isinstance(sr.get("regular_season"), Mapping) else {}
+    wins = next(
+        (v for v in (_safe_int(sr.get("wins")), _safe_int(sr.get("reg_wins")), _safe_int(reg.get("wins"))) if v is not None),
+        None,
+    )
+    losses = next(
+        (v for v in (_safe_int(sr.get("losses")), _safe_int(sr.get("reg_losses")), _safe_int(reg.get("losses"))) if v is not None),
+        None,
+    )
+    rank = next(
+        (v for v in (_safe_int(sr.get("rank")), _safe_int(sr.get("reg_rank")), _safe_int(reg.get("rank"))) if v is not None),
+        None,
+    )
+    streak = sr.get("streak_label") if sr.get("streak_label") is not None else reg.get("streak_label")
     brief: Optional[str] = None
-    if isinstance(wins, int) and isinstance(losses, int):
-        brief = f"{wins}胜{losses}负" + (f"（第{rank}名）" if isinstance(rank, int) else "")
+    if wins is not None and losses is not None:
+        brief = f"{wins}胜{losses}负" + (f"（第{rank}名）" if rank is not None else "")
     return {
         "organization_id": sr.get("organization_id"),
+        "season": sr.get("season"),
         "wins": wins,
         "losses": losses,
         "rank": rank,
         "streak_label": streak,
         "brief": brief,
+    }
+
+
+def _parse_match_dt(raw: Any) -> Optional[datetime]:
+    s = str(raw or "").strip()
+    if len(s) <= 10:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def derive_causal_standing_from_matches(
+    all_matches: Sequence[Mapping[str, Any]],
+    *,
+    org_id: str,
+    season: str,
+    target_game_date: str,
+    target_game_id: str,
+    team_lookup: Mapping[str, str],
+    target_competition: str = "",
+    target_phase: str = "",
+    target_timestamp: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Derive causal wins/losses/streak from <= target_game_date FINAL matches (same competition/phase)."""
+    if not org_id or not target_game_date:
+        return None
+    from ..game_stats import resolve_team_org_id
+
+    t_comp_l = target_competition.strip().lower()
+    t_phase_l = target_phase.strip().lower()
+    t_dt = _parse_match_dt(target_timestamp)
+
+    relevant: List[tuple[float, int, str, bool]] = []
+    for m in all_matches or ():
+        if not isinstance(m, Mapping):
+            continue
+        if season and str(m.get("season") or "").strip() != season:
+            continue
+        if str(m.get("status") or "").strip().upper() != "FINAL":
+            continue
+        if t_comp_l:
+            m_comp = str(m.get("competition") or m.get("competition_type") or "").strip().lower()
+            if m_comp != t_comp_l:
+                continue
+        if t_phase_l:
+            m_phase = str(m.get("phase") or m.get("match_type") or "").strip().lower()
+            if m_phase != t_phase_l:
+                continue
+        m_date = str(m.get("game_date") or "").strip()[:10]
+        if not m_date:
+            continue
+        m_gid = str(m.get("game_id") or "").strip()
+        m_ts_raw = str(m.get("tipoff_at") or m.get("scheduled_at") or m.get("start_time") or m.get("game_date") or "").strip()
+        m_dt = _parse_match_dt(m_ts_raw)
+        if m_gid != target_game_id:
+            if t_dt is not None and m_dt is not None:
+                if m_dt > t_dt:
+                    continue
+            else:
+                if m_date > target_game_date:
+                    continue
+                if m_date == target_game_date:
+                    continue
+        if m_dt is not None:
+            sort_ts = m_dt.timestamp()
+        else:
+            try:
+                sort_ts = datetime.fromisoformat(f"{m_date}T00:00:00+00:00").timestamp()
+            except ValueError:
+                sort_ts = 0.0
+        h_oid = resolve_team_org_id(
+            m.get("home_org_id"), m.get("home_team"), m.get("home_team_name"), resolver=team_lookup
+        ) or str(m.get("home_org_id") or "").strip()
+        a_oid = resolve_team_org_id(
+            m.get("away_org_id"), m.get("away_team"), m.get("away_team_name"), resolver=team_lookup
+        ) or str(m.get("away_org_id") or "").strip()
+        hs = _safe_int(m.get("home_score"))
+        as_ = _safe_int(m.get("away_score"))
+        if hs is None or as_ is None or hs == as_:
+            continue
+        is_target = 1 if m_gid == target_game_id else 0
+        if h_oid == org_id:
+            relevant.append((sort_ts, is_target, m_gid, hs > as_))
+        elif a_oid == org_id:
+            relevant.append((sort_ts, is_target, m_gid, as_ > hs))
+
+    if not relevant:
+        return None
+    relevant.sort(key=lambda x: (x[0], x[1], x[2]))
+    wins = sum(1 for _, _, _, w in relevant if w)
+    losses = len(relevant) - wins
+    last_win = relevant[-1][3]
+    streak_n = 0
+    for _, _, _, w in reversed(relevant):
+        if w == last_win:
+            streak_n += 1
+        else:
+            break
+    streak_label = f"{streak_n}{'连胜' if last_win else '连败'}"
+    return {
+        "organization_id": org_id,
+        "season": season or None,
+        "wins": wins,
+        "losses": losses,
+        "rank": None,
+        "streak_label": streak_label,
+        "brief": f"{wins}胜{losses}负",
+        "source_mode": "DERIVED_FROM_FINAL_MATCHES",
     }
 
 

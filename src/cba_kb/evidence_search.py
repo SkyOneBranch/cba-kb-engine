@@ -414,6 +414,7 @@ def build_evidence_corpus_records(
     revocations: Sequence[Mapping[str, Any]] = (),
     deletions: Sequence[Mapping[str, Any]] = (),
     evidence_chunks: Sequence[Mapping[str, Any]] = (),
+    chunks_manifest_attested: bool = False,
 ) -> List[Dict[str, Any]]:
     """Build tier-tagged, paragraph-indexed evidence corpus records for sharded MCP search/read."""
     ev_by_sha: Dict[str, str] = {}
@@ -712,6 +713,7 @@ def build_evidence_corpus_records(
                     }
 
     # First-class evidence_chunks.jsonl indexing (with dual-coord source_page + paragraph_index)
+    _PUBLIC_CHUNK_AUTHORITY_WHITELIST = frozenset({"OFFICIAL_CBA", "MEDIA_CHRONICLER"})
     for c_idx, chunk in enumerate(evidence_chunks or ()):
         if not isinstance(chunk, Mapping):
             continue
@@ -719,26 +721,93 @@ def build_evidence_corpus_records(
         txt = str(chunk.get("text") or "").strip()
         if not txt:
             continue
+        c_doc_uid = str(chunk.get("doc_uid") or "").strip()
+        c_orgs = [str(o).strip() for o in (chunk.get("organization_ids") or ()) if str(o).strip()]
         c_vis_raw = str(chunk.get("visibility") or "internal_full").strip().lower()
         c_urs = str(chunk.get("usage_rights_stage") or "INTERNAL_MODEL_ALLOWED").strip().upper()
+        c_auth_tier = str(chunk.get("authority_tier") or "").strip().upper()
         c_sha = str(chunk.get("raw_sha256") or "").strip().lower()
+        c_tsha = str(chunk.get("text_sha256") or "").strip().lower()
         if c_sha:
             seen_shas.add(c_sha)
+
+        def _chunk_op_matches(op: Mapping[str, Any]) -> bool:
+            if not isinstance(op, Mapping):
+                return False
+            op_doc = str(op.get("doc_uid") or "").strip()
+            if op_doc and c_doc_uid and op_doc == c_doc_uid:
+                return True
+            op_sha = str(op.get("raw_sha256") or "").strip().lower()
+            if op_sha and c_sha and op_sha == c_sha:
+                return True
+            op_cid = str(op.get("chunk_id") or "").strip()
+            if op_cid and op_cid == cid:
+                return True
+            return (
+                _op_applies(op, "evidence_chunk", cid, c_orgs)
+                or _op_applies(op, "evidence", cid, c_orgs)
+                or (
+                    bool(c_doc_uid)
+                    and (
+                        _op_applies(op, "story", c_doc_uid, c_orgs)
+                        or _op_applies(op, "evidence", c_doc_uid, c_orgs)
+                    )
+                )
+            )
+
+        if any(_chunk_op_matches(op) for op in (deletions or ())):
+            continue
+        c_revoked = any(_chunk_op_matches(op) for op in (revocations or ()))
+
         chunk_puids = [str(u).strip() for u in (chunk.get("person_uids") or ()) if str(u).strip()]
         chunk_title = str(chunk.get("title") or "").strip()
+        is_combine_chunk = any(
+            "physical_combine_metrics" in str(chunk.get(_dk) or "").lower()
+            for _dk in ("domain", "source_domain", "sensitivity_domain", "origin_source_key", "chunk_kind", "source_kind")
+        ) or any(
+            "physical_combine_metrics" in str(d).lower()
+            for d in (chunk.get("applicable_domains") or ())
+        )
         has_grass_or_minor = (
             bool(chunk.get("is_minor"))
+            or is_combine_chunk
             or any(u.upper().startswith("PERS-GRASS-") for u in chunk_puids)
             or bool(re.search(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", f"{chunk_title}\n{txt}", re.IGNORECASE))
         )
-        orig_ok = _sha_is_verified(c_sha, chunk) if c_sha else True
+        orig_ok = _sha_is_verified(c_sha, chunk) if c_sha else False
+        row_manifest_attested = (
+            bool(chunk.get("_manifest_attested"))
+            if "_manifest_attested" in chunk
+            else bool(chunks_manifest_attested)
+        )
+        if not orig_ok and row_manifest_attested:
+            text_digest_ok = (
+                bool(_HEX64_RE.fullmatch(c_tsha))
+                and hashlib.sha256(txt.encode("utf-8")).hexdigest() == c_tsha
+            )
+            if (
+                bool(_HEX64_RE.fullmatch(c_sha))
+                and text_digest_ok
+                and c_auth_tier in _PUBLIC_CHUNK_AUTHORITY_WHITELIST
+                and c_vis_raw == "public_safe"
+                and c_urs == "PUBLIC_QUOTE_ALLOWED"
+                and not has_grass_or_minor
+                and not c_revoked
+            ):
+                orig_ok = True
         is_pub = bool(
             c_vis_raw == "public_safe"
             and c_urs == "PUBLIC_QUOTE_ALLOWED"
             and orig_ok
             and not has_grass_or_minor
+            and not c_revoked
+            and (not c_auth_tier or c_auth_tier in _PUBLIC_CHUNK_AUTHORITY_WHITELIST)
         )
-        c_vis = "internal_full" if has_grass_or_minor else ("public_safe" if is_pub else ("club_media" if c_vis_raw == "club_media" else "internal_full"))
+        c_vis = (
+            "internal_full"
+            if (has_grass_or_minor or c_revoked)
+            else ("public_safe" if is_pub else ("club_media" if c_vis_raw == "club_media" else "internal_full"))
+        )
         s_page_raw = chunk.get("source_page")
         s_page = int(s_page_raw) if isinstance(s_page_raw, int) and not isinstance(s_page_raw, bool) else None
         p_idx_raw = chunk.get("paragraph_index")
