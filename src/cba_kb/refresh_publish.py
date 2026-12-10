@@ -276,6 +276,69 @@ def registration_record_id(org, season, kind, uid):
     return identifier_hash([org, season, kind, uid])
 
 
+def registration_anchoring_merges(club_entries, *, revoked_bridges=()):
+    """Build deterministic old->new registration key migrations after identity anchoring or revocation."""
+    revoked_uids_by_rk = defaultdict(set)
+    for rev in revoked_bridges or ():
+        if not isinstance(rev, dict):
+            continue
+        rk_val = str(rev.get("record_key") or "").strip()
+        prev_uid = str(rev.get("target_uid") or rev.get("person_uid") or "").strip()
+        if rk_val and prev_uid:
+            revoked_uids_by_rk[rk_val].add(prev_uid)
+
+    merges = []
+    seen = set()
+    for entry in club_entries or ():
+        card = (entry or {}).get("club_card") or {}
+        org = str(card.get("organization_id") or "").strip()
+        if not org:
+            continue
+        for season, kinds in (card.get("roster_by_season") or {}).items():
+            for kind, rows in (kinds or {}).items():
+                kind_u = str(kind or "").upper()
+                for row in rows or ():
+                    if not isinstance(row, dict):
+                        continue
+                    name = row.get("player") or row.get("player_name") or row.get("player_zh") or row.get("player_en")
+                    if not name:
+                        continue
+                    uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
+                    rk = str(row.get("record_key") or "").strip()
+                    if uid and rk and uid != rk:
+                        old_id = registration_record_id(org, season, kind_u, rk)
+                        new_id = registration_record_id(org, season, kind_u, uid)
+                        pair = ("ANCHORED", old_id, new_id)
+                        if old_id != new_id and pair not in seen:
+                            seen.add(pair)
+                            merges.append(
+                                dict(
+                                    disposition="ANCHORED",
+                                    source_keys=[old_id],
+                                    target_key=new_id,
+                                    reason="TEN_YEAR_IDENTITY_ANCHORED",
+                                )
+                            )
+                    elif not uid and rk and rk in revoked_uids_by_rk:
+                        new_id = registration_record_id(org, season, kind_u, rk)
+                        for prev_uid in sorted(revoked_uids_by_rk[rk]):
+                            if prev_uid == rk:
+                                continue
+                            old_id = registration_record_id(org, season, kind_u, prev_uid)
+                            pair = ("UNMERGED", old_id, new_id)
+                            if old_id != new_id and pair not in seen:
+                                seen.add(pair)
+                                merges.append(
+                                    dict(
+                                        disposition="UNMERGED",
+                                        source_keys=[old_id],
+                                        target_key=new_id,
+                                        reason="TEN_YEAR_IDENTITY_REVOKED",
+                                    )
+                                )
+    return merges
+
+
 def story_merges(raw, clustered):
     groups = defaultdict(list)
     for row in raw:

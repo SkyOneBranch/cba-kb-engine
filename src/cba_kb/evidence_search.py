@@ -2131,8 +2131,16 @@ def build_changes_ledger(
                     if (
                         not prev_uid
                         and cur_uid.startswith("PERS-")
-                        and {k: v for k, v in prev_mr.items() if k not in ("person_uid", "player_uid")}
-                        == {k: v for k, v in r.items() if k not in ("person_uid", "player_uid")}
+                        and {
+                            k: v
+                            for k, v in prev_mr.items()
+                            if k not in ("person_uid", "player_uid", "identity_track", "anchoring_tier")
+                        }
+                        == {
+                            k: v
+                            for k, v in r.items()
+                            if k not in ("person_uid", "player_uid", "identity_track", "anchoring_tier")
+                        }
                     ):
                         is_anchor_binding = True
                         uid_redirect_map[rk] = cur_uid

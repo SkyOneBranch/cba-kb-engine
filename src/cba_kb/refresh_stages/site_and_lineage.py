@@ -90,6 +90,7 @@ from ..refresh_publish import (
     portal_inventory,
     read_json,
     receipt_fields,
+    registration_anchoring_merges,
     registration_record_id,
     site_pages,
     story_inventory,
@@ -611,8 +612,52 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         legacy_pages, _ = site_pages(previous / "public_site")
         old_stories = _load_table_rows(previous / "staging", ("story_records.jsonl", "story_records.json"), ())
         legacy_inventory = story_inventory(old_stories, legacy_pages)
+    audit_merges = [
+        *merges,
+        *registration_anchoring_merges(club_entries, revoked_bridges=verified_ten_year_revocations),
+    ]
+    revoked_person_disposals: List[Dict[str, Any]] = []
+    if verified_ten_year_revocations:
+        current_person_uids = {
+            str(p.get("person_uid") or "").strip()
+            for p in persons
+            if isinstance(p, Mapping) and p.get("person_uid")
+        }
+        revoked_uids_orgs: Dict[str, Set[str]] = defaultdict(set)
+        for _vrev in verified_ten_year_revocations:
+            if not isinstance(_vrev, Mapping):
+                continue
+            _tuid = str(_vrev.get("target_uid") or _vrev.get("person_uid") or "").strip()
+            if not _tuid or _tuid in current_person_uids:
+                continue
+            _roid = str(_vrev.get("organization_id") or "").strip()
+            if _roid:
+                revoked_uids_orgs[_tuid].add(_roid)
+            else:
+                revoked_uids_orgs.setdefault(_tuid, set())
+        if revoked_uids_orgs and (previous / INVENTORY).is_file():
+            for _old_rec in read_json(previous / INVENTORY, {}).values():
+                if (
+                    isinstance(_old_rec, Mapping)
+                    and _old_rec.get("domain") == "person"
+                    and _old_rec.get("record_id") in revoked_uids_orgs
+                ):
+                    revoked_uids_orgs[_old_rec["record_id"]].update(
+                        str(o).strip() for o in (_old_rec.get("orgs") or ()) if o
+                    )
+        for _tuid, _orgs in sorted(revoked_uids_orgs.items()):
+            for _roid in sorted(_orgs):
+                revoked_person_disposals.append(
+                    {
+                        "domain": "person",
+                        "record_id": _tuid,
+                        "organization_id": _roid,
+                        "reason": "TEN_YEAR_IDENTITY_REVOKED",
+                    }
+                )
     dispositions = audit_content(
-        previous, inventory, pages, merges, revocations, [*deletions, *registration_transitions],
+        previous, inventory, pages, audit_merges, revocations,
+        [*deletions, *registration_transitions, *revoked_person_disposals],
         legacy_inventory=legacy_inventory,
     )
     _run_wiki_ratchet_gates(

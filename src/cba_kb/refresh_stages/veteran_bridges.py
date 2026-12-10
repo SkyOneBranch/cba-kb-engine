@@ -111,6 +111,9 @@ def apply_ten_year_veteran_bridges(
             continue
         if rk in revoked_rks:
             mrow["person_uid"] = None
+            mrow["player_uid"] = None
+            mrow["identity_track"] = "UNDECIDED"
+            mrow.pop("anchoring_tier", None)
             continue
         dec = active_by_rk.get(rk)
         if not dec:
@@ -124,6 +127,9 @@ def apply_ten_year_veteran_bridges(
         if (dec_scope == "EXISTING_REGISTRY_PERS" or dec_act == "BRIDGE_EXISTING_PERS") and target_uid not in persons_by_uid:
             continue
         mrow["person_uid"] = target_uid
+        mrow["player_uid"] = target_uid
+        mrow["identity_track"] = "VERIFIED_PERS"
+        mrow["anchoring_tier"] = "SIGNED_RESOLVER_DECISION"
         bound_count += 1
 
         pname = str(mrow.get("player_name") or dec.get("player_name") or "").strip()
@@ -196,7 +202,9 @@ def apply_ten_year_veteran_bridges(
         for rec in collection:
             if not isinstance(rec, Mapping):
                 continue
-            rnm = str(rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or "").strip()
+            rnm = str(
+                rec.get("person_name") or rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or ""
+            ).strip()
             ruid = str(rec.get("person_uid") or "").strip()
             if rnm and ruid and rnm in name_to_uid and ruid != name_to_uid[rnm]:
                 ambiguous_names.add(rnm)
@@ -211,7 +219,9 @@ def apply_ten_year_veteran_bridges(
                 cur_uid = str(rec.get("person_uid") or "").strip()
                 if cur_uid.startswith("PERS-"):
                     continue
-                cname = str(rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or "").strip()
+                cname = str(
+                    rec.get("person_name") or rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or ""
+                ).strip()
                 matched_uid = name_to_uid.get(cname)
                 if not matched_uid:
                     continue
@@ -272,6 +282,82 @@ def apply_ten_year_veteran_bridges(
     return bound_count, revoked_rks
 
 
+def refresh_historical_person_last_registered(
+    persons: Sequence[Dict[str, Any]],
+    *,
+    master_rows: Sequence[Mapping[str, Any]] = (),
+    organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> bool:
+    """Recompute last_registered_season and last_registered_club for PERS-HIST-* from full tenures and master_rows."""
+    org_name_by_id: Dict[str, str] = {
+        str(o.get("organization_id") or "").strip(): str(
+            o.get("short_name") or o.get("canonical_name") or ""
+        ).strip()
+        for o in (organizations or ())
+        if isinstance(o, Mapping) and o.get("organization_id")
+    }
+    rows_by_uid: Dict[str, List[Mapping[str, Any]]] = {}
+    for mr in master_rows or ():
+        if not isinstance(mr, Mapping) or mr.get("identity_track") == "UNDECIDED":
+            continue
+        uid = str(mr.get("person_uid") or mr.get("player_uid") or "").strip()
+        if uid.startswith("PERS-HIST-"):
+            rows_by_uid.setdefault(uid, []).append(mr)
+
+    changed = False
+    for p in persons or ():
+        if not isinstance(p, dict):
+            continue
+        uid = str(p.get("person_uid") or "").strip()
+        if not uid.startswith("PERS-HIST-"):
+            continue
+        latest_s, latest_c = "", ""
+        for t in p.get("role_tenures") or ():
+            if isinstance(t, Mapping) and str(t.get("role") or "PLAYER").strip().upper() == "PLAYER":
+                ts = str(t.get("season_end") or t.get("season_start") or t.get("season") or "").strip()
+                oid = str(t.get("organization_id") or "").strip()
+                tc = str(org_name_by_id.get(oid) or t.get("organization_name") or t.get("club") or "").strip()
+                if ts and tc and ts >= latest_s:
+                    latest_s, latest_c = ts, tc
+        for mr in rows_by_uid.get(uid, ()):
+            ts = str(mr.get("season") or "").strip()
+            oid = str(mr.get("organization_id") or "").strip()
+            tc = str(org_name_by_id.get(oid) or mr.get("club_official") or mr.get("organization_name") or "").strip()
+            if ts and tc and ts >= latest_s:
+                latest_s, latest_c = ts, tc
+        if latest_s and latest_c:
+            if p.get("last_registered_season") != latest_s or p.get("last_registered_club") != latest_c:
+                p["last_registered_season"] = latest_s
+                p["last_registered_club"] = latest_c
+                changed = True
+    return changed
+
+
+def _collect_coach_facet_refs(doc: Any) -> List[Dict[str, Any]]:
+    """Collect mutable facet dict references from supported coach_role_facets.json structures."""
+    refs: List[Dict[str, Any]] = []
+    if isinstance(doc, list):
+        for item in doc:
+            if isinstance(item, dict):
+                refs.append(item)
+        return refs
+    if isinstance(doc, dict):
+        for key in ("facets", "coach_role_facets", "rows", "records", "items"):
+            val = doc.get(key)
+            if isinstance(val, list):
+                for item in val:
+                    if isinstance(item, dict):
+                        refs.append(item)
+        clubs = doc.get("clubs")
+        if isinstance(clubs, dict):
+            for club_val in clubs.values():
+                if isinstance(club_val, dict) and isinstance(club_val.get("staff"), list):
+                    for item in club_val["staff"]:
+                        if isinstance(item, dict):
+                            refs.append(item)
+    return refs
+
+
 def wire_ten_year_veteran_bridges(
     *,
     staging: Path,
@@ -326,12 +412,25 @@ def wire_ten_year_veteran_bridges(
         if team_staff_path.is_file()
         else []
     )
-    facets_path = staging / "coach_role_facets.jsonl"
-    coach_facets: List[Dict[str, Any]] = (
-        [dict(r) for r in _parse_json_or_jsonl_bytes(facets_path.read_bytes()) if isinstance(r, Mapping)]
-        if facets_path.is_file()
+    facets_jsonl_path = staging / "coach_role_facets.jsonl"
+    facets_jsonl_rows: List[Dict[str, Any]] = (
+        [dict(r) for r in _parse_json_or_jsonl_bytes(facets_jsonl_path.read_bytes()) if isinstance(r, Mapping)]
+        if facets_jsonl_path.is_file()
         else []
     )
+    facets_json_path = staging / "coach_role_facets.json"
+    facets_json_doc: Any = None
+    facets_json_rows: List[Dict[str, Any]] = []
+    if facets_json_path.is_file():
+        try:
+            facets_json_doc = json.loads(facets_json_path.read_text(encoding="utf-8"))
+            facets_json_rows = _collect_coach_facet_refs(facets_json_doc)
+        except (OSError, ValueError):
+            facets_json_doc = None
+            facets_json_rows = []
+    before_jsonl_uids = [r.get("person_uid") for r in facets_jsonl_rows]
+    before_json_uids = [r.get("person_uid") for r in facets_json_rows]
+    coach_facets: List[Dict[str, Any]] = [*facets_jsonl_rows, *facets_json_rows]
 
     verified_shas = collect_attested_history_seed_shas(
         [source, *history],
@@ -368,6 +467,11 @@ def wire_ten_year_veteran_bridges(
         )
         if team_staff_rows:
             atomic(staging / "team_staff_snapshots.jsonl", jsonl_bytes(team_staff_rows))
-        if coach_facets:
-            atomic(staging / "coach_role_facets.jsonl", jsonl_bytes(coach_facets))
+        if facets_jsonl_rows and [r.get("person_uid") for r in facets_jsonl_rows] != before_jsonl_uids:
+            atomic(facets_jsonl_path, jsonl_bytes(facets_jsonl_rows))
+        if facets_json_doc is not None and [r.get("person_uid") for r in facets_json_rows] != before_json_uids:
+            atomic(
+                facets_json_path,
+                json.dumps(facets_json_doc, ensure_ascii=False, indent=2).encode("utf-8") + b"\n",
+            )
     return bound_count, revoked_rks

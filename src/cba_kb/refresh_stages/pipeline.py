@@ -1242,7 +1242,10 @@ def _build_refresh_output(
             ten_year_lineage_inputs.append(_lin_entry)
 
     # REQ-263 Module A2: 3-tier deterministic 10-year registration anchoring & role_tenures backfill
-    from .veteran_bridges import wire_ten_year_veteran_bridges
+    from .veteran_bridges import (
+        refresh_historical_person_last_registered,
+        wire_ten_year_veteran_bridges,
+    )
 
     verified_ten_year_revocations: List[Dict[str, Any]] = []
     wire_ten_year_veteran_bridges(
@@ -1272,8 +1275,15 @@ def _build_refresh_output(
             for _bm in master_rows:
                 if isinstance(_bm, dict) and str(_bm.get("record_key") or "").strip() in blocked_ten_year_targets:
                     _bm["person_uid"] = None
-                    _bm.pop("player_uid", None)
-        if _newly_anchored_cnt > 0:
+                    _bm["player_uid"] = None
+                    _bm["identity_track"] = "UNDECIDED"
+                    _bm.pop("anchoring_tier", None)
+        _hist_last_reg_updated = refresh_historical_person_last_registered(
+            persons,
+            master_rows=master_rows,
+            organizations=clubs,
+        )
+        if _newly_anchored_cnt > 0 or _hist_last_reg_updated:
             write_json(
                 staging / "person_registry.json",
                 {
