@@ -563,7 +563,13 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             for _dk in ("source_deletions.jsonl", "deletions.jsonl"):
                 if _dk in files:
                     del_rows.extend(r for r in _parse_json_or_jsonl_bytes(files[_dk]) if isinstance(r, Mapping))
-            chunks_attested = bool(audited_shards or chunks_manifest_attested)
+            has_rev_control = any(k in files for k in ("public_rights_revocations.jsonl", "revocations.jsonl"))
+            has_del_control = any(k in files for k in ("source_deletions.jsonl", "deletions.jsonl"))
+            is_engine_shard_bundle = any(
+                k in files for k in ("operational_checkpoint.json", "changes_ledger.json", "shard_manifest.json")
+            )
+            controls_complete = (has_rev_control and has_del_control) or not is_engine_shard_bundle
+            chunks_attested = bool((audited_shards or chunks_manifest_attested) and controls_complete)
             evidence_docs = build_evidence_corpus_records(
                 stories=stories,
                 official_events_rows=ev_rows,

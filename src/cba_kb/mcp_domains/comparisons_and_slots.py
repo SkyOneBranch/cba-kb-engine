@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import math
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
@@ -252,6 +253,21 @@ def enrich_standing_context(sr: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _parse_match_dt(raw: Any) -> Optional[datetime]:
+    s = str(raw or "").strip()
+    if len(s) <= 10:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def derive_causal_standing_from_matches(
     all_matches: Sequence[Mapping[str, Any]],
     *,
@@ -271,9 +287,9 @@ def derive_causal_standing_from_matches(
 
     t_comp_l = target_competition.strip().lower()
     t_phase_l = target_phase.strip().lower()
-    t_ts = target_timestamp.strip() if len(target_timestamp.strip()) > 10 else ""
+    t_dt = _parse_match_dt(target_timestamp)
 
-    relevant: List[tuple[str, str, bool]] = []
+    relevant: List[tuple[float, int, str, bool]] = []
     for m in all_matches or ():
         if not isinstance(m, Mapping):
             continue
@@ -283,23 +299,34 @@ def derive_causal_standing_from_matches(
             continue
         if t_comp_l:
             m_comp = str(m.get("competition") or m.get("competition_type") or "").strip().lower()
-            if m_comp and m_comp != t_comp_l:
+            if m_comp != t_comp_l:
                 continue
         if t_phase_l:
             m_phase = str(m.get("phase") or m.get("match_type") or "").strip().lower()
-            if m_phase and m_phase != t_phase_l:
+            if m_phase != t_phase_l:
                 continue
         m_date = str(m.get("game_date") or "").strip()[:10]
         if not m_date:
             continue
         m_gid = str(m.get("game_id") or "").strip()
-        if m_date > target_game_date:
-            continue
-        if m_date == target_game_date and m_gid != target_game_id:
-            m_ts_raw = str(m.get("tipoff_at") or m.get("scheduled_at") or m.get("start_time") or m.get("game_date") or "").strip()
-            m_ts = m_ts_raw if len(m_ts_raw) > 10 else ""
-            if not (t_ts and m_ts and m_ts <= t_ts):
-                continue
+        m_ts_raw = str(m.get("tipoff_at") or m.get("scheduled_at") or m.get("start_time") or m.get("game_date") or "").strip()
+        m_dt = _parse_match_dt(m_ts_raw)
+        if m_gid != target_game_id:
+            if t_dt is not None and m_dt is not None:
+                if m_dt > t_dt:
+                    continue
+            else:
+                if m_date > target_game_date:
+                    continue
+                if m_date == target_game_date:
+                    continue
+        if m_dt is not None:
+            sort_ts = m_dt.timestamp()
+        else:
+            try:
+                sort_ts = datetime.fromisoformat(f"{m_date}T00:00:00+00:00").timestamp()
+            except ValueError:
+                sort_ts = 0.0
         h_oid = resolve_team_org_id(
             m.get("home_org_id"), m.get("home_team"), m.get("home_team_name"), resolver=team_lookup
         ) or str(m.get("home_org_id") or "").strip()
@@ -310,19 +337,20 @@ def derive_causal_standing_from_matches(
         as_ = _safe_int(m.get("away_score"))
         if hs is None or as_ is None or hs == as_:
             continue
+        is_target = 1 if m_gid == target_game_id else 0
         if h_oid == org_id:
-            relevant.append((m_date, m_gid, hs > as_))
+            relevant.append((sort_ts, is_target, m_gid, hs > as_))
         elif a_oid == org_id:
-            relevant.append((m_date, m_gid, as_ > hs))
+            relevant.append((sort_ts, is_target, m_gid, as_ > hs))
 
     if not relevant:
         return None
-    relevant.sort(key=lambda x: (x[0], x[1]))
-    wins = sum(1 for _, _, w in relevant if w)
+    relevant.sort(key=lambda x: (x[0], x[1], x[2]))
+    wins = sum(1 for _, _, _, w in relevant if w)
     losses = len(relevant) - wins
-    last_win = relevant[-1][2]
+    last_win = relevant[-1][3]
     streak_n = 0
-    for _, _, w in reversed(relevant):
+    for _, _, _, w in reversed(relevant):
         if w == last_win:
             streak_n += 1
         else:

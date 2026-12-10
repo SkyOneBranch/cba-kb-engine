@@ -745,7 +745,14 @@ def build_evidence_corpus_records(
                 return True
             return (
                 _op_applies(op, "evidence_chunk", cid, c_orgs)
-                or (bool(c_doc_uid) and _op_applies(op, "story", c_doc_uid, c_orgs))
+                or _op_applies(op, "evidence", cid, c_orgs)
+                or (
+                    bool(c_doc_uid)
+                    and (
+                        _op_applies(op, "story", c_doc_uid, c_orgs)
+                        or _op_applies(op, "evidence", c_doc_uid, c_orgs)
+                    )
+                )
             )
 
         if any(_chunk_op_matches(op) for op in (deletions or ())):
@@ -767,8 +774,13 @@ def build_evidence_corpus_records(
             or any(u.upper().startswith("PERS-GRASS-") for u in chunk_puids)
             or bool(re.search(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", f"{chunk_title}\n{txt}", re.IGNORECASE))
         )
-        orig_ok = _sha_is_verified(c_sha, chunk) if c_sha else True
-        if not orig_ok and chunks_manifest_attested:
+        orig_ok = _sha_is_verified(c_sha, chunk) if c_sha else False
+        row_manifest_attested = (
+            bool(chunk.get("_manifest_attested"))
+            if "_manifest_attested" in chunk
+            else bool(chunks_manifest_attested)
+        )
+        if not orig_ok and row_manifest_attested:
             text_digest_ok = (
                 bool(_HEX64_RE.fullmatch(c_tsha))
                 and hashlib.sha256(txt.encode("utf-8")).hexdigest() == c_tsha
