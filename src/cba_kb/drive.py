@@ -886,6 +886,83 @@ def upsert_snowball_card_to_drive(
 
 _NON_PLAYER_ROLES = frozenset({"CHRONICLER", "JOURNALIST", "REPORTER", "MEDIA", "记者", "媒体"})
 _PERS_UID_RE = re.compile(r"\bPERS-[A-Za-z0-9_-]+\b")
+_MAX_SNOWBALL_CARD_BYTES = 2 * 1024 * 1024
+_OWNER_META_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:person_uid|subject_uid|card_owner_uid|uid|主体UID|球员UID|人物UID|唯一标识)(?:\*\*)?\s*[:：]\s*(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _read_drive_card_bytes(drive: Any, file_id: str) -> tuple[Optional[bytes], bool]:
+    """Read card bytes via bounded Drive API (get_bounded -> get -> get_bytes). Returns (bytes, failed)."""
+    get_bounded_fn = getattr(drive, 'get_bounded', None)
+    get_fn = getattr(drive, 'get', None)
+    get_bytes_fn = getattr(drive, 'get_bytes', None)
+    if callable(get_bounded_fn):
+        try:
+            raw = get_bounded_fn(file_id, _MAX_SNOWBALL_CARD_BYTES)
+            return (bytes(raw) if isinstance(raw, (bytes, bytearray)) else None, False)
+        except Exception:
+            return (None, True)
+    if callable(get_fn):
+        try:
+            raw = get_fn(file_id)
+            return (bytes(raw) if isinstance(raw, (bytes, bytearray)) else None, False)
+        except Exception:
+            return (None, True)
+    if callable(get_bytes_fn):
+        try:
+            raw = get_bytes_fn(file_id)
+            return (bytes(raw) if isinstance(raw, (bytes, bytearray)) else None, False)
+        except Exception:
+            return (None, True)
+    return (None, False)
+
+
+def _extract_card_owner_uid(text: str) -> tuple[Optional[str], bool]:
+    """Extract card owner PERS-* UID strictly from explicit frontmatter/header/metadata lines.
+
+    Never promotes arbitrary PERS-* body citations to card owner. Returns (owner_uid, has_conflict).
+    """
+    lines = text.splitlines()
+    explicit_uids: list[str] = []
+
+    # 1. YAML frontmatter (if present at top of file)
+    idx = 0
+    if lines and lines[0].strip() == '---':
+        idx = 1
+        while idx < len(lines) and lines[idx].strip() != '---':
+            m_meta = _OWNER_META_LINE_RE.match(lines[idx])
+            if m_meta:
+                for uid in _PERS_UID_RE.findall(m_meta.group(1)):
+                    if uid not in explicit_uids:
+                        explicit_uids.append(uid)
+            idx += 1
+        idx += 1
+
+    # 2. Explicit owner metadata lines & top H1 title line
+    seen_h1 = False
+    for line in lines[idx:]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not seen_h1 and stripped.startswith('# '):
+            seen_h1 = True
+            for uid in _PERS_UID_RE.findall(stripped):
+                if uid not in explicit_uids:
+                    explicit_uids.append(uid)
+            continue
+        m_meta = _OWNER_META_LINE_RE.match(line)
+        if m_meta:
+            for uid in _PERS_UID_RE.findall(m_meta.group(1)):
+                if uid not in explicit_uids:
+                    explicit_uids.append(uid)
+
+    if len(explicit_uids) > 1:
+        return (None, True)
+    if len(explicit_uids) == 1:
+        return (explicit_uids[0], False)
+    return (None, False)
 
 
 def plan_and_clean_snowball_duplicates(
@@ -958,9 +1035,8 @@ def plan_and_clean_snowball_duplicates(
     folder_items = [
         item for item in drive.list(target_folder_id) if isinstance(item, Mapping)
     ]
-    get_bytes_fn = getattr(drive, 'get_bytes', None)
 
-    cards_by_uid: Dict[str, list[Dict[str, Any]]] = {}
+    cards_by_scope: Dict[tuple[str, str], list[Dict[str, Any]]] = {}
     planned_archives: list[Dict[str, Any]] = []
     kept_files: list[Dict[str, Any]] = []
     archived_ids: set[str] = set()
@@ -970,27 +1046,53 @@ def plan_and_clean_snowball_duplicates(
         item_name = str(item.get('name') or '').strip()
         if not item_id or not item_name or not item_name.endswith(_SNOWBALL_CARD_SUFFIX):
             continue
+        raw_b, read_failed = _read_drive_card_bytes(drive, item_id)
+        if read_failed:
+            kept_files.append({
+                'id': item_id,
+                'name': item_name,
+                'person_uid': None,
+                'modifiedTime': str(item.get('modifiedTime') or ''),
+                'skipped_reason': 'READ_FAILED',
+            })
+            continue
         resolved_uid: Optional[str] = None
-        if callable(get_bytes_fn):
-            try:
-                raw_b = get_bytes_fn(item_id)
-                if isinstance(raw_b, (bytes, bytearray)):
-                    m = _PERS_UID_RE.search(raw_b.decode('utf-8', errors='replace'))
-                    if m:
-                        resolved_uid = m.group(0)
-            except Exception:
-                pass
-        if not resolved_uid:
-            parsed = _parse_snowball_card_filename(item_name)
-            if parsed is not None:
-                cands = uids_by_name.get(parsed[0]) or []
-                if len(cands) == 1:
-                    resolved_uid = cands[0]
+        has_conflict = False
+        if raw_b is not None:
+            resolved_uid, has_conflict = _extract_card_owner_uid(raw_b.decode('utf-8', errors='replace'))
+        if has_conflict:
+            kept_files.append({
+                'id': item_id,
+                'name': item_name,
+                'person_uid': None,
+                'modifiedTime': str(item.get('modifiedTime') or ''),
+                'skipped_reason': 'OWNER_UID_CONFLICT',
+            })
+            continue
+        parsed_fn = _parse_snowball_card_filename(item_name)
+        if not resolved_uid and parsed_fn is not None:
+            cands = uids_by_name.get(parsed_fn[0]) or []
+            if len(cands) == 1:
+                resolved_uid = cands[0]
+        elif resolved_uid and parsed_fn is not None:
+            # Verify filename owner name does not conflict with another known person when unambiguous.
+            fn_cands = uids_by_name.get(parsed_fn[0]) or []
+            if fn_cands and resolved_uid not in fn_cands:
+                kept_files.append({
+                    'id': item_id,
+                    'name': item_name,
+                    'person_uid': None,
+                    'modifiedTime': str(item.get('modifiedTime') or ''),
+                    'skipped_reason': 'FILENAME_OWNER_MISMATCH',
+                })
+                continue
 
+        season_scope = parsed_fn[2] if parsed_fn is not None else ''
         meta = {
             'id': item_id,
             'name': item_name,
             'person_uid': resolved_uid,
+            'season': season_scope,
             'modifiedTime': str(item.get('modifiedTime') or ''),
         }
         if resolved_uid and _is_non_player(resolved_uid):
@@ -1004,11 +1106,11 @@ def plan_and_clean_snowball_duplicates(
             archived_ids.add(item_id)
             continue
         if resolved_uid:
-            cards_by_uid.setdefault(resolved_uid, []).append(meta)
+            cards_by_scope.setdefault((resolved_uid, season_scope), []).append(meta)
         else:
             kept_files.append(meta)
 
-    for uid, group in sorted(cards_by_uid.items()):
+    for (uid, _season_scope), group in sorted(cards_by_scope.items()):
         if len(group) == 1:
             kept_files.append(group[0])
             continue

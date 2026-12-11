@@ -2378,9 +2378,26 @@ def main():
                         for e in processed
                         if e.get('person_uid') and e.get('filename')
                     }
+                    registry_persons: list[dict] = []
+                    if instance is not None:
+                        for reg_cand in (
+                            instance.root / 'staging' / 'person_registry.json',
+                            instance.data_root / 'staging' / 'person_registry.json',
+                            instance.data_root / 'person_registry.json',
+                        ):
+                            if reg_cand.is_file():
+                                try:
+                                    reg_doc = json.loads(reg_cand.read_text(encoding='utf-8'))
+                                    raw_plist = reg_doc.get('persons') if isinstance(reg_doc, dict) else reg_doc
+                                    if isinstance(raw_plist, list):
+                                        registry_persons = [r for r in raw_plist if isinstance(r, dict)]
+                                        break
+                                except (OSError, ValueError):
+                                    pass
                     cleanup_plan = plan_and_clean_snowball_duplicates(
                         drive,
                         folder_id=snowball_folder_id,
+                        persons=registry_persons,
                         canonical_filenames_by_uid=canonical_map,
                         forbidden_folder_ids=forbidden_ids,
                         production_policy=production_policy,

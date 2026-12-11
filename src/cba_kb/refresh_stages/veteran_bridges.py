@@ -121,6 +121,38 @@ def _run_unambiguous_coach_seat_backfill(
     for nm in ambiguous_names:
         name_to_uid.pop(nm, None)
 
+    # Detect cross-team same-season unbound seat collisions for the same name.
+    unbound_orgs_by_name_season: Dict[tuple[str, str], Set[str]] = {}
+    for collection in (staff_snapshots, coach_facets):
+        for rec in collection:
+            if not isinstance(rec, Mapping):
+                continue
+            cur_uid = str(rec.get("person_uid") or "").strip()
+            if cur_uid.startswith("PERS-"):
+                continue
+            cname = str(
+                rec.get("person_name") or rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or ""
+            ).strip()
+            s_org = str(rec.get("organization_id") or "").strip()
+            s_season = str(rec.get("season") or "").strip()
+            if cname and s_org and s_season:
+                unbound_orgs_by_name_season.setdefault((cname, s_season), set()).add(s_org)
+
+    # Collect explicit coach-tenure evidence (org, season) per UID for disambiguating collisions.
+    coach_evidence_orgs: Dict[tuple[str, str], Set[str]] = {}
+    for uid in coach_eligible_uids:
+        person = persons_by_uid.get(uid)
+        if not isinstance(person, Mapping):
+            continue
+        for t in person.get("role_tenures") or ():
+            if not isinstance(t, Mapping):
+                continue
+            t_org = str(t.get("organization_id") or "").strip()
+            t_season = str(t.get("season") or "").strip()
+            t_role = str(t.get("role") or "").strip().upper()
+            if t_org and t_season and ("COACH" in t_role or t_role in {"STAFF", "TEAM_STAFF"}):
+                coach_evidence_orgs.setdefault((uid, t_season), set()).add(t_org)
+
     updated = 0
     if name_to_uid:
         for collection in (staff_snapshots, coach_facets):
@@ -136,13 +168,20 @@ def _run_unambiguous_coach_seat_backfill(
                 matched_uid = name_to_uid.get(cname)
                 if not matched_uid:
                     continue
+                s_org = str(rec.get("organization_id") or "").strip()
+                s_season = str(rec.get("season") or "").strip()
+                s_role = str(rec.get("role_code") or rec.get("role") or "").strip().upper()
+                if not s_org or not s_season or not s_role:
+                    continue
+                colliding_orgs = unbound_orgs_by_name_season.get((cname, s_season), set())
+                if len(colliding_orgs) > 1:
+                    ev_orgs = coach_evidence_orgs.get((matched_uid, s_season), set()) & colliding_orgs
+                    if len(ev_orgs) != 1 or s_org not in ev_orgs:
+                        continue
                 rec["person_uid"] = matched_uid
                 updated += 1
                 person = persons_by_uid.get(matched_uid)
-                s_org = str(rec.get("organization_id") or "").strip()
-                s_season = str(rec.get("season") or "").strip()
-                s_role = str(rec.get("role_code") or rec.get("role") or "HEAD_COACH").strip().upper()
-                if person is not None and s_org and s_season:
+                if person is not None:
                     _append_tenure_unique(
                         person,
                         {

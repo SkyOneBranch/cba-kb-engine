@@ -186,20 +186,27 @@ _UNASSIGNED_PAREN_RE = re.compile(r"\(unassigned\)", re.IGNORECASE)
 
 def _resolve_team_name_zh(team_id_or_name: Any, fallback_name: Optional[str] = None) -> str:
     """Resolve numeric CBA team ID or club_id to Chinese team name via aliases."""
+    safe_fallback = (
+        fallback_name.strip()
+        if isinstance(fallback_name, str) and fallback_name.strip() and not fallback_name.strip().isdigit()
+        else None
+    )
     try:
         from .aliases import resolve_cba_team_name
 
-        return resolve_cba_team_name(team_id_or_name, fallback_name=fallback_name)
+        resolved = str(resolve_cba_team_name(team_id_or_name, fallback_name=safe_fallback) or "").strip()
     except ImportError:
         from .aliases import resolve_team_id_zh
 
-        resolved = resolve_team_id_zh(team_id_or_name)
-        if resolved:
-            return resolved
-        if isinstance(fallback_name, str) and fallback_name.strip():
-            return fallback_name.strip()
-        raw = "" if team_id_or_name is None else str(team_id_or_name).strip()
-        return raw or "-"
+        resolved = str(resolve_team_id_zh(team_id_or_name) or "").strip()
+    if resolved and not resolved.isdigit():
+        return resolved
+    if safe_fallback:
+        return safe_fallback
+    raw = "" if team_id_or_name is None else str(team_id_or_name).strip()
+    if raw and raw.isdigit():
+        return "未知球队"
+    return raw or "-"
 
 
 _INTERNAL_SOURCE_LABEL_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -2189,11 +2196,18 @@ def render_research_card(
                 elif raw_opp_text and not raw_opp_text.isdigit():
                     opp = raw_opp_text
                 elif raw_opp_id is not None and str(raw_opp_id).strip():
-                    opp = _resolve_team_name_zh(raw_opp_id, fallback_name=raw_opp_name or raw_opp_text or None)
+                    opp = _resolve_team_name_zh(
+                        raw_opp_id,
+                        fallback_name=(
+                            raw_opp_name
+                            if raw_opp_name and not raw_opp_name.isdigit()
+                            else (raw_opp_text if raw_opp_text and not raw_opp_text.isdigit() else None)
+                        ),
+                    )
                 elif raw_opp_name:
-                    opp = _resolve_team_name_zh(raw_opp_name, fallback_name=raw_opp_name)
+                    opp = _resolve_team_name_zh(raw_opp_name, fallback_name=None)
                 elif raw_opp_text:
-                    opp = _resolve_team_name_zh(raw_opp_text, fallback_name=raw_opp_text)
+                    opp = _resolve_team_name_zh(raw_opp_text, fallback_name=None)
                 else:
                     opp = "-"
                 mins = _fmt_num(m.get("minutes_played"))

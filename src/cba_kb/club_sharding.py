@@ -270,6 +270,7 @@ def build_sharded_bundle(
     reject_synthetic_stubs: bool = False,
     attestation_key: bytes | None = None,
     public_rights_generation: str | None = None,
+    public_projection_view: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build `shard_manifest.json` + `shared_core.tar.gz` + `shards/<org_id>.tar.gz`."""
     src = Path(source_dir)
@@ -330,6 +331,13 @@ def build_sharded_bundle(
         },
         "shards": shards_meta,
     }
+    if public_projection_view is not None:
+        ppv_bytes = (json.dumps(public_projection_view, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        atomic(out / "public_projection_view.json", ppv_bytes)
+        manifest["public_projection_view"] = {
+            "path": "public_projection_view.json",
+            "sha256": hashlib.sha256(ppv_bytes).hexdigest(),
+        }
     if public_rights_generation is not None:
         manifest["public_rights_generation"] = public_rights_generation
     if attestation_key is not None:
@@ -382,7 +390,26 @@ def load_sharded_file_map(
     return _load_manifest_members(root, _parse_manifest(_local_manifest(root)), clubs)
 
 
+def _verify_manifest_ppv(root: Path, manifest: Mapping[str, Any]) -> None:
+    ppv_meta = manifest.get("public_projection_view")
+    if ppv_meta is None:
+        return
+    if not isinstance(ppv_meta, Mapping):
+        raise ValueError("INVALID_SHARD_PPV_ENTRY")
+    rel = ppv_meta.get("path")
+    digest = ppv_meta.get("sha256")
+    if rel != "public_projection_view.json" or not isinstance(digest, str) or not re.fullmatch(r"[A-Fa-f0-9]{64}", digest):
+        raise ValueError("INVALID_SHARD_PPV_ENTRY")
+    ppv_path = root / rel
+    if ppv_path.is_symlink() or not ppv_path.is_file():
+        raise ValueError("SHARD_PPV_MISSING")
+    actual = hashlib.sha256(ppv_path.read_bytes()).hexdigest()
+    if actual != digest.lower():
+        raise ValueError("SHARD_PPV_SHA256_MISMATCH")
+
+
 def _load_manifest_members(root: Path, manifest: dict, clubs: Optional[Sequence[str]]) -> dict[str, bytes]:
+    _verify_manifest_ppv(root, manifest)
     files = _verified_manifest_member(root, manifest.get("shared_core"))
 
     shards_meta = manifest.get("shards") or {}

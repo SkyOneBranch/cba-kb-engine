@@ -403,31 +403,38 @@ def _discover_instance_inputs(instance: Instance) -> Dict[str, Any]:
                             modern_observed_until = obs
                 except (OSError, ValueError):
                     pass
-        if not master_rows:
-            for mr_name in ("master_rows.jsonl", "domestic_registrations.jsonl"):
-                if (mdir / mr_name).is_file():
-                    master_rows = _read_json_or_jsonl(mdir / mr_name)
-                    if master_rows:
-                        break
+        for mr_name in ("master_rows.jsonl", "domestic_registrations.jsonl"):
+            if (mdir / mr_name).is_file():
+                modern_mr = _read_json_or_jsonl(mdir / mr_name)
+                if modern_mr:
+                    master_rows = modern_mr
+                    break
         for fr_name in ("foreign_registrations.jsonl", "foreign_rows.jsonl"):
             if (mdir / fr_name).is_file():
-                extra_fr = _read_json_or_jsonl(mdir / fr_name)
-                if extra_fr:
-                    seen_fr = {str(r.get("record_key") or r.get("record_id") or "") for r in foreign_rows if isinstance(r, Mapping)}
-                    for r in extra_fr:
-                        rk_f = str(r.get("record_key") or r.get("record_id") or "")
-                        if not rk_f or rk_f not in seen_fr:
-                            foreign_rows.append(r)
-                            if rk_f:
-                                seen_fr.add(rk_f)
-        if not season_stats_records:
-            for ss_name in ("season_stats.jsonl", "season_stats.json"):
-                if (mdir / ss_name).is_file():
-                    season_stats_records = _read_json_or_jsonl(mdir / ss_name)
-                    if season_stats_records:
-                        break
-        if not game_stats_records and (mdir / "game_logs").is_dir():
-            game_stats_records = _load_game_logs_from_dir(mdir / "game_logs")
+                modern_fr = _read_json_or_jsonl(mdir / fr_name)
+                if modern_fr:
+                    modern_keys = {
+                        str(r.get("record_key") or r.get("record_id") or "")
+                        for r in modern_fr
+                        if isinstance(r, Mapping) and (r.get("record_key") or r.get("record_id"))
+                    }
+                    fallback_fr = [
+                        r for r in foreign_rows
+                        if not isinstance(r, Mapping)
+                        or str(r.get("record_key") or r.get("record_id") or "") not in modern_keys
+                    ]
+                    foreign_rows = [*modern_fr, *fallback_fr]
+                    break
+        for ss_name in ("season_stats.jsonl", "season_stats.json"):
+            if (mdir / ss_name).is_file():
+                modern_ss = _read_json_or_jsonl(mdir / ss_name)
+                if modern_ss:
+                    season_stats_records = modern_ss
+                    break
+        if (mdir / "game_logs").is_dir():
+            modern_gl = _load_game_logs_from_dir(mdir / "game_logs")
+            if modern_gl:
+                game_stats_records = modern_gl
 
     if modern_observed_until and (not data_cutoff or modern_observed_until > str(data_cutoff)[:10]):
         data_cutoff = modern_observed_until

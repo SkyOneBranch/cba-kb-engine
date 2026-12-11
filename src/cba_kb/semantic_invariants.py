@@ -10,6 +10,7 @@ below its baseline raises `ValueError("SEMANTIC_INVARIANT_GATE_FAILED:...")`.
 """
 from __future__ import annotations
 
+import hashlib
 import html as _html
 import json
 import re
@@ -1698,12 +1699,45 @@ def run_semantic_invariants(
                     return _hit
         return None
 
-    for _pp in ppv_persons_list:
-        _pp_uid = str(_pp.get("person_uid") or "").strip()
-        if _pp_uid in _grass_uids or _pp_uid.upper().startswith("PERS-GRASS-"):
-            _hit_bdk = _find_nested_iso_birthdate(_pp)
-            if _hit_bdk:
-                _add_violation("INV-18", f"grassroots_exact_birthdate_in_ppv:{_pp_uid}:{_hit_bdk}")
+    _ppv_sources: List[tuple[str, Sequence[Mapping[str, Any]]]] = [("ppv", ppv_persons_list)]
+    _shards_ppv_path = shards_dir / "public_projection_view.json"
+    if _shards_ppv_path.is_file():
+        try:
+            _shards_ppv_raw = _shards_ppv_path.read_bytes()
+            _shards_ppv_doc = json.loads(_shards_ppv_raw.decode("utf-8"))
+            if isinstance(_shards_ppv_doc, Mapping) and isinstance(_shards_ppv_doc.get("persons"), list):
+                _ppv_sources.append(("shards_ppv", _shards_ppv_doc["persons"]))
+            _manifest_path = shards_dir / "shard_manifest.json"
+            if _manifest_path.is_file():
+                _man_doc = json.loads(_manifest_path.read_text(encoding="utf-8"))
+                _ppv_entry = _man_doc.get("public_projection_view") if isinstance(_man_doc, Mapping) else None
+                _expected_sha = str((_ppv_entry or {}).get("sha256") or "").strip().lower() if isinstance(_ppv_entry, Mapping) else ""
+                _actual_sha = hashlib.sha256(_shards_ppv_raw).hexdigest()
+                if not _expected_sha or _actual_sha != _expected_sha:
+                    _add_violation("INV-18", "shards_ppv_manifest_sha256_mismatch")
+        except Exception:
+            _add_violation("INV-18", "shards_ppv_unreadable_or_corrupt")
+
+    for _ppv_tag, _ppv_rows in _ppv_sources:
+        for _pp in _ppv_rows:
+            if not isinstance(_pp, Mapping):
+                continue
+            _pp_uid = str(_pp.get("person_uid") or "").strip()
+            if _pp_uid in _grass_uids or _pp_uid.upper().startswith("PERS-GRASS-"):
+                _hit_bdk = _find_nested_iso_birthdate(_pp)
+                if _hit_bdk:
+                    _add_violation("INV-18", f"grassroots_exact_birthdate_in_{_ppv_tag}:{_pp_uid}:{_hit_bdk}")
+                if _pp.get("social_profiles"):
+                    _add_violation("INV-18", f"grassroots_social_in_{_ppv_tag}:{_pp_uid}")
+                if _pp.get("relationships"):
+                    _add_violation("INV-18", f"grassroots_relationship_in_{_ppv_tag}:{_pp_uid}")
+            for _rel in _pp.get("relationships") or ():
+                if not isinstance(_rel, Mapping):
+                    continue
+                _ruid = str(_rel.get("related_person_uid") or "").strip()
+                _rname = str(_rel.get("related_person_name") or "").strip()
+                if _ruid in _grass_uids or _ruid.upper().startswith("PERS-GRASS-") or (_rname and _rname in _grass_names):
+                    _add_violation("INV-18", f"grassroots_relationship_in_{_ppv_tag}:{_pp_uid}:{_ruid or _rname}")
     for _p in ds.persons:
         if isinstance(_p, Mapping) and _p.get("person_uid"):
             _puid = str(_p["person_uid"]).strip()
