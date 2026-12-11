@@ -721,48 +721,16 @@ def _build_refresh_output(
     staff_snapshots = _load_table_rows(staging, ("staff_snapshots.json", "staff_snapshots.jsonl"), ())
     social_profiles_doc = _read_json_if_exists(staging / "social_profiles.json", {})
     social_posts = _load_table_rows(staging, ("social_posts.jsonl", "social_posts.json"), ())
-    confirmed_minor_uids = {
-        str(p.get("person_uid") or "")
-        for p in persons
-        if isinstance(p, Mapping)
-        and p.get("person_uid")
-        and classify_person_age_status(p, reference_year=reference_year, observed_until=observed_until) == "MINOR"
-    }
-    unknown_age_uids = {
-        str(p.get("person_uid") or "")
-        for p in persons
-        if isinstance(p, Mapping)
-        and p.get("person_uid")
-        and classify_person_age_status(p, reference_year=reference_year, observed_until=observed_until) == "UNKNOWN_AGE"
-    }
+    # REQ-272 E1: Registered PERS-* / PERS-HIST-* youth players enjoy full equality for compliant social profiles/posts
     minor_blocked_posts: List[Dict[str, Any]] = []
-    filtered_posts: List[Dict[str, Any]] = []
-    for row in social_posts:
-        p_uid = str(row.get("person_uid") or "")
-        if p_uid and p_uid in confirmed_minor_uids:
-            minor_blocked_posts.append(row)
-            continue
-        if any(
+    filtered_posts: List[Dict[str, Any]] = [
+        row
+        for row in social_posts
+        if not any(
             applies(op, "social_post", row.get("post_id"), (row.get("organization_id"), row.get("person_uid")))
             for op in [*revocations, *deletions]
-        ):
-            continue
-        if p_uid and p_uid in unknown_age_uids:
-            # Fail-closed on public export for unknown age while preserving authorized internal tiers
-            downgraded = dict(row)
-            if downgraded.get("visibility") in (None, "", "public_safe"):
-                downgraded["visibility"] = "club_media"
-            if isinstance(downgraded.get("rights"), Mapping):
-                downgraded["rights"] = {**downgraded["rights"], "public_export_allowed": False}
-            filtered_posts.append(downgraded)
-            continue
-        filtered_posts.append(row)
-    if confirmed_minor_uids and isinstance(social_profiles_doc, dict) and isinstance(social_profiles_doc.get("profiles"), list):
-        social_profiles_doc["profiles"] = [
-            prof for prof in social_profiles_doc["profiles"]
-            if str(prof.get("person_uid") or "") not in confirmed_minor_uids
-        ]
-        write_json(staging / "social_profiles.json", social_profiles_doc)
+        )
+    ]
     if filtered_posts != social_posts or uid_remap:
         staged_posts = staging / "social_posts.json"
         staged_posts.unlink(missing_ok=True)
@@ -1243,11 +1211,13 @@ def _build_refresh_output(
 
     # REQ-263 Module A2: 3-tier deterministic 10-year registration anchoring & role_tenures backfill
     from .veteran_bridges import (
+        backfill_coach_seats_after_anchoring,
         refresh_historical_person_last_registered,
         wire_ten_year_veteran_bridges,
     )
 
     verified_ten_year_revocations: List[Dict[str, Any]] = []
+    _coach_backfill_state: Dict[str, Any] = {}
     wire_ten_year_veteran_bridges(
         staging=staging,
         source=source,
@@ -1261,6 +1231,8 @@ def _build_refresh_output(
         organizations=clubs,
         person_state_by_uid=_person_state_by_uid,
         verified_ten_year_revocations=verified_ten_year_revocations,
+        defer_coach_backfill=True,
+        coach_backfill_state=_coach_backfill_state,
     )
     if master_rows:
         _newly_anchored_cnt = _anchor_ten_year_registrations(
@@ -1278,6 +1250,15 @@ def _build_refresh_output(
                     _bm["player_uid"] = None
                     _bm["identity_track"] = "UNDECIDED"
                     _bm.pop("anchoring_tier", None)
+        backfill_coach_seats_after_anchoring(
+            staging=staging,
+            master_rows=master_rows,
+            persons=persons,
+            staff_snapshots=staff_snapshots,
+            reg_doc=reg_doc,
+            coach_backfill_state=_coach_backfill_state,
+            organizations=clubs,
+        )
         _hist_last_reg_updated = refresh_historical_person_last_registered(
             persons,
             master_rows=master_rows,

@@ -632,7 +632,7 @@ def run_semantic_invariants(
                 for t in tenures_p
             )
         )
-        if not is_retired_only and not p_uid_cf.startswith("pers-grass-") and not bool(p.get("is_minor")):
+        if not is_retired_only and not p_uid_cf.startswith("pers-grass-"):
             expected_html_persons += 1
 
     # INV-10: structural completeness & non-empty integrity
@@ -719,7 +719,7 @@ def run_semantic_invariants(
                 and bool(tenures_p)
                 and all(str(t.get("season_end") or "") < "2025-2026" and str(t.get("season_end") or "") for t in tenures_p)
             )
-            if not is_retired_only and not uid.upper().startswith("PERS-GRASS-") and not bool(p.get("is_minor")):
+            if not is_retired_only and not uid.upper().startswith("PERS-GRASS-"):
                 _add_violation("INV-07", f"{uid}:missing_in_html")
         elif _is_chr_inv:
             if html_info.get("current_club") is not None:
@@ -896,7 +896,7 @@ def run_semantic_invariants(
         )
         _ptxt = html_text_by_uid.get(_uid.casefold())
         if _ptxt is None:
-            if not _is_pure_pre2025_retired and not _uid.upper().startswith("PERS-GRASS-") and not bool(_p.get("is_minor")):
+            if not _is_pure_pre2025_retired and not _uid.upper().startswith("PERS-GRASS-"):
                 _add_violation("INV-12", f"{_uid}:missing_person_html_page")
             continue
         if not _p.get("current_club"):
@@ -1654,39 +1654,32 @@ def run_semantic_invariants(
         if _e_urs and _e_urs != "PUBLIC_QUOTE_ALLOWED" and (tier_can_access_doc(_edoc, "public") or tier_can_access_doc(_edoc, "club_media")):
             _add_violation("INV-17", f"restricted_usage_rights_exposed:{_edoc.get('source_id')}")
 
-    # INV-18: Unbridged PERS-GRASS-* & is_minor privacy isolation gate
-    _minor_uids: Set[str] = {
+    # INV-18: Unbridged PERS-GRASS-* isolation & MULTI_SPORT expired policy zero over-expiration gate
+    _grass_uids: Set[str] = {
         str(_g.get("person_uid") or "").strip()
         for _g in (getattr(ds, "grassroots_registrations_2025", ()) or ())
-        if isinstance(_g, Mapping) and (bool(_g.get("is_minor")) or str(_g.get("person_uid") or "").startswith("PERS-GRASS-"))
-    } | {
-        str(_p.get("person_uid") or "").strip()
-        for _p in ds.persons
-        if isinstance(_p, Mapping) and bool(_p.get("is_minor"))
+        if isinstance(_g, Mapping) and str(_g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-")
     }
-    _minor_names: Set[str] = {
+    _grass_names: Set[str] = {
         str(_g.get("canonical_name") or "").strip()
         for _g in (getattr(ds, "grassroots_registrations_2025", ()) or ())
-        if isinstance(_g, Mapping) and (bool(_g.get("is_minor")) or str(_g.get("person_uid") or "").startswith("PERS-GRASS-")) and _g.get("canonical_name")
-    } | {
-        str(_p.get("canonical_name") or "").strip()
-        for _p in ds.persons
-        if isinstance(_p, Mapping) and bool(_p.get("is_minor")) and _p.get("canonical_name")
+        if isinstance(_g, Mapping)
+        and str(_g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-")
+        and _g.get("canonical_name")
     }
     _iso_date_re = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
+    _grass_uid_text_re = re.compile(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", re.IGNORECASE)
     for _p_path in sorted((site_dir / "persons").glob("*.html")):
         _stem_l = _p_path.stem.lower()
-        if _stem_l.startswith("pers-grass-") or _stem_l in {m.lower() for m in _minor_uids}:
-            _add_violation("INV-18", f"minor_or_grassroots_public_page:{_p_path.name}")
+        if _stem_l.startswith("pers-grass-") or _stem_l in {g.lower() for g in _grass_uids}:
+            _add_violation("INV-18", f"grassroots_public_page:{_p_path.name}")
         _p_txt = _p_path.read_text(encoding="utf-8", errors="replace")
-        for _muid in _minor_uids:
-            if _muid and _muid in _p_txt:
-                _add_violation("INV-18", f"minor_uid_in_public_html:{_muid}:{_p_path.name}")
+        if _grass_uid_text_re.search(_p_txt):
+            _add_violation("INV-18", f"grassroots_uid_in_public_html:{_p_path.name}")
     for _act_uid in active_by_uid_from_clubs:
-        if str(_act_uid).startswith("PERS-GRASS-"):
+        if str(_act_uid).upper().startswith("PERS-GRASS-"):
             _add_violation("INV-18", f"grassroots_in_active_club_roster:{_act_uid}")
     _BIRTHDATE_KEYS = ("birth_date", "birthDate", "dob", "date_of_birth", "dateOfBirth", "birthday")
-    _grass_uid_text_re = re.compile(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", re.IGNORECASE)
 
     def _find_nested_iso_birthdate(obj: Any) -> Optional[str]:
         if isinstance(obj, Mapping):
@@ -1707,10 +1700,10 @@ def run_semantic_invariants(
 
     for _pp in ppv_persons_list:
         _pp_uid = str(_pp.get("person_uid") or "").strip()
-        if _pp_uid in _minor_uids or _pp_uid.startswith("PERS-GRASS-"):
+        if _pp_uid in _grass_uids or _pp_uid.upper().startswith("PERS-GRASS-"):
             _hit_bdk = _find_nested_iso_birthdate(_pp)
             if _hit_bdk:
-                _add_violation("INV-18", f"minor_exact_birthdate_in_ppv:{_pp_uid}:{_hit_bdk}")
+                _add_violation("INV-18", f"grassroots_exact_birthdate_in_ppv:{_pp_uid}:{_hit_bdk}")
     for _p in ds.persons:
         if isinstance(_p, Mapping) and _p.get("person_uid"):
             _puid = str(_p["person_uid"]).strip()
@@ -1720,8 +1713,8 @@ def run_semantic_invariants(
                     continue
                 _ruid = str(_rel.get("related_person_uid") or "").strip()
                 _rname = str(_rel.get("related_person_name") or "").strip()
-                if bool(_rel.get("related_is_minor")) or _ruid in _minor_uids or _ruid.startswith("PERS-GRASS-") or (_rname and _rname in _minor_names):
-                    _add_violation("INV-18", f"minor_relationship_exposed:{_puid}:{_ruid or _rname}")
+                if _ruid in _grass_uids or _ruid.upper().startswith("PERS-GRASS-") or (_rname and _rname in _grass_names):
+                    _add_violation("INV-18", f"grassroots_relationship_exposed:{_puid}:{_ruid or _rname}")
     for _org in ds.organizations:
         if isinstance(_org, Mapping) and _org.get("organization_id"):
             _cr = ds.tool_get_club_roster({"club": str(_org["organization_id"])}, auth)
@@ -1742,20 +1735,73 @@ def run_semantic_invariants(
                     if not isinstance(_le, Mapping):
                         continue
                     _le_uid = str(_le.get("person_uid") or "").strip()
-                    if bool(_le.get("is_minor")) or _le_uid in _minor_uids or _le_uid.startswith("PERS-GRASS-"):
+                    if _le_uid in _grass_uids or _le_uid.upper().startswith("PERS-GRASS-"):
                         _hit_bdk = _find_nested_iso_birthdate(_le)
                         if _hit_bdk:
-                            _add_violation("INV-18", f"minor_birthdate_in_club_{_le_field}:{_org.get('organization_id')}:{_le_uid}:{_hit_bdk}")
+                            _add_violation("INV-18", f"grassroots_birthdate_in_club_{_le_field}:{_org.get('organization_id')}:{_le_uid}:{_hit_bdk}")
     for _edoc in getattr(ds, "evidence_docs", ()) or ():
         if not isinstance(_edoc, Mapping) or not (tier_can_access_doc(_edoc, "public") or tier_can_access_doc(_edoc, "club_media")):
             continue
         _epuids = [str(u).strip() for u in (_edoc.get("person_uids") or ()) if str(u).strip()]
         _ebody = " ".join([str(_edoc.get("title") or ""), *(str(p) for p in (_edoc.get("paragraphs") or ()))])
-        if _grass_uid_text_re.search(_ebody):
+        if _grass_uid_text_re.search(_ebody) or any(u in _grass_uids or u.upper().startswith("PERS-GRASS-") for u in _epuids):
             _add_violation("INV-18", f"grassroots_uid_in_public_evidence:{_edoc.get('source_id')}")
-        if any(u in _minor_uids or u.startswith("PERS-GRASS-") for u in _epuids):
-            if _iso_date_re.search(_ebody):
-                _add_violation("INV-18", f"minor_birthdate_in_public_evidence:{_edoc.get('source_id')}")
+
+    # INV-18 (part 2): MULTI_SPORT expired policy zero over-expiration enforcement
+    from .phase2_guardrails import filter_policies_by_domain_and_date
+
+    _obs_date_inv18 = str(
+        getattr(ds, "observed_until", None)
+        or (getattr(ds, "manifest", None) or {}).get("observed_until")
+        or (getattr(ds, "operational_checkpoint", None) or {}).get("observed_until")
+        or ""
+    ).strip()[:10]
+    if not _iso_date_re.fullmatch(_obs_date_inv18):
+        _cp_path = root / "staging" / "operational_checkpoint.json"
+        if _cp_path.is_file():
+            try:
+                _cp_obj = json.loads(_cp_path.read_text(encoding="utf-8"))
+                if isinstance(_cp_obj, Mapping):
+                    _obs_date_inv18 = str(_cp_obj.get("observed_until") or "").strip()[:10]
+            except (OSError, ValueError):
+                pass
+    _rulesets_inv18: List[Mapping[str, Any]] = [
+        r for r in (getattr(ds, "rulesets", ()) or ()) if isinstance(r, Mapping)
+    ]
+    for _rpath in (root / "shards" / "rulesets.jsonl", root / "staging" / "rulesets.jsonl"):
+        if _rpath.is_file():
+            for _rline in _rpath.read_text(encoding="utf-8", errors="replace").splitlines():
+                _rline = _rline.strip()
+                if not _rline:
+                    continue
+                try:
+                    _robj = json.loads(_rline)
+                    if isinstance(_robj, Mapping):
+                        _rulesets_inv18.append(_robj)
+                except ValueError:
+                    pass
+    if _iso_date_re.fullmatch(_obs_date_inv18):
+        for _pol in _rulesets_inv18:
+            if not isinstance(_pol, Mapping):
+                continue
+            _doms = {str(d).strip().upper() for d in (_pol.get("applicable_domains") or ()) if str(d).strip()}
+            if "MULTI_SPORT" not in _doms:
+                continue
+            _eff_to = str(_pol.get("effective_to") or "").strip()[:10]
+            _pol_status = str(_pol.get("status") or "").strip().upper()
+            _pol_id = str(_pol.get("policy_id") or _pol.get("ruleset_id") or _pol.get("title") or "unknown")
+            if _iso_date_re.fullmatch(_eff_to) and _eff_to < _obs_date_inv18:
+                if _pol_status == "ACTIVE" or _pol.get("is_active") is True:
+                    _add_violation("INV-18", f"multisport_expired_policy_active:{_pol_id}:{_eff_to}<{_obs_date_inv18}")
+        for _fpol in filter_policies_by_domain_and_date(
+            _rulesets_inv18,
+            applicable_domain="MULTI_SPORT",
+            active_on_date=_obs_date_inv18,
+        ):
+            _feff_to = str(_fpol.get("effective_to") or "").strip()[:10]
+            if _iso_date_re.fullmatch(_feff_to) and _feff_to < _obs_date_inv18:
+                _fpid = str(_fpol.get("policy_id") or _fpol.get("ruleset_id") or "unknown")
+                _add_violation("INV-18", f"multisport_expired_policy_filtered_in:{_fpid}:{_feff_to}<{_obs_date_inv18}")
 
     counter_metrics: Dict[str, int] = {
         "ppv_persons_count": len(ppv_persons_list),

@@ -369,15 +369,80 @@ def _discover_instance_inputs(instance: Instance) -> Dict[str, Any]:
     if posts_candidate.is_file():
         social_posts = _read_json_or_jsonl(posts_candidate)
 
+    # 12. REQ-272 E4: Modern staging/ & shards/ projection alignment
+    person_registry_doc: Optional[Dict[str, Any]] = None
+    modern_observed_until: Optional[str] = None
+    modern_dirs = [
+        d
+        for d in (
+            instance.data_root / "staging",
+            instance.data_root / "shards",
+            instance.root / "staging",
+            instance.root / "shards",
+        )
+        if d.is_dir()
+    ]
+    for mdir in modern_dirs:
+        if person_registry_doc is None and (mdir / "person_registry.json").is_file():
+            try:
+                loaded_pr = json.loads((mdir / "person_registry.json").read_text(encoding="utf-8"))
+                if isinstance(loaded_pr, dict) and isinstance(loaded_pr.get("persons"), list):
+                    if not loaded_pr.get("schema"):
+                        loaded_pr["schema"] = "cba-kb.person-registry.v1"
+                    person_registry_doc = loaded_pr
+            except (OSError, ValueError):
+                pass
+        for cp_name in ("operational_checkpoint.json", "shard_manifest.json", "manifest.json"):
+            cp_p = mdir / cp_name
+            if cp_p.is_file():
+                try:
+                    cp_obj = json.loads(cp_p.read_text(encoding="utf-8"))
+                    if isinstance(cp_obj, dict):
+                        obs = str(cp_obj.get("observed_until") or cp_obj.get("as_of") or "").strip()
+                        if obs and (modern_observed_until is None or obs > modern_observed_until):
+                            modern_observed_until = obs
+                except (OSError, ValueError):
+                    pass
+        if not master_rows:
+            for mr_name in ("master_rows.jsonl", "domestic_registrations.jsonl"):
+                if (mdir / mr_name).is_file():
+                    master_rows = _read_json_or_jsonl(mdir / mr_name)
+                    if master_rows:
+                        break
+        for fr_name in ("foreign_registrations.jsonl", "foreign_rows.jsonl"):
+            if (mdir / fr_name).is_file():
+                extra_fr = _read_json_or_jsonl(mdir / fr_name)
+                if extra_fr:
+                    seen_fr = {str(r.get("record_key") or r.get("record_id") or "") for r in foreign_rows if isinstance(r, Mapping)}
+                    for r in extra_fr:
+                        rk_f = str(r.get("record_key") or r.get("record_id") or "")
+                        if not rk_f or rk_f not in seen_fr:
+                            foreign_rows.append(r)
+                            if rk_f:
+                                seen_fr.add(rk_f)
+        if not season_stats_records:
+            for ss_name in ("season_stats.jsonl", "season_stats.json"):
+                if (mdir / ss_name).is_file():
+                    season_stats_records = _read_json_or_jsonl(mdir / ss_name)
+                    if season_stats_records:
+                        break
+        if not game_stats_records and (mdir / "game_logs").is_dir():
+            game_stats_records = _load_game_logs_from_dir(mdir / "game_logs")
+
+    if modern_observed_until and (not data_cutoff or modern_observed_until > str(data_cutoff)[:10]):
+        data_cutoff = modern_observed_until
+
     return {
         "master_rows": master_rows,
         "foreign_rows": foreign_rows,
         "identity_registry": identity_registry,
+        "person_registry": person_registry_doc,
         "season_stats_records": season_stats_records,
         "game_stats_records": game_stats_records,
         "document_bundles": document_bundles,
         "negative_receipts": negative_receipts,
         "data_cutoff": data_cutoff,
+        "observed_until": modern_observed_until,
         "coverage_ledger": coverage_ledger,
         "overseas_tenures": overseas_tenures,
         "youth_national_tenures": youth_national_tenures,
@@ -1944,6 +2009,23 @@ def build_person_card(
         obs_horizon = evaluate_league_coverage(coverage_ledger)
     elif isinstance(discovered.get("coverage_ledger"), dict):
         obs_horizon = evaluate_league_coverage(discovered["coverage_ledger"])
+    modern_obs = discovered.get("observed_until")
+    if isinstance(modern_obs, str) and modern_obs.strip():
+        modern_obs = modern_obs.strip()
+        if obs_horizon is None:
+            obs_horizon = {
+                "observed_until": modern_obs,
+                "as_of": modern_obs,
+                "source": "staging_modern_projection",
+            }
+        else:
+            prev_obs = str(obs_horizon.get("observed_until") or obs_horizon.get("as_of") or "").strip()
+            if not prev_obs or modern_obs > prev_obs[:10]:
+                obs_horizon["observed_until"] = modern_obs
+                obs_horizon["as_of"] = modern_obs
+                obs_horizon["source"] = "staging_modern_projection"
+    if person_registry is None and isinstance(discovered.get("person_registry"), Mapping):
+        person_registry = discovered["person_registry"]
     m_rows = list(master_rows) if master_rows is not None else list(discovered.get("master_rows") or [])
     f_rows = list(foreign_rows) if foreign_rows is not None else list(discovered.get("foreign_rows") or [])
     id_reg = identity_registry if identity_registry is not None else discovered.get("identity_registry")

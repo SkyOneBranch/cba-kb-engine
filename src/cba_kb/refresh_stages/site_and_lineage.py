@@ -737,6 +737,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         {
             "person_uid": str(p.get("person_uid") or ""),
             "display_name": str(p.get("canonical_name") or ""),
+            "birth_date": None if str(p.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-") else p.get("birth_date"),
             "current_club": p.get("current_club"),
             "display_role": display_role_zh(
                 p.get("primary_role")
@@ -1145,6 +1146,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         staging, shards_dir, reject_synthetic_stubs=reject_synthetic_stubs, attestation_key=attestation_key,
         public_rights_generation=public_rights_generation,
     )
+    write_json(shards_dir / "public_projection_view.json", projection_view)
     single_sha: Optional[str] = None
     if build_single_bundle:
         single_sha = _write_single_bundle_tarball(staging, out / "instance_bundle.tar.gz")
@@ -1207,7 +1209,6 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         for p in persons
         if isinstance(p, Mapping) and p.get("person_uid")
         and not str(p.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-")
-        and not bool(p.get("is_minor"))
         and not (
             not str(p.get("current_club") or "").strip()
             and bool([t for t in (p.get("role_tenures") or ()) if isinstance(t, Mapping)])

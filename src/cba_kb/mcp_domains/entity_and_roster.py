@@ -728,20 +728,12 @@ class _EntityAndRosterMixin:
             minor_uids = {
                 str(g.get("person_uid") or "").strip()
                 for g in (getattr(self, "grassroots_registrations_2025", ()) or ())
-                if isinstance(g, Mapping) and (bool(g.get("is_minor")) or str(g.get("person_uid") or "").startswith("PERS-GRASS-"))
-            } | {
-                str(p.get("person_uid") or "").strip()
-                for p in (self.persons or ())
-                if isinstance(p, Mapping) and bool(p.get("is_minor"))
+                if isinstance(g, Mapping) and str(g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-")
             }
             minor_names = {
                 str(g.get("canonical_name") or "").strip()
                 for g in (getattr(self, "grassroots_registrations_2025", ()) or ())
-                if isinstance(g, Mapping) and (bool(g.get("is_minor")) or str(g.get("person_uid") or "").startswith("PERS-GRASS-")) and g.get("canonical_name")
-            } | {
-                str(p.get("canonical_name") or "").strip()
-                for p in (self.persons or ())
-                if isinstance(p, Mapping) and bool(p.get("is_minor")) and p.get("canonical_name")
+                if isinstance(g, Mapping) and str(g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-") and g.get("canonical_name")
             }
             rel_rows = filter_public_relationships(
                 getattr(self, "person_relationships", ()) or (),
@@ -890,20 +882,12 @@ class _EntityAndRosterMixin:
             _m_uids = {
                 str(g.get("person_uid") or "").strip()
                 for g in (getattr(self, "grassroots_registrations_2025", ()) or ())
-                if isinstance(g, Mapping) and (bool(g.get("is_minor")) or str(g.get("person_uid") or "").startswith("PERS-GRASS-"))
-            } | {
-                str(p.get("person_uid") or "").strip()
-                for p in (self.persons or ())
-                if isinstance(p, Mapping) and bool(p.get("is_minor"))
+                if isinstance(g, Mapping) and str(g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-")
             }
             _m_names = {
                 str(g.get("canonical_name") or "").strip()
                 for g in (getattr(self, "grassroots_registrations_2025", ()) or ())
-                if isinstance(g, Mapping) and (bool(g.get("is_minor")) or str(g.get("person_uid") or "").startswith("PERS-GRASS-")) and g.get("canonical_name")
-            } | {
-                str(p.get("canonical_name") or "").strip()
-                for p in (self.persons or ())
-                if isinstance(p, Mapping) and bool(p.get("is_minor")) and p.get("canonical_name")
+                if isinstance(g, Mapping) and str(g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-") and g.get("canonical_name")
             }
             ledger_entries = redact_minor_roster_entries(ledger_entries, minor_uids=_m_uids, minor_names=_m_names)
 

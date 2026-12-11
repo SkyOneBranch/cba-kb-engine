@@ -769,8 +769,7 @@ def build_evidence_corpus_records(
             for d in (chunk.get("applicable_domains") or ())
         )
         has_grass_or_minor = (
-            bool(chunk.get("is_minor"))
-            or is_combine_chunk
+            is_combine_chunk
             or any(u.upper().startswith("PERS-GRASS-") for u in chunk_puids)
             or bool(re.search(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", f"{chunk_title}\n{txt}", re.IGNORECASE))
         )
@@ -1701,6 +1700,9 @@ def build_changes_ledger(
     prior_story_hashes: Dict[str, str] = {}
     prior_master_hashes: Dict[str, str] = {}
     prior_foreign_hashes: Dict[str, str] = {}
+    prior_master_rows_by_key: Dict[str, Dict[str, Any]] = {}
+    prior_foreign_rows_by_key: Dict[str, Dict[str, Any]] = {}
+    prior_chunk_ids: Set[str] = set()
     prior_event_revs: Dict[str, Dict[str, str]] = {}
     prior_stat_hashes: Dict[str, str] = {}
     prior_matches_by_gid: Dict[str, Mapping[str, Any]] = {}
@@ -1823,9 +1825,12 @@ def build_changes_ledger(
             cid_p = str(ch_p.get("chunk_id") or "").strip()
             if cid_p:
                 prior_chunk_ids.add(cid_p)
+        prior_foreign_rows_by_key: Dict[str, Dict[str, Any]] = {}
         for fr in _read_prev_jsonl("foreign_rows.jsonl"):
             if fr.get("record_key"):
-                prior_foreign_hashes[str(fr["record_key"])] = _record_digest(fr)
+                rk_pf = str(fr["record_key"])
+                prior_foreign_hashes[rk_pf] = _record_digest(fr)
+                prior_foreign_rows_by_key[rk_pf] = fr
         for ev in _read_prev_jsonl("official_events.jsonl"):
             eid_p = str(ev.get("event_id") or "").strip()
             if eid_p:
@@ -2105,9 +2110,35 @@ def build_changes_ledger(
 
         uid_redirect_map: Dict[str, str] = {}
         suppressed_anchor_bindings_count = 0
-        for dom_name, rows, prev_hashes in (
-            ("domestic_registrations", current_master_rows, prior_master_hashes),
-            ("foreign_registrations", current_foreign_rows, prior_foreign_hashes),
+        suppressed_metadata_refreshes_count = 0
+        _REG_NON_CORE_META_KEYS = frozenset(
+            {
+                "captured_at",
+                "ingested_at",
+                "updated_at",
+                "fetched_at",
+                "observed_at",
+                "scraped_at",
+                "sync_ts",
+                "snapshot_id",
+                "batch_id",
+                "release_id",
+                "source_file",
+                "source_row",
+                "row_index",
+                "line_number",
+                "raw_sha256",
+                "source_sha256",
+                "provenance",
+                "source_url",
+                "etag",
+                "table_row_count",
+            }
+        )
+        _REG_ANCHOR_KEYS = frozenset({"person_uid", "player_uid", "identity_track", "anchoring_tier"})
+        for dom_name, rows, prev_hashes, prev_rows_map in (
+            ("domestic_registrations", current_master_rows, prior_master_hashes, prior_master_rows_by_key),
+            ("foreign_registrations", current_foreign_rows, prior_foreign_hashes, prior_foreign_rows_by_key),
         ):
             for r in rows:
                 if not isinstance(r, Mapping):
@@ -2124,27 +2155,33 @@ def build_changes_ledger(
                 if prev_digest == cur_digest:
                     continue
                 is_anchor_binding = False
-                if dom_name == "domestic_registrations" and rk in prior_master_rows_by_key:
-                    prev_mr = prior_master_rows_by_key[rk]
-                    prev_uid = str(prev_mr.get("person_uid") or "").strip()
+                prev_row = prev_rows_map.get(rk)
+                if dom_name == "domestic_registrations" and isinstance(prev_row, Mapping):
+                    prev_uid = str(prev_row.get("person_uid") or "").strip()
                     cur_uid = str(r.get("person_uid") or "").strip()
                     if (
                         not prev_uid
                         and cur_uid.startswith("PERS-")
                         and {
                             k: v
-                            for k, v in prev_mr.items()
-                            if k not in ("person_uid", "player_uid", "identity_track", "anchoring_tier")
+                            for k, v in prev_row.items()
+                            if k not in _REG_ANCHOR_KEYS and k not in _REG_NON_CORE_META_KEYS
                         }
                         == {
                             k: v
                             for k, v in r.items()
-                            if k not in ("person_uid", "player_uid", "identity_track", "anchoring_tier")
+                            if k not in _REG_ANCHOR_KEYS and k not in _REG_NON_CORE_META_KEYS
                         }
                     ):
                         is_anchor_binding = True
                         uid_redirect_map[rk] = cur_uid
                         suppressed_anchor_bindings_count += 1
+                if not is_anchor_binding and isinstance(prev_row, Mapping):
+                    prev_core = {k: v for k, v in prev_row.items() if k not in _REG_NON_CORE_META_KEYS}
+                    cur_core = {k: v for k, v in r.items() if k not in _REG_NON_CORE_META_KEYS}
+                    if prev_core == cur_core:
+                        suppressed_metadata_refreshes_count += 1
+                        continue
                 is_correction = prev_digest is not None
                 occ = r.get("occurred_at") or r.get("effective_at")
                 ing = r.get("ingested_at")
@@ -2428,6 +2465,11 @@ def build_changes_ledger(
     if previous_dir is None:
         uid_redirect_map = {}
         suppressed_anchor_bindings_count = 0
+        suppressed_metadata_refreshes_count = 0
+    elif prior_generation_id is None:
+        uid_redirect_map = {}
+        suppressed_anchor_bindings_count = 0
+        suppressed_metadata_refreshes_count = 0
 
     if (
         previous_dir is not None
@@ -2459,6 +2501,7 @@ def build_changes_ledger(
         "generation_kind": generation_kind,
         "uid_redirect_map": uid_redirect_map,
         "suppressed_anchor_bindings_count": suppressed_anchor_bindings_count,
+        "suppressed_metadata_refreshes_count": suppressed_metadata_refreshes_count,
         "prior_generation_id": prior_generation_id,
         "prior_observed_until": prior_observed_until,
         "current_observed_until": current_observed_until,

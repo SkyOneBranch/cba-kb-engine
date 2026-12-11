@@ -160,6 +160,37 @@ def _anchor_ten_year_registrations(
 
     # Build Tier 1 stats corroboration index: (norm_name, season, org_id) -> set(person_uid)
     stats_anchor_by_key: Dict[Tuple[str, str, str], set[str]] = defaultdict(set)
+    tenure_anchor_by_key: Dict[Tuple[str, str, str], set[str]] = defaultdict(set)
+    for p_obj in persons:
+        if not isinstance(p_obj, Mapping):
+            continue
+        p_uid = str(p_obj.get("person_uid") or "").strip()
+        if not p_uid.startswith("PERS-") or p_uid.startswith("PERS-GRASS-"):
+            continue
+        p_names = {_norm_nm(p_obj.get("canonical_name"))}
+        for al in p_obj.get("aliases") or ():
+            if isinstance(al, str) and al.strip():
+                p_names.add(_norm_nm(al))
+        p_names.discard("")
+        for t in p_obj.get("role_tenures") or ():
+            if not isinstance(t, Mapping):
+                continue
+            t_role = str(t.get("role") or "PLAYER").strip().upper()
+            if t_role and t_role != "PLAYER":
+                continue
+            t_seasons: List[str] = []
+            if t.get("season"):
+                t_seasons.append(str(t["season"]).strip())
+            else:
+                s0 = str(t.get("season_start") or "").strip()
+                s1 = str(t.get("season_end") or "").strip()
+                if s0 and (not s1 or s0 == s1):
+                    t_seasons.append(s0)
+            for t_ss in t_seasons:
+                t_oid = _canon_oid(t.get("organization_id") or t.get("organization_name"), t_ss)
+                if t_ss and t_oid:
+                    for p_nm in p_names:
+                        tenure_anchor_by_key[(p_nm, t_ss, t_oid)].add(p_uid)
     stats_by_name_season: Dict[Tuple[str, str], set[Tuple[str, str]]] = defaultdict(set)
     for st in (*season_stats, *game_logs):
         if not isinstance(st, Mapping):
@@ -253,6 +284,13 @@ def _anchor_ten_year_registrations(
             _bind_row(r, uid, "CORROBORATED_BY_SEASON_STATS")
             known_anchors[nm][ss].add((uid, oid))
             newly_bound += 1
+        elif not cands:
+            t_cands = tenure_anchor_by_key.get((nm, ss, oid), set())
+            if len(t_cands) == 1:
+                uid = next(iter(t_cands))
+                _bind_row(r, uid, "CORROBORATED_BY_ROLE_TENURE")
+                known_anchors[nm][ss].add((uid, oid))
+                newly_bound += 1
 
     # Tier 2 order-independent 2-phase candidate propagation:
     # Phase 1: collect all reachable UIDs per unbound row until fixed point (never bind mid-loop).

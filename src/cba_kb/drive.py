@@ -882,3 +882,169 @@ def upsert_snowball_card_to_drive(
         'drive_id_redacted': True,
         'retired_legacy_files': sorted(retired_legacy_files),
     }
+
+
+_NON_PLAYER_ROLES = frozenset({"CHRONICLER", "JOURNALIST", "REPORTER", "MEDIA", "记者", "媒体"})
+_PERS_UID_RE = re.compile(r"\bPERS-[A-Za-z0-9_-]+\b")
+
+
+def plan_and_clean_snowball_duplicates(
+    drive: Any,
+    *,
+    folder_id: str,
+    persons: Sequence[Mapping[str, Any]] = (),
+    canonical_filenames_by_uid: Optional[Mapping[str, str]] = None,
+    non_player_uids: Sequence[str] = (),
+    forbidden_folder_ids: Sequence[str] = (),
+    production_policy: Optional[Mapping[str, Any]] = None,
+    execute: bool = False,
+) -> Dict[str, Any]:
+    """Audit (dry-run) and optionally archive duplicate _CURRENT.md & non-player Snowball cards in Drive.
+
+    - Dry-run (execute=False): 0 Drive writes/trashes; returns full planned_archives list.
+    - Execute (execute=True): moves planned duplicates & non-player cards to Trash via _trash_drive_file
+      (never calls delete() and enforces protected-zone check).
+    """
+    if not isinstance(folder_id, str) or not folder_id.strip():
+        raise ValueError('SNOWBALL_FOLDER_ID_REQUIRED')
+    target_folder_id = folder_id.strip()
+
+    if execute:
+        _assert_main_thread_writer(drive, 'plan_and_clean_snowball_duplicates')
+    protected_ids = _collect_protected_folder_ids(
+        forbidden_folder_ids=forbidden_folder_ids,
+        production_policy=production_policy,
+    )
+    if protected_ids:
+        _assert_folder_not_in_protected_zone(drive, target_folder_id, protected_ids)
+
+    person_by_uid: Dict[str, Mapping[str, Any]] = {}
+    uids_by_name: Dict[str, list[str]] = {}
+    for p in persons or ():
+        if not isinstance(p, Mapping):
+            continue
+        uid = str(p.get('person_uid') or '').strip()
+        if not uid:
+            continue
+        person_by_uid[uid] = p
+        for nm in (p.get('canonical_name'), *(p.get('aliases') or ())):
+            s_nm = str(nm or '').strip()
+            if s_nm:
+                uids_by_name.setdefault(s_nm, [])
+                if uid not in uids_by_name[s_nm]:
+                    uids_by_name[s_nm].append(uid)
+
+    explicit_non_players = {str(u).strip() for u in (non_player_uids or ()) if str(u).strip()}
+    canonical_map = {
+        str(k).strip(): str(v).strip()
+        for k, v in (canonical_filenames_by_uid or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+
+    def _is_non_player(uid: str) -> bool:
+        if uid in explicit_non_players:
+            return True
+        p = person_by_uid.get(uid)
+        if not p:
+            return False
+        primary = str(p.get('primary_role') or '').strip().upper()
+        roles = {str(r).strip().upper() for r in (p.get('roles') or ()) if str(r).strip()}
+        if primary:
+            roles.add(primary)
+        if 'PLAYER' in roles or 'COACH' in roles or 'HEAD_COACH' in roles or 'ASSISTANT_COACH' in roles:
+            return False
+        return bool(roles & _NON_PLAYER_ROLES)
+
+    folder_items = [
+        item for item in drive.list(target_folder_id) if isinstance(item, Mapping)
+    ]
+    get_bytes_fn = getattr(drive, 'get_bytes', None)
+
+    cards_by_uid: Dict[str, list[Dict[str, Any]]] = {}
+    planned_archives: list[Dict[str, Any]] = []
+    kept_files: list[Dict[str, Any]] = []
+    archived_ids: set[str] = set()
+
+    for item in folder_items:
+        item_id = str(item.get('id') or '').strip()
+        item_name = str(item.get('name') or '').strip()
+        if not item_id or not item_name or not item_name.endswith(_SNOWBALL_CARD_SUFFIX):
+            continue
+        resolved_uid: Optional[str] = None
+        if callable(get_bytes_fn):
+            try:
+                raw_b = get_bytes_fn(item_id)
+                if isinstance(raw_b, (bytes, bytearray)):
+                    m = _PERS_UID_RE.search(raw_b.decode('utf-8', errors='replace'))
+                    if m:
+                        resolved_uid = m.group(0)
+            except Exception:
+                pass
+        if not resolved_uid:
+            parsed = _parse_snowball_card_filename(item_name)
+            if parsed is not None:
+                cands = uids_by_name.get(parsed[0]) or []
+                if len(cands) == 1:
+                    resolved_uid = cands[0]
+
+        meta = {
+            'id': item_id,
+            'name': item_name,
+            'person_uid': resolved_uid,
+            'modifiedTime': str(item.get('modifiedTime') or ''),
+        }
+        if resolved_uid and _is_non_player(resolved_uid):
+            planned_archives.append({
+                'id': item_id,
+                'name': item_name,
+                'person_uid': resolved_uid,
+                'reason': 'NON_PLAYER_MISBUILT_CARD',
+                'canonical_target': None,
+            })
+            archived_ids.add(item_id)
+            continue
+        if resolved_uid:
+            cards_by_uid.setdefault(resolved_uid, []).append(meta)
+        else:
+            kept_files.append(meta)
+
+    for uid, group in sorted(cards_by_uid.items()):
+        if len(group) == 1:
+            kept_files.append(group[0])
+            continue
+        target_name = canonical_map.get(uid)
+        keeper = None
+        if target_name:
+            for g in group:
+                if g['name'] == target_name:
+                    keeper = g
+                    break
+        if keeper is None:
+            keeper = sorted(group, key=lambda g: (g['modifiedTime'], g['name']), reverse=True)[0]
+        kept_files.append(keeper)
+        for g in group:
+            if g['id'] == keeper['id'] or g['id'] in archived_ids:
+                continue
+            planned_archives.append({
+                'id': g['id'],
+                'name': g['name'],
+                'person_uid': uid,
+                'reason': 'DUPLICATE_CURRENT_CARD',
+                'canonical_target': keeper['name'],
+            })
+            archived_ids.add(g['id'])
+
+    trashed_ids: list[str] = []
+    if execute:
+        for entry in planned_archives:
+            _trash_drive_file(drive, entry['id'])
+            trashed_ids.append(entry['id'])
+
+    return {
+        'executed': bool(execute),
+        'folder_id': target_folder_id,
+        'planned_archives': planned_archives,
+        'kept_files': kept_files,
+        'trashed_count': len(trashed_ids),
+        'trashed_ids': trashed_ids,
+    }

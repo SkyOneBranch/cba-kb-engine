@@ -2181,7 +2181,21 @@ def render_research_card(
                 prov = g.get("provenance") or {}
                 g_date = g.get("game_date") or "-"
                 rnd = g.get("round_label") or "-"
-                opp = g.get("opponent_team_name") or g.get("opponent_team_id") or "-"
+                raw_opp_name = str(g.get("opponent_team_name") or "").strip()
+                raw_opp_text = str(g.get("opponent") or "").strip()
+                raw_opp_id = g.get("opponent_team_id")
+                if raw_opp_name and not raw_opp_name.isdigit():
+                    opp = raw_opp_name
+                elif raw_opp_text and not raw_opp_text.isdigit():
+                    opp = raw_opp_text
+                elif raw_opp_id is not None and str(raw_opp_id).strip():
+                    opp = _resolve_team_name_zh(raw_opp_id, fallback_name=raw_opp_name or raw_opp_text or None)
+                elif raw_opp_name:
+                    opp = _resolve_team_name_zh(raw_opp_name, fallback_name=raw_opp_name)
+                elif raw_opp_text:
+                    opp = _resolve_team_name_zh(raw_opp_text, fallback_name=raw_opp_text)
+                else:
+                    opp = "-"
                 mins = _fmt_num(m.get("minutes_played"))
                 pts = "UNKNOWN" if m.get("points") is None else str(m.get("points"))
                 reb = "UNKNOWN" if m.get("rebounds") is None else str(m.get("rebounds"))
