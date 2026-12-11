@@ -186,6 +186,25 @@ _REDACTED_LINK_RE = re.compile(
 )
 
 
+
+_REL_ATTR_RE = re.compile(r'(\b(?:href|src)=")([^"]+)(")')
+
+
+def _rebase_relative_links_deeper(html_text: str) -> str:
+    """Rebase relative href/src attributes by one extra directory level."""
+    def _repl(match: re.Match) -> str:
+        prefix, url, suffix = match.group(1), match.group(2), match.group(3)
+        lower = url.lower()
+        if (
+            not url
+            or lower.startswith(("http://", "https://", "//", "#", "mailto:", "tel:", "data:", "javascript:", "/"))
+        ):
+            return match.group(0)
+        return f"{prefix}../{url}{suffix}"
+
+    return _REL_ATTR_RE.sub(_repl, html_text)
+
+
 def _assert_no_redacted_links(text: str, *, label: str) -> None:
     """Fail closed if any redacted placeholder appears in exported site text."""
     if not isinstance(text, str) or not text:
@@ -949,7 +968,9 @@ def _render_wiki_infobox(
     else:
         _add("英文名", bio_map.get("english_name") or reg_map.get("player_name_en"))
         _add("出生日期", bio_map.get("birth_date"))
-        _add("出生地", bio_map.get("birth_place"))
+        _add("籍贯", bio_map.get("native_place") or p_sub.get("native_place"))
+        _add("出生地", bio_map.get("birth_place") or p_sub.get("birth_place"))
+        _add("输送单位", bio_map.get("supplying_unit") or p_sub.get("supplying_unit"))
         _add("国籍", bio_map.get("nationality"))
         from .common import coerce_int_metric
 
@@ -1754,6 +1775,9 @@ def build_public_site(
     for person, person_html in rendered_persons:
         p_path = persons_dir / f"{person['slug']}.html"
         p_path.write_text(person_html, encoding="utf-8")
+        p_dir = persons_dir / str(person["slug"])
+        p_dir.mkdir(parents=True, exist_ok=True)
+        (p_dir / "index.html").write_text(_rebase_relative_links_deeper(person_html), encoding="utf-8")
         person_pages.append(
             {
                 "person_uid": person["person_uid"],
@@ -2622,6 +2646,9 @@ def build_multi_club_public_site(
     for person, person_html in rendered_persons:
         p_path = persons_dir / f"{person['slug']}.html"
         p_path.write_text(person_html, encoding="utf-8")
+        p_dir = persons_dir / str(person["slug"])
+        p_dir.mkdir(parents=True, exist_ok=True)
+        (p_dir / "index.html").write_text(_rebase_relative_links_deeper(person_html), encoding="utf-8")
         person_pages.append(
             {
                 "person_uid": person["person_uid"],

@@ -371,8 +371,14 @@ def tier_can_access_doc(doc: Mapping[str, Any], tier: str) -> bool:
         urs = str(doc.get("usage_rights_stage") or "").strip().upper()
         if urs and urs != "PUBLIC_QUOTE_ALLOWED":
             return False
-        if doc.get("original_verified") is not True:
+        if doc.get("original_verified") is False:
             return False
+        if doc.get("original_verified") is not True:
+            if doc.get("schema") == "cba-kb.evidence-doc.v1" or "original_verified" in doc:
+                return False
+            src_u = str(doc.get("source_url") or "").strip()
+            if not (explicit_allowed is True and src_u.startswith("https://")):
+                return False
         if ep in _BLOCKED_PUBLIC_EPISTEMIC:
             return False
         if sk in _BLOCKED_PUBLIC_KINDS:
@@ -648,6 +654,7 @@ def build_evidence_corpus_records(
             "schema": "cba-kb.evidence-doc.v1",
             "source_id": src_id,
             "event_id": eid,
+            "full_text_evidence_id": str(ev_row.get("full_text_evidence_id") or f"official_events:{eid}"),
             "title": str(ev_row.get("title") or ev_row.get("summary") or src_id).strip(),
             "published_at": str(ev_row.get("occurred_date") or "").strip() or None,
             "occurred_at": str(ev_row.get("occurred_at") or ev_row.get("effective_at") or ev_row.get("occurred_date") or "").strip() or None,
@@ -1361,11 +1368,14 @@ def search_evidence_corpus(
             }
         )
 
+    from .mcp_domains.comparisons_and_slots import fold_envelopes_by_origin_source_key
+
+    folded_matches = fold_envelopes_by_origin_source_key(matches)
     return {
         "query": q_clean,
-        "matches": matches,
-        "results": matches,
-        "total_matches": total_matches,
+        "matches": folded_matches,
+        "results": folded_matches,
+        "total_matches": len(folded_matches) if len(folded_matches) < len(matches) else total_matches,
         "next_cursor": next_cursor,
         "truncated": next_cursor is not None,
     }
@@ -1387,8 +1397,18 @@ def read_evidence_paragraphs(
         raise ValueError("SOURCE_ID_REQUIRED")
 
     target_doc: Optional[Mapping[str, Any]] = None
+    event_alias_id = sid[len("official_events:"):].strip() if sid.startswith("official_events:") else ""
     for d in docs:
-        if isinstance(d, Mapping) and str(d.get("source_id") or "").strip() == sid:
+        if not isinstance(d, Mapping):
+            continue
+        d_sid = str(d.get("source_id") or "").strip()
+        if d_sid == sid or str(d.get("full_text_evidence_id") or "").strip() == sid:
+            target_doc = d
+            break
+        if event_alias_id and (
+            str(d.get("event_id") or "").strip() == event_alias_id
+            or d_sid.startswith(f"event:{event_alias_id}:")
+        ):
             target_doc = d
             break
 

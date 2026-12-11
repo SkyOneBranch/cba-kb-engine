@@ -376,6 +376,8 @@ class _GamesAndDossierMixin:
                 ev.setdefault("evidence_grade", g)
                 ev.setdefault("source_badge", b)
                 ev.setdefault("epistemic_status", ep)
+                if ev.get("event_id"):
+                    ev.setdefault("full_text_evidence_id", f"official_events:{ev['event_id']}")
         return _sanitize_value_for_tier(result, auth_context.effective_tier)
 
     def tool_get_game_dossier(
@@ -556,15 +558,20 @@ class _GamesAndDossierMixin:
             news_articles=vis_news,
         )
         linked_by_gid, _ = link_envelopes_to_games(envelopes, all_matches, organizations=self.organizations)
+        from .comparisons_and_slots import apply_consensus_guardrail, fold_envelopes_by_origin_source_key
+
         linked_items = []
         for item in linked_by_gid.get(gid, []):
-            item_copy = dict(item)
+            item_copy = apply_consensus_guardrail(item, tier=effective_auth_tier)
+            if item_copy is None:
+                continue
             acct = str(item_copy.get("account_type") or "").strip().lower()
             item_copy.setdefault(
                 "epistemic_status",
                 "SELF_STATEMENT" if acct in ("official_club", "official_league") else "ATTRIBUTED_STATEMENT",
             )
             linked_items.append(item_copy)
+        linked_items = fold_envelopes_by_origin_source_key(linked_items)
 
         raw_dossier = {
             "tool": "get_game_dossier",

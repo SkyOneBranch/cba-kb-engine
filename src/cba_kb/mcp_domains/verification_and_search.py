@@ -738,9 +738,10 @@ class _VerificationAndSearchMixin:
     def tool_read_evidence(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
         from ..evidence_search import read_evidence_paragraphs
 
+        sid = str(args.get("source_id") or args.get("evidence_id") or "").strip()
         return read_evidence_paragraphs(
             self.evidence_docs,
-            source_id=str(args.get("source_id") or ""),
+            source_id=sid,
             tier=auth_context.effective_tier,
             paragraph_index=args.get("paragraph_index"),
             source_page=args.get("source_page"),

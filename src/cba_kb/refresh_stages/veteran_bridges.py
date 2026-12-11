@@ -246,8 +246,7 @@ def backfill_coach_seats_after_anchoring(
     bridged_names_by_uid: Dict[str, Set[str]] = {
         str(k): set(v) for k, v in (state.get("bridged_names_by_uid") or {}).items()
     }
-    if not coach_eligible_uids:
-        return 0
+    # Always run secondary staff dedup & active-player coach guard even when no deferred coach backfill is pending
 
     team_staff_path = staging / "team_staff_snapshots.jsonl"
     team_staff_rows: List[Dict[str, Any]] = (
@@ -278,14 +277,25 @@ def backfill_coach_seats_after_anchoring(
 
     all_staff = [*staff_snapshots, *team_staff_rows]
     coach_facets: List[Dict[str, Any]] = [*facets_jsonl_rows, *facets_json_rows]
-    updated = _run_unambiguous_coach_seat_backfill(
-        master_rows=master_rows,
-        persons=persons,
-        staff_snapshots=all_staff,
-        coach_facets=coach_facets,
-        coach_eligible_uids=coach_eligible_uids,
-        bridged_names_by_uid=bridged_names_by_uid,
-        organizations=organizations,
+    updated = (
+        _run_unambiguous_coach_seat_backfill(
+            master_rows=master_rows,
+            persons=persons,
+            staff_snapshots=all_staff,
+            coach_facets=coach_facets,
+            coach_eligible_uids=coach_eligible_uids,
+            bridged_names_by_uid=bridged_names_by_uid,
+            organizations=organizations,
+        )
+        if coach_eligible_uids
+        else 0
+    )
+    from .projections import deduplicate_coach_role_facets_and_guard_players
+
+    facets_deduped = (
+        deduplicate_coach_role_facets_and_guard_players(facets_json_doc, master_rows=master_rows)
+        if isinstance(facets_json_doc, dict)
+        else False
     )
     if updated > 0:
         atomic(
@@ -304,11 +314,16 @@ def backfill_coach_seats_after_anchoring(
             atomic(staging / "team_staff_snapshots.jsonl", jsonl_bytes(team_staff_rows))
         if facets_jsonl_rows and [r.get("person_uid") for r in facets_jsonl_rows] != before_jsonl_uids:
             atomic(facets_jsonl_path, jsonl_bytes(facets_jsonl_rows))
-        if facets_json_doc is not None and [r.get("person_uid") for r in facets_json_rows] != before_json_uids:
+        if facets_json_doc is not None and (facets_deduped or [r.get("person_uid") for r in facets_json_rows] != before_json_uids):
             atomic(
                 facets_json_path,
                 json.dumps(facets_json_doc, ensure_ascii=False, indent=2).encode("utf-8") + b"\n",
             )
+    elif facets_deduped and facets_json_doc is not None:
+        atomic(
+            facets_json_path,
+            json.dumps(facets_json_doc, ensure_ascii=False, indent=2).encode("utf-8") + b"\n",
+        )
     return updated
 
 

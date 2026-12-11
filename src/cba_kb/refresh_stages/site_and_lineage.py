@@ -531,6 +531,11 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             elif r_status in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED"}:
                 active_uids.add(r_uid)
 
+        for mr in master_rows:
+            if isinstance(mr, Mapping) and str(mr.get("organization_id") or "").strip() == oid and str(mr.get("season") or "").strip() == target_season and mr.get("is_current_active") is not False and str(mr.get("person_uid") or "").strip():
+                if str(mr.get("status") or "ACTIVE").strip().upper() in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED", ""}:
+                    active_uids.add(str(mr["person_uid"]).strip())
+
         for pcard in all_person_cards:
             puid = str(pcard.get("person_uid") or "").strip()
             if not puid or puid in departed_uids or puid in managed_registrations:

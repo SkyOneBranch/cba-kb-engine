@@ -23,6 +23,8 @@ FILTERS = ("person_uid", "organization_id", "event_domain", "season", "date_from
 FIELDS = (
     "event_id", "revision_id", "event_domain", "season", "occurred_date", "known_time",
     "title", "summary", "details", "source_url", "raw_sha256", "person_uids", "organization_ids",
+    "content_sha256", "previous_raw_sha256", "supersedes_event_id",
+    "summary_is_truncated", "full_text_evidence_id",
 )
 
 
@@ -120,7 +122,9 @@ class OfficialEvents:
             if chosen.get("status") == "WITHDRAWN" or not all(_visible(row, tier) for row in latest):
                 continue
             if _matches(chosen, filters):
-                selected.append({field: chosen[field] for field in FIELDS if field in chosen})
+                rec = {field: chosen[field] for field in FIELDS if field in chosen}
+                rec.setdefault("full_text_evidence_id", f"official_events:{chosen['event_id']}")
+                selected.append(rec)
         selected.sort(key=lambda row: row["event_id"])
         selected.sort(key=lambda row: row["occurred_date"], reverse=True)
         return selected, gaps

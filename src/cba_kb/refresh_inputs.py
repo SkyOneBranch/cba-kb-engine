@@ -559,7 +559,7 @@ _HISTORY_ARRAYS = {
     "social_profiles.json": ("profiles", None),
 }
 _HISTORY_TABLES = {
-    "club_season_roster_ledger", "master_rows", "foreign_rows", "registration_time_slices",
+    "club_season_roster_ledger", "master_rows", "domestic_registrations", "foreign_rows", "registration_time_slices",
     "staff_snapshots", "team_staff_snapshots", "story_records", "official_events", "social_posts",
     "overseas_tenures", "person_overseas_tenures", "youth_national_tenures", "ruleset_versions",
     "identity_links", "identity_unmerge_ledger", "career_stats", "person_bio_profiles",
@@ -665,6 +665,8 @@ def match_domain_contract(relative_path: str) -> str | None:
         return "game_logs"
     if p.parts and p.parts[0] == "clubs" and fname in {"club_pack.json", "club_context.json"}:
         return "organization_profiles.json"
+    if stem == "domestic_registrations":
+        return "master_rows"
     if p.suffix == ".csv" and ("注册" in norm or "registration" in norm.lower() or stem in {"master", "foreign_rows", "master_rows"}):
         return "master_rows"
     if norm == "player_identity/identity_registry.json":
@@ -979,7 +981,7 @@ def _row_key(name, row):
         return row.get("game_id")
     if stem == "resolver_decisions":
         return row.get("decision_id")
-    if stem in {"master_rows", "foreign_rows"}:
+    if stem in {"master_rows", "domestic_registrations", "foreign_rows"}:
         return row.get("record_key")
     return row.get("record_id")
 

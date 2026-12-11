@@ -100,6 +100,12 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "人物姓名或别名（当未提供 person_uid 时用于解析）。",
                 },
+                "names": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 30,
+                    "description": "可选：批量查询人物姓名列表（单次最多 30 人），返回紧凑 summary 与三元地理属性。",
+                },
                 "club_hint": {
                     "type": "string",
                     "description": "可选俱乐部提示，配合 name 消歧。",
@@ -132,6 +138,11 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "season": {
                     "type": "string",
                     "description": "目标赛季，例如 2025-2026 或 2026-2027。",
+                },
+                "include_player_origins": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "可选：为每位在册球员内联三元地理属性（native_place / birth_place / supplying_unit）。",
                 },
             },
             "additionalProperties": False,
@@ -308,12 +319,12 @@ TIERED_TOOL_DEFINITIONS.extend([
             "type": "object",
             "properties": {
                 "source_id": {"type": "string", "description": "证据文档唯一标识符（由 search_evidence 返回）。"},
+                "evidence_id": {"type": "string", "description": "可选别名（与 source_id 等价，支持 official_events:<event_id> 直连阅读）。"},
                 "paragraph_index": {"type": "integer", "minimum": 0, "description": "目标自然段下标（从 0 开始）。"},
                 "source_page": {"type": "integer", "minimum": 1, "description": "目标物理页码（与原文 PDF 一致）。"},
                 "page_number": {"type": "integer", "minimum": 1, "description": "目标物理页码兼容字段（与 source_page 一致）。"},
                 "context_window": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1, "description": "前后展开段落数（0~5，默认 1）。"},
             },
-            "required": ["source_id"],
             "additionalProperties": False,
         },
     },

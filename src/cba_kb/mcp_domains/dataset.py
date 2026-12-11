@@ -54,7 +54,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         persons: List[Dict[str, Any]],
         bio_profiles: Dict[str, Dict[str, Any]],
         organizations: List[Dict[str, Any]],
-        master_rows: List[Dict[str, Any]],
+        master_rows: Optional[List[Dict[str, Any]]] = None,
         season_stats: List[Dict[str, Any]],
         game_logs: List[Dict[str, Any]],
         stories: List[Dict[str, Any]],
@@ -122,7 +122,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         self.persons = dedup_persons
         self.bio_profiles = bio_profiles
         self.organizations = organizations
-        self.master_rows = master_rows
+        self.master_rows = list(master_rows or [])
         self.foreign_rows = list(foreign_rows or [])
         self.published_projection_view = copy.deepcopy(published_projection_view) if isinstance(published_projection_view, Mapping) else {}
         self.canonical_facts = [copy.deepcopy(dict(f)) for f in (canonical_facts or ()) if isinstance(f, Mapping)]

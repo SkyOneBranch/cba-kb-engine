@@ -619,7 +619,7 @@ def _build_refresh_output(
         ]
     else:
         master_rows = [row for row in _load_table_rows(
-            staging, ("master_rows.json", "master_rows.jsonl"), ("*注册权威总表*.csv", "master_rows.csv")
+            staging, ("master_rows.json", "master_rows.jsonl", "domestic_registrations.jsonl"), ("*注册权威总表*.csv", "master_rows.csv")
         ) if record_visible_to_tier(row, "public")]
     foreign_rows = [row for row in _load_table_rows(
         staging, ("foreign_rows.json", "foreign_rows.jsonl"), ("*外籍球员注册*.csv", "foreign_rows.csv")
