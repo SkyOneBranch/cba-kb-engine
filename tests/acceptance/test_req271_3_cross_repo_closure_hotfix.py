@@ -289,7 +289,6 @@ def test_m1_fail_closed_blocks_internal_tampered_unattested_minor_grass_and_revo
             "visibility": "public_safe",
             "usage_rights_stage": "PUBLIC_QUOTE_ALLOWED",
             "person_uids": ["PERS-GRASS-1122334455667788"],
-            "is_minor": True,
         },
         {
             "chunk_id": "CHK-REVOKED",

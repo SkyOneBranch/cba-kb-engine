@@ -247,7 +247,7 @@ def test_v220_1_release_spec_registration_and_invariants():
     assert actual_sha == FROZEN_PREPARE_PRODUCTION_SHA256
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.7.1"
+    assert pyproject["project"]["version"] == "2.7.2"
 
 
 # ---------------------------------------------------------------------------
