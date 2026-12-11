@@ -393,10 +393,20 @@ def load_sharded_file_map(
 _PPV_ALLOWED_REL_SOURCES = frozenset({"OFFICIAL_ANNOUNCEMENT", "SELF_STATEMENT"})
 
 
+_PPV_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ].*)?$")
+
+
 def _validate_public_ppv_doc(ppv_doc: Any) -> None:
     """Validate public_projection_view.json schema and public-safe social/relationship authorization."""
     if not isinstance(ppv_doc, Mapping) or not isinstance(ppv_doc.get("persons"), list):
         raise ValueError("INVALID_SHARD_PPV_SCHEMA")
+    if ppv_doc.get("schema") != "cba-kb.published-projection-view.v1":
+        raise ValueError("INVALID_SHARD_PPV_SCHEMA")
+    if ppv_doc.get("visibility") != "public":
+        raise ValueError("INVALID_SHARD_PPV_VISIBILITY")
+    as_of = str(ppv_doc.get("as_of") or "").strip()
+    if not _PPV_ISO_DATE_RE.match(as_of):
+        raise ValueError("INVALID_SHARD_PPV_AS_OF")
     for p in ppv_doc["persons"]:
         if not isinstance(p, Mapping):
             raise ValueError("INVALID_SHARD_PPV_SCHEMA")

@@ -138,6 +138,24 @@ def _run_unambiguous_coach_seat_backfill(
             if cname and s_org and s_season:
                 unbound_orgs_by_name_season.setdefault((cname, s_season), set()).add(s_org)
 
+    _COACH_ROLE_CODES = frozenset({
+        "COACH", "HEAD_COACH", "ASSISTANT_COACH", "ASSOCIATE_HEAD_COACH",
+        "ACTING_HEAD_COACH", "INTERIM_HEAD_COACH", "YOUTH_COACH",
+        "YOUTH_HEAD_COACH", "SKILLS_COACH", "STRENGTH_COACH",
+        "CONDITIONING_COACH", "VIDEO_COACH", "PLAYER_DEVELOPMENT_COACH",
+        "STAFF", "TEAM_STAFF", "TECHNICAL_ADVISOR",
+    })
+    _ZH_COACH_ROLES = frozenset({
+        "主教练", "教练", "助理教练", "助教", "主帅", "执行主教练",
+        "代理主教练", "青年队主教练", "青年队教练", "体能教练", "技术顾问",
+    })
+
+    def _is_valid_coach_role(raw_role: Any) -> bool:
+        r = str(raw_role or "").strip().upper()
+        if not r or "PLAYER" in r:
+            return False
+        return r in _COACH_ROLE_CODES or r in _ZH_COACH_ROLES
+
     # Collect explicit coach-tenure evidence (org, season) per UID for disambiguating collisions.
     coach_evidence_orgs: Dict[tuple[str, str], Set[str]] = {}
     for uid in coach_eligible_uids:
@@ -149,8 +167,7 @@ def _run_unambiguous_coach_seat_backfill(
                 continue
             t_org = str(t.get("organization_id") or "").strip()
             t_season = str(t.get("season") or "").strip()
-            t_role = str(t.get("role") or "").strip().upper()
-            if t_org and t_season and ("COACH" in t_role or t_role in {"STAFF", "TEAM_STAFF"}):
+            if t_org and t_season and _is_valid_coach_role(t.get("role")):
                 coach_evidence_orgs.setdefault((uid, t_season), set()).add(t_org)
 
     updated = 0
@@ -173,11 +190,7 @@ def _run_unambiguous_coach_seat_backfill(
                 s_role = str(rec.get("role_code") or rec.get("role") or "").strip().upper()
                 if not s_org or not s_season or not s_role:
                     continue
-                if "PLAYER" in s_role or not (
-                    "COACH" in s_role
-                    or s_role in {"STAFF", "TEAM_STAFF", "TECHNICAL_ADVISOR"}
-                    or any(tok in s_role for tok in ("教练", "主帅", "助教"))
-                ):
+                if not _is_valid_coach_role(s_role):
                     continue
                 ev_orgs_all = coach_evidence_orgs.get((matched_uid, s_season), set())
                 if ev_orgs_all and s_org not in ev_orgs_all:

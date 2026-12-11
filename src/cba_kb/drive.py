@@ -1147,7 +1147,8 @@ def plan_and_clean_snowball_duplicates(
                 })
                 continue
 
-        season_scope = parsed_fn[2] if parsed_fn is not None else (header_season or '')
+        season_conflict = bool(parsed_fn is not None and header_season and parsed_fn[2] != header_season)
+        season_scope = '' if season_conflict else (parsed_fn[2] if parsed_fn is not None else (header_season or ''))
         meta = {
             'id': item_id,
             'name': item_name,
@@ -1164,6 +1165,10 @@ def plan_and_clean_snowball_duplicates(
                 'canonical_target': None,
             })
             archived_ids.add(item_id)
+            continue
+        if season_conflict:
+            meta['skipped_reason'] = 'SEASON_SCOPE_CONFLICT'
+            kept_files.append(meta)
             continue
         if resolved_uid and season_scope:
             cards_by_scope.setdefault((resolved_uid, season_scope), []).append(meta)

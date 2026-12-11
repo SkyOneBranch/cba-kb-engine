@@ -1710,7 +1710,7 @@ def run_semantic_invariants(
                 _shards_ppv_doc = json.loads(_shards_ppv_raw.decode("utf-8"))
                 if isinstance(_shards_ppv_doc, Mapping) and isinstance(_shards_ppv_doc.get("persons"), list):
                     _ppv_sources.append(("shards_ppv", _shards_ppv_doc["persons"]))
-                    if _shards_ppv_doc["persons"] != ppv_persons_list:
+                    if _shards_ppv_doc != ppv:
                         _add_violation("INV-18", "shards_ppv_diverges_from_root_ppv")
                 else:
                     _add_violation("INV-18", "shards_ppv_invalid_schema")
