@@ -285,6 +285,15 @@ class TieredKnowledgeMCPServer:
             return requested.strip()
         return DEFAULT_MCP_PROTOCOL_VERSION
 
+    def handle_request(
+        self,
+        message: Mapping[str, Any],
+        *,
+        auth_context: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Alias for handle_jsonrpc_message."""
+        return self.handle_jsonrpc_message(message, auth_context=auth_context)
+
     def handle_jsonrpc_message(
         self,
         message: Mapping[str, Any],

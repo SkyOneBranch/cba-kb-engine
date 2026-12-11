@@ -882,3 +882,338 @@ def upsert_snowball_card_to_drive(
         'drive_id_redacted': True,
         'retired_legacy_files': sorted(retired_legacy_files),
     }
+
+
+_NON_PLAYER_ROLES = frozenset({"CHRONICLER", "JOURNALIST", "REPORTER", "MEDIA", "记者", "媒体"})
+_PERS_UID_RE = re.compile(r"\bPERS-[A-Za-z0-9_-]+\b")
+_MAX_SNOWBALL_CARD_BYTES = 2 * 1024 * 1024
+_OWNER_META_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:person_uid|person\s+uid|subject_uid|card_owner_uid|uid|主体UID|球员UID|人物UID|唯一标识)(?:\*\*)?\s*[:：]\s*(.+)$",
+    re.IGNORECASE,
+)
+_SEASON_META_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:season|target_season|赛季|覆盖赛季)(?:\*\*)?\s*[:：]\s*([0-9]{4}-[0-9]{4})\b",
+    re.IGNORECASE,
+)
+
+
+def _read_drive_card_bytes(drive: Any, file_id: str) -> tuple[Optional[bytes], bool]:
+    """Read card bytes via bounded Drive API (get_bounded -> get -> get_bytes). Returns (bytes, failed)."""
+    get_bounded_fn = getattr(drive, 'get_bounded', None)
+    get_fn = getattr(drive, 'get', None)
+    get_bytes_fn = getattr(drive, 'get_bytes', None)
+    if callable(get_bounded_fn):
+        try:
+            raw = get_bounded_fn(file_id, _MAX_SNOWBALL_CARD_BYTES)
+            return (bytes(raw) if isinstance(raw, (bytes, bytearray)) else None, False)
+        except Exception:
+            return (None, True)
+    if callable(get_fn):
+        try:
+            raw = get_fn(file_id)
+            return (bytes(raw) if isinstance(raw, (bytes, bytearray)) else None, False)
+        except Exception:
+            return (None, True)
+    if callable(get_bytes_fn):
+        try:
+            raw = get_bytes_fn(file_id)
+            return (bytes(raw) if isinstance(raw, (bytes, bytearray)) else None, False)
+        except Exception:
+            return (None, True)
+    return (None, False)
+
+
+def _extract_card_header_metadata(text: str) -> tuple[Optional[str], bool, Optional[str]]:
+    """Extract card owner PERS-* UID and verified season strictly from frontmatter, top header, or audit drawer.
+
+    Never reads fenced code blocks, HTML comments, or ordinary body sections.
+    Returns (owner_uid, has_conflict, header_season).
+    """
+    lines = text.splitlines()
+    explicit_uids: list[str] = []
+    explicit_seasons: list[str] = []
+
+    def _collect_meta_line(line_str: str) -> None:
+        m_meta = _OWNER_META_LINE_RE.match(line_str)
+        if m_meta:
+            for uid in _PERS_UID_RE.findall(m_meta.group(1)):
+                if uid not in explicit_uids:
+                    explicit_uids.append(uid)
+        m_season = _SEASON_META_LINE_RE.match(line_str)
+        if m_season:
+            s_val = m_season.group(1)
+            if s_val not in explicit_seasons:
+                explicit_seasons.append(s_val)
+
+    # 1. YAML frontmatter (if present at top of file)
+    idx = 0
+    if lines and lines[0].strip() == '---':
+        idx = 1
+        while idx < len(lines) and lines[idx].strip() != '---':
+            _collect_meta_line(lines[idx])
+            idx += 1
+        idx += 1
+
+    # 2. Top header block (before first ## section) & explicit audit-drawer <details> block;
+    #    strictly skip fenced code blocks and HTML comments everywhere.
+    in_header = True
+    in_audit_drawer = False
+    in_fence = False
+    fence_marker = ''
+    in_html_comment = False
+    seen_h1 = False
+
+    for line in lines[idx:]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # Track HTML comments
+        if in_html_comment:
+            if '-->' in stripped:
+                in_html_comment = False
+            continue
+        if stripped.startswith('<!--'):
+            if '-->' not in stripped:
+                in_html_comment = True
+            continue
+        # Track fenced code blocks (``` or ~~~)
+        if in_fence:
+            if stripped.startswith(fence_marker):
+                in_fence = False
+                fence_marker = ''
+            continue
+        if stripped.startswith('```') or stripped.startswith('~~~'):
+            in_fence = True
+            fence_marker = '```' if stripped.startswith('```') else '~~~'
+            continue
+        # Track renderer audit drawer
+        if stripped.startswith('<details') and 'audit-drawer' in stripped:
+            in_audit_drawer = True
+            continue
+        if in_audit_drawer and stripped.startswith('</details>'):
+            in_audit_drawer = False
+            continue
+        # First ## heading terminates top header block
+        if in_header and stripped.startswith('##'):
+            in_header = False
+            continue
+
+        if in_header:
+            if not seen_h1 and stripped.startswith('# '):
+                seen_h1 = True
+                for uid in _PERS_UID_RE.findall(stripped):
+                    if uid not in explicit_uids:
+                        explicit_uids.append(uid)
+                continue
+            _collect_meta_line(line)
+        elif in_audit_drawer:
+            _collect_meta_line(line)
+
+    header_season = explicit_seasons[0] if len(explicit_seasons) == 1 else None
+    if len(explicit_uids) > 1:
+        return (None, True, header_season)
+    if len(explicit_uids) == 1:
+        return (explicit_uids[0], False, header_season)
+    return (None, False, header_season)
+
+
+def _extract_card_owner_uid(text: str) -> tuple[Optional[str], bool]:
+    uid, conflict, _season = _extract_card_header_metadata(text)
+    return (uid, conflict)
+
+
+def plan_and_clean_snowball_duplicates(
+    drive: Any,
+    *,
+    folder_id: str,
+    persons: Sequence[Mapping[str, Any]] = (),
+    canonical_filenames_by_uid: Optional[Mapping[str, str]] = None,
+    non_player_uids: Sequence[str] = (),
+    forbidden_folder_ids: Sequence[str] = (),
+    production_policy: Optional[Mapping[str, Any]] = None,
+    execute: bool = False,
+) -> Dict[str, Any]:
+    """Audit (dry-run) and optionally archive duplicate _CURRENT.md & non-player Snowball cards in Drive.
+
+    - Dry-run (execute=False): 0 Drive writes/trashes; returns full planned_archives list.
+    - Execute (execute=True): moves planned duplicates & non-player cards to Trash via _trash_drive_file
+      (never calls delete() and enforces protected-zone check).
+    """
+    if not isinstance(folder_id, str) or not folder_id.strip():
+        raise ValueError('SNOWBALL_FOLDER_ID_REQUIRED')
+    target_folder_id = folder_id.strip()
+
+    if execute:
+        _assert_main_thread_writer(drive, 'plan_and_clean_snowball_duplicates')
+    protected_ids = _collect_protected_folder_ids(
+        forbidden_folder_ids=forbidden_folder_ids,
+        production_policy=production_policy,
+    )
+    if protected_ids:
+        _assert_folder_not_in_protected_zone(drive, target_folder_id, protected_ids)
+
+    person_by_uid: Dict[str, Mapping[str, Any]] = {}
+    uids_by_name: Dict[str, list[str]] = {}
+    for p in persons or ():
+        if not isinstance(p, Mapping):
+            continue
+        uid = str(p.get('person_uid') or '').strip()
+        if not uid:
+            continue
+        person_by_uid[uid] = p
+        for nm in (p.get('canonical_name'), *(p.get('aliases') or ())):
+            s_nm = str(nm or '').strip()
+            if s_nm:
+                uids_by_name.setdefault(s_nm, [])
+                if uid not in uids_by_name[s_nm]:
+                    uids_by_name[s_nm].append(uid)
+
+    explicit_non_players = {str(u).strip() for u in (non_player_uids or ()) if str(u).strip()}
+    canonical_map = {
+        str(k).strip(): str(v).strip()
+        for k, v in (canonical_filenames_by_uid or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+
+    def _is_non_player(uid: str) -> bool:
+        if uid in explicit_non_players:
+            return True
+        p = person_by_uid.get(uid)
+        if not p:
+            return False
+        primary = str(p.get('primary_role') or '').strip().upper()
+        roles = {str(r).strip().upper() for r in (p.get('roles') or ()) if str(r).strip()}
+        if primary:
+            roles.add(primary)
+        if 'PLAYER' in roles or 'COACH' in roles or 'HEAD_COACH' in roles or 'ASSISTANT_COACH' in roles:
+            return False
+        return bool(roles & _NON_PLAYER_ROLES)
+
+    folder_items = [
+        item for item in drive.list(target_folder_id) if isinstance(item, Mapping)
+    ]
+
+    cards_by_scope: Dict[tuple[str, str], list[Dict[str, Any]]] = {}
+    planned_archives: list[Dict[str, Any]] = []
+    kept_files: list[Dict[str, Any]] = []
+    archived_ids: set[str] = set()
+
+    for item in folder_items:
+        item_id = str(item.get('id') or '').strip()
+        item_name = str(item.get('name') or '').strip()
+        if not item_id or not item_name or not item_name.endswith(_SNOWBALL_CARD_SUFFIX):
+            continue
+        raw_b, read_failed = _read_drive_card_bytes(drive, item_id)
+        if read_failed:
+            kept_files.append({
+                'id': item_id,
+                'name': item_name,
+                'person_uid': None,
+                'modifiedTime': str(item.get('modifiedTime') or ''),
+                'skipped_reason': 'READ_FAILED',
+            })
+            continue
+        resolved_uid: Optional[str] = None
+        has_conflict = False
+        header_season: Optional[str] = None
+        if raw_b is not None:
+            resolved_uid, has_conflict, header_season = _extract_card_header_metadata(
+                raw_b.decode('utf-8', errors='replace')
+            )
+        if has_conflict:
+            kept_files.append({
+                'id': item_id,
+                'name': item_name,
+                'person_uid': None,
+                'modifiedTime': str(item.get('modifiedTime') or ''),
+                'skipped_reason': 'OWNER_UID_CONFLICT',
+            })
+            continue
+        parsed_fn = _parse_snowball_card_filename(item_name)
+        if not resolved_uid and parsed_fn is not None:
+            cands = uids_by_name.get(parsed_fn[0]) or []
+            if len(cands) == 1:
+                resolved_uid = cands[0]
+        elif resolved_uid and parsed_fn is not None:
+            # Verify filename owner name does not conflict with another known person when unambiguous.
+            fn_cands = uids_by_name.get(parsed_fn[0]) or []
+            if fn_cands and resolved_uid not in fn_cands:
+                kept_files.append({
+                    'id': item_id,
+                    'name': item_name,
+                    'person_uid': None,
+                    'modifiedTime': str(item.get('modifiedTime') or ''),
+                    'skipped_reason': 'FILENAME_OWNER_MISMATCH',
+                })
+                continue
+
+        season_conflict = bool(parsed_fn is not None and header_season and parsed_fn[2] != header_season)
+        season_scope = '' if season_conflict else (parsed_fn[2] if parsed_fn is not None else (header_season or ''))
+        meta = {
+            'id': item_id,
+            'name': item_name,
+            'person_uid': resolved_uid,
+            'season': season_scope,
+            'modifiedTime': str(item.get('modifiedTime') or ''),
+        }
+        if resolved_uid and _is_non_player(resolved_uid):
+            planned_archives.append({
+                'id': item_id,
+                'name': item_name,
+                'person_uid': resolved_uid,
+                'reason': 'NON_PLAYER_MISBUILT_CARD',
+                'canonical_target': None,
+            })
+            archived_ids.add(item_id)
+            continue
+        if season_conflict:
+            meta['skipped_reason'] = 'SEASON_SCOPE_CONFLICT'
+            kept_files.append(meta)
+            continue
+        if resolved_uid and season_scope:
+            cards_by_scope.setdefault((resolved_uid, season_scope), []).append(meta)
+        else:
+            if resolved_uid and not season_scope:
+                meta['skipped_reason'] = 'UNKNOWN_SEASON_SCOPE'
+            kept_files.append(meta)
+
+    for (uid, _season_scope), group in sorted(cards_by_scope.items()):
+        if len(group) == 1:
+            kept_files.append(group[0])
+            continue
+        target_name = canonical_map.get(uid)
+        keeper = None
+        if target_name:
+            for g in group:
+                if g['name'] == target_name:
+                    keeper = g
+                    break
+        if keeper is None:
+            keeper = sorted(group, key=lambda g: (g['modifiedTime'], g['name']), reverse=True)[0]
+        kept_files.append(keeper)
+        for g in group:
+            if g['id'] == keeper['id'] or g['id'] in archived_ids:
+                continue
+            planned_archives.append({
+                'id': g['id'],
+                'name': g['name'],
+                'person_uid': uid,
+                'reason': 'DUPLICATE_CURRENT_CARD',
+                'canonical_target': keeper['name'],
+            })
+            archived_ids.add(g['id'])
+
+    trashed_ids: list[str] = []
+    if execute:
+        for entry in planned_archives:
+            _trash_drive_file(drive, entry['id'])
+            trashed_ids.append(entry['id'])
+
+    return {
+        'executed': bool(execute),
+        'folder_id': target_folder_id,
+        'planned_archives': planned_archives,
+        'kept_files': kept_files,
+        'trashed_count': len(trashed_ids),
+        'trashed_ids': trashed_ids,
+    }

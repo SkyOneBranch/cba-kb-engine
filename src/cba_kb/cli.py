@@ -441,6 +441,7 @@ def main():
     q.add_argument('--ops-checkpoint',type=Path,default=None)
     q.add_argument('--negative-receipts',type=Path,default=None)
     q.add_argument('--game-stats-degraded',action='store_true',default=False)
+    q.add_argument('--clean-duplicates',action='store_true',default=False,help='Audit (dry-run in --plan-only) and archive duplicate _CURRENT.md / non-player cards')
     q=sub.add_parser('snowball-query')
     q.add_argument('--person',required=True)
     q.add_argument('--season',default='2026-2027')
@@ -2363,12 +2364,52 @@ def main():
                         entry['drive_sync'] = receipt
                         upserted_count += 1
                 processed.append(entry)
+            cleanup_plan = None
+            if getattr(a, 'clean_duplicates', False) and snowball_folder_id:
+                from .drive import plan_and_clean_snowball_duplicates
+                if drive is None:
+                    if instance is not None:
+                        drive = Drive(root, instance)
+                    elif os.environ.get('CBA_KB_DRIVE_TOKEN_JSON'):
+                        drive = Drive(root, None)
+                if drive is not None:
+                    canonical_map = {
+                        str(e.get('person_uid') or ''): str(e.get('filename') or '')
+                        for e in processed
+                        if e.get('person_uid') and e.get('filename')
+                    }
+                    registry_persons: list[dict] = []
+                    if instance is not None:
+                        for reg_cand in (
+                            instance.root / 'staging' / 'person_registry.json',
+                            instance.data_root / 'staging' / 'person_registry.json',
+                            instance.data_root / 'person_registry.json',
+                        ):
+                            if reg_cand.is_file():
+                                try:
+                                    reg_doc = json.loads(reg_cand.read_text(encoding='utf-8'))
+                                    raw_plist = reg_doc.get('persons') if isinstance(reg_doc, dict) else reg_doc
+                                    if isinstance(raw_plist, list):
+                                        registry_persons = [r for r in raw_plist if isinstance(r, dict)]
+                                        break
+                                except (OSError, ValueError):
+                                    pass
+                    cleanup_plan = plan_and_clean_snowball_duplicates(
+                        drive,
+                        folder_id=snowball_folder_id,
+                        persons=registry_persons,
+                        canonical_filenames_by_uid=canonical_map,
+                        forbidden_folder_ids=forbidden_ids,
+                        production_policy=production_policy,
+                        execute=bool(a.execute),
+                    )
             result = {
                 'mode': 'execute' if a.execute else 'plan_only',
                 'season': a.season,
                 'built_count': built_count,
                 'upserted_count': upserted_count,
                 'processed': processed,
+                'cleanup_plan': cleanup_plan,
             }
         elif a.command == 'build-club-card':
             from .club_card_builder import build_club_panorama_card

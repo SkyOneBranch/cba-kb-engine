@@ -12,7 +12,7 @@ Falsifies Release v2.6.9 (0dd7ad9df1f1e98e24365e3284b7c5725d038c45) across ENG-2
   (SOURCED with #fn-N citations vs UNCOLLECTED_PENDING_SOURCE_ACQUISITION / "暂未收录官方出处"),
   zero false-negative "无退役球衣", INV-15 zero violations, HTML <-> MCP <-> PPV identity.
 - T270-04 (E4): INV-17 & INV-18 whole-kb privacy/minor gate (enabled_invariants == 18),
-  internal_full combine metrics zero-byte leak, PERS-GRASS-* & is_minor=True zero public pages /
+  internal_full combine metrics zero-byte leak, unbridged PERS-GRASS-* zero public pages /
   zero YYYY-MM-DD / zero minor relationships, adversarial tamper falsification, and 100% sports
   equality for CBDL youth matches & young rotation players.
 - T270-05 (E5): Anti-spam changes_ledger lock (IDENTITY_ANCHOR_BINDING, uid_redirect_map,
@@ -1007,7 +1007,7 @@ def test_t270_04_inv17_inv18_privacy_minor_gate_and_sports_equality(tmp_path: Pa
         run_semantic_invariants(tampered_17, fail_closed=True)
     assert "INV-17" in str(exc17.value)
 
-    # Adversarial falsification: INV-18 minor public page + exact YYYY-MM-DD leak
+    # Adversarial falsification: INV-18 unbridged PERS-GRASS-* public page leak (v2.7.2 aligned)
     tampered_18 = tmp_path / "tampered_inv18"
     shutil.copytree(out_dir, tampered_18)
     minor_html = tampered_18 / "public_site" / "persons" / f"{minor_uid.lower()}.html"

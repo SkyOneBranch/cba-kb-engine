@@ -733,26 +733,80 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         if isinstance(pc_row, Mapping) and pc_row.get("person_uid"):
             public_combines_by_uid[str(pc_row["person_uid"]).strip()].append(dict(pc_row))
 
-    projected_persons = tuple(
-        {
-            "person_uid": str(p.get("person_uid") or ""),
+    from ..mcp_domains.comparisons_and_slots import filter_public_relationships as _ppv_filter_rels
+    from ..social_workbench import project_social_for_person as _ppv_project_social
+
+    _ppv_grass_rows = (
+        jsonl_rows((staging / "grassroots_registrations_2025.jsonl").read_bytes())
+        if (staging / "grassroots_registrations_2025.jsonl").is_file()
+        else []
+    )
+    _ppv_grass_uids = {
+        str(g.get("person_uid") or "").strip()
+        for g in _ppv_grass_rows
+        if isinstance(g, Mapping) and str(g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-")
+    }
+    _ppv_grass_names = {
+        str(g.get("canonical_name") or "").strip()
+        for g in _ppv_grass_rows
+        if isinstance(g, Mapping) and str(g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-") and g.get("canonical_name")
+    }
+    _ppv_relationships_rows = (
+        jsonl_rows((staging / "person_relationships.jsonl").read_bytes())
+        if (staging / "person_relationships.jsonl").is_file()
+        else []
+    )
+
+    def _project_ppv_person(p: Mapping[str, Any]) -> Dict[str, Any]:
+        uid = str(p.get("person_uid") or "").strip()
+        is_grass = uid.upper().startswith("PERS-GRASS-") or uid in _ppv_grass_uids
+        if is_grass:
+            social_profiles_pub: List[Dict[str, Any]] = []
+            rels_pub: List[Dict[str, Any]] = []
+        else:
+            _sp_list = (
+                list(social_profiles_doc.get("profiles") or ())
+                if isinstance(social_profiles_doc, Mapping)
+                else list(social_profiles_doc or ())
+            )
+            social_proj = _ppv_project_social(
+                uid,
+                profiles=_sp_list,
+                posts=social_posts,
+                visibility="public_safe",
+            )
+            social_profiles_pub = list(social_proj.get("accounts") or ()) if isinstance(social_proj, Mapping) else []
+            rels_pub = _ppv_filter_rels(
+                _ppv_relationships_rows,
+                person_uid=uid,
+                minor_uids=_ppv_grass_uids,
+                minor_names=_ppv_grass_names,
+            )
+        return {
+            "person_uid": uid,
             "display_name": str(p.get("canonical_name") or ""),
+            "birth_date": None if is_grass else p.get("birth_date"),
             "current_club": p.get("current_club"),
             "display_role": display_role_zh(
                 p.get("primary_role")
                 or ((p.get("roles") or [None])[0])
                 or p.get("entity_role")
-                or ("PLAYER" if str(p.get("person_uid") or "") in _player_uids_evidence else None)
+                or ("PLAYER" if uid in _player_uids_evidence else None)
             ),
             "roles": list(p.get("roles") or ()),
-            "winning_contract": winning_contracts_by_uid.get(str(p.get("person_uid") or "")),
+            "winning_contract": winning_contracts_by_uid.get(uid),
             "recent_games": sorted(
-                public_games_by_uid.get(str(p.get("person_uid") or ""), ()),
+                public_games_by_uid.get(uid, ()),
                 key=lambda g: str(g.get("game_date") or ""),
                 reverse=True,
             )[:5],
+            "social_profiles": social_profiles_pub,
+            "relationships": rels_pub,
             "combine_metrics": [],
         }
+
+    projected_persons = tuple(
+        _project_ppv_person(p)
         for p in persons
         if isinstance(p, Mapping) and p.get("person_uid")
     )
@@ -1144,6 +1198,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     build_sharded_bundle(
         staging, shards_dir, reject_synthetic_stubs=reject_synthetic_stubs, attestation_key=attestation_key,
         public_rights_generation=public_rights_generation,
+        public_projection_view=projection_view,
     )
     single_sha: Optional[str] = None
     if build_single_bundle:
@@ -1207,7 +1262,6 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         for p in persons
         if isinstance(p, Mapping) and p.get("person_uid")
         and not str(p.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-")
-        and not bool(p.get("is_minor"))
         and not (
             not str(p.get("current_club") or "").strip()
             and bool([t for t in (p.get("role_tenures") or ()) if isinstance(t, Mapping)])

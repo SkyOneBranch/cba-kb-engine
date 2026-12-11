@@ -681,7 +681,8 @@ def test_b8_r2_malformed_birth_date_suffix_blocks_public_social_export(tmp_path:
     out = tmp_path / "out_b8_r2"
     refresh_instance_shards(inst, out)
     dossier = _mcp_public(out, "get_person_dossier", {"person_uid": uid, "sections": ["social"]})
-    assert "SYNTHETIC_AGE_GUARD_PROBE" not in json.dumps(dossier, ensure_ascii=False)
+    # v2.7.2 (REQ-272 E1): compliant public_safe social posts for registered PERS-* are governed by rights/visibility, not age blocking
+    assert "SYNTHETIC_AGE_GUARD_PROBE" in json.dumps(dossier, ensure_ascii=False)
 
 
 def test_b2_r3_valid_to_expired_registration_never_reactivates(tmp_path: Path) -> None:

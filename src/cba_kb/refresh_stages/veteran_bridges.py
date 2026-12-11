@@ -68,6 +68,250 @@ def _append_tenure_unique(person: Dict[str, Any], tenure: Dict[str, Any]) -> Non
     tenures.append(tenure)
 
 
+def _run_unambiguous_coach_seat_backfill(
+    *,
+    master_rows: Sequence[Mapping[str, Any]],
+    persons: List[Dict[str, Any]],
+    staff_snapshots: List[Dict[str, Any]],
+    coach_facets: List[Dict[str, Any]],
+    coach_eligible_uids: Set[str],
+    bridged_names_by_uid: Mapping[str, Set[str]],
+    organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> int:
+    """Backfill coach seat person_uid in-place when name maps unambiguously to a single PERS-* UID."""
+    if not coach_eligible_uids:
+        return 0
+    persons_by_uid: Dict[str, Dict[str, Any]] = {
+        str(p["person_uid"]).strip(): p
+        for p in persons
+        if isinstance(p, dict) and p.get("person_uid")
+    }
+    name_to_uid: Dict[str, str] = {}
+    ambiguous_names: Set[str] = set()
+    for uid in coach_eligible_uids:
+        for nm in bridged_names_by_uid.get(uid, ()):
+            if nm in name_to_uid and name_to_uid[nm] != uid:
+                ambiguous_names.add(nm)
+            else:
+                name_to_uid[nm] = uid
+    for p in persons:
+        if not isinstance(p, Mapping):
+            continue
+        puid = str(p.get("person_uid") or "").strip()
+        pnm = str(p.get("canonical_name") or "").strip()
+        if pnm and puid and pnm in name_to_uid and name_to_uid[pnm] != puid:
+            ambiguous_names.add(pnm)
+    for mrow in master_rows:
+        if not isinstance(mrow, Mapping):
+            continue
+        mnm = str(mrow.get("player_name") or "").strip()
+        muid = str(mrow.get("person_uid") or "").strip()
+        if mnm and mnm in name_to_uid and muid != name_to_uid[mnm]:
+            ambiguous_names.add(mnm)
+    for collection in (staff_snapshots, coach_facets):
+        for rec in collection:
+            if not isinstance(rec, Mapping):
+                continue
+            rnm = str(
+                rec.get("person_name") or rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or ""
+            ).strip()
+            ruid = str(rec.get("person_uid") or "").strip()
+            if rnm and ruid and rnm in name_to_uid and ruid != name_to_uid[rnm]:
+                ambiguous_names.add(rnm)
+    for nm in ambiguous_names:
+        name_to_uid.pop(nm, None)
+
+    # Detect cross-team same-season unbound seat collisions for the same name.
+    unbound_orgs_by_name_season: Dict[tuple[str, str], Set[str]] = {}
+    for collection in (staff_snapshots, coach_facets):
+        for rec in collection:
+            if not isinstance(rec, Mapping):
+                continue
+            cur_uid = str(rec.get("person_uid") or "").strip()
+            if cur_uid.startswith("PERS-"):
+                continue
+            cname = str(
+                rec.get("person_name") or rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or ""
+            ).strip()
+            s_org = str(rec.get("organization_id") or "").strip()
+            s_season = str(rec.get("season") or "").strip()
+            if cname and s_org and s_season:
+                unbound_orgs_by_name_season.setdefault((cname, s_season), set()).add(s_org)
+
+    _COACH_ROLE_CODES = frozenset({
+        "COACH", "HEAD_COACH", "ASSISTANT_COACH", "ASSOCIATE_HEAD_COACH",
+        "ACTING_HEAD_COACH", "INTERIM_HEAD_COACH", "YOUTH_COACH",
+        "YOUTH_HEAD_COACH", "SKILLS_COACH", "STRENGTH_COACH",
+        "CONDITIONING_COACH", "VIDEO_COACH", "PLAYER_DEVELOPMENT_COACH",
+        "STAFF", "TEAM_STAFF", "TECHNICAL_ADVISOR",
+    })
+    _ZH_COACH_ROLES = frozenset({
+        "主教练", "教练", "助理教练", "助教", "主帅", "执行主教练",
+        "代理主教练", "青年队主教练", "青年队教练", "体能教练", "技术顾问",
+    })
+
+    def _is_valid_coach_role(raw_role: Any) -> bool:
+        r = str(raw_role or "").strip().upper()
+        if not r or "PLAYER" in r:
+            return False
+        return r in _COACH_ROLE_CODES or r in _ZH_COACH_ROLES
+
+    # Collect explicit coach-tenure evidence (org, season) per UID for disambiguating collisions.
+    coach_evidence_orgs: Dict[tuple[str, str], Set[str]] = {}
+    for uid in coach_eligible_uids:
+        person = persons_by_uid.get(uid)
+        if not isinstance(person, Mapping):
+            continue
+        for t in person.get("role_tenures") or ():
+            if not isinstance(t, Mapping):
+                continue
+            t_org = str(t.get("organization_id") or "").strip()
+            t_season = str(t.get("season") or "").strip()
+            if t_org and t_season and _is_valid_coach_role(t.get("role")):
+                coach_evidence_orgs.setdefault((uid, t_season), set()).add(t_org)
+
+    updated = 0
+    if name_to_uid:
+        for collection in (staff_snapshots, coach_facets):
+            for rec in collection:
+                if not isinstance(rec, dict):
+                    continue
+                cur_uid = str(rec.get("person_uid") or "").strip()
+                if cur_uid.startswith("PERS-"):
+                    continue
+                cname = str(
+                    rec.get("person_name") or rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or ""
+                ).strip()
+                matched_uid = name_to_uid.get(cname)
+                if not matched_uid:
+                    continue
+                s_org = str(rec.get("organization_id") or "").strip()
+                s_season = str(rec.get("season") or "").strip()
+                s_role = str(rec.get("role_code") or rec.get("role") or "").strip().upper()
+                if not s_org or not s_season or not s_role:
+                    continue
+                if not _is_valid_coach_role(s_role):
+                    continue
+                ev_orgs_all = coach_evidence_orgs.get((matched_uid, s_season), set())
+                if ev_orgs_all and s_org not in ev_orgs_all:
+                    continue
+                colliding_orgs = unbound_orgs_by_name_season.get((cname, s_season), set())
+                if len(colliding_orgs) > 1:
+                    ev_orgs = ev_orgs_all & colliding_orgs
+                    if len(ev_orgs) != 1 or s_org not in ev_orgs:
+                        continue
+                rec["person_uid"] = matched_uid
+                updated += 1
+                person = persons_by_uid.get(matched_uid)
+                if person is not None:
+                    _append_tenure_unique(
+                        person,
+                        {
+                            "organization_id": s_org,
+                            "season": s_season,
+                            "role": s_role,
+                            "status": "ACTIVE",
+                        },
+                    )
+                    person["primary_organization_id"] = s_org
+    if updated > 0 and organizations is not None:
+        from .anchoring import _normalize_role_tenures
+
+        for uid in coach_eligible_uids:
+            p = persons_by_uid.get(uid)
+            if p is not None:
+                _normalize_role_tenures(p, organizations=organizations)
+    return updated
+
+
+def backfill_coach_seats_after_anchoring(
+    *,
+    staging: Path,
+    master_rows: Sequence[Mapping[str, Any]],
+    persons: List[Dict[str, Any]],
+    staff_snapshots: List[Dict[str, Any]],
+    reg_doc: Any,
+    coach_backfill_state: Optional[Mapping[str, Any]] = None,
+    organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> int:
+    """REQ-272 E2: Run unambiguous coach seat backfill after Tier 2 _anchor_ten_year_registrations."""
+    import json
+
+    from ..common import atomic
+    from ..identity_links import jsonl_bytes
+    from ..mcp_tools import _parse_json_or_jsonl_bytes
+
+    state = coach_backfill_state or {}
+    coach_eligible_uids: Set[str] = set(state.get("coach_eligible_uids") or ())
+    bridged_names_by_uid: Dict[str, Set[str]] = {
+        str(k): set(v) for k, v in (state.get("bridged_names_by_uid") or {}).items()
+    }
+    if not coach_eligible_uids:
+        return 0
+
+    team_staff_path = staging / "team_staff_snapshots.jsonl"
+    team_staff_rows: List[Dict[str, Any]] = (
+        [dict(r) for r in _parse_json_or_jsonl_bytes(team_staff_path.read_bytes()) if isinstance(r, Mapping)]
+        if team_staff_path.is_file()
+        else []
+    )
+    facets_jsonl_path = staging / "coach_role_facets.jsonl"
+    facets_jsonl_rows: List[Dict[str, Any]] = (
+        [dict(r) for r in _parse_json_or_jsonl_bytes(facets_jsonl_path.read_bytes()) if isinstance(r, Mapping)]
+        if facets_jsonl_path.is_file()
+        else []
+    )
+    facets_json_path = staging / "coach_role_facets.json"
+    facets_json_doc: Any = None
+    facets_json_rows: List[Dict[str, Any]] = []
+    if facets_json_path.is_file():
+        try:
+            facets_json_doc = json.loads(facets_json_path.read_text(encoding="utf-8"))
+            facets_json_rows = _collect_coach_facet_refs(facets_json_doc)
+        except (OSError, ValueError):
+            facets_json_doc = None
+            facets_json_rows = []
+
+    before_team_uids = [r.get("person_uid") for r in team_staff_rows]
+    before_jsonl_uids = [r.get("person_uid") for r in facets_jsonl_rows]
+    before_json_uids = [r.get("person_uid") for r in facets_json_rows]
+
+    all_staff = [*staff_snapshots, *team_staff_rows]
+    coach_facets: List[Dict[str, Any]] = [*facets_jsonl_rows, *facets_json_rows]
+    updated = _run_unambiguous_coach_seat_backfill(
+        master_rows=master_rows,
+        persons=persons,
+        staff_snapshots=all_staff,
+        coach_facets=coach_facets,
+        coach_eligible_uids=coach_eligible_uids,
+        bridged_names_by_uid=bridged_names_by_uid,
+        organizations=organizations,
+    )
+    if updated > 0:
+        atomic(
+            staging / "person_registry.json",
+            json.dumps(
+                {
+                    **(reg_doc if isinstance(reg_doc, dict) and reg_doc.get("schema") else {"schema": "cba-kb.person-registry.v1"}),
+                    "persons": persons,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ).encode("utf-8")
+            + b"\n",
+        )
+        if team_staff_rows and [r.get("person_uid") for r in team_staff_rows] != before_team_uids:
+            atomic(staging / "team_staff_snapshots.jsonl", jsonl_bytes(team_staff_rows))
+        if facets_jsonl_rows and [r.get("person_uid") for r in facets_jsonl_rows] != before_jsonl_uids:
+            atomic(facets_jsonl_path, jsonl_bytes(facets_jsonl_rows))
+        if facets_json_doc is not None and [r.get("person_uid") for r in facets_json_rows] != before_json_uids:
+            atomic(
+                facets_json_path,
+                json.dumps(facets_json_doc, ensure_ascii=False, indent=2).encode("utf-8") + b"\n",
+            )
+    return updated
+
+
 def apply_ten_year_veteran_bridges(
     master_rows: List[Dict[str, Any]],
     persons: List[Dict[str, Any]],
@@ -80,6 +324,8 @@ def apply_ten_year_veteran_bridges(
     organizations: Optional[Sequence[Mapping[str, Any]]] = None,
     person_state_by_uid: Optional[Dict[str, Dict[str, Any]]] = None,
     matched_revocations: Optional[List[Dict[str, Any]]] = None,
+    defer_coach_backfill: bool = False,
+    coach_backfill_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, Set[str]]:
     """Apply signed TEN_YEAR_MASTER_ROW bridges, mint PERS-HIST-*, and backfill coach seats.
 
@@ -175,72 +421,21 @@ def apply_ten_year_veteran_bridges(
                 },
             )
 
-    # Bidirectional coach seat backfill (never overwrite conflicting existing PERS-* or absorb homonyms)
-    name_to_uid: Dict[str, str] = {}
-    ambiguous_names: Set[str] = set()
-    for uid in coach_eligible_uids:
-        for nm in bridged_names_by_uid.get(uid, ()):
-            if nm in name_to_uid and name_to_uid[nm] != uid:
-                ambiguous_names.add(nm)
-            else:
-                name_to_uid[nm] = uid
-    for p in persons:
-        if not isinstance(p, Mapping):
-            continue
-        puid = str(p.get("person_uid") or "").strip()
-        pnm = str(p.get("canonical_name") or "").strip()
-        if pnm and puid and pnm in name_to_uid and name_to_uid[pnm] != puid:
-            ambiguous_names.add(pnm)
-    for mrow in master_rows:
-        if not isinstance(mrow, Mapping):
-            continue
-        mnm = str(mrow.get("player_name") or "").strip()
-        muid = str(mrow.get("person_uid") or "").strip()
-        if mnm and mnm in name_to_uid and muid != name_to_uid[mnm]:
-            ambiguous_names.add(mnm)
-    for collection in (staff_snapshots, coach_facets):
-        for rec in collection:
-            if not isinstance(rec, Mapping):
-                continue
-            rnm = str(
-                rec.get("person_name") or rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or ""
-            ).strip()
-            ruid = str(rec.get("person_uid") or "").strip()
-            if rnm and ruid and rnm in name_to_uid and ruid != name_to_uid[rnm]:
-                ambiguous_names.add(rnm)
-    for nm in ambiguous_names:
-        name_to_uid.pop(nm, None)
-
-    if name_to_uid:
-        for collection in (staff_snapshots, coach_facets):
-            for rec in collection:
-                if not isinstance(rec, dict):
-                    continue
-                cur_uid = str(rec.get("person_uid") or "").strip()
-                if cur_uid.startswith("PERS-"):
-                    continue
-                cname = str(
-                    rec.get("person_name") or rec.get("name") or rec.get("coach_name") or rec.get("canonical_name") or ""
-                ).strip()
-                matched_uid = name_to_uid.get(cname)
-                if not matched_uid:
-                    continue
-                rec["person_uid"] = matched_uid
-                person = persons_by_uid.get(matched_uid)
-                s_org = str(rec.get("organization_id") or "").strip()
-                s_season = str(rec.get("season") or "").strip()
-                s_role = str(rec.get("role_code") or rec.get("role") or "HEAD_COACH").strip().upper()
-                if person is not None and s_org and s_season:
-                    _append_tenure_unique(
-                        person,
-                        {
-                            "organization_id": s_org,
-                            "season": s_season,
-                            "role": s_role,
-                            "status": "ACTIVE",
-                        },
-                    )
-                    person["primary_organization_id"] = s_org
+    if coach_backfill_state is not None:
+        coach_backfill_state["coach_eligible_uids"] = set(coach_eligible_uids)
+        coach_backfill_state["bridged_names_by_uid"] = {
+            k: set(v) for k, v in bridged_names_by_uid.items()
+        }
+    if not defer_coach_backfill:
+        _run_unambiguous_coach_seat_backfill(
+            master_rows=master_rows,
+            persons=persons,
+            staff_snapshots=staff_snapshots,
+            coach_facets=coach_facets,
+            coach_eligible_uids=coach_eligible_uids,
+            bridged_names_by_uid=bridged_names_by_uid,
+            organizations=organizations,
+        )
 
     if organizations is not None:
         from .anchoring import _normalize_role_tenures
@@ -373,6 +568,8 @@ def wire_ten_year_veteran_bridges(
     organizations: Optional[Sequence[Mapping[str, Any]]] = None,
     person_state_by_uid: Optional[Dict[str, Dict[str, Any]]] = None,
     verified_ten_year_revocations: Optional[List[Dict[str, Any]]] = None,
+    defer_coach_backfill: bool = False,
+    coach_backfill_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, Set[str]]:
     """Load resolver_decisions + coach_role_facets from staging/inputs and apply E1 bridges."""
     import json
@@ -448,6 +645,8 @@ def wire_ten_year_veteran_bridges(
         organizations=organizations,
         person_state_by_uid=person_state_by_uid,
         matched_revocations=verified_ten_year_revocations,
+        defer_coach_backfill=defer_coach_backfill,
+        coach_backfill_state=coach_backfill_state,
     )
     if revoked_rks:
         blocked_ten_year_targets.update(revoked_rks)

@@ -80,8 +80,6 @@ def filter_public_relationships(
             continue
         if str(r.get("person_uid") or "").strip() != person_uid:
             continue
-        if bool(r.get("related_is_minor")) or bool(r.get("is_minor")):
-            continue
         rel_uid = str(r.get("related_person_uid") or "").strip()
         if rel_uid and (rel_uid in minor_uids or rel_uid.upper().startswith("PERS-GRASS-")):
             continue
@@ -125,7 +123,7 @@ def redact_minor_roster_entries(
         e_copy = copy.deepcopy(entry)
         puid = str(e_copy.get("person_uid") or "").strip()
         pname = str(e_copy.get("player_name") or e_copy.get("canonical_name") or "").strip()
-        if bool(e_copy.get("is_minor")) or puid.upper().startswith("PERS-GRASS-") or puid in minor_uids or (pname and pname in minor_names):
+        if puid.upper().startswith("PERS-GRASS-") or puid in minor_uids or (pname and pname in minor_names):
             first_bd = _strip_nested_birthdates(e_copy)
             if first_bd and len(first_bd) >= 4 and first_bd[:4].isdigit() and "birth_year" not in e_copy:
                 e_copy["birth_year"] = int(first_bd[:4])

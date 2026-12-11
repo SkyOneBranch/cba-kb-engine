@@ -369,15 +369,92 @@ def _discover_instance_inputs(instance: Instance) -> Dict[str, Any]:
     if posts_candidate.is_file():
         social_posts = _read_json_or_jsonl(posts_candidate)
 
+    # 12. REQ-272 E4: Modern staging/ & shards/ projection alignment
+    person_registry_doc: Optional[Dict[str, Any]] = None
+    modern_observed_until: Optional[str] = None
+    # Precedence: legacy CSV < root/shards < data_root/shards < root/staging < data_root/staging.
+    # Iterate in ascending precedence so newer staging/ strictly overrides stale shards/ and legacy CSVs.
+    modern_dirs: List[Path] = []
+    seen_mdirs: set[Path] = set()
+    for d in (
+        instance.root / "shards",
+        instance.data_root / "shards",
+        instance.root / "staging",
+        instance.data_root / "staging",
+    ):
+        if d.is_dir():
+            resolved_d = d.resolve()
+            if resolved_d not in seen_mdirs:
+                seen_mdirs.add(resolved_d)
+                modern_dirs.append(d)
+    for mdir in modern_dirs:
+        if (mdir / "person_registry.json").is_file():
+            try:
+                loaded_pr = json.loads((mdir / "person_registry.json").read_text(encoding="utf-8"))
+                if isinstance(loaded_pr, dict) and isinstance(loaded_pr.get("persons"), list):
+                    if not loaded_pr.get("schema"):
+                        loaded_pr["schema"] = "cba-kb.person-registry.v1"
+                    person_registry_doc = loaded_pr
+            except (OSError, ValueError):
+                pass
+        for cp_name in ("operational_checkpoint.json", "shard_manifest.json", "manifest.json"):
+            cp_p = mdir / cp_name
+            if cp_p.is_file():
+                try:
+                    cp_obj = json.loads(cp_p.read_text(encoding="utf-8"))
+                    if isinstance(cp_obj, dict):
+                        obs = str(cp_obj.get("observed_until") or cp_obj.get("as_of") or "").strip()
+                        if obs and (modern_observed_until is None or obs > modern_observed_until):
+                            modern_observed_until = obs
+                except (OSError, ValueError):
+                    pass
+        for mr_name in ("master_rows.jsonl", "domestic_registrations.jsonl"):
+            if (mdir / mr_name).is_file():
+                modern_mr = _read_json_or_jsonl(mdir / mr_name)
+                if modern_mr:
+                    master_rows = modern_mr
+                    break
+        for fr_name in ("foreign_registrations.jsonl", "foreign_rows.jsonl"):
+            if (mdir / fr_name).is_file():
+                modern_fr = _read_json_or_jsonl(mdir / fr_name)
+                if modern_fr:
+                    modern_keys = {
+                        str(r.get("record_key") or r.get("record_id") or "")
+                        for r in modern_fr
+                        if isinstance(r, Mapping) and (r.get("record_key") or r.get("record_id"))
+                    }
+                    fallback_fr = [
+                        r for r in foreign_rows
+                        if not isinstance(r, Mapping)
+                        or str(r.get("record_key") or r.get("record_id") or "") not in modern_keys
+                    ]
+                    foreign_rows = [*modern_fr, *fallback_fr]
+                    break
+        for ss_name in ("season_stats.jsonl", "season_stats.json"):
+            if (mdir / ss_name).is_file():
+                modern_ss = _read_json_or_jsonl(mdir / ss_name)
+                if modern_ss:
+                    season_stats_records = modern_ss
+                    break
+        if (mdir / "game_logs").is_dir():
+            modern_gl = _load_game_logs_from_dir(mdir / "game_logs")
+            if modern_gl:
+                game_stats_records = modern_gl
+
+    if modern_observed_until and (not data_cutoff or modern_observed_until > str(data_cutoff)[:10]):
+        data_cutoff = modern_observed_until
+
     return {
         "master_rows": master_rows,
         "foreign_rows": foreign_rows,
         "identity_registry": identity_registry,
+        "person_registry": person_registry_doc,
         "season_stats_records": season_stats_records,
         "game_stats_records": game_stats_records,
         "document_bundles": document_bundles,
         "negative_receipts": negative_receipts,
         "data_cutoff": data_cutoff,
+        "observed_until": modern_observed_until,
         "coverage_ledger": coverage_ledger,
         "overseas_tenures": overseas_tenures,
         "youth_national_tenures": youth_national_tenures,
@@ -1944,6 +2021,23 @@ def build_person_card(
         obs_horizon = evaluate_league_coverage(coverage_ledger)
     elif isinstance(discovered.get("coverage_ledger"), dict):
         obs_horizon = evaluate_league_coverage(discovered["coverage_ledger"])
+    modern_obs = discovered.get("observed_until")
+    if isinstance(modern_obs, str) and modern_obs.strip():
+        modern_obs = modern_obs.strip()
+        if obs_horizon is None:
+            obs_horizon = {
+                "observed_until": modern_obs,
+                "as_of": modern_obs,
+                "source": "staging_modern_projection",
+            }
+        else:
+            prev_obs = str(obs_horizon.get("observed_until") or obs_horizon.get("as_of") or "").strip()
+            if not prev_obs or modern_obs > prev_obs[:10]:
+                obs_horizon["observed_until"] = modern_obs
+                obs_horizon["as_of"] = modern_obs
+                obs_horizon["source"] = "staging_modern_projection"
+    if person_registry is None and isinstance(discovered.get("person_registry"), Mapping):
+        person_registry = discovered["person_registry"]
     m_rows = list(master_rows) if master_rows is not None else list(discovered.get("master_rows") or [])
     f_rows = list(foreign_rows) if foreign_rows is not None else list(discovered.get("foreign_rows") or [])
     id_reg = identity_registry if identity_registry is not None else discovered.get("identity_registry")
