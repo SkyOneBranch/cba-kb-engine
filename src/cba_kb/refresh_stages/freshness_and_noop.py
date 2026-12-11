@@ -714,12 +714,15 @@ def _apply_noop_heartbeat_short_circuit(
     write_json(staging / "operational_checkpoint.json", cp_doc)
 
     # Update published_projection_view.json freshness & as_of
+    updated_ppv: Optional[Dict[str, Any]] = None
     for ppv_path in (out / "published_projection_view.json", staging / "published_projection_view.json"):
         ppv_doc = _read_json_if_exists(ppv_path, {})
         if isinstance(ppv_doc, dict) and ppv_doc:
             ppv_doc["as_of"] = effective_as_of
             ppv_doc["freshness"] = freshness_summary
             write_json(ppv_path, ppv_doc)
+            if updated_ppv is None:
+                updated_ppv = ppv_doc
 
     # Refresh shards & single bundle so KnowledgeDataset.from_sharded_dir sees updated checkpoint/freshness
     build_sharded_bundle(
@@ -728,6 +731,7 @@ def _apply_noop_heartbeat_short_circuit(
         reject_synthetic_stubs=reject_synthetic_stubs,
         attestation_key=attestation_key,
         public_rights_generation=public_rights_generation,
+        public_projection_view=updated_ppv,
     )
     single_sha: Optional[str] = None
     if build_single_bundle:
