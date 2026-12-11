@@ -368,7 +368,7 @@ def test_p0_1_v222_release_spec_registration_and_backward_compat():
     ).hexdigest()
     assert actual_sha == FROZEN_PREPARE_PRODUCTION_SHA256
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.7.2"
+    assert pyproject["project"]["version"] == "2.7.3"
 
 
 def test_p0_1_dual_csv_exporters_utf8_sig_evidence_markers_and_redaction():

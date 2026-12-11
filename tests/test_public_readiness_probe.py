@@ -75,7 +75,7 @@ def test_license_consistency():
     assert "Apache License" in license_text and "Version 2.0" in license_text
 
     pyproject_data = tomllib.loads(pyproject_file.read_text(encoding="utf-8"))
-    assert pyproject_data["project"]["version"] == "2.7.2"
+    assert pyproject_data["project"]["version"] == "2.7.3"
     assert pyproject_data["project"]["license"]["text"] == "Apache-2.0"
 
     readme_text = readme_file.read_text(encoding="utf-8")
