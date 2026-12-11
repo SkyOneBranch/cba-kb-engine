@@ -123,7 +123,11 @@ class OfficialEvents:
                 continue
             if _matches(chosen, filters):
                 rec = {field: chosen[field] for field in FIELDS if field in chosen}
-                rec.setdefault("full_text_evidence_id", f"official_events:{chosen['event_id']}")
+                rev_id = str(chosen.get("revision_id") or "").strip()
+                if (cutoff is not None or len(candidates) > 1) and rev_id:
+                    rec["full_text_evidence_id"] = f"official_events:{chosen['event_id']}:{rev_id}"
+                else:
+                    rec.setdefault("full_text_evidence_id", f"official_events:{chosen['event_id']}")
                 selected.append(rec)
         selected.sort(key=lambda row: row["event_id"])
         selected.sort(key=lambda row: row["occurred_date"], reverse=True)

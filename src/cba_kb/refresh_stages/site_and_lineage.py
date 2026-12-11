@@ -763,6 +763,20 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         else []
     )
 
+    _ppv_bio_by_uid: Dict[str, Mapping[str, Any]] = {}
+    if isinstance(bio_profiles, Mapping):
+        if isinstance(bio_profiles.get("profiles"), list):
+            for _bp in bio_profiles["profiles"]:
+                if isinstance(_bp, Mapping) and _bp.get("person_uid"):
+                    _ppv_bio_by_uid[str(_bp["person_uid"]).strip()] = _bp
+        for _bk, _bv in bio_profiles.items():
+            if _bk != "profiles" and isinstance(_bv, Mapping):
+                _ppv_bio_by_uid.setdefault(str(_bv.get("person_uid") or _bk).strip(), _bv)
+    elif isinstance(bio_profiles, list):
+        for _bp in bio_profiles:
+            if isinstance(_bp, Mapping) and _bp.get("person_uid"):
+                _ppv_bio_by_uid[str(_bp["person_uid"]).strip()] = _bp
+
     def _project_ppv_person(p: Mapping[str, Any]) -> Dict[str, Any]:
         uid = str(p.get("person_uid") or "").strip()
         is_grass = uid.upper().startswith("PERS-GRASS-") or uid in _ppv_grass_uids
@@ -788,8 +802,11 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 minor_uids=_ppv_grass_uids,
                 minor_names=_ppv_grass_names,
             )
+        from ..kc_visibility import project_public_bio as _ppv_project_bio
         from ..mcp_domains.roster_and_origins import format_person_origins
-        _ppv_origins = format_person_origins(p, bio_profiles.get(uid, {}) if isinstance(bio_profiles, Mapping) else {}, tier="public")
+        _raw_ppv_bio = _ppv_bio_by_uid.get(uid, {})
+        _pub_ppv_bio = _ppv_project_bio(_raw_ppv_bio) if _raw_ppv_bio else {}
+        _ppv_origins = format_person_origins(p, _pub_ppv_bio, tier="public")
         return {
             "person_uid": uid,
             "display_name": str(p.get("canonical_name") or ""),

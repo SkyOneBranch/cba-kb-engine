@@ -11,13 +11,12 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _valid_sourced_url(raw_url: Any) -> bool:
-    from urllib.parse import urlsplit
+    from ..refresh_inputs import _url_host
 
     u = str(raw_url or "").strip()
     if not u:
         return False
-    parsed = urlsplit(u)
-    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+    return _url_host(u) is not None
 
 
 def _valid_sourced_sha(raw_sha: Any, verified_shas: Optional[Set[str] | frozenset[str]]) -> bool:

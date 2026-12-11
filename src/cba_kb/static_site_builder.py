@@ -187,13 +187,24 @@ _REDACTED_LINK_RE = re.compile(
 
 
 
-_REL_ATTR_RE = re.compile(r"""(?<![\w-])((?:href|src)\s*=\s*)(["'])([^"']+)(\2)""", re.IGNORECASE)
+_HTML_TAG_TOKEN_RE = re.compile(
+    r"""(<!--[\s\S]*?-->|<script[^>]*>[\s\S]*?</script>|<style[^>]*>[\s\S]*?</style>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*/?>)""",
+    re.IGNORECASE,
+)
+_REL_ATTR_RE = re.compile(
+    r"""(?<![\w-])((?:href|src)\s*=\s*)(?:"([^"]*)"|'([^']*)')""",
+    re.IGNORECASE,
+)
 
 
 def _rebase_relative_links_deeper(html_text: str) -> str:
-    """Rebase relative href/src attributes by one extra directory level (ignoring data-href etc.)."""
-    def _repl(match: re.Match) -> str:
-        attr_eq, quote, url, end_quote = match.group(1), match.group(2), match.group(3), match.group(4)
+    """Rebase relative href/src attributes inside HTML start tags only (preserving plain text and opposite quotes)."""
+    def _repl_attr(match: re.Match) -> str:
+        attr_eq = match.group(1)
+        if match.group(2) is not None:
+            quote, url = '"', match.group(2)
+        else:
+            quote, url = "'", match.group(3)
         stripped = url.strip()
         lower = stripped.lower()
         if (
@@ -201,9 +212,16 @@ def _rebase_relative_links_deeper(html_text: str) -> str:
             or lower.startswith(("http://", "https://", "//", "#", "mailto:", "tel:", "data:", "javascript:", "/"))
         ):
             return match.group(0)
-        return f"{attr_eq}{quote}../{stripped}{end_quote}"
+        return f"{attr_eq}{quote}../{stripped}{quote}"
 
-    return _REL_ATTR_RE.sub(_repl, html_text)
+    def _repl_tag(match: re.Match) -> str:
+        tok = match.group(0)
+        low = tok.lower()
+        if low.startswith(("<!--", "<script", "<style")):
+            return tok
+        return _REL_ATTR_RE.sub(_repl_attr, tok)
+
+    return _HTML_TAG_TOKEN_RE.sub(_repl_tag, html_text)
 
 
 def _assert_no_redacted_links(text: str, *, label: str) -> None:

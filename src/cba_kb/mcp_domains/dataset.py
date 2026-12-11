@@ -93,6 +93,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         content_envelopes: Optional[List[Dict[str, Any]]] = None,
         news_articles: Optional[List[Dict[str, Any]]] = None,
         grassroots_registrations_2025: Optional[List[Dict[str, Any]]] = None,
+        _from_disk_cache: bool = False,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -222,16 +223,17 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         self.changes_ledger: Dict[str, Any] = dict(changes_ledger) if isinstance(changes_ledger, Mapping) else {}
         if evidence_docs is not None:
             _raw_ev_docs: List[Dict[str, Any]] = [dict(d) for d in evidence_docs if isinstance(d, Mapping)]
-            for _ed in _raw_ev_docs:
-                if (
-                    _ed.get("schema") != "cba-kb.evidence-doc.v1"
-                    and "original_verified" not in _ed
-                    and _ed.get("public_export_allowed") is True
-                    and str(_ed.get("visibility") or "").strip().lower() == "public_safe"
-                    and str(_ed.get("source_url") or "").strip().startswith("https://")
-                    and str(_ed.get("origin_source_key") or "").strip()
-                ):
-                    _ed["original_verified"] = True
+            if not _from_disk_cache:
+                for _ed in _raw_ev_docs:
+                    if (
+                        _ed.get("schema") != "cba-kb.evidence-doc.v1"
+                        and "original_verified" not in _ed
+                        and _ed.get("public_export_allowed") is True
+                        and str(_ed.get("visibility") or "").strip().lower() == "public_safe"
+                        and str(_ed.get("source_url") or "").strip().startswith("https://")
+                        and str(_ed.get("origin_source_key") or "").strip()
+                    ):
+                        _ed["original_verified"] = True
             self.evidence_docs: List[Dict[str, Any]] = _raw_ev_docs
         else:
             from ..evidence_search import build_evidence_corpus_records
@@ -642,6 +644,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             club_season_standings=club_season_standings,
             club_honors=club_honors,
             evidence_docs=evidence_docs,
+            _from_disk_cache=True,
             changes_ledger=changes_ledger,
             season_stats=season_stats,
             game_logs=game_logs,

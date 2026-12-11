@@ -816,6 +816,17 @@ def build_evidence_corpus_records(
         s_page = int(s_page_raw) if isinstance(s_page_raw, int) and not isinstance(s_page_raw, bool) else None
         p_idx_raw = chunk.get("paragraph_index")
         p_idx = int(p_idx_raw) if isinstance(p_idx_raw, int) and not isinstance(p_idx_raw, bool) else 0
+        c_ckind = str(chunk.get("content_kind") or "").strip() or None
+        c_ekind = str(chunk.get("envelope_kind") or "").strip() or None
+        is_consensus = (
+            (c_ckind or "").upper() == "PREGAME_CONSENSUS_SNAPSHOT"
+            or (c_ekind or "").upper() == "PREGAME_CONSENSUS_SNAPSHOT"
+        )
+        c_ep = (
+            "REFERENCE_BENCHMARK"
+            if is_consensus
+            else str(chunk.get("epistemic_status") or ("OFFICIAL_FACT" if is_pub else "INTERNAL_RECORD"))
+        )
         src_id = f"chunk:{cid}"
         docs_by_id[src_id] = {
             "schema": "cba-kb.evidence-doc.v1",
@@ -827,6 +838,8 @@ def build_evidence_corpus_records(
             "published_at": chunk.get("published_at"),
             "source_url": chunk.get("source_url"),
             "source_kind": "evidence_chunk",
+            "content_kind": c_ckind,
+            "envelope_kind": c_ekind,
             "authority_tier": chunk.get("authority_tier"),
             "usage_rights_stage": c_urs,
             "origin_source_key": chunk.get("origin_source_key"),
@@ -837,7 +850,7 @@ def build_evidence_corpus_records(
             "original_verified": orig_ok,
             "public_export_allowed": is_pub,
             "visibility": c_vis,
-            "epistemic_status": str(chunk.get("epistemic_status") or ("OFFICIAL_FACT" if is_pub else "INTERNAL_RECORD")),
+            "epistemic_status": c_ep,
             "organization_ids": [str(o).strip() for o in (chunk.get("organization_ids") or ()) if str(o).strip()],
             "person_uids": [str(u).strip() for u in (chunk.get("person_uids") or ()) if str(u).strip()],
             "paragraphs": [txt],
@@ -1409,22 +1422,34 @@ def read_evidence_paragraphs(
         raise ValueError("SOURCE_ID_REQUIRED")
 
     event_alias_id = sid[len("official_events:"):].strip() if sid.startswith("official_events:") else ""
+    event_alias_parts = event_alias_id.split(":", 1) if ":" in event_alias_id else None
     candidates: List[Tuple[int, Mapping[str, Any]]] = []
     for idx, d in enumerate(docs):
         if not isinstance(d, Mapping):
             continue
         d_sid = str(d.get("source_id") or "").strip()
-        matched = (
-            d_sid == sid
-            or str(d.get("full_text_evidence_id") or "").strip() == sid
-            or (
-                bool(event_alias_id)
-                and (
-                    str(d.get("event_id") or "").strip() == event_alias_id
-                    or d_sid.startswith(f"event:{event_alias_id}:")
+        d_eid = str(d.get("event_id") or "").strip()
+        d_rev = str(d.get("revision_id") or "").strip()
+        if event_alias_parts is not None:
+            want_eid, want_rev = event_alias_parts[0].strip(), event_alias_parts[1].strip()
+            matched = (
+                d_sid == sid
+                or str(d.get("full_text_evidence_id") or "").strip() == sid
+                or d_sid == f"event:{want_eid}:{want_rev}"
+                or (d_eid == want_eid and d_rev == want_rev)
+            )
+        else:
+            matched = (
+                d_sid == sid
+                or str(d.get("full_text_evidence_id") or "").strip() == sid
+                or (
+                    bool(event_alias_id)
+                    and (
+                        d_eid == event_alias_id
+                        or d_sid.startswith(f"event:{event_alias_id}:")
+                    )
                 )
             )
-        )
         if not matched:
             continue
         if not tier_can_access_doc(d, tier):

@@ -744,6 +744,7 @@ class _VerificationAndSearchMixin:
         from ..evidence_search import read_evidence_paragraphs
 
         sid = str(args.get("source_id") or args.get("evidence_id") or "").strip()
+        eff_cutoff = parse_as_of(args["as_of"]) if args.get("as_of") else self._cutoff
         return read_evidence_paragraphs(
             self.evidence_docs,
             source_id=sid,
@@ -752,7 +753,7 @@ class _VerificationAndSearchMixin:
             source_page=args.get("source_page"),
             page_number=args.get("page_number"),
             context_window=int(args.get("context_window") if args.get("context_window") is not None else 1),
-            cutoff=self._cutoff,
+            cutoff=eff_cutoff,
         )
 
     def tool_list_changes(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:

@@ -1019,7 +1019,8 @@ def deduplicate_coach_role_facets_and_guard_players(
 
     inactive_st = {"CANCELLED", "CANCELED", "DELETED", "REVOKED", "UNREGISTERED", "WAIVED", "TRANSFERRED", "INACTIVE"}
     active_uids: Dict[Tuple[str, str], set[str]] = defaultdict(set)
-    active_names: Dict[Tuple[str, str], set[str]] = defaultdict(set)
+    active_name_uids: Dict[Tuple[str, str, str], set[str]] = defaultdict(set)
+    active_uidless_names: Dict[Tuple[str, str], set[str]] = defaultdict(set)
     for mr in master_rows or ():
         if not isinstance(mr, Mapping):
             continue
@@ -1041,7 +1042,10 @@ def deduplicate_coach_role_facets_and_guard_players(
         for nk in ("player_name", "canonical_name", "player_zh", "name"):
             nm = str(mr.get(nk) or "").strip().casefold()
             if nm:
-                active_names[(oid, sea)].add(nm)
+                if uid:
+                    active_name_uids[(oid, sea, nm)].add(uid)
+                else:
+                    active_uidless_names[(oid, sea)].add(nm)
 
     def _merge_two(base: Mapping[str, Any], inc: Mapping[str, Any]) -> Dict[str, Any]:
         merged = dict(base)
@@ -1100,10 +1104,26 @@ def deduplicate_coach_role_facets_and_guard_players(
 
             # Guard: active domestic player concurrently serving on staff cannot be promoted to HEAD_COACH
             # unless an explicit head coach appointment is present.
-            is_active_player = (
-                (bool(uid) and (uid in active_uids.get((org_id, sea), set()) or (not sea and uid in active_uids.get((org_id, ""), set()))))
-                or (bool(nm) and (nm in active_names.get((org_id, sea), set()) or (not sea and nm in active_names.get((org_id, ""), set()))))
-            )
+            # Confirmed UIDs never collide by name with a different confirmed UID (N01).
+            key_pairs = [(org_id, sea)] + ([(org_id, "")] if not sea else [])
+            if uid:
+                is_active_player = any(uid in active_uids.get(kp, set()) for kp in key_pairs) or (
+                    bool(nm)
+                    and any(
+                        nm in active_uidless_names.get(kp, set())
+                        and len(active_name_uids.get((kp[0], kp[1], nm), set()) - {uid}) == 0
+                        for kp in key_pairs
+                    )
+                )
+            else:
+                is_active_player = bool(nm) and any(
+                    (
+                        nm in active_uidless_names.get(kp, set())
+                        and len(active_name_uids.get((kp[0], kp[1], nm), set())) <= 1
+                    )
+                    or len(active_name_uids.get((kp[0], kp[1], nm), set())) == 1
+                    for kp in key_pairs
+                )
             if is_active_player and not row.get("explicit_head_coach_appointment"):
                 r_code = normalize_coach_role_code(
                     row.get("role") or row.get("listed_role_raw") or row.get("league_listed_role")

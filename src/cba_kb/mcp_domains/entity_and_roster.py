@@ -930,12 +930,12 @@ class _EntityAndRosterMixin:
         active_domestic: List[Dict[str, Any]] = []
         active_foreign: List[Dict[str, Any]] = []
 
-        _INACTIVE_FOREIGN_STATUSES = {
+        from .roster_and_origins import is_inactive_foreign_row
+
+        _INACTIVE_DOMESTIC_STATUSES = {
             "CANCELLED", "CANCELED", "DELETED", "REVOKED", "UNREGISTERED",
             "WAIVED", "TRANSFERRED", "INACTIVE", "DEPARTED", "取消注册", "撤销注册",
         }
-        inactive_foreign_ts_by_uid: Dict[str, str] = {}
-        inactive_foreign_ts_by_name: Dict[str, str] = {}
         inactive_domestic_ts_by_uid: Dict[str, str] = {}
         inactive_domestic_ts_by_name: Dict[str, str] = {}
 
@@ -945,7 +945,7 @@ class _EntityAndRosterMixin:
         def _entry_names(row: Mapping[str, Any]) -> List[str]:
             vals = []
             for nk in ("player_zh", "player_name", "canonical_name", "player_en", "player"):
-                nv = str(row.get(nk) or "").strip().casefold()
+                nv = " ".join(str(row.get(nk) or "").strip().casefold().split())
                 if nv and nv not in vals:
                     vals.append(nv)
             return vals
@@ -957,45 +957,42 @@ class _EntityAndRosterMixin:
                 movement_ledger.setdefault(cat, []).append(entry)
             raw_ctype = str(entry.get("contract_category") or entry.get("contract_type") or "").strip()
             ctype = raw_ctype or ("外援" if reg_type == "FOREIGN" else "UNKNOWN")
+            is_foreign = (ctype == "外援" or reg_type == "FOREIGN" or "FOREIGN" in cat.upper())
+            if is_foreign and reg_type != "STAFF":
+                # Feed all active/registered/inactive foreign ledger rows into unified timeline resolution
+                st_u = str(entry.get("status") or entry.get("status_code") or "").strip().upper()
+                if is_inactive_foreign_row(entry) or st_u in ("ACTIVE", "REGISTERED", "PRE_REGISTERED", ""):
+                    active_foreign.append(entry)
+                continue
             entry_statuses = {
                 str(entry.get(k) or "").strip().upper()
                 for k in ("status_code", "status", "registration_status", "registration_status_raw", "display_status")
             }
-            is_inactive = bool(entry_statuses & _INACTIVE_FOREIGN_STATUSES)
-            is_foreign = (ctype == "外援" or reg_type == "FOREIGN" or "FOREIGN" in cat.upper())
-            if is_inactive:
+            if bool(entry_statuses & _INACTIVE_DOMESTIC_STATUSES):
                 e_uid = str(entry.get("person_uid") or entry.get("player_uid") or "").strip()
                 e_ts = _entry_ts(entry)
-                uid_map = inactive_foreign_ts_by_uid if is_foreign else inactive_domestic_ts_by_uid
-                name_map = inactive_foreign_ts_by_name if is_foreign else inactive_domestic_ts_by_name
-                if e_uid and e_ts >= uid_map.get(e_uid, ""):
-                    uid_map[e_uid] = e_ts
-                for en in _entry_names(entry):
-                    if e_ts >= name_map.get(en, ""):
-                        name_map[en] = e_ts
-            elif str(entry.get("status") or "").upper() == "ACTIVE" and reg_type != "STAFF":
-                if is_foreign:
-                    active_foreign.append(entry)
+                if e_uid:
+                    if e_ts >= inactive_domestic_ts_by_uid.get(e_uid, ""):
+                        inactive_domestic_ts_by_uid[e_uid] = e_ts
                 else:
-                    active_domestic.append(entry)
+                    for en in _entry_names(entry):
+                        if e_ts >= inactive_domestic_ts_by_name.get(en, ""):
+                            inactive_domestic_ts_by_name[en] = e_ts
+            elif str(entry.get("status") or "").upper() == "ACTIVE" and reg_type != "STAFF":
+                active_domestic.append(entry)
 
         def _superseded_by_inactive(row: Mapping[str, Any], uid_map: Mapping[str, str], name_map: Mapping[str, str]) -> bool:
             r_ts = _entry_ts(row)
             r_uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
-            if r_uid and r_uid in uid_map:
-                if not r_ts or uid_map[r_uid] >= r_ts:
+            if r_uid:
+                if r_uid in uid_map and (not r_ts or uid_map[r_uid] >= r_ts):
                     return True
+                return False
             for rn in _entry_names(row):
-                if rn in name_map:
-                    if not r_ts or name_map[rn] >= r_ts:
-                        return True
+                if rn in name_map and (not r_ts or name_map[rn] >= r_ts):
+                    return True
             return False
 
-        if inactive_foreign_ts_by_uid or inactive_foreign_ts_by_name:
-            active_foreign = [
-                r for r in active_foreign
-                if not _superseded_by_inactive(r, inactive_foreign_ts_by_uid, inactive_foreign_ts_by_name)
-            ]
         if inactive_domestic_ts_by_uid or inactive_domestic_ts_by_name:
             active_domestic = [
                 r for r in active_domestic
@@ -1031,8 +1028,6 @@ class _EntityAndRosterMixin:
                     continue
                 if season and str(frow.get("season") or "").strip() != season:
                     continue
-            if _superseded_by_inactive(frow, inactive_foreign_ts_by_uid, inactive_foreign_ts_by_name):
-                continue
             active_foreign.append(copy.deepcopy({k: v for k, v in frow.items() if k != "_index_source"}))
 
         # Deduplicate active_domestic & active_foreign: confirmed PERS-* UIDs never merge by name alone (INV-13 / F5)

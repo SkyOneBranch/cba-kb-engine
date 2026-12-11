@@ -324,6 +324,7 @@ TIERED_TOOL_DEFINITIONS.extend([
                 "source_page": {"type": "integer", "minimum": 1, "description": "目标物理页码（与原文 PDF 一致）。"},
                 "page_number": {"type": "integer", "minimum": 1, "description": "目标物理页码兼容字段（与 source_page 一致）。"},
                 "context_window": {"type": "integer", "minimum": 0, "maximum": 5, "default": 1, "description": "前后展开段落数（0~5，默认 1）。"},
+                "as_of": {"type": "string", "description": "可选历史截止时间点（ISO-8601），用于按时点读取官方事件修订版本。"},
             },
             "additionalProperties": False,
         },
