@@ -167,7 +167,7 @@ def build_freshness_envelope(dataset: Any) -> Tuple[str, str, Dict[str, Any], Op
 
     is_stale = bool(freshness.get("is_stale") or freshness.get("stale"))
     source_health = str(freshness.get("source_health") or "OK").strip().upper()
-    unhealthy = bool(source_health) and source_health not in ("OK", "HEALTHY", "UNKNOWN")
+    unhealthy = bool(source_health) and source_health not in ("OK", "HEALTHY")
 
     warning_zh: Optional[str] = None
     if is_stale or unhealthy:
@@ -220,6 +220,100 @@ def annotate_foreign_identity_tracks(rows: Sequence[Mapping[str, Any]]) -> List[
     return out
 
 
+def _parse_iso_epoch(raw: Any) -> Tuple[int, float]:
+    """Parse an ISO-8601 date/datetime string into (has_value, utc_epoch_seconds)."""
+    from datetime import datetime, timezone
+
+    text = str(raw or "").strip()
+    if not text:
+        return (0, float("-inf"))
+    norm = text.replace("Z", "+00:00") if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return (1, dt.timestamp())
+    except ValueError:
+        if len(text) >= 10:
+            try:
+                dt = datetime.fromisoformat(text[:10]).replace(tzinfo=timezone.utc)
+                return (1, dt.timestamp())
+            except ValueError:
+                pass
+        return (0, float("-inf"))
+
+
+def _foreign_row_timestamp(row: Mapping[str, Any]) -> Tuple[int, float]:
+    for key in (
+        "published_at",
+        "updated_at",
+        "effective_at",
+        "effective_date",
+        "known_time",
+        "as_of_date",
+        "record_date",
+        "registration_date",
+    ):
+        has_v, ts = _parse_iso_epoch(row.get(key))
+        if has_v:
+            return (1, ts)
+    return (0, float("-inf"))
+
+
+def _normalize_foreign_identity_key(row: Mapping[str, Any]) -> Tuple[str, str]:
+    uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
+    if uid:
+        return ("UID", uid)
+    raw_name = str(
+        row.get("player_zh")
+        or row.get("canonical_name")
+        or row.get("player_name")
+        or row.get("player")
+        or row.get("player_en")
+        or ""
+    )
+    norm_name = " ".join(raw_name.strip().casefold().split())
+    return ("NAME", norm_name)
+
+
+def resolve_active_foreign_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    default_org_id: Optional[str] = None,
+    default_season: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Resolve foreign registration timeline per (org_id, season, identity) including same-day revocations."""
+    groups: Dict[Tuple[str, str, Tuple[str, str]], List[Tuple[Tuple[int, float], int, Dict[str, Any]]]] = {}
+    group_order: List[Tuple[str, str, Tuple[str, str]]] = []
+    for idx, raw in enumerate(rows or ()):
+        if not isinstance(raw, Mapping):
+            continue
+        item = dict(raw)
+        oid = str(item.get("organization_id") or default_org_id or item.get("club") or "").strip()
+        sea = str(item.get("season") or default_season or "").strip()
+        ikey = _normalize_foreign_identity_key(item)
+        if not ikey[1]:
+            ikey = ("ROW", str(item.get("record_key") or idx))
+        gkey = (oid, sea, ikey)
+        if gkey not in groups:
+            groups[gkey] = []
+            group_order.append(gkey)
+        groups[gkey].append((_foreign_row_timestamp(item), idx, item))
+
+    survivors: List[Dict[str, Any]] = []
+    for gkey in group_order:
+        members = groups[gkey]
+        members.sort(key=lambda t: (t[0][0], t[0][1], t[1]))
+        winner = members[-1][2]
+        if is_inactive_foreign_row(winner):
+            continue
+        survivors.append(winner)
+
+    return annotate_foreign_identity_tracks(survivors)
+
+
 def compute_contract_distribution(
     active_domestic: Sequence[Mapping[str, Any]],
     active_foreign: Sequence[Mapping[str, Any]],
@@ -253,8 +347,10 @@ def compute_contract_distribution(
             continue
         if rt == "FOREIGN":
             ledger_foreign_cnt += 1
-        elif not str(entry.get("contract_category") or entry.get("contract_type") or "").strip():
-            ledger_has_unknown = True
+        else:
+            lcat = str(entry.get("contract_category") or entry.get("contract_type") or "").strip().upper()
+            if lcat in ("", "UNKNOWN", "N/A", "NONE", "NULL"):
+                ledger_has_unknown = True
 
     if ledger_foreign_cnt > 0 and not ledger_has_unknown:
         foreign_cnt = ledger_foreign_cnt
@@ -269,58 +365,83 @@ def compute_contract_distribution(
     return dist
 
 
+def _claim_visible(claim: Mapping[str, Any], *, tier: str, cutoff: Any = None) -> bool:
+    from ..mcp_auth import tier_allows_internal
+    from .tier_guardrails import record_visible_to_tier
+
+    if not record_visible_to_tier(claim, tier):
+        return False
+    is_public = not tier_allows_internal(tier)
+    if is_public:
+        vis = str(claim.get("visibility") or "").strip().lower()
+        if vis and vis not in ("public", "public_safe"):
+            return False
+        ctier = str(claim.get("tier") or claim.get("access_tier") or "").strip().lower()
+        if ctier and ctier not in ("public", "public_safe"):
+            return False
+        stage = str(claim.get("usage_rights_stage") or "").strip().upper()
+        if stage == "INTERNAL_MODEL_ALLOWED":
+            return False
+    if cutoff is not None:
+        if not cutoff.includes(claim.get("known_time")):
+            return False
+    return True
+
+
 def format_person_origins(
     person: Mapping[str, Any],
     bio: Mapping[str, Any],
+    *,
+    tier: str = "public",
+    cutoff: Any = None,
 ) -> Dict[str, Any]:
-    """Strictly project tri-origin geographic fields without conflating birth_place into native_place."""
+    """Strictly project tri-origin geographic fields with tier & cutoff filtering (never conflating birth_place into native_place)."""
     p_map = person if isinstance(person, Mapping) else {}
     b_map = bio if isinstance(bio, Mapping) else {}
 
     raw_claims: List[Dict[str, Any]] = []
     seen_claims: Set[Tuple[str, str, str, str]] = set()
-    for src in (b_map.get("origin_claims"), p_map.get("origin_claims")):
-        if isinstance(src, Sequence) and not isinstance(src, (str, bytes)):
-            for cl in src:
+    for src_claims in (b_map.get("origin_claims"), p_map.get("origin_claims")):
+        if isinstance(src_claims, Sequence) and not isinstance(src_claims, (str, bytes)):
+            for cl in src_claims:
                 if not isinstance(cl, Mapping):
                     continue
-                item = copy.deepcopy(dict(cl))
-                sig = (
-                    str(item.get("field") or item.get("kind") or "").strip().lower(),
-                    str(item.get("value") or "").strip(),
-                    str(item.get("source") or item.get("source_label") or "").strip(),
-                    str(item.get("source_page") if item.get("source_page") is not None else ""),
-                )
-                if sig in seen_claims:
+                if not _claim_visible(cl, tier=tier, cutoff=cutoff):
                     continue
-                seen_claims.add(sig)
-                raw_claims.append(item)
+                fld = str(cl.get("field") or cl.get("attribute") or cl.get("kind") or "").strip().lower()
+                val = _clean_geo_value(cl.get("value") or cl.get("place") or cl.get("unit"))
+                if not val:
+                    continue
+                src_label = str(cl.get("source") or cl.get("source_label") or cl.get("source_title") or "").strip()
+                spage = str(cl.get("source_page") if cl.get("source_page") is not None else "").strip()
+                key = (fld, val, src_label, spage)
+                if key in seen_claims:
+                    continue
+                seen_claims.add(key)
+                entry: Dict[str, Any] = {
+                    "field": fld or "unknown",
+                    "value": val,
+                    "source": src_label or None,
+                    "source_page": cl.get("source_page"),
+                }
+                if cl.get("source_url"):
+                    entry["source_url"] = cl.get("source_url")
+                if cl.get("quote_span"):
+                    entry["quote_span"] = cl.get("quote_span")
+                raw_claims.append(entry)
 
-    def _claim_fallback(field_name: str) -> Optional[str]:
-        for cl in raw_claims:
-            fk = str(cl.get("field") or cl.get("kind") or "").strip().lower()
-            if fk == field_name:
-                cleaned = _clean_geo_value(cl.get("value"))
-                if cleaned:
-                    return cleaned
-        return None
+    native_place = _clean_geo_value(b_map.get("native_place")) or _clean_geo_value(p_map.get("native_place"))
+    birth_place = _clean_geo_value(b_map.get("birth_place")) or _clean_geo_value(p_map.get("birth_place"))
+    supplying_unit = _clean_geo_value(b_map.get("supplying_unit")) or _clean_geo_value(p_map.get("supplying_unit"))
 
-    # Strict separation: native_place NEVER falls back to birth_place
-    native_place = (
-        _clean_geo_value(b_map.get("native_place"))
-        or _clean_geo_value(p_map.get("native_place"))
-        or _claim_fallback("native_place")
-    )
-    birth_place = (
-        _clean_geo_value(b_map.get("birth_place"))
-        or _clean_geo_value(p_map.get("birth_place"))
-        or _claim_fallback("birth_place")
-    )
-    supplying_unit = (
-        _clean_geo_value(b_map.get("supplying_unit"))
-        or _clean_geo_value(p_map.get("supplying_unit"))
-        or _claim_fallback("supplying_unit")
-    )
+    for cl in raw_claims:
+        fld = cl["field"]
+        if fld in ("native_place", "籍贯", "ancestral_home") and not native_place:
+            native_place = cl["value"]
+        elif fld in ("birth_place", "出生地", "birthplace") and not birth_place:
+            birth_place = cl["value"]
+        elif fld in ("supplying_unit", "输送单位", "feeder_unit") and not supplying_unit:
+            supplying_unit = cl["value"]
 
     return {
         "native_place": native_place,
@@ -328,7 +449,6 @@ def format_person_origins(
         "supplying_unit": supplying_unit,
         "origin_claims": raw_claims,
     }
-
 
 def resolve_person_primary_club_and_names(
     dataset: Any,
@@ -418,7 +538,7 @@ def attach_player_origins_to_roster(
         bio = getattr(dataset, "bio_profiles", {}).get(uid, {}) if uid else {}
         if bio and not tier_allows_internal(tier):
             bio = project_public_bio(bio)
-        origins = format_person_origins(person, bio)
+        origins = format_person_origins(person, bio, tier=tier, cutoff=getattr(dataset, '_cutoff', None))
         item.update(origins)
         out.append(item)
     return out

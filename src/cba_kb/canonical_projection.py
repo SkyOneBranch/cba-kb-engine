@@ -1696,7 +1696,7 @@ def deduplicate_cross_source_domestic_rows(
 
         org_k = _normalize_org_key_for_dedup(row)
         season = str(row.get("season") or "").strip()
-        pname = str(row.get("player") or row.get("player_name") or "").strip().casefold()
+        pname = str(row.get("player") or row.get("player_name") or row.get("player_zh") or row.get("canonical_name") or "").strip().casefold()
         if not (org_k and season and pname):
             passthrough.append(row)
             continue

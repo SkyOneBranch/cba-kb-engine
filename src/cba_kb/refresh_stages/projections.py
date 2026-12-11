@@ -839,7 +839,7 @@ def _synthesize_retired_jerseys_into_honors(
         if not isinstance(row, Mapping):
             continue
         url = str(row.get("source_url") or "").strip()
-        raw_sha = str(row.get("raw_sha256") or "").strip().lower()
+        raw_sha = str(row.get("raw_sha256") or "").strip()
         jersey_num = str(row.get("jersey_number") or "").strip()
         player_name = str(row.get("player_name") or "").strip()
         explicit_quote = str(row.get("quote_span") or "").strip()
@@ -933,13 +933,11 @@ def _synthesize_historical_head_coaches_into_honors(
     for row in rows:
         if not isinstance(row, Mapping):
             continue
-        raw_sha = str(row.get("raw_sha256") or "").strip().lower()
+        raw_sha = str(row.get("raw_sha256") or "").strip()
         quote_span = str(row.get("quote_span") or "").strip()
         coach_name = str(row.get("coach_name") or "").strip()
-        if not _HEX64_RE_REFRESH.fullmatch(raw_sha) or not quote_span or not coach_name:
-            continue
         url = str(row.get("source_url") or "").strip()
-        if url and _url_host(url) is None:
+        if _url_host(url) is None or not _HEX64_RE_REFRESH.fullmatch(raw_sha) or not quote_span or not coach_name:
             continue
         raw_org = str(row.get("organization_id") or row.get("club") or row.get("club_name") or "").strip()
         if not raw_org:
@@ -1034,15 +1032,16 @@ def deduplicate_coach_role_facets_and_guard_players(
         sea = str(mr.get("season") or "").strip()
         if not oid:
             continue
+        st_code = str(mr.get("status_code") or "").strip().upper()
+        if st_code in inactive_st:
+            continue
         uid = str(mr.get("person_uid") or mr.get("player_uid") or "").strip()
         if uid:
             active_uids[(oid, sea)].add(uid)
-            active_uids[(oid, "")].add(uid)
         for nk in ("player_name", "canonical_name", "player_zh", "name"):
             nm = str(mr.get(nk) or "").strip().casefold()
             if nm:
                 active_names[(oid, sea)].add(nm)
-                active_names[(oid, "")].add(nm)
 
     def _merge_two(base: Mapping[str, Any], inc: Mapping[str, Any]) -> Dict[str, Any]:
         merged = dict(base)
@@ -1066,6 +1065,17 @@ def deduplicate_coach_role_facets_and_guard_players(
                 merged[keep_k] = base[keep_k]
             elif _non_empty(inc.get(keep_k)) and not _non_empty(merged.get(keep_k)):
                 merged[keep_k] = inc[keep_k]
+        merged_refs: List[Any] = []
+        seen_ref_keys: set[str] = set()
+        for src_refs in (base.get("evidence_refs"), inc.get("evidence_refs")):
+            if isinstance(src_refs, list):
+                for ref in src_refs:
+                    rkey = json.dumps(ref, sort_keys=True, ensure_ascii=False) if isinstance(ref, (dict, list)) else str(ref)
+                    if rkey not in seen_ref_keys:
+                        seen_ref_keys.add(rkey)
+                        merged_refs.append(ref)
+        if merged_refs:
+            merged["evidence_refs"] = merged_refs
         if base.get("has_institutional_discrepancy") or inc.get("has_institutional_discrepancy"):
             merged["has_institutional_discrepancy"] = True
         return merged
@@ -1091,8 +1101,8 @@ def deduplicate_coach_role_facets_and_guard_players(
             # Guard: active domestic player concurrently serving on staff cannot be promoted to HEAD_COACH
             # unless an explicit head coach appointment is present.
             is_active_player = (
-                (uid and (uid in active_uids.get((org_id, sea), set()) or uid in active_uids.get((org_id, ""), set())))
-                or (nm and (nm in active_names.get((org_id, sea), set()) or nm in active_names.get((org_id, ""), set())))
+                (bool(uid) and (uid in active_uids.get((org_id, sea), set()) or (not sea and uid in active_uids.get((org_id, ""), set()))))
+                or (bool(nm) and (nm in active_names.get((org_id, sea), set()) or (not sea and nm in active_names.get((org_id, ""), set()))))
             )
             if is_active_player and not row.get("explicit_head_coach_appointment"):
                 r_code = normalize_coach_role_code(

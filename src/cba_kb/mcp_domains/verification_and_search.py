@@ -626,7 +626,12 @@ class _VerificationAndSearchMixin:
                               [alias.get("alias")] if isinstance(alias, Mapping)
                               and cutoff.includes(alias.get("known_time")) else [])
                  if isinstance(name, str)
-             ], "current_club": None, "primary_club": None}
+             ],
+             "origin_claims": [
+                 cl for cl in (person.get("origin_claims") or ())
+                 if isinstance(cl, Mapping) and cutoff.includes(cl.get("known_time"))
+             ],
+             "current_club": None, "primary_club": None}
             for person in avail_persons
         ]
         view._person_by_uid = {person["person_uid"]: person for person in view.persons if person.get("person_uid")}
@@ -747,6 +752,7 @@ class _VerificationAndSearchMixin:
             source_page=args.get("source_page"),
             page_number=args.get("page_number"),
             context_window=int(args.get("context_window") if args.get("context_window") is not None else 1),
+            cutoff=self._cutoff,
         )
 
     def tool_list_changes(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:

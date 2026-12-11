@@ -187,20 +187,21 @@ _REDACTED_LINK_RE = re.compile(
 
 
 
-_REL_ATTR_RE = re.compile(r'(\b(?:href|src)=")([^"]+)(")')
+_REL_ATTR_RE = re.compile(r"""(?<![\w-])((?:href|src)\s*=\s*)(["'])([^"']+)(\2)""", re.IGNORECASE)
 
 
 def _rebase_relative_links_deeper(html_text: str) -> str:
-    """Rebase relative href/src attributes by one extra directory level."""
+    """Rebase relative href/src attributes by one extra directory level (ignoring data-href etc.)."""
     def _repl(match: re.Match) -> str:
-        prefix, url, suffix = match.group(1), match.group(2), match.group(3)
-        lower = url.lower()
+        attr_eq, quote, url, end_quote = match.group(1), match.group(2), match.group(3), match.group(4)
+        stripped = url.strip()
+        lower = stripped.lower()
         if (
-            not url
+            not stripped
             or lower.startswith(("http://", "https://", "//", "#", "mailto:", "tel:", "data:", "javascript:", "/"))
         ):
             return match.group(0)
-        return f"{prefix}../{url}{suffix}"
+        return f"{attr_eq}{quote}../{stripped}{end_quote}"
 
     return _REL_ATTR_RE.sub(_repl, html_text)
 

@@ -30,7 +30,7 @@ from .roster_and_origins import (
     collect_club_linked_content,
     compute_contract_distribution,
     format_person_origins,
-    is_inactive_foreign_row,
+    resolve_active_foreign_rows,
     resolve_person_primary_club_and_names,
 )
 from .upstream_health import probe_upstream_collector_health
@@ -668,7 +668,7 @@ class _EntityAndRosterMixin:
                     continue
                 _seen_tkeys.add(_tk)
                 _dedup_tenures.append(dict(_t))
-            _origins = format_person_origins(person, bio)
+            _origins = format_person_origins(person, bio, tier=tier, cutoff=self._cutoff)
             _prim_club, _eng_name, _bilingual_aliases = resolve_person_primary_club_and_names(self, person, bio)
             result["summary"] = {
                 "person_uid": uid,
@@ -708,7 +708,7 @@ class _EntityAndRosterMixin:
         if "bio" in sections:
             bio_out = copy.deepcopy(bio)
             if isinstance(bio_out, dict):
-                _bio_origins = format_person_origins(person, bio)
+                _bio_origins = format_person_origins(person, bio, tier=tier, cutoff=self._cutoff)
                 _has_any_origin = any(
                     _bio_origins.get(k) for k in ("native_place", "birth_place", "supplying_unit", "origin_claims")
                 )
@@ -1001,8 +1001,6 @@ class _EntityAndRosterMixin:
                 r for r in active_domestic
                 if not _superseded_by_inactive(r, inactive_domestic_ts_by_uid, inactive_domestic_ts_by_name)
             ]
-        inactive_foreign_uids = set(inactive_foreign_ts_by_uid)
-        inactive_foreign_names = set(inactive_foreign_ts_by_name)
 
         # Supplement from master_rows / foreign_rows (using pre-built index when available)
         if not active_domestic:
@@ -1025,8 +1023,6 @@ class _EntityAndRosterMixin:
         for frow in foreign_source:
             if not record_visible_to_tier(frow, tier):
                 continue
-            if is_inactive_foreign_row(frow):
-                continue
             if indexed_rows is None:
                 if not (
                     self._club_matches(frow.get("organization_id"), club_query)
@@ -1037,8 +1033,7 @@ class _EntityAndRosterMixin:
                     continue
             if _superseded_by_inactive(frow, inactive_foreign_ts_by_uid, inactive_foreign_ts_by_name):
                 continue
-            clean_frow = {k: v for k, v in frow.items() if k != "_index_source"}
-            active_foreign.append(copy.deepcopy(clean_frow))
+            active_foreign.append(copy.deepcopy({k: v for k, v in frow.items() if k != "_index_source"}))
 
         # Deduplicate active_domestic & active_foreign: confirmed PERS-* UIDs never merge by name alone (INV-13 / F5)
         def _dedup_active_list(rows_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1071,8 +1066,8 @@ class _EntityAndRosterMixin:
             return out_list
 
         active_domestic = _dedup_active_list(active_domestic)
-        active_foreign = annotate_foreign_identity_tracks(
-            _dedup_active_list([r for r in active_foreign if not is_inactive_foreign_row(r)])
+        active_foreign = resolve_active_foreign_rows(
+            active_foreign, default_org_id=org_id, default_season=season,
         )
         contract_dist = compute_contract_distribution(active_domestic, active_foreign, ledger_entries=ledger_entries)
         if include_origins:

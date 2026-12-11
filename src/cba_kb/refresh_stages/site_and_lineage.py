@@ -533,7 +533,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
 
         for mr in master_rows:
             if isinstance(mr, Mapping) and str(mr.get("organization_id") or "").strip() == oid and str(mr.get("season") or "").strip() == target_season and mr.get("is_current_active") is not False and str(mr.get("person_uid") or "").strip():
-                if str(mr.get("status") or "ACTIVE").strip().upper() in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED", ""}:
+                mr_st = str(mr.get("status") or mr.get("status_code") or mr.get("registration_status") or "ACTIVE").strip().upper()
+                if mr_st in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED", ""}:
                     active_uids.add(str(mr["person_uid"]).strip())
 
         for pcard in all_person_cards:
@@ -787,11 +788,14 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 minor_uids=_ppv_grass_uids,
                 minor_names=_ppv_grass_names,
             )
+        from ..mcp_domains.roster_and_origins import format_person_origins
+        _ppv_origins = format_person_origins(p, bio_profiles.get(uid, {}) if isinstance(bio_profiles, Mapping) else {}, tier="public")
         return {
             "person_uid": uid,
             "display_name": str(p.get("canonical_name") or ""),
             "birth_date": None if is_grass else p.get("birth_date"),
             "current_club": p.get("current_club"),
+            **_ppv_origins,
             "display_role": display_role_zh(
                 p.get("primary_role")
                 or ((p.get("roles") or [None])[0])

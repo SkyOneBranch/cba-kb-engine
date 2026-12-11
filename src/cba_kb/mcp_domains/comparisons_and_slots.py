@@ -10,12 +10,22 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _valid_sourced_url(raw_url: Any) -> bool:
+    from urllib.parse import urlsplit
+
+    u = str(raw_url or "").strip()
+    if not u:
+        return False
+    parsed = urlsplit(u)
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+
+
 def _valid_sourced_sha(raw_sha: Any, verified_shas: Optional[Set[str] | frozenset[str]]) -> bool:
     sha = str(raw_sha or "").strip()
     if not _HEX64_RE.fullmatch(sha):
         return False
     if verified_shas is not None:
-        return sha in {str(s).strip().lower() for s in verified_shas}
+        return sha in {str(s).strip() for s in verified_shas}
     return True
 
 
@@ -32,6 +42,7 @@ def build_club_honest_slots(
         for x in (entry.get("retired_jerseys") or ())
         if isinstance(x, Mapping)
         and _valid_sourced_sha(x.get("raw_sha256"), verified_shas)
+        and _valid_sourced_url(x.get("source_url"))
         and str(x.get("quote_span") or "").strip()
     ]
     hhc_items = [
@@ -39,6 +50,7 @@ def build_club_honest_slots(
         for x in (entry.get("historical_head_coaches") or ())
         if isinstance(x, Mapping)
         and _valid_sourced_sha(x.get("raw_sha256"), verified_shas)
+        and _valid_sourced_url(x.get("source_url"))
         and str(x.get("quote_span") or "").strip()
     ]
 
@@ -421,9 +433,29 @@ def apply_consensus_guardrail(
         return None
     if _is_pregame_consensus_snapshot(out):
         out["epistemic_status"] = "REFERENCE_BENCHMARK"
-    if is_public and isinstance(out.get("short_excerpt"), str) and len(out["short_excerpt"]) > PUBLIC_EXCERPT_MAX_CHARS:
-        out["short_excerpt"] = truncate_public_excerpt(out["short_excerpt"])
+    if is_public:
+        for tk in ("short_excerpt", "snippet"):
+            if isinstance(out.get(tk), str) and len(out[tk]) > PUBLIC_EXCERPT_MAX_CHARS:
+                out[tk] = truncate_public_excerpt(out[tk])
     return out
+
+
+def _published_sort_key(raw_ts: Any) -> Tuple[int, float, str]:
+    from datetime import datetime, timezone
+
+    text = str(raw_ts or "").strip()
+    if not text:
+        return (1, float("inf"), "")
+    norm = text.replace("Z", "+00:00") if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return (0, dt.timestamp(), text)
+    except ValueError:
+        return (0, float("inf"), text)
 
 
 def fold_envelopes_by_origin_source_key(
@@ -444,14 +476,10 @@ def fold_envelopes_by_origin_source_key(
 
     ordered_out: List[Tuple[int, Dict[str, Any]]] = list(passthrough)
     for okey, members in groups.items():
-        # Earliest published_at (non-empty) wins as primary; preserve original index as tie-breaker
+        # Earliest UTC-parsed published_at wins as primary; preserve original index as tie-breaker
         members_sorted = sorted(
             members,
-            key=lambda pair: (
-                0 if str(pair[1].get("published_at") or "").strip() else 1,
-                str(pair[1].get("published_at") or ""),
-                pair[0],
-            ),
+            key=lambda pair: (*_published_sort_key(pair[1].get("published_at")), pair[0]),
         )
         primary_idx, primary = members_sorted[0]
         reposts = [m for _, m in members_sorted[1:]]
