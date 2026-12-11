@@ -372,18 +372,23 @@ def _discover_instance_inputs(instance: Instance) -> Dict[str, Any]:
     # 12. REQ-272 E4: Modern staging/ & shards/ projection alignment
     person_registry_doc: Optional[Dict[str, Any]] = None
     modern_observed_until: Optional[str] = None
-    modern_dirs = [
-        d
-        for d in (
-            instance.data_root / "staging",
-            instance.data_root / "shards",
-            instance.root / "staging",
-            instance.root / "shards",
-        )
-        if d.is_dir()
-    ]
+    # Precedence: legacy CSV < root/shards < data_root/shards < root/staging < data_root/staging.
+    # Iterate in ascending precedence so newer staging/ strictly overrides stale shards/ and legacy CSVs.
+    modern_dirs: List[Path] = []
+    seen_mdirs: set[Path] = set()
+    for d in (
+        instance.root / "shards",
+        instance.data_root / "shards",
+        instance.root / "staging",
+        instance.data_root / "staging",
+    ):
+        if d.is_dir():
+            resolved_d = d.resolve()
+            if resolved_d not in seen_mdirs:
+                seen_mdirs.add(resolved_d)
+                modern_dirs.append(d)
     for mdir in modern_dirs:
-        if person_registry_doc is None and (mdir / "person_registry.json").is_file():
+        if (mdir / "person_registry.json").is_file():
             try:
                 loaded_pr = json.loads((mdir / "person_registry.json").read_text(encoding="utf-8"))
                 if isinstance(loaded_pr, dict) and isinstance(loaded_pr.get("persons"), list):

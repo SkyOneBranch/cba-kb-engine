@@ -888,7 +888,11 @@ _NON_PLAYER_ROLES = frozenset({"CHRONICLER", "JOURNALIST", "REPORTER", "MEDIA", 
 _PERS_UID_RE = re.compile(r"\bPERS-[A-Za-z0-9_-]+\b")
 _MAX_SNOWBALL_CARD_BYTES = 2 * 1024 * 1024
 _OWNER_META_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:person_uid|subject_uid|card_owner_uid|uid|主体UID|球员UID|人物UID|唯一标识)(?:\*\*)?\s*[:：]\s*(.+)$",
+    r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:person_uid|person\s+uid|subject_uid|card_owner_uid|uid|主体UID|球员UID|人物UID|唯一标识)(?:\*\*)?\s*[:：]\s*(.+)$",
+    re.IGNORECASE,
+)
+_SEASON_META_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:season|target_season|赛季|覆盖赛季)(?:\*\*)?\s*[:：]\s*([0-9]{4}-[0-9]{4})\b",
     re.IGNORECASE,
 )
 
@@ -919,50 +923,103 @@ def _read_drive_card_bytes(drive: Any, file_id: str) -> tuple[Optional[bytes], b
     return (None, False)
 
 
-def _extract_card_owner_uid(text: str) -> tuple[Optional[str], bool]:
-    """Extract card owner PERS-* UID strictly from explicit frontmatter/header/metadata lines.
+def _extract_card_header_metadata(text: str) -> tuple[Optional[str], bool, Optional[str]]:
+    """Extract card owner PERS-* UID and verified season strictly from frontmatter, top header, or audit drawer.
 
-    Never promotes arbitrary PERS-* body citations to card owner. Returns (owner_uid, has_conflict).
+    Never reads fenced code blocks, HTML comments, or ordinary body sections.
+    Returns (owner_uid, has_conflict, header_season).
     """
     lines = text.splitlines()
     explicit_uids: list[str] = []
+    explicit_seasons: list[str] = []
+
+    def _collect_meta_line(line_str: str) -> None:
+        m_meta = _OWNER_META_LINE_RE.match(line_str)
+        if m_meta:
+            for uid in _PERS_UID_RE.findall(m_meta.group(1)):
+                if uid not in explicit_uids:
+                    explicit_uids.append(uid)
+        m_season = _SEASON_META_LINE_RE.match(line_str)
+        if m_season:
+            s_val = m_season.group(1)
+            if s_val not in explicit_seasons:
+                explicit_seasons.append(s_val)
 
     # 1. YAML frontmatter (if present at top of file)
     idx = 0
     if lines and lines[0].strip() == '---':
         idx = 1
         while idx < len(lines) and lines[idx].strip() != '---':
-            m_meta = _OWNER_META_LINE_RE.match(lines[idx])
-            if m_meta:
-                for uid in _PERS_UID_RE.findall(m_meta.group(1)):
-                    if uid not in explicit_uids:
-                        explicit_uids.append(uid)
+            _collect_meta_line(lines[idx])
             idx += 1
         idx += 1
 
-    # 2. Explicit owner metadata lines & top H1 title line
+    # 2. Top header block (before first ## section) & explicit audit-drawer <details> block;
+    #    strictly skip fenced code blocks and HTML comments everywhere.
+    in_header = True
+    in_audit_drawer = False
+    in_fence = False
+    fence_marker = ''
+    in_html_comment = False
     seen_h1 = False
+
     for line in lines[idx:]:
         stripped = line.strip()
         if not stripped:
             continue
-        if not seen_h1 and stripped.startswith('# '):
-            seen_h1 = True
-            for uid in _PERS_UID_RE.findall(stripped):
-                if uid not in explicit_uids:
-                    explicit_uids.append(uid)
+        # Track HTML comments
+        if in_html_comment:
+            if '-->' in stripped:
+                in_html_comment = False
             continue
-        m_meta = _OWNER_META_LINE_RE.match(line)
-        if m_meta:
-            for uid in _PERS_UID_RE.findall(m_meta.group(1)):
-                if uid not in explicit_uids:
-                    explicit_uids.append(uid)
+        if stripped.startswith('<!--'):
+            if '-->' not in stripped:
+                in_html_comment = True
+            continue
+        # Track fenced code blocks (``` or ~~~)
+        if in_fence:
+            if stripped.startswith(fence_marker):
+                in_fence = False
+                fence_marker = ''
+            continue
+        if stripped.startswith('```') or stripped.startswith('~~~'):
+            in_fence = True
+            fence_marker = '```' if stripped.startswith('```') else '~~~'
+            continue
+        # Track renderer audit drawer
+        if stripped.startswith('<details') and 'audit-drawer' in stripped:
+            in_audit_drawer = True
+            continue
+        if in_audit_drawer and stripped.startswith('</details>'):
+            in_audit_drawer = False
+            continue
+        # First ## heading terminates top header block
+        if in_header and stripped.startswith('##'):
+            in_header = False
+            continue
 
+        if in_header:
+            if not seen_h1 and stripped.startswith('# '):
+                seen_h1 = True
+                for uid in _PERS_UID_RE.findall(stripped):
+                    if uid not in explicit_uids:
+                        explicit_uids.append(uid)
+                continue
+            _collect_meta_line(line)
+        elif in_audit_drawer:
+            _collect_meta_line(line)
+
+    header_season = explicit_seasons[0] if len(explicit_seasons) == 1 else None
     if len(explicit_uids) > 1:
-        return (None, True)
+        return (None, True, header_season)
     if len(explicit_uids) == 1:
-        return (explicit_uids[0], False)
-    return (None, False)
+        return (explicit_uids[0], False, header_season)
+    return (None, False, header_season)
+
+
+def _extract_card_owner_uid(text: str) -> tuple[Optional[str], bool]:
+    uid, conflict, _season = _extract_card_header_metadata(text)
+    return (uid, conflict)
 
 
 def plan_and_clean_snowball_duplicates(
@@ -1058,8 +1115,11 @@ def plan_and_clean_snowball_duplicates(
             continue
         resolved_uid: Optional[str] = None
         has_conflict = False
+        header_season: Optional[str] = None
         if raw_b is not None:
-            resolved_uid, has_conflict = _extract_card_owner_uid(raw_b.decode('utf-8', errors='replace'))
+            resolved_uid, has_conflict, header_season = _extract_card_header_metadata(
+                raw_b.decode('utf-8', errors='replace')
+            )
         if has_conflict:
             kept_files.append({
                 'id': item_id,
@@ -1087,7 +1147,7 @@ def plan_and_clean_snowball_duplicates(
                 })
                 continue
 
-        season_scope = parsed_fn[2] if parsed_fn is not None else ''
+        season_scope = parsed_fn[2] if parsed_fn is not None else (header_season or '')
         meta = {
             'id': item_id,
             'name': item_name,
@@ -1105,9 +1165,11 @@ def plan_and_clean_snowball_duplicates(
             })
             archived_ids.add(item_id)
             continue
-        if resolved_uid:
+        if resolved_uid and season_scope:
             cards_by_scope.setdefault((resolved_uid, season_scope), []).append(meta)
         else:
+            if resolved_uid and not season_scope:
+                meta['skipped_reason'] = 'UNKNOWN_SEASON_SCOPE'
             kept_files.append(meta)
 
     for (uid, _season_scope), group in sorted(cards_by_scope.items()):

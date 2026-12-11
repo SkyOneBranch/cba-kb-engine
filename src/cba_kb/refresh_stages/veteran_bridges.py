@@ -173,9 +173,18 @@ def _run_unambiguous_coach_seat_backfill(
                 s_role = str(rec.get("role_code") or rec.get("role") or "").strip().upper()
                 if not s_org or not s_season or not s_role:
                     continue
+                if "PLAYER" in s_role or not (
+                    "COACH" in s_role
+                    or s_role in {"STAFF", "TEAM_STAFF", "TECHNICAL_ADVISOR"}
+                    or any(tok in s_role for tok in ("教练", "主帅", "助教"))
+                ):
+                    continue
+                ev_orgs_all = coach_evidence_orgs.get((matched_uid, s_season), set())
+                if ev_orgs_all and s_org not in ev_orgs_all:
+                    continue
                 colliding_orgs = unbound_orgs_by_name_season.get((cname, s_season), set())
                 if len(colliding_orgs) > 1:
-                    ev_orgs = coach_evidence_orgs.get((matched_uid, s_season), set()) & colliding_orgs
+                    ev_orgs = ev_orgs_all & colliding_orgs
                     if len(ev_orgs) != 1 or s_org not in ev_orgs:
                         continue
                 rec["person_uid"] = matched_uid

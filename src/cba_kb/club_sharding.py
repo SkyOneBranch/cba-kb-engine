@@ -390,9 +390,46 @@ def load_sharded_file_map(
     return _load_manifest_members(root, _parse_manifest(_local_manifest(root)), clubs)
 
 
+_PPV_ALLOWED_REL_SOURCES = frozenset({"OFFICIAL_ANNOUNCEMENT", "SELF_STATEMENT"})
+
+
+def _validate_public_ppv_doc(ppv_doc: Any) -> None:
+    """Validate public_projection_view.json schema and public-safe social/relationship authorization."""
+    if not isinstance(ppv_doc, Mapping) or not isinstance(ppv_doc.get("persons"), list):
+        raise ValueError("INVALID_SHARD_PPV_SCHEMA")
+    for p in ppv_doc["persons"]:
+        if not isinstance(p, Mapping):
+            raise ValueError("INVALID_SHARD_PPV_SCHEMA")
+        for sp in p.get("social_profiles") or ():
+            if not isinstance(sp, Mapping):
+                raise ValueError("SHARD_PPV_UNAUTHORIZED_SOCIAL")
+            status = str(sp.get("account_status") or "").strip().upper()
+            vis = str(sp.get("visibility") or "public_safe").strip().lower()
+            rights = str(sp.get("usage_rights_stage") or "").strip().upper()
+            if status != "HUMAN_VERIFIED" or vis == "internal_full" or (rights and rights != "PUBLIC_QUOTE_ALLOWED"):
+                raise ValueError("SHARD_PPV_UNAUTHORIZED_SOCIAL")
+        for rel in p.get("relationships") or ():
+            if not isinstance(rel, Mapping):
+                raise ValueError("SHARD_PPV_UNAUTHORIZED_RELATIONSHIP")
+            vis = str(rel.get("visibility") or "public_safe").strip().lower()
+            src_type = str(rel.get("source_type") or "").strip().upper()
+            sha = str(rel.get("raw_sha256") or "").strip()
+            quote = str(rel.get("quote_span") or "").strip()
+            if (
+                vis == "internal_full"
+                or src_type not in _PPV_ALLOWED_REL_SOURCES
+                or not re.fullmatch(r"[A-Fa-f0-9]{64}", sha)
+                or not quote
+            ):
+                raise ValueError("SHARD_PPV_UNAUTHORIZED_RELATIONSHIP")
+
+
 def _verify_manifest_ppv(root: Path, manifest: Mapping[str, Any]) -> None:
     ppv_meta = manifest.get("public_projection_view")
+    default_ppv = root / "public_projection_view.json"
     if ppv_meta is None:
+        if default_ppv.exists() or default_ppv.is_symlink():
+            raise ValueError("SHARD_PPV_UNATTESTED_ORPHAN")
         return
     if not isinstance(ppv_meta, Mapping):
         raise ValueError("INVALID_SHARD_PPV_ENTRY")
@@ -403,9 +440,15 @@ def _verify_manifest_ppv(root: Path, manifest: Mapping[str, Any]) -> None:
     ppv_path = root / rel
     if ppv_path.is_symlink() or not ppv_path.is_file():
         raise ValueError("SHARD_PPV_MISSING")
-    actual = hashlib.sha256(ppv_path.read_bytes()).hexdigest()
+    raw_bytes = ppv_path.read_bytes()
+    actual = hashlib.sha256(raw_bytes).hexdigest()
     if actual != digest.lower():
         raise ValueError("SHARD_PPV_SHA256_MISMATCH")
+    try:
+        ppv_doc = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("INVALID_SHARD_PPV_SCHEMA") from exc
+    _validate_public_ppv_doc(ppv_doc)
 
 
 def _load_manifest_members(root: Path, manifest: dict, clubs: Optional[Sequence[str]]) -> dict[str, bytes]:

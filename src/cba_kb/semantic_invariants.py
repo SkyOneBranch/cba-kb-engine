@@ -1701,23 +1701,33 @@ def run_semantic_invariants(
 
     _ppv_sources: List[tuple[str, Sequence[Mapping[str, Any]]]] = [("ppv", ppv_persons_list)]
     _shards_ppv_path = shards_dir / "public_projection_view.json"
-    if _shards_ppv_path.is_file():
+    if _shards_ppv_path.exists() or _shards_ppv_path.is_symlink():
         try:
-            _shards_ppv_raw = _shards_ppv_path.read_bytes()
-            _shards_ppv_doc = json.loads(_shards_ppv_raw.decode("utf-8"))
-            if isinstance(_shards_ppv_doc, Mapping) and isinstance(_shards_ppv_doc.get("persons"), list):
-                _ppv_sources.append(("shards_ppv", _shards_ppv_doc["persons"]))
-            _manifest_path = shards_dir / "shard_manifest.json"
-            if _manifest_path.is_file():
-                _man_doc = json.loads(_manifest_path.read_text(encoding="utf-8"))
-                _ppv_entry = _man_doc.get("public_projection_view") if isinstance(_man_doc, Mapping) else None
-                _expected_sha = str((_ppv_entry or {}).get("sha256") or "").strip().lower() if isinstance(_ppv_entry, Mapping) else ""
-                _actual_sha = hashlib.sha256(_shards_ppv_raw).hexdigest()
-                if not _expected_sha or _actual_sha != _expected_sha:
-                    _add_violation("INV-18", "shards_ppv_manifest_sha256_mismatch")
+            if _shards_ppv_path.is_symlink() or not _shards_ppv_path.is_file():
+                _add_violation("INV-18", "shards_ppv_invalid_file")
+            else:
+                _shards_ppv_raw = _shards_ppv_path.read_bytes()
+                _shards_ppv_doc = json.loads(_shards_ppv_raw.decode("utf-8"))
+                if isinstance(_shards_ppv_doc, Mapping) and isinstance(_shards_ppv_doc.get("persons"), list):
+                    _ppv_sources.append(("shards_ppv", _shards_ppv_doc["persons"]))
+                    if _shards_ppv_doc["persons"] != ppv_persons_list:
+                        _add_violation("INV-18", "shards_ppv_diverges_from_root_ppv")
+                else:
+                    _add_violation("INV-18", "shards_ppv_invalid_schema")
+                _manifest_path = shards_dir / "shard_manifest.json"
+                if _manifest_path.is_file():
+                    _man_doc = json.loads(_manifest_path.read_text(encoding="utf-8"))
+                    _ppv_entry = _man_doc.get("public_projection_view") if isinstance(_man_doc, Mapping) else None
+                    _expected_sha = str((_ppv_entry or {}).get("sha256") or "").strip().lower() if isinstance(_ppv_entry, Mapping) else ""
+                    _actual_sha = hashlib.sha256(_shards_ppv_raw).hexdigest()
+                    if not _expected_sha:
+                        _add_violation("INV-18", "shards_ppv_orphan_unlisted")
+                    elif _actual_sha != _expected_sha:
+                        _add_violation("INV-18", "shards_ppv_manifest_sha256_mismatch")
         except Exception:
             _add_violation("INV-18", "shards_ppv_unreadable_or_corrupt")
 
+    _allowed_rel_src = frozenset({"OFFICIAL_ANNOUNCEMENT", "SELF_STATEMENT"})
     for _ppv_tag, _ppv_rows in _ppv_sources:
         for _pp in _ppv_rows:
             if not isinstance(_pp, Mapping):
@@ -1731,9 +1741,30 @@ def run_semantic_invariants(
                     _add_violation("INV-18", f"grassroots_social_in_{_ppv_tag}:{_pp_uid}")
                 if _pp.get("relationships"):
                     _add_violation("INV-18", f"grassroots_relationship_in_{_ppv_tag}:{_pp_uid}")
+            for _sp in _pp.get("social_profiles") or ():
+                if not isinstance(_sp, Mapping):
+                    _add_violation("INV-18", f"unauthorized_social_in_{_ppv_tag}:{_pp_uid}")
+                    continue
+                _sp_status = str(_sp.get("account_status") or "").strip().upper()
+                _sp_vis = str(_sp.get("visibility") or "public_safe").strip().lower()
+                _sp_rights = str(_sp.get("usage_rights_stage") or "").strip().upper()
+                if _sp_status != "HUMAN_VERIFIED" or _sp_vis == "internal_full" or (_sp_rights and _sp_rights != "PUBLIC_QUOTE_ALLOWED"):
+                    _add_violation("INV-18", f"unauthorized_social_in_{_ppv_tag}:{_pp_uid}:{_sp_status or 'MISSING'}")
             for _rel in _pp.get("relationships") or ():
                 if not isinstance(_rel, Mapping):
+                    _add_violation("INV-18", f"unauthorized_relationship_in_{_ppv_tag}:{_pp_uid}")
                     continue
+                _rel_vis = str(_rel.get("visibility") or "public_safe").strip().lower()
+                _rel_src = str(_rel.get("source_type") or "").strip().upper()
+                _rel_sha = str(_rel.get("raw_sha256") or "").strip()
+                _rel_q = str(_rel.get("quote_span") or "").strip()
+                if (
+                    _rel_vis == "internal_full"
+                    or _rel_src not in _allowed_rel_src
+                    or not re.fullmatch(r"[A-Fa-f0-9]{64}", _rel_sha)
+                    or not _rel_q
+                ):
+                    _add_violation("INV-18", f"unauthorized_relationship_in_{_ppv_tag}:{_pp_uid}")
                 _ruid = str(_rel.get("related_person_uid") or "").strip()
                 _rname = str(_rel.get("related_person_name") or "").strip()
                 if _ruid in _grass_uids or _ruid.upper().startswith("PERS-GRASS-") or (_rname and _rname in _grass_names):
