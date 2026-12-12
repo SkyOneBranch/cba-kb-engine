@@ -1042,8 +1042,8 @@ def test_req272_e4_snowball_modern_projection_numeric_team_mapping_and_drive_cle
 
 def test_req272_e5_version_and_module_line_ceiling_guard() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.7.3"
-    assert cba_kb.__version__ == "2.7.3"
+    assert pyproject["project"]["version"] == "2.7.4"
+    assert cba_kb.__version__ == "2.7.4"
 
     pipeline_lines = len((SRC_PKG / "refresh_stages" / "pipeline.py").read_text(encoding="utf-8").splitlines())
     entity_lines = len((SRC_PKG / "mcp_domains" / "entity_and_roster.py").read_text(encoding="utf-8").splitlines())
