@@ -380,7 +380,7 @@ def run_semantic_invariants(
         manifest = _parse_manifest(_local_manifest(shards_dir))
         if not _is_attested(manifest, attestation_key):
             raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
-        files = _load_manifest_members(shards_dir, manifest, None)
+        files = _load_manifest_members(shards_dir, manifest, None, attestation_key=attestation_key)
         ds = KnowledgeDataset._from_file_map(files, audited_shards=True)
     else:
         ds = KnowledgeDataset.from_sharded_dir(shards_dir)

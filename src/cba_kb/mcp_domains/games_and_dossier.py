@@ -579,6 +579,7 @@ class _GamesAndDossierMixin:
             "found": True,
             "recipient_tier": effective_recipient_tier,
             "game_id": gid,
+            "ruleset_version": self._ruleset_version(m_season),
             "match_header": match_header,
             "quarter_scores": norm_qs,
             "team_totals": analytics["team_totals"],

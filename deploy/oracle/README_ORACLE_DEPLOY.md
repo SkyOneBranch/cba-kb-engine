@@ -11,6 +11,7 @@ CBA_KB_SHARD_ATTESTATION_KEY_FILE=/etc/cba-kb/shard_attestation.key
 CBA_KB_MCP_ACL_PATH=/etc/cba-kb/mcp_acl.json
 CBA_KB_MCP_ADMIN_CREDENTIAL=<ADMIN_CREDENTIAL_PLACEHOLDER>
 CBA_KB_DEMAND_LEDGER=/opt/cba-kb/instance/logs/demand_ledger.jsonl
+CBA_KB_APPROVED_RUNTIME_DIR=/opt/cba-kb/instance/runtime/approved
 ```
 
 Both `cba-kb-mcp.service` and `cba-kb-engine-refresh.service` run as `cbakb:cbakb` and share `CBA_KB_SHARD_ATTESTATION_KEY_FILE` so hot-reloaded shards always verify with `audited_shards == True`.

@@ -169,13 +169,14 @@ def probe_upstream_collector_health(
         "last_error_class": None,
         "last_error_detail": None,
         "is_degraded": False,
+        "domain_slo": None,
     }
 
     candidates: List[Path] = []
     env_dir = os.environ.get("CBA_KB_APPROVED_RUNTIME_DIR", "").strip()
     if env_dir:
         candidates.append(Path(env_dir))
-    else:
+    if True:
         if approved_dir is not None:
             ap = Path(approved_dir)
             candidates.append(ap)
@@ -195,11 +196,18 @@ def probe_upstream_collector_health(
                 pass
         if shard_dir is not None:
             sd = Path(shard_dir)
-            candidates.append(sd.parent.parent / "approved")
-            candidates.append(sd.parent / "approved")
+            candidates.extend([
+                sd.parent.parent / "approved",
+                sd.parent / "approved",
+                sd.parent.parent.parent / "approved",
+            ])
             try:
                 sd_res = sd.resolve()
-                candidates.extend([sd_res.parent.parent / "approved", sd_res.parent / "approved"])
+                candidates.extend([
+                    sd_res.parent.parent / "approved",
+                    sd_res.parent / "approved",
+                    sd_res.parent.parent.parent / "approved",
+                ])
             except OSError:
                 pass
 
@@ -320,6 +328,9 @@ def probe_upstream_collector_health(
     if not cf_invalid and last_status == "SUCCEEDED" and consecutive_failures == 0:
         is_degraded = False
 
+    from .rulesets_and_slo import extract_desensitized_domain_slo
+
+    domain_slo = extract_desensitized_domain_slo(health_doc, _sanitize_upstream_error_token)
     out: Dict[str, Any] = {
         "last_status": last_status,
         "consecutive_failures": consecutive_failures,
@@ -328,6 +339,7 @@ def probe_upstream_collector_health(
         "last_error_class": last_error_class,
         "last_error_detail": last_error_detail,
         "is_degraded": is_degraded,
+        "domain_slo": domain_slo,
     }
     if consecutive_failures_truncated:
         out["consecutive_failures_truncated"] = True

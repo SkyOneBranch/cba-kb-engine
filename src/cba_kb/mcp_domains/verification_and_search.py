@@ -726,17 +726,14 @@ class _VerificationAndSearchMixin:
         return view, gaps
 
     def _ruleset_version(self, season: str) -> str:
-        rows = [
-            row for row in self.rulesets if row.get("season") == season
-            and isinstance(row.get("ruleset_version"), str)
-            and known_instant(row.get("known_time")) is not None
-            and (self._cutoff is None or self._cutoff.includes(row.get("known_time")))
-        ]
-        if not rows:
-            return "UNKNOWN"
-        latest = max(known_instant(row["known_time"]) for row in rows)
-        versions = {row["ruleset_version"] for row in rows if known_instant(row["known_time"]) == latest}
-        return next(iter(versions)) if len(versions) == 1 else "UNKNOWN"
+        from .rulesets_and_slo import resolve_ruleset_version
+
+        return resolve_ruleset_version(
+            self.rulesets,
+            season,
+            cutoff=self._cutoff,
+            fallback_observed_until=getattr(self, "observed_until", None),
+        )
 
     def tool_search_evidence(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
         from ..evidence_search import search_evidence_corpus

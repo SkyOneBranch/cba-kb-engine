@@ -1,0 +1,86 @@
+{
+  "schema": "cba-kb.cross-repo-contract.v3",
+  "contract_version": "3.0.0",
+  "upstream_collector_min_version": "1.0.3",
+  "engine_min_version": "2.7.4",
+  "transport": "immutable_snapshot_and_one_way_jsonl",
+  "core_snapshot_members": [
+    "manifest.json",
+    "operational_checkpoint.json",
+    "organization_profiles.json",
+    "person_registry.json",
+    "person_bio_profiles.json",
+    "club_season_roster_ledger.json",
+    "master_rows.jsonl",
+    "foreign_rows.jsonl",
+    "career_stats.json",
+    "domain_coverage.json"
+  ],
+  "extended_snapshot_members": [
+    "ruleset_versions.jsonl",
+    "match_results.jsonl",
+    "physical_combine_metrics.jsonl",
+    "person_relationships.jsonl",
+    "evidence_chunks.jsonl",
+    "content_envelopes.jsonl",
+    "resolver_decisions.jsonl",
+    "identity_unmerge_ledger.jsonl",
+    "grassroots_registrations_2025.jsonl",
+    "source_health.json",
+    "runs.jsonl"
+  ],
+  "ruleset_versions_contract": {
+    "file": "ruleset_versions.jsonl",
+    "supported_fields": [
+      "ruleset_id",
+      "policy_id",
+      "ruleset_version",
+      "season",
+      "known_time",
+      "effective_from",
+      "observed_until",
+      "is_primary_cba_ruleset",
+      "evidence_sha256",
+      "raw_sha256",
+      "title",
+      "applicable_domains"
+    ],
+    "primary_selection_precedence": [
+      "is_primary_cba_ruleset == true",
+      "CBA_5V5 identifier",
+      "latest known_time or effective_from"
+    ]
+  },
+  "domain_slo_contract": {
+    "file": "source_health.json",
+    "required_fields": [
+      "domains",
+      "shenzhen_orthogonal_net_7d",
+      "slo_warnings"
+    ],
+    "per_domain_fields": [
+      "row_count",
+      "row_delta",
+      "zero_growth_days"
+    ],
+    "desensitization_policy": "strip host paths, filenames, and secrets before exposing in kb_status or /healthz"
+  },
+  "engine_output_contract": {
+    "public_core_filename": "shared_core.tar.gz",
+    "internal_overlay_filename": "internal_overlay.tar.gz",
+    "public_core_zero_byte_exclusions": [
+      "physical_combine_metrics.jsonl",
+      "evidence_chunks.jsonl[visibility=internal_full or usage_rights_stage!=PUBLIC_QUOTE_ALLOWED]",
+      "content_envelopes.jsonl[visibility=internal_full or usage_rights_stage!=PUBLIC_QUOTE_ALLOWED]"
+    ],
+    "youth_equality_guarantee": "All registered youth players (PERS-* / PERS-HIST-* / PERS-GRASS-* public notices) retain full exact YYYY-MM-DD birth dates and [A·官方注册公示] grading in the public layer.",
+    "identity_resolution_metrics": [
+      "minted_historical_seed_count",
+      "bridged_existing_pers_count",
+      "grassroots_bridged_count",
+      "signing_audit_summary"
+    ],
+    "mcp_tools_count": 11,
+    "public_excerpt_max_chars": 80
+  }
+}

@@ -84,13 +84,17 @@ def find_shard_attestation_key(shard_dir: Path | str | None, *, manifest: dict |
         except FileNotFoundError:
             continue
     if manifest is not None and isinstance(manifest.get("engine_attestation"), str):
-        for cand in sorted(root.parent.glob(".*.shard-attestation-key")):
-            try:
-                key = _read_attestation_key_file(cand)
-            except (FileNotFoundError, OSError, ValueError):
-                continue
-            if _is_attested(manifest, key):
-                return key
+        search_dirs = [root.parent]
+        if root.name == "shards":
+            search_dirs.append(root.parent.parent)
+        for sdir in search_dirs:
+            for cand in sorted(sdir.glob(".*.shard-attestation-key")):
+                try:
+                    key = _read_attestation_key_file(cand)
+                except (FileNotFoundError, OSError, ValueError):
+                    continue
+                if _is_attested(manifest, key):
+                    return key
     return None
 
 
@@ -139,6 +143,47 @@ def _is_attested(manifest: dict, key: bytes | None) -> bool:
     signature = manifest.get("engine_attestation")
     return bool(key and isinstance(signature, str) and re.fullmatch(r"[0-9a-f]{64}", signature)
                 and hmac.compare_digest(signature, _attestation(manifest, key)))
+
+
+_INTERNAL_OVERLAY_FILENAME = "internal_overlay.tar.gz"
+_COMBINE_OVERLAY_FILES = frozenset({"physical_combine_metrics.jsonl", "physical_combine_metrics.json"})
+_SPLIT_OVERLAY_JSONL_FILES = frozenset({"evidence_chunks.jsonl", "content_envelopes.jsonl"})
+
+
+def _overlay_hmac(overlay_meta: Mapping[str, Any], key: bytes) -> str:
+    payload = {k: v for k, v in overlay_meta.items() if k != "hmac_sha256"}
+    return hmac.new(key, canonical_json_bytes(payload), hashlib.sha256).hexdigest()
+
+
+def _count_jsonl_rows(blob: bytes) -> int:
+    return sum(1 for ln in blob.splitlines() if ln.strip())
+
+
+def _split_public_and_overlay_jsonl(blob: bytes) -> Tuple[bytes, bytes, int]:
+    """Split JSONL bytes into (public_bytes, overlay_bytes, overlay_row_count)."""
+    pub_lines: List[bytes] = []
+    ov_lines: List[bytes] = []
+    for raw_ln in blob.splitlines():
+        stripped = raw_ln.strip()
+        if not stripped:
+            continue
+        is_restricted = False
+        try:
+            obj = json.loads(stripped.decode("utf-8"))
+        except Exception:
+            obj = None
+        if isinstance(obj, Mapping):
+            vis = str(obj.get("visibility") or "").strip().lower()
+            urs = str(obj.get("usage_rights_stage") or "").strip().upper()
+            if vis == "internal_full" or (urs and urs != "PUBLIC_QUOTE_ALLOWED"):
+                is_restricted = True
+        if is_restricted:
+            ov_lines.append(stripped)
+        else:
+            pub_lines.append(stripped)
+    pub_blob = (b"\n".join(pub_lines) + b"\n") if pub_lines else b""
+    ov_blob = (b"\n".join(ov_lines) + b"\n") if ov_lines else b""
+    return pub_blob, ov_blob, len(ov_lines)
 
 
 def _is_forbidden_shard_member(rel_path: str) -> bool:
@@ -295,6 +340,8 @@ def build_sharded_bundle(
     configured_key = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
     key_path = Path(configured_key).resolve() if configured_key else None
     shared_members: List[Tuple[str, bytes]] = []
+    overlay_members: List[Tuple[str, bytes]] = []
+    overlay_row_counts: Dict[str, int] = {}
     shard_members: Dict[str, List[Tuple[str, bytes]]] = {oid: [] for oid in org_aliases}
 
     for path in sorted(src.rglob("*")):
@@ -304,10 +351,26 @@ def build_sharded_bundle(
         if _is_excluded_bundle_source_rel(rel) or _is_forbidden_shard_member(rel) or (rel == EVIDENCE_RECEIPT and attestation_key is None):
             continue
         parts = PurePosixPath(rel).parts
+        blob = path.read_bytes()
+        base_name = parts[-1].lower()
         if len(parts) >= 3 and parts[0] == "clubs" and parts[1] in shard_members:
-            shard_members[parts[1]].append((rel, path.read_bytes()))
+            if base_name in _COMBINE_OVERLAY_FILES:
+                overlay_members.append((rel, blob))
+                overlay_row_counts[rel] = _count_jsonl_rows(blob)
+            else:
+                shard_members[parts[1]].append((rel, blob))
+        elif rel.lower() in _COMBINE_OVERLAY_FILES:
+            overlay_members.append((rel, blob))
+            overlay_row_counts[rel] = _count_jsonl_rows(blob)
+        elif rel.lower() in _SPLIT_OVERLAY_JSONL_FILES:
+            pub_blob, ov_blob, ov_cnt = _split_public_and_overlay_jsonl(blob)
+            if pub_blob:
+                shared_members.append((rel, pub_blob))
+            if ov_blob:
+                overlay_members.append((rel, ov_blob))
+                overlay_row_counts[rel] = ov_cnt
         else:
-            shared_members.append((rel, path.read_bytes()))
+            shared_members.append((rel, blob))
 
     core_tar_path = out / "shared_core.tar.gz"
     core_sha = _write_deterministic_tar_gz(core_tar_path, shared_members)
@@ -338,6 +401,19 @@ def build_sharded_bundle(
             "path": "public_projection_view.json",
             "sha256": hashlib.sha256(ppv_bytes).hexdigest(),
         }
+    if overlay_members:
+        overlay_path = out / _INTERNAL_OVERLAY_FILENAME
+        overlay_sha = _write_deterministic_tar_gz(overlay_path, overlay_members)
+        overlay_entry: Dict[str, Any] = {
+            "path": _INTERNAL_OVERLAY_FILENAME,
+            "sha256": overlay_sha,
+            "size_bytes": overlay_path.stat().st_size,
+            "member_count": len(overlay_members),
+            "member_row_counts": dict(sorted(overlay_row_counts.items())),
+        }
+        if attestation_key is not None:
+            overlay_entry["hmac_sha256"] = _overlay_hmac(overlay_entry, attestation_key)
+        manifest["internal_overlay"] = overlay_entry
     if public_rights_generation is not None:
         manifest["public_rights_generation"] = public_rights_generation
     if attestation_key is not None:
@@ -461,7 +537,61 @@ def _verify_manifest_ppv(root: Path, manifest: Mapping[str, Any]) -> None:
     _validate_public_ppv_doc(ppv_doc)
 
 
-def _load_manifest_members(root: Path, manifest: dict, clubs: Optional[Sequence[str]]) -> dict[str, bytes]:
+def _merge_overlay_files(files: Dict[str, bytes], overlay_files: Mapping[str, bytes]) -> None:
+    for rel, blob in overlay_files.items():
+        if rel in files and rel.lower().endswith(".jsonl"):
+            base = files[rel].rstrip(b"\n")
+            extra = blob.lstrip(b"\n")
+            if base and extra:
+                files[rel] = base + b"\n" + extra
+            elif extra:
+                files[rel] = extra
+        else:
+            files[rel] = blob
+
+
+def _load_optional_internal_overlay(
+    root: Path,
+    manifest: dict,
+    *,
+    attestation_key: bytes | None = None,
+) -> Dict[str, bytes]:
+    overlay_meta = manifest.get("internal_overlay")
+    default_overlay = root / _INTERNAL_OVERLAY_FILENAME
+    if overlay_meta is None:
+        if default_overlay.exists() or default_overlay.is_symlink():
+            raise ValueError("UNATTESTED_INTERNAL_OVERLAY")
+        return {}
+    if not isinstance(overlay_meta, Mapping):
+        raise ValueError("INVALID_INTERNAL_OVERLAY_ENTRY")
+    rel = overlay_meta.get("path")
+    digest = overlay_meta.get("sha256")
+    if rel != _INTERNAL_OVERLAY_FILENAME or not isinstance(digest, str) or not re.fullmatch(r"[A-Fa-f0-9]{64}", digest):
+        raise ValueError("INVALID_INTERNAL_OVERLAY_ENTRY")
+    overlay_path = root / rel
+    if overlay_path.is_symlink():
+        raise ValueError("INVALID_INTERNAL_OVERLAY_PATH")
+    if not overlay_path.exists():
+        return {}
+    if not overlay_path.is_file():
+        raise ValueError("INVALID_INTERNAL_OVERLAY_PATH")
+    expected_hmac = overlay_meta.get("hmac_sha256")
+    if expected_hmac is not None:
+        if not isinstance(expected_hmac, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hmac):
+            raise ValueError("INVALID_INTERNAL_OVERLAY_HMAC")
+        key = attestation_key if attestation_key is not None else find_shard_attestation_key(root, manifest=manifest)
+        if key is None or not hmac.compare_digest(expected_hmac, _overlay_hmac(overlay_meta, key)):
+            raise ValueError("INVALID_INTERNAL_OVERLAY_HMAC")
+    return _read_tar_gz_verified(overlay_path, digest)
+
+
+def _load_manifest_members(
+    root: Path,
+    manifest: dict,
+    clubs: Optional[Sequence[str]],
+    *,
+    attestation_key: bytes | None = None,
+) -> dict[str, bytes]:
     _verify_manifest_ppv(root, manifest)
     files = _verified_manifest_member(root, manifest.get("shared_core"))
 
@@ -476,6 +606,10 @@ def _load_manifest_members(root: Path, manifest: dict, clubs: Optional[Sequence[
         if files.keys() & shard_files.keys():
             raise ValueError("DUPLICATE_MEMBER_ACROSS_SHARDS")
         files.update(shard_files)
+
+    overlay_files = _load_optional_internal_overlay(root, manifest, attestation_key=attestation_key)
+    if overlay_files:
+        _merge_overlay_files(files, overlay_files)
     return files
 
 

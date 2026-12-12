@@ -912,6 +912,9 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     })
     if _cp_verified_shas:
         _cp_doc["verified_evidence_shas"] = _cp_verified_shas
+    _id_res_metrics = ctx.get("_identity_resolution_metrics") or {}
+    if _id_res_metrics:
+        _cp_doc["identity_resolution_metrics"] = dict(_id_res_metrics)
     write_json(_cp_path, _cp_doc)
 
     # Bidirectional 100% Lineage Accounting Ledger (real input hashes, fail-closed on orphans/unaccounted)
@@ -1459,6 +1462,10 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         "unsupported_domains": list(contract_admission.get("unsupported_domains") or ()),
         "import_stages": import_stages,
         "changes_ledger_prior_generation_id": _changes_ledger.get("prior_generation_id"),
+        "minted_historical_seed_count": int(_id_res_metrics.get("minted_historical_seed_count") or 0),
+        "bridged_existing_pers_count": int(_id_res_metrics.get("bridged_existing_pers_count") or 0),
+        "grassroots_bridged_count": int(_id_res_metrics.get("grassroots_bridged_count") or 0),
+        "identity_resolution_metrics": dict(_id_res_metrics),
     }
     if source_manifest is not None:
         receipt["source_manifest_sha256"] = source_manifest
@@ -1469,16 +1476,6 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     if source_quarantine:
         receipt["input_rows_quarantined"] = dict(source_quarantine)
     tier_checks = _audit_shard_projections(shards_dir, attestation_key)
-    # B8: Allow independent Caddy user to traverse out (0o751) & read public_site (0o755/0o644) while keeping private dirs 0o700
-    os.chmod(out, 0o751)
-    for priv_dir in (staging, shards_dir, cards_dir):
-        if priv_dir.is_dir():
-            os.chmod(priv_dir, 0o700)
-    if public_site_root.is_dir():
-        os.chmod(public_site_root, 0o755)
-        for p in public_site_root.rglob("*"):
-            if p.is_dir():
-                os.chmod(p, 0o755)
-            elif p.is_file():
-                os.chmod(p, 0o644)
+    from .veteran_bridges import apply_output_dir_permissions
+    apply_output_dir_permissions(out, staging, shards_dir, cards_dir, public_site_root)
     return receipt, dispositions, tier_checks

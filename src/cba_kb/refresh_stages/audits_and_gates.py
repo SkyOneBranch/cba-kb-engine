@@ -317,7 +317,7 @@ def _audit_shard_projections(root, key):
     manifest = _parse_manifest(_local_manifest(root))
     if not _is_attested(manifest, key):
         raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
-    files = _load_manifest_members(root, manifest, None)
+    files = _load_manifest_members(root, manifest, None, attestation_key=key)
     dataset = KnowledgeDataset._from_file_map(files, audited_shards=True)
     events = defaultdict(list)
     for row in jsonl_rows(files.get("official_events.jsonl", b"")):
