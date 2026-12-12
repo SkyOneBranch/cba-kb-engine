@@ -648,6 +648,11 @@ def build_evidence_corpus_records(
             "schema": "cba-kb.evidence-doc.v1",
             "source_id": src_id,
             "event_id": eid,
+            "revision_id": rev,
+            "known_time": ev_row.get("known_time"),
+            "previous_raw_sha256": str(ev_row.get("previous_raw_sha256") or "").strip().lower() or None,
+            "supersedes_event_id": str(ev_row.get("supersedes_event_id") or "").strip() or None,
+            "full_text_evidence_id": str(ev_row.get("full_text_evidence_id") or f"official_events:{eid}"),
             "title": str(ev_row.get("title") or ev_row.get("summary") or src_id).strip(),
             "published_at": str(ev_row.get("occurred_date") or "").strip() or None,
             "occurred_at": str(ev_row.get("occurred_at") or ev_row.get("effective_at") or ev_row.get("occurred_date") or "").strip() or None,
@@ -794,23 +799,38 @@ def build_evidence_corpus_records(
                 and not c_revoked
             ):
                 orig_ok = True
+        raw_c_ep = str(chunk.get("epistemic_status") or "").strip().upper()
+        ep_blocked = raw_c_ep in _BLOCKED_PUBLIC_EPISTEMIC
         is_pub = bool(
             c_vis_raw == "public_safe"
             and c_urs == "PUBLIC_QUOTE_ALLOWED"
             and orig_ok
             and not has_grass_or_minor
             and not c_revoked
+            and not ep_blocked
             and (not c_auth_tier or c_auth_tier in _PUBLIC_CHUNK_AUTHORITY_WHITELIST)
         )
         c_vis = (
             "internal_full"
-            if (has_grass_or_minor or c_revoked)
+            if (has_grass_or_minor or c_revoked or ep_blocked)
             else ("public_safe" if is_pub else ("club_media" if c_vis_raw == "club_media" else "internal_full"))
         )
         s_page_raw = chunk.get("source_page")
         s_page = int(s_page_raw) if isinstance(s_page_raw, int) and not isinstance(s_page_raw, bool) else None
         p_idx_raw = chunk.get("paragraph_index")
         p_idx = int(p_idx_raw) if isinstance(p_idx_raw, int) and not isinstance(p_idx_raw, bool) else 0
+        c_ckind = str(chunk.get("content_kind") or "").strip() or None
+        c_ekind = str(chunk.get("envelope_kind") or "").strip() or None
+        is_consensus = (
+            (c_ckind or "").upper() == "PREGAME_CONSENSUS_SNAPSHOT"
+            or (c_ekind or "").upper() == "PREGAME_CONSENSUS_SNAPSHOT"
+        )
+        if ep_blocked:
+            c_ep = raw_c_ep
+        elif is_consensus:
+            c_ep = "REFERENCE_BENCHMARK"
+        else:
+            c_ep = str(chunk.get("epistemic_status") or ("OFFICIAL_FACT" if is_pub else "INTERNAL_RECORD"))
         src_id = f"chunk:{cid}"
         docs_by_id[src_id] = {
             "schema": "cba-kb.evidence-doc.v1",
@@ -822,6 +842,8 @@ def build_evidence_corpus_records(
             "published_at": chunk.get("published_at"),
             "source_url": chunk.get("source_url"),
             "source_kind": "evidence_chunk",
+            "content_kind": c_ckind,
+            "envelope_kind": c_ekind,
             "authority_tier": chunk.get("authority_tier"),
             "usage_rights_stage": c_urs,
             "origin_source_key": chunk.get("origin_source_key"),
@@ -832,7 +854,7 @@ def build_evidence_corpus_records(
             "original_verified": orig_ok,
             "public_export_allowed": is_pub,
             "visibility": c_vis,
-            "epistemic_status": str(chunk.get("epistemic_status") or ("OFFICIAL_FACT" if is_pub else "INTERNAL_RECORD")),
+            "epistemic_status": c_ep,
             "organization_ids": [str(o).strip() for o in (chunk.get("organization_ids") or ()) if str(o).strip()],
             "person_uids": [str(u).strip() for u in (chunk.get("person_uids") or ()) if str(u).strip()],
             "paragraphs": [txt],
@@ -1317,16 +1339,18 @@ def search_evidence_corpus(
                 if prev is None or total_s > prev[0]:
                     scored_by_source[sid] = (total_s, rec)
 
+    from .mcp_domains.comparisons_and_slots import (
+        apply_consensus_guardrail,
+        fold_envelopes_by_origin_source_key,
+    )
+
     ranked_all = sorted(
         scored_by_source.values(),
         key=lambda item: (-item[0], str(item[1]["doc"]["source_id"])),
     )
-    total_matches = len(ranked_all)
-    page_items = ranked_all[offset : offset + limit_int]
-    next_cursor = str(offset + limit_int) if (offset + limit_int) < total_matches else None
 
-    matches: List[Dict[str, Any]] = []
-    for score, rec in page_items:
+    all_matches: List[Dict[str, Any]] = []
+    for score, rec in ranked_all:
         doc = rec["doc"]
         p_txt = rec["text"]
         snippet = p_txt if len(p_txt) <= 220 else (p_txt[:217] + "...")
@@ -1338,33 +1362,44 @@ def search_evidence_corpus(
             d_grade = d_grade or c_grade
             d_badge = d_badge or c_badge
             d_ep = d_ep or c_ep
-        matches.append(
-            {
-                "source_id": doc["source_id"],
-                "title": doc.get("title"),
-                "published_at": doc.get("published_at"),
-                "epistemic_status": d_ep or "ATTRIBUTED_STATEMENT",
-                "evidence_grade": d_grade,
-                "source_badge": d_badge,
-                "authority_tier": doc.get("authority_tier"),
-                "usage_rights_stage": doc.get("usage_rights_stage"),
-                "origin_source_key": doc.get("origin_source_key"),
-                "applicable_domains": doc.get("applicable_domains"),
-                "effective_from": doc.get("effective_from"),
-                "effective_to": doc.get("effective_to"),
-                "snippet": snippet,
-                "source_page": rec.get("source_page"),
-                "paragraph_index": rec["paragraph_index"],
-                "page_number": rec.get("source_page"),
-                "source_url": doc.get("source_url"),
-                "score": round(float(score), 4),
-            }
-        )
+        match_item: Dict[str, Any] = {
+            "source_id": doc["source_id"],
+            "title": doc.get("title"),
+            "published_at": doc.get("published_at"),
+            "epistemic_status": d_ep or "ATTRIBUTED_STATEMENT",
+            "evidence_grade": d_grade,
+            "source_badge": d_badge,
+            "authority_tier": doc.get("authority_tier"),
+            "usage_rights_stage": doc.get("usage_rights_stage"),
+            "origin_source_key": doc.get("origin_source_key"),
+            "applicable_domains": doc.get("applicable_domains"),
+            "effective_from": doc.get("effective_from"),
+            "effective_to": doc.get("effective_to"),
+            "snippet": snippet,
+            "source_page": rec.get("source_page"),
+            "paragraph_index": rec["paragraph_index"],
+            "page_number": rec.get("source_page"),
+            "source_url": doc.get("source_url"),
+            "score": round(float(score), 4),
+        }
+        for ck in ("content_kind", "envelope_kind", "source_kind"):
+            if doc.get(ck):
+                match_item[ck] = doc.get(ck)
+        if any(str(doc.get(ck) or "").strip().upper() == "PREGAME_CONSENSUS_SNAPSHOT" for ck in ("content_kind", "envelope_kind", "source_kind")) or str(doc.get("usage_rights_stage") or "").strip().upper() == "INTERNAL_MODEL_ALLOWED":
+            guarded = apply_consensus_guardrail(match_item, tier=tier)
+            if guarded is None:
+                continue
+            match_item = guarded
+        all_matches.append(match_item)
 
+    folded_all = fold_envelopes_by_origin_source_key(all_matches)
+    total_matches = len(folded_all)
+    page_matches = folded_all[offset : offset + limit_int]
+    next_cursor = str(offset + limit_int) if (offset + limit_int) < total_matches else None
     return {
         "query": q_clean,
-        "matches": matches,
-        "results": matches,
+        "matches": page_matches,
+        "results": page_matches,
         "total_matches": total_matches,
         "next_cursor": next_cursor,
         "truncated": next_cursor is not None,
@@ -1380,20 +1415,84 @@ def read_evidence_paragraphs(
     source_page: Optional[int] = None,
     page_number: Optional[int] = None,
     context_window: int = 1,
+    cutoff: Any = None,
 ) -> Dict[str, Any]:
     """Read target paragraph/page plus surrounding context window from an evidence document."""
+    from datetime import datetime, timezone
+    from .known_time import known_instant
+
     sid = str(source_id or "").strip()
     if not sid:
         raise ValueError("SOURCE_ID_REQUIRED")
 
-    target_doc: Optional[Mapping[str, Any]] = None
-    for d in docs:
-        if isinstance(d, Mapping) and str(d.get("source_id") or "").strip() == sid:
-            target_doc = d
-            break
+    event_alias_id = sid[len("official_events:"):].strip() if sid.startswith("official_events:") else ""
+    event_alias_parts = event_alias_id.split(":", 1) if ":" in event_alias_id else None
+    candidates: List[Tuple[int, Mapping[str, Any]]] = []
+    for idx, d in enumerate(docs):
+        if not isinstance(d, Mapping):
+            continue
+        d_sid = str(d.get("source_id") or "").strip()
+        d_eid = str(d.get("event_id") or "").strip()
+        d_rev = str(d.get("revision_id") or "").strip()
+        if event_alias_parts is not None:
+            want_eid, want_rev = event_alias_parts[0].strip(), event_alias_parts[1].strip()
+            matched = (
+                d_sid == sid
+                or str(d.get("full_text_evidence_id") or "").strip() == sid
+                or d_sid == f"event:{want_eid}:{want_rev}"
+                or (d_eid == want_eid and d_rev == want_rev)
+            )
+        else:
+            matched = (
+                d_sid == sid
+                or str(d.get("full_text_evidence_id") or "").strip() == sid
+                or (
+                    bool(event_alias_id)
+                    and (
+                        d_eid == event_alias_id
+                        or d_sid.startswith(f"event:{event_alias_id}:")
+                    )
+                )
+            )
+        if not matched:
+            continue
+        if not tier_can_access_doc(d, tier):
+            continue
+        if cutoff is not None:
+            if d.get("source_kind") == "official_event" or sid.startswith("official_events:"):
+                if not cutoff.includes(d.get("known_time")):
+                    continue
+            elif d.get("known_time") is not None and not cutoff.includes(d.get("known_time")):
+                continue
+        candidates.append((idx, d))
 
-    if target_doc is None or not tier_can_access_doc(target_doc, tier):
+    if not candidates:
         raise ValueError(f"EVIDENCE_NOT_FOUND_OR_FORBIDDEN:{sid}")
+
+    if len(candidates) == 1:
+        target_doc = candidates[0][1]
+    else:
+        superseded_shas = {
+            str(d.get("previous_raw_sha256") or "").strip().lower()
+            for _, d in candidates
+            if str(d.get("previous_raw_sha256") or "").strip()
+        }
+        non_superseded = [
+            pair for pair in candidates
+            if not (str(pair[1].get("raw_sha256") or "").strip().lower() in superseded_shas)
+        ]
+        pool = non_superseded or candidates
+        min_dt = datetime.min.replace(tzinfo=timezone.utc)
+        pool.sort(
+            key=lambda pair: (
+                known_instant(pair[1].get("known_time")) or min_dt,
+                str(pair[1].get("revision_id") or ""),
+                str(pair[1].get("published_at") or ""),
+                pair[0],
+            ),
+            reverse=True,
+        )
+        target_doc = pool[0][1]
 
     paras = [str(p) for p in (target_doc.get("paragraphs") or ()) if str(p).strip()]
     if not paras and target_doc.get("title"):

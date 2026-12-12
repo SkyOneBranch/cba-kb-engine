@@ -531,6 +531,12 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             elif r_status in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED"}:
                 active_uids.add(r_uid)
 
+        for mr in master_rows:
+            if isinstance(mr, Mapping) and str(mr.get("organization_id") or "").strip() == oid and str(mr.get("season") or "").strip() == target_season and mr.get("is_current_active") is not False and str(mr.get("person_uid") or "").strip():
+                mr_st = str(mr.get("status") or mr.get("status_code") or mr.get("registration_status") or "ACTIVE").strip().upper()
+                if mr_st in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED", ""}:
+                    active_uids.add(str(mr["person_uid"]).strip())
+
         for pcard in all_person_cards:
             puid = str(pcard.get("person_uid") or "").strip()
             if not puid or puid in departed_uids or puid in managed_registrations:
@@ -757,6 +763,20 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         else []
     )
 
+    _ppv_bio_by_uid: Dict[str, Mapping[str, Any]] = {}
+    if isinstance(bio_profiles, Mapping):
+        if isinstance(bio_profiles.get("profiles"), list):
+            for _bp in bio_profiles["profiles"]:
+                if isinstance(_bp, Mapping) and _bp.get("person_uid"):
+                    _ppv_bio_by_uid[str(_bp["person_uid"]).strip()] = _bp
+        for _bk, _bv in bio_profiles.items():
+            if _bk != "profiles" and isinstance(_bv, Mapping):
+                _ppv_bio_by_uid.setdefault(str(_bv.get("person_uid") or _bk).strip(), _bv)
+    elif isinstance(bio_profiles, list):
+        for _bp in bio_profiles:
+            if isinstance(_bp, Mapping) and _bp.get("person_uid"):
+                _ppv_bio_by_uid[str(_bp["person_uid"]).strip()] = _bp
+
     def _project_ppv_person(p: Mapping[str, Any]) -> Dict[str, Any]:
         uid = str(p.get("person_uid") or "").strip()
         is_grass = uid.upper().startswith("PERS-GRASS-") or uid in _ppv_grass_uids
@@ -782,11 +802,17 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 minor_uids=_ppv_grass_uids,
                 minor_names=_ppv_grass_names,
             )
+        from ..kc_visibility import project_public_bio as _ppv_project_bio
+        from ..mcp_domains.roster_and_origins import format_person_origins
+        _raw_ppv_bio = _ppv_bio_by_uid.get(uid, {})
+        _pub_ppv_bio = _ppv_project_bio(_raw_ppv_bio) if _raw_ppv_bio else {}
+        _ppv_origins = format_person_origins(p, _pub_ppv_bio, tier="public")
         return {
             "person_uid": uid,
             "display_name": str(p.get("canonical_name") or ""),
             "birth_date": None if is_grass else p.get("birth_date"),
             "current_club": p.get("current_club"),
+            **_ppv_origins,
             "display_role": display_role_zh(
                 p.get("primary_role")
                 or ((p.get("roles") or [None])[0])

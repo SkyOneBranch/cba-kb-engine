@@ -186,6 +186,63 @@ _REDACTED_LINK_RE = re.compile(
 )
 
 
+
+_HTML_TAG_TOKEN_RE = re.compile(
+    r"""(<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?</script>|<style\b[^>]*>[\s\S]*?</style>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*/?>)""",
+    re.IGNORECASE,
+)
+_TAG_HEAD_RE = re.compile(r"^<[a-zA-Z][a-zA-Z0-9:-]*")
+_LEX_ATTR_RE = re.compile(
+    r"""(\s+)([a-zA-Z_:][\w:.-]*)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"""
+)
+
+
+def _rebase_relative_links_deeper(html_text: str) -> str:
+    """Lexically rebase real href/src attributes inside HTML start tags (preserving text & all other attributes)."""
+    def _rewrite_start_tag(tok: str) -> str:
+        head_m = _TAG_HEAD_RE.match(tok)
+        if not head_m:
+            return tok
+        out: List[str] = [head_m.group(0)]
+        pos = head_m.end()
+        end_limit = len(tok) - (2 if tok.endswith("/>") else 1)
+        while pos < end_limit:
+            m = _LEX_ATTR_RE.match(tok, pos, end_limit)
+            if not m:
+                out.append(tok[pos:end_limit])
+                pos = end_limit
+                break
+            ws, name, eq_part, dq_val, sq_val, uq_val = m.groups()
+            if eq_part is not None and name.lower() in ("href", "src"):
+                if dq_val is not None:
+                    quote, val = '"', dq_val
+                elif sq_val is not None:
+                    quote, val = "'", sq_val
+                else:
+                    quote, val = "", uq_val or ""
+                stripped = val.strip()
+                lower = stripped.lower()
+                if stripped and not lower.startswith(
+                    ("http://", "https://", "//", "#", "mailto:", "tel:", "data:", "javascript:", "/")
+                ):
+                    out.append(f"{ws}{name}{eq_part}{quote}../{stripped}{quote}")
+                else:
+                    out.append(m.group(0))
+            else:
+                out.append(m.group(0))
+            pos = m.end()
+        out.append(tok[end_limit:])
+        return "".join(out)
+
+    def _repl_tag(match: re.Match) -> str:
+        tok = match.group(0)
+        if tok.lower().startswith(("<!--", "<script", "<style")):
+            return tok
+        return _rewrite_start_tag(tok)
+
+    return _HTML_TAG_TOKEN_RE.sub(_repl_tag, html_text)
+
+
 def _assert_no_redacted_links(text: str, *, label: str) -> None:
     """Fail closed if any redacted placeholder appears in exported site text."""
     if not isinstance(text, str) or not text:
@@ -949,7 +1006,12 @@ def _render_wiki_infobox(
     else:
         _add("英文名", bio_map.get("english_name") or reg_map.get("player_name_en"))
         _add("出生日期", bio_map.get("birth_date"))
-        _add("出生地", bio_map.get("birth_place"))
+        from .mcp_domains.roster_and_origins import format_person_origins
+
+        _html_origins = format_person_origins(p_sub, bio_map, tier="public")
+        _add("籍贯", _html_origins.get("native_place"))
+        _add("出生地", _html_origins.get("birth_place"))
+        _add("输送单位", _html_origins.get("supplying_unit"))
         _add("国籍", bio_map.get("nationality"))
         from .common import coerce_int_metric
 
@@ -1754,6 +1816,9 @@ def build_public_site(
     for person, person_html in rendered_persons:
         p_path = persons_dir / f"{person['slug']}.html"
         p_path.write_text(person_html, encoding="utf-8")
+        p_dir = persons_dir / str(person["slug"])
+        p_dir.mkdir(parents=True, exist_ok=True)
+        (p_dir / "index.html").write_text(_rebase_relative_links_deeper(person_html), encoding="utf-8")
         person_pages.append(
             {
                 "person_uid": person["person_uid"],
@@ -2622,6 +2687,9 @@ def build_multi_club_public_site(
     for person, person_html in rendered_persons:
         p_path = persons_dir / f"{person['slug']}.html"
         p_path.write_text(person_html, encoding="utf-8")
+        p_dir = persons_dir / str(person["slug"])
+        p_dir.mkdir(parents=True, exist_ok=True)
+        (p_dir / "index.html").write_text(_rebase_relative_links_deeper(person_html), encoding="utf-8")
         person_pages.append(
             {
                 "person_uid": person["person_uid"],

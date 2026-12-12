@@ -618,9 +618,19 @@ def _build_refresh_output(
             *(row for rows_list in undecided_by_org.values() for row in rows_list),
         ]
     else:
-        master_rows = [row for row in _load_table_rows(
-            staging, ("master_rows.json", "master_rows.jsonl"), ("*注册权威总表*.csv", "master_rows.csv")
-        ) if record_visible_to_tier(row, "public")]
+        _seen_dom_rks: set[str] = set()
+        master_rows = []
+        for row in _load_table_rows(
+            staging, ("master_rows.json", "master_rows.jsonl", "domestic_registrations.jsonl"), ("*注册权威总表*.csv", "master_rows.csv")
+        ):
+            if not record_visible_to_tier(row, "public"):
+                continue
+            _drk = str(row.get("record_key") or "").strip() if isinstance(row, Mapping) else ""
+            if _drk and _drk in _seen_dom_rks:
+                continue
+            if _drk:
+                _seen_dom_rks.add(_drk)
+            master_rows.append(row)
     foreign_rows = [row for row in _load_table_rows(
         staging, ("foreign_rows.json", "foreign_rows.jsonl"), ("*外籍球员注册*.csv", "foreign_rows.csv")
     ) if record_visible_to_tier(row, "public")]

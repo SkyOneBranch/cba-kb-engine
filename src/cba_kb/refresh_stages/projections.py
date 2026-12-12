@@ -683,6 +683,7 @@ def _apply_staff_projection(staging, clubs, snapshots, *, extra_inputs=()):
                 else:
                     staff[key] = dict(row)
         club["staff"] = list(staff.values())
+    deduplicate_coach_role_facets_and_guard_players(facets)
     write_json(staging / "coach_role_facets.json", facets)
 
 
@@ -838,7 +839,7 @@ def _synthesize_retired_jerseys_into_honors(
         if not isinstance(row, Mapping):
             continue
         url = str(row.get("source_url") or "").strip()
-        raw_sha = str(row.get("raw_sha256") or "").strip().lower()
+        raw_sha = str(row.get("raw_sha256") or "").strip()
         jersey_num = str(row.get("jersey_number") or "").strip()
         player_name = str(row.get("player_name") or "").strip()
         explicit_quote = str(row.get("quote_span") or "").strip()
@@ -932,13 +933,11 @@ def _synthesize_historical_head_coaches_into_honors(
     for row in rows:
         if not isinstance(row, Mapping):
             continue
-        raw_sha = str(row.get("raw_sha256") or "").strip().lower()
+        raw_sha = str(row.get("raw_sha256") or "").strip()
         quote_span = str(row.get("quote_span") or "").strip()
         coach_name = str(row.get("coach_name") or "").strip()
-        if not _HEX64_RE_REFRESH.fullmatch(raw_sha) or not quote_span or not coach_name:
-            continue
         url = str(row.get("source_url") or "").strip()
-        if url and _url_host(url) is None:
+        if _url_host(url) is None or not _HEX64_RE_REFRESH.fullmatch(raw_sha) or not quote_span or not coach_name:
             continue
         raw_org = str(row.get("organization_id") or row.get("club") or row.get("club_name") or "").strip()
         if not raw_org:
@@ -1000,3 +999,169 @@ def _synthesize_historical_head_coaches_into_honors(
         doc["summary"] = summary_block
         atomic(staging / "club_honors.json", json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8"))
     return doc
+
+
+def deduplicate_coach_role_facets_and_guard_players(
+    facets_doc: Dict[str, Any],
+    *,
+    master_rows: Sequence[Mapping[str, Any]] = (),
+) -> bool:
+    """REQ-273 E2: Secondary lossless staff dedup + active-player concurrent coach role guard.
+
+    Returns True if facets_doc was mutated.
+    """
+    if not isinstance(facets_doc, dict) or not isinstance(facets_doc.get("clubs"), dict):
+        return False
+
+    def _non_empty(v: Any) -> bool:
+        s = str(v or "").strip()
+        return bool(s) and s.upper() != "OBSERVED_EMPTY"
+
+    inactive_st = {"CANCELLED", "CANCELED", "DELETED", "REVOKED", "UNREGISTERED", "WAIVED", "TRANSFERRED", "INACTIVE"}
+    active_uids: Dict[Tuple[str, str], set[str]] = defaultdict(set)
+    active_name_uids: Dict[Tuple[str, str, str], set[str]] = defaultdict(set)
+    active_uidless_names: Dict[Tuple[str, str], set[str]] = defaultdict(set)
+    for mr in master_rows or ():
+        if not isinstance(mr, Mapping):
+            continue
+        if mr.get("is_current_active") is False:
+            continue
+        st = str(mr.get("status") or mr.get("registration_status") or "").strip().upper()
+        if st in inactive_st:
+            continue
+        oid = str(mr.get("organization_id") or "").strip()
+        sea = str(mr.get("season") or "").strip()
+        if not oid:
+            continue
+        st_code = str(mr.get("status_code") or "").strip().upper()
+        if st_code in inactive_st:
+            continue
+        uid = str(mr.get("person_uid") or mr.get("player_uid") or "").strip()
+        if uid:
+            active_uids[(oid, sea)].add(uid)
+        for nk in ("player_name", "canonical_name", "player_zh", "name"):
+            nm = str(mr.get(nk) or "").strip().casefold()
+            if nm:
+                if uid:
+                    active_name_uids[(oid, sea, nm)].add(uid)
+                else:
+                    active_uidless_names[(oid, sea)].add(nm)
+
+    def _merge_two(base: Mapping[str, Any], inc: Mapping[str, Any]) -> Dict[str, Any]:
+        merged = dict(base)
+        for k, v in inc.items():
+            if v is not None and (not isinstance(v, str) or _non_empty(v)):
+                if not _non_empty(merged.get(k)):
+                    merged[k] = v
+                elif k in ("role", "listed_role_raw", "league_listed_role") and not _non_empty(base.get(k)):
+                    merged[k] = v
+        for keep_k in (
+            "person_uid",
+            "league_listed_role",
+            "club_appointed_role",
+            "gameday_acting_role",
+            "discrepancy_code",
+            "discrepancy_explanation",
+            "evidence_refs",
+            "source_url",
+        ):
+            if _non_empty(base.get(keep_k)) and not _non_empty(merged.get(keep_k)):
+                merged[keep_k] = base[keep_k]
+            elif _non_empty(inc.get(keep_k)) and not _non_empty(merged.get(keep_k)):
+                merged[keep_k] = inc[keep_k]
+        merged_refs: List[Any] = []
+        seen_ref_keys: set[str] = set()
+        for src_refs in (base.get("evidence_refs"), inc.get("evidence_refs")):
+            if isinstance(src_refs, list):
+                for ref in src_refs:
+                    rkey = json.dumps(ref, sort_keys=True, ensure_ascii=False) if isinstance(ref, (dict, list)) else str(ref)
+                    if rkey not in seen_ref_keys:
+                        seen_ref_keys.add(rkey)
+                        merged_refs.append(ref)
+        if merged_refs:
+            merged["evidence_refs"] = merged_refs
+        if base.get("has_institutional_discrepancy") or inc.get("has_institutional_discrepancy"):
+            merged["has_institutional_discrepancy"] = True
+        return merged
+
+    mutated = False
+    for org_id, club_data in facets_doc["clubs"].items():
+        if not isinstance(club_data, dict) or not isinstance(club_data.get("staff"), list):
+            continue
+        orig_staff = club_data["staff"]
+        club_default_season = str(club_data.get("season") or "").strip()
+        merged_rows: List[Dict[str, Any]] = []
+        uid_index: Dict[Tuple[str, str], int] = {}
+        name_index: Dict[Tuple[str, str], int] = {}
+
+        for raw in orig_staff:
+            if not isinstance(raw, Mapping):
+                continue
+            row = dict(raw)
+            sea = str(row.get("season") or club_default_season).strip()
+            uid = str(row.get("person_uid") or "").strip()
+            nm = str(row.get("person_name") or row.get("name") or "").strip().casefold()
+
+            # Guard: active domestic player concurrently serving on staff cannot be promoted to HEAD_COACH
+            # unless an explicit head coach appointment is present.
+            # Confirmed UIDs never collide by name with a different confirmed UID (N01).
+            key_pairs = [(org_id, sea)] + ([(org_id, "")] if not sea else [])
+            if uid:
+                is_active_player = any(uid in active_uids.get(kp, set()) for kp in key_pairs) or (
+                    bool(nm)
+                    and any(
+                        nm in active_uidless_names.get(kp, set())
+                        and len(active_name_uids.get((kp[0], kp[1], nm), set()) - {uid}) == 0
+                        for kp in key_pairs
+                    )
+                )
+            else:
+                is_active_player = bool(nm) and any(
+                    (
+                        nm in active_uidless_names.get(kp, set())
+                        and len(active_name_uids.get((kp[0], kp[1], nm), set())) <= 1
+                    )
+                    or len(active_name_uids.get((kp[0], kp[1], nm), set())) == 1
+                    for kp in key_pairs
+                )
+            if is_active_player and not row.get("explicit_head_coach_appointment"):
+                r_code = normalize_coach_role_code(
+                    row.get("role") or row.get("listed_role_raw") or row.get("league_listed_role")
+                )
+                if r_code == "HEAD_COACH":
+                    row["role"] = "ASSISTANT_COACH"
+                    row["listed_role_raw"] = display_role_zh("ASSISTANT_COACH")
+                    row["league_listed_role"] = display_role_zh("ASSISTANT_COACH")
+                    if str(row.get("club_appointed_role") or "").strip().upper() == "HEAD_COACH":
+                        row["club_appointed_role"] = "ASSISTANT_COACH"
+                    mutated = True
+
+            target_idx: Optional[int] = None
+            if uid and (sea, uid) in uid_index:
+                target_idx = uid_index[(sea, uid)]
+            elif nm and (sea, nm) in name_index:
+                cand_idx = name_index[(sea, nm)]
+                cand_uid = str(merged_rows[cand_idx].get("person_uid") or "").strip()
+                if not (uid and cand_uid and uid != cand_uid):
+                    target_idx = cand_idx
+
+            if target_idx is not None:
+                merged_rows[target_idx] = _merge_two(merged_rows[target_idx], row)
+                new_uid = str(merged_rows[target_idx].get("person_uid") or "").strip()
+                if new_uid:
+                    uid_index[(sea, new_uid)] = target_idx
+                if nm:
+                    name_index[(sea, nm)] = target_idx
+                mutated = True
+            else:
+                new_idx = len(merged_rows)
+                merged_rows.append(row)
+                if uid:
+                    uid_index[(sea, uid)] = new_idx
+                if nm:
+                    name_index[(sea, nm)] = new_idx
+
+        if len(merged_rows) != len(orig_staff) or merged_rows != orig_staff:
+            club_data["staff"] = merged_rows
+            mutated = True
+    return mutated

@@ -19,6 +19,20 @@ from .tier_guardrails import (
     record_visible_to_tier,
     stat_visible_to_tier,
 )
+from .roster_and_origins import (
+    annotate_foreign_identity_tracks,
+    attach_player_origins_to_roster,
+    build_all_clubs_compact_roster,
+    build_available_clubs_catalog,
+    build_batch_person_dossiers,
+    build_club_alias_metadata,
+    build_freshness_envelope,
+    collect_club_linked_content,
+    compute_contract_distribution,
+    format_person_origins,
+    resolve_active_foreign_rows,
+    resolve_person_primary_club_and_names,
+)
 from .upstream_health import probe_upstream_collector_health
 
 
@@ -121,6 +135,7 @@ class _EntityAndRosterMixin:
                 "persons": len(self.persons),
                 "organizations": len(self.organizations),
             },
+            "available_clubs": build_available_clubs_catalog(self.club_registry, self.organizations),
             "story_count": story_count,
             "overseas_tenure_count": len(self.overseas_tenures),
             "youth_tenure_count": len(self.youth_tenures),
@@ -423,6 +438,13 @@ class _EntityAndRosterMixin:
         arguments: Mapping[str, Any],
         auth_context: AuthContext,
     ) -> Dict[str, Any]:
+        if arguments.get("names") is not None:
+            return build_batch_person_dossiers(
+                self,
+                names=arguments["names"],
+                club_hint=arguments.get("club_hint"),
+                auth_context=auth_context,
+            )
         tier = auth_context.effective_tier
         person, meta_or_err = self._resolve_single_person(
             person_uid=arguments.get("person_uid"),
@@ -443,12 +465,17 @@ class _EntityAndRosterMixin:
         else:
             sections = [str(s) for s in req_sections if str(s) in _ALL_DOSSIER_SECTIONS]
 
+        obs_until, gen_id, _p_fresh, warn_zh = build_freshness_envelope(self)
         result: Dict[str, Any] = {
             "status": "FOUND",
             "person_uid": uid,
             "canonical_name": person.get("canonical_name"),
+            "observed_until": obs_until,
+            "generation_id": gen_id,
             "effective_tier": tier,
         }
+        if warn_zh:
+            result["freshness_warning_zh"] = warn_zh
         if isinstance(meta_or_err, Mapping) and meta_or_err.get("correction_notice"):
             result["correction_notice"] = meta_or_err["correction_notice"]
 
@@ -641,17 +668,20 @@ class _EntityAndRosterMixin:
                     continue
                 _seen_tkeys.add(_tk)
                 _dedup_tenures.append(dict(_t))
+            _origins = format_person_origins(person, bio, tier=tier, cutoff=self._cutoff)
+            _prim_club, _eng_name, _bilingual_aliases = resolve_person_primary_club_and_names(self, person, bio)
             result["summary"] = {
                 "person_uid": uid,
                 "canonical_name": person.get("canonical_name"),
-                "english_name": person.get("english_name"),
-                "aliases": list(person.get("aliases") or []),
-                "primary_club": person.get("primary_club"),
+                "english_name": _eng_name,
+                "aliases": _bilingual_aliases,
+                "primary_club": _prim_club,
                 "current_club": person.get("current_club"),
                 "primary_role": person.get("primary_role"),
                 "roles": list(person.get("roles") or []),
                 "role_tenures": _dedup_tenures,
                 "contract_summary": contract_summary,
+                **_origins,
                 "temporal_registrations": [
                     {
                         "season": f.get("season"),
@@ -677,12 +707,18 @@ class _EntityAndRosterMixin:
 
         if "bio" in sections:
             bio_out = copy.deepcopy(bio)
-            if isinstance(bio_out, dict) and bio_out:
-                bio_out["current_club"] = person.get("current_club")
-                if "last_registered_season" in person and not bio_out.get("last_registered_season"):
-                    bio_out["last_registered_season"] = person.get("last_registered_season")
-                if "last_registered_club" in person and not bio_out.get("last_registered_club"):
-                    bio_out["last_registered_club"] = person.get("last_registered_club")
+            if isinstance(bio_out, dict):
+                _bio_origins = format_person_origins(person, bio, tier=tier, cutoff=self._cutoff)
+                _has_any_origin = any(
+                    _bio_origins.get(k) for k in ("native_place", "birth_place", "supplying_unit", "origin_claims")
+                )
+                if bio_out or _has_any_origin:
+                    bio_out.update(_bio_origins)
+                    bio_out["current_club"] = person.get("current_club")
+                    if "last_registered_season" in person and not bio_out.get("last_registered_season"):
+                        bio_out["last_registered_season"] = person.get("last_registered_season")
+                    if "last_registered_club" in person and not bio_out.get("last_registered_club"):
+                        bio_out["last_registered_club"] = person.get("last_registered_club")
             result["bio"] = bio_out
 
         if "career_stats" in sections:
@@ -805,6 +841,11 @@ class _EntityAndRosterMixin:
         tier = auth_context.effective_tier
         club_query = str(arguments.get("club") or "").strip()
         season = str(arguments.get("season") or "").strip()
+        include_origins = bool(arguments.get("include_player_origins", False))
+        if club_query.upper() == "ALL":
+            return build_all_clubs_compact_roster(
+                self, season=season, include_player_origins=include_origins, auth_context=auth_context,
+            )
 
         if not club_query:
             if len(self.organizations) == 1:
@@ -819,14 +860,7 @@ class _EntityAndRosterMixin:
                 return {
                     "status": "CLUB_PARAMETER_REQUIRED",
                     "message": "多俱乐部数据集下请指定 club 参数（如 深圳、广东 或 organization_id）。",
-                    "available_clubs": [
-                        {
-                            "organization_id": o.get("organization_id"),
-                            "canonical_name": o.get("canonical_name"),
-                            "short_name": o.get("short_name"),
-                        }
-                        for o in self.organizations
-                    ],
+                    "available_clubs": build_available_clubs_catalog(self.club_registry, self.organizations),
                     "effective_tier": tier,
                 }
 
@@ -896,12 +930,12 @@ class _EntityAndRosterMixin:
         active_domestic: List[Dict[str, Any]] = []
         active_foreign: List[Dict[str, Any]] = []
 
-        _INACTIVE_FOREIGN_STATUSES = {
+        from .roster_and_origins import is_inactive_foreign_row
+
+        _INACTIVE_DOMESTIC_STATUSES = {
             "CANCELLED", "CANCELED", "DELETED", "REVOKED", "UNREGISTERED",
             "WAIVED", "TRANSFERRED", "INACTIVE", "DEPARTED", "取消注册", "撤销注册",
         }
-        inactive_foreign_ts_by_uid: Dict[str, str] = {}
-        inactive_foreign_ts_by_name: Dict[str, str] = {}
         inactive_domestic_ts_by_uid: Dict[str, str] = {}
         inactive_domestic_ts_by_name: Dict[str, str] = {}
 
@@ -911,65 +945,59 @@ class _EntityAndRosterMixin:
         def _entry_names(row: Mapping[str, Any]) -> List[str]:
             vals = []
             for nk in ("player_zh", "player_name", "canonical_name", "player_en", "player"):
-                nv = str(row.get(nk) or "").strip().casefold()
+                nv = " ".join(str(row.get(nk) or "").strip().casefold().split())
                 if nv and nv not in vals:
                     vals.append(nv)
             return vals
 
         for entry in ledger_entries:
-            cat = str(entry.get("movement_category") or "UNKNOWN")
-            movement_ledger.setdefault(cat, []).append(entry)
             reg_type = str(entry.get("registration_type") or "").strip().upper()
+            cat = str(entry.get("movement_category") or "UNKNOWN")
+            if reg_type != "STAFF":
+                movement_ledger.setdefault(cat, []).append(entry)
             raw_ctype = str(entry.get("contract_category") or entry.get("contract_type") or "").strip()
             ctype = raw_ctype or ("外援" if reg_type == "FOREIGN" else "UNKNOWN")
-            if reg_type != "STAFF":
-                contract_dist[ctype] = contract_dist.get(ctype, 0) + 1
+            is_foreign = (ctype == "外援" or reg_type == "FOREIGN" or "FOREIGN" in cat.upper())
+            if is_foreign and reg_type != "STAFF":
+                # Feed all active/registered/inactive foreign ledger rows into unified timeline resolution
+                st_u = str(entry.get("status") or entry.get("status_code") or "").strip().upper()
+                if is_inactive_foreign_row(entry) or st_u in ("ACTIVE", "REGISTERED", "PRE_REGISTERED", ""):
+                    active_foreign.append(entry)
+                continue
             entry_statuses = {
                 str(entry.get(k) or "").strip().upper()
                 for k in ("status_code", "status", "registration_status", "registration_status_raw", "display_status")
             }
-            is_inactive = bool(entry_statuses & _INACTIVE_FOREIGN_STATUSES)
-            is_foreign = (ctype == "外援" or reg_type == "FOREIGN" or "FOREIGN" in cat.upper())
-            if is_inactive:
+            if bool(entry_statuses & _INACTIVE_DOMESTIC_STATUSES):
                 e_uid = str(entry.get("person_uid") or entry.get("player_uid") or "").strip()
                 e_ts = _entry_ts(entry)
-                uid_map = inactive_foreign_ts_by_uid if is_foreign else inactive_domestic_ts_by_uid
-                name_map = inactive_foreign_ts_by_name if is_foreign else inactive_domestic_ts_by_name
-                if e_uid and e_ts >= uid_map.get(e_uid, ""):
-                    uid_map[e_uid] = e_ts
-                for en in _entry_names(entry):
-                    if e_ts >= name_map.get(en, ""):
-                        name_map[en] = e_ts
-            elif str(entry.get("status") or "").upper() == "ACTIVE" and reg_type != "STAFF":
-                if is_foreign:
-                    active_foreign.append(entry)
+                if e_uid:
+                    if e_ts >= inactive_domestic_ts_by_uid.get(e_uid, ""):
+                        inactive_domestic_ts_by_uid[e_uid] = e_ts
                 else:
-                    active_domestic.append(entry)
+                    for en in _entry_names(entry):
+                        if e_ts >= inactive_domestic_ts_by_name.get(en, ""):
+                            inactive_domestic_ts_by_name[en] = e_ts
+            elif str(entry.get("status") or "").upper() == "ACTIVE" and reg_type != "STAFF":
+                active_domestic.append(entry)
 
         def _superseded_by_inactive(row: Mapping[str, Any], uid_map: Mapping[str, str], name_map: Mapping[str, str]) -> bool:
             r_ts = _entry_ts(row)
             r_uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
-            if r_uid and r_uid in uid_map:
-                if not r_ts or uid_map[r_uid] >= r_ts:
+            if r_uid:
+                if r_uid in uid_map and (not r_ts or uid_map[r_uid] >= r_ts):
                     return True
+                return False
             for rn in _entry_names(row):
-                if rn in name_map:
-                    if not r_ts or name_map[rn] >= r_ts:
-                        return True
+                if rn in name_map and (not r_ts or name_map[rn] >= r_ts):
+                    return True
             return False
 
-        if inactive_foreign_ts_by_uid or inactive_foreign_ts_by_name:
-            active_foreign = [
-                r for r in active_foreign
-                if not _superseded_by_inactive(r, inactive_foreign_ts_by_uid, inactive_foreign_ts_by_name)
-            ]
         if inactive_domestic_ts_by_uid or inactive_domestic_ts_by_name:
             active_domestic = [
                 r for r in active_domestic
                 if not _superseded_by_inactive(r, inactive_domestic_ts_by_uid, inactive_domestic_ts_by_name)
             ]
-        inactive_foreign_uids = set(inactive_foreign_ts_by_uid)
-        inactive_foreign_names = set(inactive_foreign_ts_by_name)
 
         # Supplement from master_rows / foreign_rows (using pre-built index when available)
         if not active_domestic:
@@ -992,12 +1020,6 @@ class _EntityAndRosterMixin:
         for frow in foreign_source:
             if not record_visible_to_tier(frow, tier):
                 continue
-            f_st_vals = {
-                str(frow.get(k) or "").strip().upper()
-                for k in ("status_code", "status", "registration_status", "registration_status_raw", "display_status")
-            }
-            if f_st_vals & _INACTIVE_FOREIGN_STATUSES:
-                continue
             if indexed_rows is None:
                 if not (
                     self._club_matches(frow.get("organization_id"), club_query)
@@ -1006,10 +1028,7 @@ class _EntityAndRosterMixin:
                     continue
                 if season and str(frow.get("season") or "").strip() != season:
                     continue
-            if _superseded_by_inactive(frow, inactive_foreign_ts_by_uid, inactive_foreign_ts_by_name):
-                continue
-            clean_frow = {k: v for k, v in frow.items() if k != "_index_source"}
-            active_foreign.append(copy.deepcopy(clean_frow))
+            active_foreign.append(copy.deepcopy({k: v for k, v in frow.items() if k != "_index_source"}))
 
         # Deduplicate active_domestic & active_foreign: confirmed PERS-* UIDs never merge by name alone (INV-13 / F5)
         def _dedup_active_list(rows_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1042,7 +1061,12 @@ class _EntityAndRosterMixin:
             return out_list
 
         active_domestic = _dedup_active_list(active_domestic)
-        active_foreign = _dedup_active_list(active_foreign)
+        _v264_leg = any(isinstance(r, Mapping) and str(r.get("identity_track") or "").strip().upper() == "VERIFIED_PERS" for r in active_foreign)
+        active_foreign = resolve_active_foreign_rows(active_foreign, default_org_id=org_id, default_season=season)
+        contract_dist = compute_contract_distribution(active_domestic, active_foreign, ledger_entries=ledger_entries, legacy_v264_foreign_ledger=_v264_leg)
+        if include_origins:
+            active_domestic = attach_player_origins_to_roster(self, active_domestic, tier=tier)
+            active_foreign = attach_player_origins_to_roster(self, active_foreign, tier=tier)
 
         # 3-facet coaching staff view
         coaching_staff: Optional[Dict[str, Any]] = None
@@ -1075,15 +1099,7 @@ class _EntityAndRosterMixin:
                     _st["discrepancy_label_zh"] = _zh_disc
                     _st["discrepancy_code"] = _zh_disc
 
-        freshness = (
-            self.published_projection_view.get("freshness")
-            or self.operational_checkpoint.get("freshness")
-            or {
-                "as_of": str(self.operational_checkpoint.get("observed_until") or ""),
-                "is_stale": False,
-                "notice_zh": f"数据观察截止至 {self.operational_checkpoint.get('observed_until') or '未知'}",
-            }
-        )
+        obs_until, gen_id, freshness, freshness_warn_zh = build_freshness_envelope(self)
         proj_clubs = self.published_projection_view.get("club_cards_by_org")
         proj_club_md: Optional[str] = None
         if tier == "public" and self._cutoff is None and org_id and isinstance(proj_clubs, Mapping):
@@ -1125,9 +1141,14 @@ class _EntityAndRosterMixin:
             organizations=self.organizations,
         )
 
+        alias_meta = build_club_alias_metadata(self.club_registry, org_id, self.by_org_id.get(org_id or ""))
         result = {
             "club": club_display,
             "organization_id": org_id,
+            "canonical_name": alias_meta["canonical_name"],
+            "short_name": alias_meta["short_name"],
+            "current_sponsor_names": alias_meta["current_sponsor_names"],
+            "known_aliases": alias_meta["known_aliases"],
             "season": season or "ALL",
             "movement_ledger": movement_ledger,
             "ledger_entries": ledger_entries,
@@ -1142,10 +1163,15 @@ class _EntityAndRosterMixin:
             "retired_jerseys": honest_slots["retired_jerseys"],
             "historical_head_coaches": honest_slots["historical_head_coaches"],
             "recent_form": recent_form,
+            "linked_content": collect_club_linked_content(self, org_id=org_id, club_query=club_query, tier=tier),
             "ruleset_version": self._ruleset_version(season),
+            "observed_until": obs_until,
+            "generation_id": gen_id,
             "freshness": freshness,
             "effective_tier": tier,
         }
+        if freshness_warn_zh:
+            result["freshness_warning_zh"] = freshness_warn_zh
         if proj_club_md is not None:
             result["markdown"] = proj_club_md
         if club_res.correction_notice:

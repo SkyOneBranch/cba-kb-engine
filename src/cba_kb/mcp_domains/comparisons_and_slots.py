@@ -5,17 +5,26 @@ import copy
 from datetime import datetime, timezone
 import math
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _valid_sourced_url(raw_url: Any) -> bool:
+    from ..refresh_inputs import _url_host
+
+    u = str(raw_url or "").strip()
+    if not u:
+        return False
+    return _url_host(u) is not None
+
+
 def _valid_sourced_sha(raw_sha: Any, verified_shas: Optional[Set[str] | frozenset[str]]) -> bool:
-    sha = str(raw_sha or "").strip().lower()
+    sha = str(raw_sha or "").strip()
     if not _HEX64_RE.fullmatch(sha):
         return False
     if verified_shas is not None:
-        return sha in {str(s).strip().lower() for s in verified_shas}
+        return sha in {str(s).strip() for s in verified_shas}
     return True
 
 
@@ -32,6 +41,7 @@ def build_club_honest_slots(
         for x in (entry.get("retired_jerseys") or ())
         if isinstance(x, Mapping)
         and _valid_sourced_sha(x.get("raw_sha256"), verified_shas)
+        and _valid_sourced_url(x.get("source_url"))
         and str(x.get("quote_span") or "").strip()
     ]
     hhc_items = [
@@ -39,6 +49,7 @@ def build_club_honest_slots(
         for x in (entry.get("historical_head_coaches") or ())
         if isinstance(x, Mapping)
         and _valid_sourced_sha(x.get("raw_sha256"), verified_shas)
+        and _valid_sourced_url(x.get("source_url"))
         and str(x.get("quote_span") or "").strip()
     ]
 
@@ -396,3 +407,94 @@ def compute_opponent_strength_context(
         "away_win_pct": a_pct,
         "tier_gap_label": label,
     }
+
+
+def _is_pregame_consensus_snapshot(item: Mapping[str, Any]) -> bool:
+    for k in ("content_kind", "envelope_kind", "source_kind"):
+        if str(item.get(k) or "").strip().upper() == "PREGAME_CONSENSUS_SNAPSHOT":
+            return True
+    return False
+
+
+def apply_consensus_guardrail(
+    item: Mapping[str, Any],
+    *,
+    tier: str,
+) -> Optional[Dict[str, Any]]:
+    """Enforce REFERENCE_BENCHMARK, INTERNAL_MODEL_ALLOWED gate, and <=80-char public excerpt."""
+    from ..content_envelope import PUBLIC_EXCERPT_MAX_CHARS, truncate_public_excerpt
+    from ..mcp_auth import tier_allows_internal
+
+    out = copy.deepcopy(dict(item))
+    stage = str(out.get("usage_rights_stage") or "").strip().upper()
+    is_public = not tier_allows_internal(tier)
+    if stage == "INTERNAL_MODEL_ALLOWED" and is_public:
+        return None
+    if _is_pregame_consensus_snapshot(out):
+        out["epistemic_status"] = "REFERENCE_BENCHMARK"
+    if is_public:
+        for tk in ("short_excerpt", "snippet"):
+            if isinstance(out.get(tk), str) and len(out[tk]) > PUBLIC_EXCERPT_MAX_CHARS:
+                out[tk] = truncate_public_excerpt(out[tk])
+    return out
+
+
+def _published_sort_key(raw_ts: Any) -> Tuple[int, float, str]:
+    from datetime import datetime, timezone
+
+    text = str(raw_ts or "").strip()
+    if not text:
+        return (1, float("inf"), "")
+    norm = text.replace("Z", "+00:00") if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return (0, dt.timestamp(), text)
+    except ValueError:
+        return (0, float("inf"), text)
+
+
+def fold_envelopes_by_origin_source_key(
+    items: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Fold duplicate records sharing a non-empty origin_source_key into primary + repost metadata."""
+    groups: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+    passthrough: List[Tuple[int, Dict[str, Any]]] = []
+    for idx, raw in enumerate(items or ()):
+        if not isinstance(raw, Mapping):
+            continue
+        item = copy.deepcopy(dict(raw))
+        okey = str(item.get("origin_source_key") or "").strip()
+        if not okey:
+            passthrough.append((idx, item))
+        else:
+            groups.setdefault(okey, []).append((idx, item))
+
+    ordered_out: List[Tuple[int, Dict[str, Any]]] = list(passthrough)
+    for okey, members in groups.items():
+        # Earliest UTC-parsed published_at wins as primary; preserve original index as tie-breaker
+        members_sorted = sorted(
+            members,
+            key=lambda pair: (*_published_sort_key(pair[1].get("published_at")), pair[0]),
+        )
+        primary_idx, primary = members_sorted[0]
+        reposts = [m for _, m in members_sorted[1:]]
+        primary["corroborating_repost_count"] = len(reposts)
+        primary["repost_sources"] = [
+            {
+                "envelope_id": r.get("envelope_id") or r.get("source_id"),
+                "author_name": r.get("author_name"),
+                "source_channel": r.get("source_channel"),
+                "source_url": r.get("source_url"),
+                "published_at": r.get("published_at"),
+                "title": r.get("title"),
+            }
+            for r in reposts
+        ]
+        ordered_out.append((primary_idx, primary))
+
+    ordered_out.sort(key=lambda pair: pair[0])
+    return [item for _, item in ordered_out]
