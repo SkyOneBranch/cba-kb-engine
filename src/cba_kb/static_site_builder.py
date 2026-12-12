@@ -188,38 +188,57 @@ _REDACTED_LINK_RE = re.compile(
 
 
 _HTML_TAG_TOKEN_RE = re.compile(
-    r"""(<!--[\s\S]*?-->|<script[^>]*>[\s\S]*?</script>|<style[^>]*>[\s\S]*?</style>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*/?>)""",
+    r"""(<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?</script>|<style\b[^>]*>[\s\S]*?</style>|<[a-zA-Z][a-zA-Z0-9:-]*(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*/?>)""",
     re.IGNORECASE,
 )
-_REL_ATTR_RE = re.compile(
-    r"""(?<![\w-])((?:href|src)\s*=\s*)(?:"([^"]*)"|'([^']*)')""",
-    re.IGNORECASE,
+_TAG_HEAD_RE = re.compile(r"^<[a-zA-Z][a-zA-Z0-9:-]*")
+_LEX_ATTR_RE = re.compile(
+    r"""(\s+)([a-zA-Z_:][\w:.-]*)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?"""
 )
 
 
 def _rebase_relative_links_deeper(html_text: str) -> str:
-    """Rebase relative href/src attributes inside HTML start tags only (preserving plain text and opposite quotes)."""
-    def _repl_attr(match: re.Match) -> str:
-        attr_eq = match.group(1)
-        if match.group(2) is not None:
-            quote, url = '"', match.group(2)
-        else:
-            quote, url = "'", match.group(3)
-        stripped = url.strip()
-        lower = stripped.lower()
-        if (
-            not stripped
-            or lower.startswith(("http://", "https://", "//", "#", "mailto:", "tel:", "data:", "javascript:", "/"))
-        ):
-            return match.group(0)
-        return f"{attr_eq}{quote}../{stripped}{quote}"
+    """Lexically rebase real href/src attributes inside HTML start tags (preserving text & all other attributes)."""
+    def _rewrite_start_tag(tok: str) -> str:
+        head_m = _TAG_HEAD_RE.match(tok)
+        if not head_m:
+            return tok
+        out: List[str] = [head_m.group(0)]
+        pos = head_m.end()
+        end_limit = len(tok) - (2 if tok.endswith("/>") else 1)
+        while pos < end_limit:
+            m = _LEX_ATTR_RE.match(tok, pos, end_limit)
+            if not m:
+                out.append(tok[pos:end_limit])
+                pos = end_limit
+                break
+            ws, name, eq_part, dq_val, sq_val, uq_val = m.groups()
+            if eq_part is not None and name.lower() in ("href", "src"):
+                if dq_val is not None:
+                    quote, val = '"', dq_val
+                elif sq_val is not None:
+                    quote, val = "'", sq_val
+                else:
+                    quote, val = "", uq_val or ""
+                stripped = val.strip()
+                lower = stripped.lower()
+                if stripped and not lower.startswith(
+                    ("http://", "https://", "//", "#", "mailto:", "tel:", "data:", "javascript:", "/")
+                ):
+                    out.append(f"{ws}{name}{eq_part}{quote}../{stripped}{quote}")
+                else:
+                    out.append(m.group(0))
+            else:
+                out.append(m.group(0))
+            pos = m.end()
+        out.append(tok[end_limit:])
+        return "".join(out)
 
     def _repl_tag(match: re.Match) -> str:
         tok = match.group(0)
-        low = tok.lower()
-        if low.startswith(("<!--", "<script", "<style")):
+        if tok.lower().startswith(("<!--", "<script", "<style")):
             return tok
-        return _REL_ATTR_RE.sub(_repl_attr, tok)
+        return _rewrite_start_tag(tok)
 
     return _HTML_TAG_TOKEN_RE.sub(_repl_tag, html_text)
 
@@ -987,9 +1006,12 @@ def _render_wiki_infobox(
     else:
         _add("英文名", bio_map.get("english_name") or reg_map.get("player_name_en"))
         _add("出生日期", bio_map.get("birth_date"))
-        _add("籍贯", bio_map.get("native_place") or p_sub.get("native_place"))
-        _add("出生地", bio_map.get("birth_place") or p_sub.get("birth_place"))
-        _add("输送单位", bio_map.get("supplying_unit") or p_sub.get("supplying_unit"))
+        from .mcp_domains.roster_and_origins import format_person_origins
+
+        _html_origins = format_person_origins(p_sub, bio_map, tier="public")
+        _add("籍贯", _html_origins.get("native_place"))
+        _add("出生地", _html_origins.get("birth_place"))
+        _add("输送单位", _html_origins.get("supplying_unit"))
         _add("国籍", bio_map.get("nationality"))
         from .common import coerce_int_metric
 

@@ -329,6 +329,10 @@ def resolve_active_foreign_rows(
         winner = members[-1][3]
         if is_inactive_foreign_row(winner):
             continue
+        # N04: preserve confirmed group UID when a newer surviving row is UID-less
+        if gkey[2][0] == "UID" and not str(winner.get("person_uid") or winner.get("player_uid") or "").strip():
+            winner = dict(winner)
+            winner["person_uid"] = gkey[2][1]
         survivors.append(winner)
 
     return annotate_foreign_identity_tracks(survivors)
@@ -338,6 +342,8 @@ def compute_contract_distribution(
     active_domestic: Sequence[Mapping[str, Any]],
     active_foreign: Sequence[Mapping[str, Any]],
     ledger_entries: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    legacy_v264_foreign_ledger: bool = False,
 ) -> Dict[str, int]:
     """Aggregate contract_distribution from deduplicated active_domestic + resolved active_foreign."""
     dist: Dict[str, int] = {}
@@ -364,41 +370,43 @@ def compute_contract_distribution(
         and str(row.get("registration_type") or "").strip().upper() != "STAFF"
         and not is_inactive_foreign_row(row)
     ]
-    active_foreign_uids = {
-        str(r.get("person_uid") or r.get("player_uid") or "").strip()
-        for r in valid_active_foreign
-        if str(r.get("person_uid") or r.get("player_uid") or "").strip()
-    }
-    active_foreign_names = {
-        nm for r in valid_active_foreign for nm in _all_norm_foreign_names(r)
-    }
 
-    ledger_foreign_cnt = 0
-    ledger_has_unknown = False
-    for entry in ledger_entries or ():
-        if not isinstance(entry, Mapping):
-            continue
-        rt = str(entry.get("registration_type") or "").strip().upper()
-        if rt == "STAFF":
-            continue
-        if rt == "FOREIGN":
-            if is_inactive_foreign_row(entry):
+    foreign_cnt = len(valid_active_foreign)
+    if legacy_v264_foreign_ledger and ledger_entries and valid_active_foreign:
+        active_foreign_uids = {
+            str(r.get("person_uid") or r.get("player_uid") or "").strip()
+            for r in valid_active_foreign
+            if str(r.get("person_uid") or r.get("player_uid") or "").strip()
+        }
+        active_foreign_names = {
+            nm for r in valid_active_foreign for nm in _all_norm_foreign_names(r)
+        }
+        ledger_foreign_cnt = 0
+        ledger_has_unknown = False
+        ledger_has_cancelled_foreign = False
+        for entry in ledger_entries:
+            if not isinstance(entry, Mapping):
                 continue
-            e_uid = str(entry.get("person_uid") or entry.get("player_uid") or "").strip()
-            if e_uid:
-                if e_uid in active_foreign_uids:
+            rt = str(entry.get("registration_type") or "").strip().upper()
+            if rt == "STAFF":
+                continue
+            if rt == "FOREIGN":
+                if is_inactive_foreign_row(entry):
+                    ledger_has_cancelled_foreign = True
+                    continue
+                e_uid = str(entry.get("person_uid") or entry.get("player_uid") or "").strip()
+                if e_uid:
+                    if e_uid in active_foreign_uids:
+                        ledger_foreign_cnt += 1
+                elif any(nm in active_foreign_names for nm in _all_norm_foreign_names(entry)):
                     ledger_foreign_cnt += 1
-            elif any(nm in active_foreign_names for nm in _all_norm_foreign_names(entry)):
-                ledger_foreign_cnt += 1
-        else:
-            lcat = str(entry.get("contract_category") or entry.get("contract_type") or "").strip().upper()
-            if lcat in ("", "UNKNOWN", "N/A", "NONE", "NULL"):
-                ledger_has_unknown = True
+            else:
+                lcat = str(entry.get("contract_category") or entry.get("contract_type") or "").strip().upper()
+                if lcat in ("", "UNKNOWN", "N/A", "NONE", "NULL"):
+                    ledger_has_unknown = True
+        if ledger_foreign_cnt > 0 and not ledger_has_unknown and not ledger_has_cancelled_foreign:
+            foreign_cnt = min(ledger_foreign_cnt, len(valid_active_foreign))
 
-    if ledger_foreign_cnt > 0 and not ledger_has_unknown:
-        foreign_cnt = min(ledger_foreign_cnt, len(valid_active_foreign))
-    else:
-        foreign_cnt = len(valid_active_foreign)
     if foreign_cnt > 0:
         dist["外援"] = dist.get("外援", 0) + foreign_cnt
     return dist
@@ -454,6 +462,13 @@ def format_person_origins(
     visible_vals_by_field: Dict[str, List[str]] = {"native_place": [], "birth_place": [], "supplying_unit": []}
     blocked_vals_by_field: Dict[str, Set[str]] = {"native_place": set(), "birth_place": set(), "supplying_unit": set()}
     claim_tracked_fields: Set[str] = set()
+    for _container in (b_map, p_map):
+        _gov = _container.get("_origin_claim_fields")
+        if isinstance(_gov, (list, tuple, set, frozenset)):
+            for _gf in _gov:
+                _cgf = _canonical_origin_field(_gf)
+                if _cgf in visible_vals_by_field:
+                    claim_tracked_fields.add(_cgf)
 
     for src_claims in (b_map.get("origin_claims"), p_map.get("origin_claims")):
         if isinstance(src_claims, Sequence) and not isinstance(src_claims, (str, bytes)):

@@ -1061,10 +1061,9 @@ class _EntityAndRosterMixin:
             return out_list
 
         active_domestic = _dedup_active_list(active_domestic)
-        active_foreign = resolve_active_foreign_rows(
-            active_foreign, default_org_id=org_id, default_season=season,
-        )
-        contract_dist = compute_contract_distribution(active_domestic, active_foreign, ledger_entries=ledger_entries)
+        _v264_leg = any(isinstance(r, Mapping) and str(r.get("identity_track") or "").strip().upper() == "VERIFIED_PERS" for r in active_foreign)
+        active_foreign = resolve_active_foreign_rows(active_foreign, default_org_id=org_id, default_season=season)
+        contract_dist = compute_contract_distribution(active_domestic, active_foreign, ledger_entries=ledger_entries, legacy_v264_foreign_ledger=_v264_leg)
         if include_origins:
             active_domestic = attach_player_origins_to_roster(self, active_domestic, tier=tier)
             active_foreign = attach_player_origins_to_roster(self, active_foreign, tier=tier)

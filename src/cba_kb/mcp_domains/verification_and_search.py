@@ -614,6 +614,13 @@ class _VerificationAndSearchMixin:
             if puid and puid in fact_uids_at_cutoff and puid not in avail_uids:
                 avail_persons.append(p)
                 avail_uids.add(puid)
+        def _collect_claim_fields(rec: Mapping) -> list[str]:
+            return sorted({
+                str(cl.get("field") or cl.get("attribute") or cl.get("kind") or "").strip().lower()
+                for cl in (rec.get("origin_claims") or ())
+                if isinstance(cl, Mapping) and str(cl.get("field") or cl.get("attribute") or cl.get("kind") or "").strip()
+            })
+
         view.persons = [
             {**person, "role_tenures": available(
                 ({**row, "person_uid": person.get("person_uid")} for row in person.get("role_tenures") or ()
@@ -627,6 +634,7 @@ class _VerificationAndSearchMixin:
                               and cutoff.includes(alias.get("known_time")) else [])
                  if isinstance(name, str)
              ],
+             "_origin_claim_fields": _collect_claim_fields(person),
              "origin_claims": [
                  cl for cl in (person.get("origin_claims") or ())
                  if isinstance(cl, Mapping) and cutoff.includes(cl.get("known_time"))
@@ -636,7 +644,15 @@ class _VerificationAndSearchMixin:
         ]
         view._person_by_uid = {person["person_uid"]: person for person in view.persons if person.get("person_uid")}
         view.bio_profiles = {
-            row["person_uid"]: row for row in available(
+            row["person_uid"]: {
+                **row,
+                "_origin_claim_fields": _collect_claim_fields(row),
+                "origin_claims": [
+                    cl for cl in (row.get("origin_claims") or ())
+                    if isinstance(cl, Mapping) and cutoff.includes(cl.get("known_time"))
+                ],
+            }
+            for row in available(
                 ({**bio, "person_uid": uid} for uid, bio in self.bio_profiles.items()), "bio_profiles",
             )
         }

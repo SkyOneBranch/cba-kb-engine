@@ -799,17 +799,20 @@ def build_evidence_corpus_records(
                 and not c_revoked
             ):
                 orig_ok = True
+        raw_c_ep = str(chunk.get("epistemic_status") or "").strip().upper()
+        ep_blocked = raw_c_ep in _BLOCKED_PUBLIC_EPISTEMIC
         is_pub = bool(
             c_vis_raw == "public_safe"
             and c_urs == "PUBLIC_QUOTE_ALLOWED"
             and orig_ok
             and not has_grass_or_minor
             and not c_revoked
+            and not ep_blocked
             and (not c_auth_tier or c_auth_tier in _PUBLIC_CHUNK_AUTHORITY_WHITELIST)
         )
         c_vis = (
             "internal_full"
-            if (has_grass_or_minor or c_revoked)
+            if (has_grass_or_minor or c_revoked or ep_blocked)
             else ("public_safe" if is_pub else ("club_media" if c_vis_raw == "club_media" else "internal_full"))
         )
         s_page_raw = chunk.get("source_page")
@@ -822,11 +825,12 @@ def build_evidence_corpus_records(
             (c_ckind or "").upper() == "PREGAME_CONSENSUS_SNAPSHOT"
             or (c_ekind or "").upper() == "PREGAME_CONSENSUS_SNAPSHOT"
         )
-        c_ep = (
-            "REFERENCE_BENCHMARK"
-            if is_consensus
-            else str(chunk.get("epistemic_status") or ("OFFICIAL_FACT" if is_pub else "INTERNAL_RECORD"))
-        )
+        if ep_blocked:
+            c_ep = raw_c_ep
+        elif is_consensus:
+            c_ep = "REFERENCE_BENCHMARK"
+        else:
+            c_ep = str(chunk.get("epistemic_status") or ("OFFICIAL_FACT" if is_pub else "INTERNAL_RECORD"))
         src_id = f"chunk:{cid}"
         docs_by_id[src_id] = {
             "schema": "cba-kb.evidence-doc.v1",
@@ -1454,8 +1458,12 @@ def read_evidence_paragraphs(
             continue
         if not tier_can_access_doc(d, tier):
             continue
-        if cutoff is not None and d.get("known_time") is not None and not cutoff.includes(d.get("known_time")):
-            continue
+        if cutoff is not None:
+            if d.get("source_kind") == "official_event" or sid.startswith("official_events:"):
+                if not cutoff.includes(d.get("known_time")):
+                    continue
+            elif d.get("known_time") is not None and not cutoff.includes(d.get("known_time")):
+                continue
         candidates.append((idx, d))
 
     if not candidates:
