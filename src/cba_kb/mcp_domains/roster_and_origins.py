@@ -329,10 +329,16 @@ def resolve_active_foreign_rows(
         winner = members[-1][3]
         if is_inactive_foreign_row(winner):
             continue
-        # N04: preserve confirmed group UID when a newer surviving row is UID-less
+        # N04: preserve confirmed group UID and CONFIRMED track when a newer surviving row is UID-less
         if gkey[2][0] == "UID" and not str(winner.get("person_uid") or winner.get("player_uid") or "").strip():
             winner = dict(winner)
             winner["person_uid"] = gkey[2][1]
+            if gkey[2][1].upper().startswith("PERS-") and any(
+                str(m[3].get("identity_track") or "").strip().upper() != "UNDECIDED"
+                for m in members
+                if str(m[3].get("person_uid") or m[3].get("player_uid") or "").strip() == gkey[2][1]
+            ):
+                winner["identity_track"] = "CONFIRMED"
         survivors.append(winner)
 
     return annotate_foreign_identity_tracks(survivors)
