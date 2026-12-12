@@ -154,6 +154,57 @@ def _read_bounded_tail_jsonl(path_dir: Path, filename: str = "runs.jsonl", *, ma
     return (rows, truncated)
 
 
+def _iter_upstream_health_candidate_dirs(
+    *,
+    approved_dir: Optional[Path] = None,
+    shard_dir: Optional[Path] = None,
+    instance_dir: Optional[Path] = None,
+) -> List[Path]:
+    """Ordered candidate directories for upstream collector telemetry.
+
+    Precedence: CBA_KB_APPROVED_RUNTIME_DIR (if set and valid, falls back if absent/unpopulated)
+    -> explicit approved_dir -> instance_dir -> sibling approved/ derived from shard_dir.
+    """
+    candidates: List[Path] = []
+    env_dir = os.environ.get("CBA_KB_APPROVED_RUNTIME_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    if approved_dir is not None:
+        ap = Path(approved_dir)
+        candidates.append(ap)
+        try:
+            ap_res = ap.resolve()
+            candidates.extend([ap_res, ap_res.parent, ap_res.parent.parent])
+        except OSError:
+            pass
+    if instance_dir is not None:
+        inst = Path(instance_dir)
+        candidates.append(inst)
+        candidates.append(inst.parent.parent)
+        try:
+            inst_res = inst.resolve()
+            candidates.extend([inst_res, inst_res.parent, inst_res.parent.parent])
+        except OSError:
+            pass
+    if shard_dir is not None:
+        sd = Path(shard_dir)
+        candidates.extend([
+            sd.parent.parent / "approved",
+            sd.parent / "approved",
+            sd.parent.parent.parent / "approved",
+        ])
+        try:
+            sd_res = sd.resolve()
+            candidates.extend([
+                sd_res.parent.parent / "approved",
+                sd_res.parent / "approved",
+                sd_res.parent.parent.parent / "approved",
+            ])
+        except OSError:
+            pass
+    return candidates
+
+
 def probe_upstream_collector_health(
     *,
     approved_dir: Optional[Path] = None,
@@ -172,44 +223,11 @@ def probe_upstream_collector_health(
         "domain_slo": None,
     }
 
-    candidates: List[Path] = []
-    env_dir = os.environ.get("CBA_KB_APPROVED_RUNTIME_DIR", "").strip()
-    if env_dir:
-        candidates.append(Path(env_dir))
-    if True:
-        if approved_dir is not None:
-            ap = Path(approved_dir)
-            candidates.append(ap)
-            try:
-                ap_res = ap.resolve()
-                candidates.extend([ap_res, ap_res.parent, ap_res.parent.parent])
-            except OSError:
-                pass
-        if instance_dir is not None:
-            inst = Path(instance_dir)
-            candidates.append(inst)
-            candidates.append(inst.parent.parent)
-            try:
-                inst_res = inst.resolve()
-                candidates.extend([inst_res, inst_res.parent, inst_res.parent.parent])
-            except OSError:
-                pass
-        if shard_dir is not None:
-            sd = Path(shard_dir)
-            candidates.extend([
-                sd.parent.parent / "approved",
-                sd.parent / "approved",
-                sd.parent.parent.parent / "approved",
-            ])
-            try:
-                sd_res = sd.resolve()
-                candidates.extend([
-                    sd_res.parent.parent / "approved",
-                    sd_res.parent / "approved",
-                    sd_res.parent.parent.parent / "approved",
-                ])
-            except OSError:
-                pass
+    candidates = _iter_upstream_health_candidate_dirs(
+        approved_dir=approved_dir,
+        shard_dir=shard_dir,
+        instance_dir=instance_dir,
+    )
 
     resolved_dir: Optional[Path] = None
     for cand in candidates:

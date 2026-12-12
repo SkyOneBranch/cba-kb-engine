@@ -383,7 +383,7 @@ def run_semantic_invariants(
         files = _load_manifest_members(shards_dir, manifest, None, attestation_key=attestation_key)
         ds = KnowledgeDataset._from_file_map(files, audited_shards=True)
     else:
-        ds = KnowledgeDataset.from_sharded_dir(shards_dir)
+        ds = KnowledgeDataset.from_sharded_dir(shards_dir, load_internal_overlay=False)
 
     auth = AuthContext("public", "semantic-invariant-gate", "gate:public", True)
     registry = ClubRegistry(organizations=ds.organizations)
@@ -1534,6 +1534,31 @@ def run_semantic_invariants(
                         linked_content_games_count += 1
 
     # INV-17: Single-player physical combine metrics & internal_full chunks zero-byte public leak gate
+    _shared_core_tar = shards_dir / "shared_core.tar.gz"
+    if _shared_core_tar.is_file():
+        import tarfile as _tarfile
+        from .club_sharding import _COMBINE_OVERLAY_FILES, _SPLIT_OVERLAY_JSONL_FILES, _row_is_public_core_allowed
+
+        with _tarfile.open(_shared_core_tar, "r:gz") as _core_tf:
+            for _m in _core_tf.getmembers():
+                if not _m.isfile():
+                    continue
+                _m_base = Path(_m.name).name.lower()
+                if _m_base in _COMBINE_OVERLAY_FILES:
+                    _add_violation("INV-17", f"shared_core_combine_file_leak:{_m.name}")
+                elif _m_base in _SPLIT_OVERLAY_JSONL_FILES:
+                    _ef = _core_tf.extractfile(_m)
+                    _raw_blob = _ef.read() if _ef is not None else b""
+                    for _lno, _raw_ln in enumerate(_raw_blob.splitlines(), 1):
+                        _st = _raw_ln.strip()
+                        if not _st:
+                            continue
+                        try:
+                            _row_obj = json.loads(_st.decode("utf-8"))
+                        except Exception:
+                            _row_obj = None
+                        if not _row_is_public_core_allowed(_row_obj, _m.name):
+                            _add_violation("INV-17", f"shared_core_restricted_row_leak:{_m.name}:{_lno}")
     def _combine_num_re(val: float) -> re.Pattern[str]:
         if val == int(val):
             return re.compile(rf"(?<![0-9.]){re.escape(str(int(val)))}(?:\.0+)?(?![0-9.])")

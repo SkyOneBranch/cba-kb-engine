@@ -83,18 +83,6 @@ def find_shard_attestation_key(shard_dir: Path | str | None, *, manifest: dict |
             return _read_attestation_key_file(cand)
         except FileNotFoundError:
             continue
-    if manifest is not None and isinstance(manifest.get("engine_attestation"), str):
-        search_dirs = [root.parent]
-        if root.name == "shards":
-            search_dirs.append(root.parent.parent)
-        for sdir in search_dirs:
-            for cand in sorted(sdir.glob(".*.shard-attestation-key")):
-                try:
-                    key = _read_attestation_key_file(cand)
-                except (FileNotFoundError, OSError, ValueError):
-                    continue
-                if _is_attested(manifest, key):
-                    return key
     return None
 
 
@@ -147,7 +135,18 @@ def _is_attested(manifest: dict, key: bytes | None) -> bool:
 
 _INTERNAL_OVERLAY_FILENAME = "internal_overlay.tar.gz"
 _COMBINE_OVERLAY_FILES = frozenset({"physical_combine_metrics.jsonl", "physical_combine_metrics.json"})
-_SPLIT_OVERLAY_JSONL_FILES = frozenset({"evidence_chunks.jsonl", "content_envelopes.jsonl"})
+_SPLIT_OVERLAY_JSONL_FILES = frozenset({
+    "evidence_chunks.jsonl",
+    "content_envelopes.jsonl",
+    "evidence_corpus.jsonl",
+})
+_BLOCKED_PUBLIC_CORE_EPISTEMIC = frozenset({
+    "INTERNAL_RECORD",
+    "INTERNAL_CLUE",
+    "REVOKED",
+    "DISPUTED_CONFLICT",
+    "RETRACTED",
+})
 
 
 def _overlay_hmac(overlay_meta: Mapping[str, Any], key: bytes) -> str:
@@ -159,28 +158,56 @@ def _count_jsonl_rows(blob: bytes) -> int:
     return sum(1 for ln in blob.splitlines() if ln.strip())
 
 
-def _split_public_and_overlay_jsonl(blob: bytes) -> Tuple[bytes, bytes, int]:
-    """Split JSONL bytes into (public_bytes, overlay_bytes, overlay_row_count)."""
+def _row_is_public_core_allowed(obj: Any, rel_name: str) -> bool:
+    """Fail-closed allowlist determining whether a JSONL row may reside in shared_core.tar.gz."""
+    if not isinstance(obj, Mapping):
+        return False
+    vis = str(obj.get("visibility") or "").strip().lower()
+    if vis != "public_safe":
+        return False
+    ep = str(obj.get("epistemic_status") or "").strip().upper()
+    if ep in _BLOCKED_PUBLIC_CORE_EPISTEMIC:
+        return False
+    p_uid = str(obj.get("person_uid") or "").strip().upper()
+    if p_uid.startswith("PERS-GRASS-"):
+        return False
+    p_uids = obj.get("person_uids")
+    if isinstance(p_uids, list) and any(str(u or "").strip().upper().startswith("PERS-GRASS-") for u in p_uids):
+        return False
+
+    base = PurePosixPath(rel_name).name.lower()
+    urs = str(obj.get("usage_rights_stage") or "").strip().upper()
+    if base == "evidence_corpus.jsonl":
+        return obj.get("public_export_allowed") is True
+    if base == "evidence_chunks.jsonl":
+        return urs == "PUBLIC_QUOTE_ALLOWED"
+    if base == "content_envelopes.jsonl":
+        sens = str(obj.get("sensitivity_domain") or "public").strip().lower()
+        if sens != "public":
+            return False
+        if urs:
+            return urs in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED")
+        rights = obj.get("rights")
+        return isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
+    return False
+
+
+def _split_public_and_overlay_jsonl(blob: bytes, rel_name: str = "") -> Tuple[bytes, bytes, int]:
+    """Fail-closed split of JSONL bytes into (public_bytes, overlay_bytes, overlay_row_count)."""
     pub_lines: List[bytes] = []
     ov_lines: List[bytes] = []
     for raw_ln in blob.splitlines():
         stripped = raw_ln.strip()
         if not stripped:
             continue
-        is_restricted = False
         try:
             obj = json.loads(stripped.decode("utf-8"))
         except Exception:
             obj = None
-        if isinstance(obj, Mapping):
-            vis = str(obj.get("visibility") or "").strip().lower()
-            urs = str(obj.get("usage_rights_stage") or "").strip().upper()
-            if vis == "internal_full" or (urs and urs != "PUBLIC_QUOTE_ALLOWED"):
-                is_restricted = True
-        if is_restricted:
-            ov_lines.append(stripped)
-        else:
+        if _row_is_public_core_allowed(obj, rel_name):
             pub_lines.append(stripped)
+        else:
+            ov_lines.append(stripped)
     pub_blob = (b"\n".join(pub_lines) + b"\n") if pub_lines else b""
     ov_blob = (b"\n".join(ov_lines) + b"\n") if ov_lines else b""
     return pub_blob, ov_blob, len(ov_lines)
@@ -357,13 +384,20 @@ def build_sharded_bundle(
             if base_name in _COMBINE_OVERLAY_FILES:
                 overlay_members.append((rel, blob))
                 overlay_row_counts[rel] = _count_jsonl_rows(blob)
+            elif base_name in _SPLIT_OVERLAY_JSONL_FILES:
+                pub_blob, ov_blob, ov_cnt = _split_public_and_overlay_jsonl(blob, rel)
+                if pub_blob:
+                    shard_members[parts[1]].append((rel, pub_blob))
+                if ov_blob:
+                    overlay_members.append((rel, ov_blob))
+                    overlay_row_counts[rel] = ov_cnt
             else:
                 shard_members[parts[1]].append((rel, blob))
         elif rel.lower() in _COMBINE_OVERLAY_FILES:
             overlay_members.append((rel, blob))
             overlay_row_counts[rel] = _count_jsonl_rows(blob)
         elif rel.lower() in _SPLIT_OVERLAY_JSONL_FILES:
-            pub_blob, ov_blob, ov_cnt = _split_public_and_overlay_jsonl(blob)
+            pub_blob, ov_blob, ov_cnt = _split_public_and_overlay_jsonl(blob, rel)
             if pub_blob:
                 shared_members.append((rel, pub_blob))
             if ov_blob:
@@ -576,12 +610,15 @@ def _load_optional_internal_overlay(
     if not overlay_path.is_file():
         raise ValueError("INVALID_INTERNAL_OVERLAY_PATH")
     expected_hmac = overlay_meta.get("hmac_sha256")
-    if expected_hmac is not None:
-        if not isinstance(expected_hmac, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hmac):
-            raise ValueError("INVALID_INTERNAL_OVERLAY_HMAC")
-        key = attestation_key if attestation_key is not None else find_shard_attestation_key(root, manifest=manifest)
-        if key is None or not hmac.compare_digest(expected_hmac, _overlay_hmac(overlay_meta, key)):
-            raise ValueError("INVALID_INTERNAL_OVERLAY_HMAC")
+    if not isinstance(expected_hmac, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hmac):
+        raise ValueError("INVALID_INTERNAL_OVERLAY_HMAC")
+    key = attestation_key if attestation_key is not None else find_shard_attestation_key(root, manifest=manifest)
+    if (
+        key is None
+        or not _is_attested(manifest, key)
+        or not hmac.compare_digest(expected_hmac, _overlay_hmac(overlay_meta, key))
+    ):
+        raise ValueError("INVALID_INTERNAL_OVERLAY_HMAC")
     return _read_tar_gz_verified(overlay_path, digest)
 
 
@@ -591,6 +628,7 @@ def _load_manifest_members(
     clubs: Optional[Sequence[str]],
     *,
     attestation_key: bytes | None = None,
+    load_internal_overlay: bool = True,
 ) -> dict[str, bytes]:
     _verify_manifest_ppv(root, manifest)
     files = _verified_manifest_member(root, manifest.get("shared_core"))
@@ -607,9 +645,10 @@ def _load_manifest_members(
             raise ValueError("DUPLICATE_MEMBER_ACROSS_SHARDS")
         files.update(shard_files)
 
-    overlay_files = _load_optional_internal_overlay(root, manifest, attestation_key=attestation_key)
-    if overlay_files:
-        _merge_overlay_files(files, overlay_files)
+    if load_internal_overlay:
+        overlay_files = _load_optional_internal_overlay(root, manifest, attestation_key=attestation_key)
+        if overlay_files:
+            _merge_overlay_files(files, overlay_files)
     return files
 
 

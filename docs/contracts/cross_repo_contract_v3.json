@@ -70,10 +70,11 @@
     "internal_overlay_filename": "internal_overlay.tar.gz",
     "public_core_zero_byte_exclusions": [
       "physical_combine_metrics.jsonl",
-      "evidence_chunks.jsonl[visibility=internal_full or usage_rights_stage!=PUBLIC_QUOTE_ALLOWED]",
-      "content_envelopes.jsonl[visibility=internal_full or usage_rights_stage!=PUBLIC_QUOTE_ALLOWED]"
+      "evidence_chunks.jsonl[visibility!=public_safe or usage_rights_stage!=PUBLIC_QUOTE_ALLOWED]",
+      "content_envelopes.jsonl[visibility!=public_safe or missing explicit public rights]",
+      "evidence_corpus.jsonl[visibility!=public_safe or public_export_allowed!=true]"
     ],
-    "youth_equality_guarantee": "All registered youth players (PERS-* / PERS-HIST-* / PERS-GRASS-* public notices) retain full exact YYYY-MM-DD birth dates and [A·官方注册公示] grading in the public layer.",
+    "youth_equality_guarantee": "All registered youth players (PERS-* / PERS-HIST-*) retain full exact YYYY-MM-DD birth dates and [A·官方注册公示] public notices in the public layer; unbridged grassroots records (PERS-GRASS-*) remain isolated from public projections under INV-18 until explicitly bridged.",
     "identity_resolution_metrics": [
       "minted_historical_seed_count",
       "bridged_existing_pers_count",

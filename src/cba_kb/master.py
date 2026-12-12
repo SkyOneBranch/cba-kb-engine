@@ -6,7 +6,6 @@ import os
 from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping, Optional
-from openpyxl import load_workbook
 from .common import atomic, digest, save
 
 UNBOUND_LOCAL_MASTER_ID = "UNBOUND_LOCAL_MASTER"
@@ -83,6 +82,7 @@ def inspect(
     resolved_master_id = resolve_master_file_id(
         master_file_id, instance=instance, environ=environ, require_bound=False
     )
+    from openpyxl import load_workbook
     book = load_workbook(path, read_only=True, data_only=False)
     try:
         if book.sheetnames != ['MASTER']:

@@ -221,10 +221,8 @@ def classify_evidence_grade_and_badge(
             return ("A", "[A·CBA注册公示]", "OFFICIAL_FACT")
         if (
             "注册" in title
-            or "公示" in title
-            or "五人" in title
-            or "三人" in title
             or c_kind in ("REGISTRATION_NOTICE", "OFFICIAL_REGISTRATION", "GRASSROOTS_REGISTRATION")
+            or ("公示" in title and ("名单" in title or "运动员" in title or "注册" in title))
         ):
             return ("A", "[A·官方注册公示]", "OFFICIAL_FACT")
         return ("A", "[A·官方文献]", "OFFICIAL_FACT")

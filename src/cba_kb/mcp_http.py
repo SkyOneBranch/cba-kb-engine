@@ -142,6 +142,12 @@ def handle_mcp_http_request(
                     {"Content-Type": "application/json; charset=utf-8", "WWW-Authenticate": "Bearer"},
                     json.dumps({"error": "AUTHENTICATION_REQUIRED"}).encode("utf-8"),
                 )
+            if acl is None:
+                return (
+                    503,
+                    {"Content-Type": "application/json; charset=utf-8"},
+                    json.dumps({"error": "ACL_NOT_CONFIGURED"}).encode("utf-8"),
+                )
             try:
                 auth_ctx = authenticate_http_headers(headers or {}, acl)
             except MCPAuthError as exc:
@@ -216,6 +222,12 @@ def handle_mcp_http_request(
         )
 
     # Authenticate POST /mcp via dual-factor ACL gateway
+    if acl is None:
+        return (
+            503,
+            {"Content-Type": "application/json; charset=utf-8", **_CORS_HEADERS},
+            json.dumps({"error": "ACL_NOT_CONFIGURED"}).encode("utf-8"),
+        )
     try:
         auth_ctx = authenticate_http_headers(headers or {}, acl)
     except MCPAuthError as exc:

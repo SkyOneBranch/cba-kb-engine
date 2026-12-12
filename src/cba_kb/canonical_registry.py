@@ -7,7 +7,6 @@ import io
 import json
 from pathlib import Path
 
-import yaml
 
 AUTHORITIES = {'canonical', 'derived', 'compatibility', 'historical'}
 POLICIES = {
@@ -55,8 +54,7 @@ def validate_responsibilities(registry, manifest, sources):
         _fail('SOURCE_REGISTRY_RESPONSIBILITY_DRIFT')
 
 
-class _UniqueLoader(yaml.SafeLoader):
-    pass
+_UNIQUE_LOADER_CACHE = None
 
 
 def _mapping(loader, node, deep=False):
@@ -69,12 +67,21 @@ def _mapping(loader, node, deep=False):
     return result
 
 
-_UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
+def _get_unique_loader():
+    global _UNIQUE_LOADER_CACHE
+    import yaml
+    if _UNIQUE_LOADER_CACHE is None:
+        class _UniqueLoader(yaml.SafeLoader):
+            pass
+        _UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
+        _UNIQUE_LOADER_CACHE = _UniqueLoader
+    return yaml, _UNIQUE_LOADER_CACHE
 
 
 def load_registry(data):
+    yaml, loader_cls = _get_unique_loader()
     try:
-        result = yaml.load(data, Loader=_UniqueLoader)
+        result = yaml.load(data, Loader=loader_cls)
     except (yaml.YAMLError, TypeError):
         _fail('REGISTRY_INVALID_YAML')
     validate_registry(result)
