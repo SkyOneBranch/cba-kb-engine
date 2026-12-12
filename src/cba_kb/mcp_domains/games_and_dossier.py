@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from ..known_time import known_instant, parse_as_of
 from ..mcp_auth import AuthContext, tier_allows_internal
 from .definitions import DEFAULT_PUBLIC_GAME_LOGS_CAP
+from .rulesets_and_slo import build_active_rulesets_summary
 from .stats_bridge import _normalize_text
 from .tier_guardrails import (
     _is_public_record_allowed,
@@ -579,6 +580,12 @@ class _GamesAndDossierMixin:
             "found": True,
             "recipient_tier": effective_recipient_tier,
             "game_id": gid,
+            "ruleset_version": self._ruleset_version(m_season),
+            "active_rulesets": build_active_rulesets_summary(
+                getattr(self, "rulesets", ()) or (),
+                m_season,
+                fallback_observed_until=getattr(self, "observed_until", None),
+            ),
             "match_header": match_header,
             "quarter_scores": norm_qs,
             "team_totals": analytics["team_totals"],

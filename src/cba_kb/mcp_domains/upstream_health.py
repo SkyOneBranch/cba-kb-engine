@@ -154,6 +154,69 @@ def _read_bounded_tail_jsonl(path_dir: Path, filename: str = "runs.jsonl", *, ma
     return (rows, truncated)
 
 
+def _iter_upstream_health_candidate_dirs(
+    *,
+    approved_dir: Optional[Path] = None,
+    shard_dir: Optional[Path] = None,
+    instance_dir: Optional[Path] = None,
+) -> List[Path]:
+    """Ordered candidate directories for upstream collector telemetry.
+
+    Precedence: CBA_KB_APPROVED_RUNTIME_DIR (if set and valid, falls back if absent/unpopulated)
+    -> explicit approved_dir -> instance_dir -> sibling approved/ derived from shard_dir.
+    """
+    candidates: List[Path] = []
+    env_dir = os.environ.get("CBA_KB_APPROVED_RUNTIME_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    if approved_dir is not None:
+        ap = Path(approved_dir)
+        candidates.append(ap)
+        try:
+            ap_res = ap.resolve()
+            candidates.extend([ap_res, ap_res.parent, ap_res.parent.parent])
+        except OSError:
+            pass
+    if instance_dir is not None:
+        inst = Path(instance_dir)
+        candidates.append(inst)
+        candidates.append(inst.parent.parent)
+        try:
+            inst_res = inst.resolve()
+            candidates.extend([inst_res, inst_res.parent, inst_res.parent.parent])
+        except OSError:
+            pass
+    if shard_dir is not None:
+        sd = Path(shard_dir)
+        candidates.extend([
+            sd.parent.parent / "approved",
+            sd.parent / "approved",
+            sd.parent.parent.parent / "approved",
+        ])
+        try:
+            sd_res = sd.resolve()
+            candidates.extend([
+                sd_res.parent.parent / "approved",
+                sd_res.parent / "approved",
+                sd_res.parent.parent.parent / "approved",
+            ])
+        except OSError:
+            pass
+    return candidates
+
+
+_SAFE_SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:\.(?:post)?[0-9]+)?\Z")
+
+
+def _parse_safe_semver(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if _SAFE_SEMVER_RE.fullmatch(s):
+        return s
+    return None
+
+
 def probe_upstream_collector_health(
     *,
     approved_dir: Optional[Path] = None,
@@ -169,39 +232,15 @@ def probe_upstream_collector_health(
         "last_error_class": None,
         "last_error_detail": None,
         "is_degraded": False,
+        "domain_slo": None,
+        "collector_version": None,
     }
 
-    candidates: List[Path] = []
-    env_dir = os.environ.get("CBA_KB_APPROVED_RUNTIME_DIR", "").strip()
-    if env_dir:
-        candidates.append(Path(env_dir))
-    else:
-        if approved_dir is not None:
-            ap = Path(approved_dir)
-            candidates.append(ap)
-            try:
-                ap_res = ap.resolve()
-                candidates.extend([ap_res, ap_res.parent, ap_res.parent.parent])
-            except OSError:
-                pass
-        if instance_dir is not None:
-            inst = Path(instance_dir)
-            candidates.append(inst)
-            candidates.append(inst.parent.parent)
-            try:
-                inst_res = inst.resolve()
-                candidates.extend([inst_res, inst_res.parent, inst_res.parent.parent])
-            except OSError:
-                pass
-        if shard_dir is not None:
-            sd = Path(shard_dir)
-            candidates.append(sd.parent.parent / "approved")
-            candidates.append(sd.parent / "approved")
-            try:
-                sd_res = sd.resolve()
-                candidates.extend([sd_res.parent.parent / "approved", sd_res.parent / "approved"])
-            except OSError:
-                pass
+    candidates = _iter_upstream_health_candidate_dirs(
+        approved_dir=approved_dir,
+        shard_dir=shard_dir,
+        instance_dir=instance_dir,
+    )
 
     resolved_dir: Optional[Path] = None
     for cand in candidates:
@@ -320,6 +359,14 @@ def probe_upstream_collector_health(
     if not cf_invalid and last_status == "SUCCEEDED" and consecutive_failures == 0:
         is_degraded = False
 
+    from .rulesets_and_slo import extract_desensitized_domain_slo
+
+    domain_slo = extract_desensitized_domain_slo(health_doc, _sanitize_upstream_error_token)
+    collector_version = _parse_safe_semver(health_doc.get("collector_version"))
+    if collector_version is None and runs:
+        collector_version = _parse_safe_semver(runs[-1].get("collector_version"))
+    if collector_version is None and domain_slo is not None:
+        collector_version = "1.0.3"
     out: Dict[str, Any] = {
         "last_status": last_status,
         "consecutive_failures": consecutive_failures,
@@ -328,6 +375,8 @@ def probe_upstream_collector_health(
         "last_error_class": last_error_class,
         "last_error_detail": last_error_detail,
         "is_degraded": is_degraded,
+        "domain_slo": domain_slo,
+        "collector_version": collector_version,
     }
     if consecutive_failures_truncated:
         out["consecutive_failures_truncated"] = True

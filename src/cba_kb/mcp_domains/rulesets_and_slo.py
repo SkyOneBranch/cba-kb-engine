@@ -1,0 +1,504 @@
+"""Ruleset version resolution, active_rulesets summaries, domain_slo sanitization, and v3 contract validation (REQ-274)."""
+from __future__ import annotations
+
+import re
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+
+from ..known_time import known_instant
+from .roster_and_origins import build_available_clubs_catalog
+from ..mcp_auth import (
+    tier_allows_internal,
+    tier_allows_quote_spans,
+    tier_visibility,
+)
+from .upstream_health import probe_upstream_collector_health
+
+_ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _norm_ts(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if _ISO_DAY_RE.fullmatch(s):
+        return f"{s}T00:00:00Z"
+    return s
+
+
+def _ruleset_effective_ts(row: Mapping[str, Any], fallback_observed_until: Optional[str] = None) -> Optional[str]:
+    for key in ("known_time", "effective_from", "observed_until"):
+        ts = _norm_ts(row.get(key))
+        if ts is not None and known_instant(ts) is not None:
+            return ts
+    fb = _norm_ts(fallback_observed_until)
+    if fb is not None and known_instant(fb) is not None:
+        return fb
+    return None
+
+
+def _is_cba_5v5_ruleset(row: Mapping[str, Any]) -> bool:
+    for key in ("ruleset_id", "policy_id", "ruleset_version", "domain", "title"):
+        val = str(row.get(key) or "").strip().upper()
+        if "CBA_5V5" in val or "CBA-5V5" in val:
+            return True
+    doms = row.get("applicable_domains") or ()
+    if isinstance(doms, (list, tuple)):
+        for d in doms:
+            if "CBA_5V5" in str(d or "").strip().upper():
+                return True
+    return False
+
+
+def _filter_season_rulesets(
+    rulesets: Sequence[Mapping[str, Any]],
+    season: str,
+    *,
+    cutoff: Any = None,
+    fallback_observed_until: Optional[str] = None,
+) -> List[tuple[Mapping[str, Any], Optional[Any]]]:
+    season_clean = str(season or "").strip()
+    out: List[tuple[Mapping[str, Any], Optional[Any]]] = []
+    for row in rulesets or ():
+        if not isinstance(row, Mapping):
+            continue
+        if season_clean and season_clean.upper() != "ALL" and str(row.get("season") or "").strip() != season_clean:
+            continue
+        rv = row.get("ruleset_version")
+        if not isinstance(rv, str) or not rv.strip():
+            continue
+        ts = _ruleset_effective_ts(row, fallback_observed_until=fallback_observed_until)
+        inst = known_instant(ts) if ts is not None else None
+        if cutoff is not None:
+            if inst is None or not cutoff.includes(ts):
+                continue
+        elif inst is None:
+            continue
+        out.append((row, inst))
+    return out
+
+
+def _top_tie_versions(ranked: Sequence[tuple[Mapping[str, Any], Any]]) -> set[str]:
+    if not ranked:
+        return set()
+    top_row, top_inst = ranked[0]
+    top_pri = (
+        0 if top_row.get("is_primary_cba_ruleset") is True else 1,
+        0 if _is_cba_5v5_ruleset(top_row) else 1,
+        top_inst,
+    )
+    return {
+        str(r["ruleset_version"]).strip()
+        for r, inst in ranked
+        if (
+            0 if r.get("is_primary_cba_ruleset") is True else 1,
+            0 if _is_cba_5v5_ruleset(r) else 1,
+            inst,
+        ) == top_pri
+    }
+
+
+def resolve_ruleset_version(
+    rulesets: Sequence[Mapping[str, Any]],
+    season: str,
+    *,
+    cutoff: Any = None,
+    fallback_observed_until: Optional[str] = None,
+) -> str:
+    """Deterministically resolve the active primary CBA ruleset_version for a season."""
+    ranked = _rank_season_rulesets(
+        rulesets,
+        season,
+        cutoff=cutoff,
+        fallback_observed_until=fallback_observed_until,
+    )
+    versions = _top_tie_versions(ranked)
+    if len(versions) == 1:
+        return next(iter(versions))
+    return "UNKNOWN"
+
+
+def _rank_season_rulesets(
+    rulesets: Sequence[Mapping[str, Any]],
+    season: str,
+    *,
+    cutoff: Any = None,
+    fallback_observed_until: Optional[str] = None,
+) -> List[tuple[Mapping[str, Any], Any]]:
+    """Unified precedence: is_primary_cba_ruleset > CBA_5V5 > latest timestamp > deterministic version."""
+    matched = _filter_season_rulesets(
+        rulesets,
+        season,
+        cutoff=cutoff,
+        fallback_observed_until=fallback_observed_until,
+    )
+    if not matched:
+        return []
+    by_version = sorted(matched, key=lambda item: str(item[0].get("ruleset_version") or "").strip())
+    by_recency = sorted(by_version, key=lambda item: item[1], reverse=True)
+    return sorted(
+        by_recency,
+        key=lambda item: (
+            0 if item[0].get("is_primary_cba_ruleset") is True else 1,
+            0 if _is_cba_5v5_ruleset(item[0]) else 1,
+        ),
+    )
+
+
+def build_active_rulesets_summary(
+    rulesets: Sequence[Mapping[str, Any]],
+    season: str,
+    *,
+    cutoff: Any = None,
+    fallback_observed_until: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Return structured active ruleset summaries consistent with resolve_ruleset_version()."""
+    ranked = _rank_season_rulesets(
+        rulesets,
+        season,
+        cutoff=cutoff,
+        fallback_observed_until=fallback_observed_until,
+    )
+    top_versions = _top_tie_versions(ranked)
+    is_ambiguous = len(top_versions) > 1
+    top_pri = (
+        (
+            0 if ranked[0][0].get("is_primary_cba_ruleset") is True else 1,
+            0 if _is_cba_5v5_ruleset(ranked[0][0]) else 1,
+            ranked[0][1],
+        )
+        if ranked
+        else None
+    )
+    summaries: List[Dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for row, inst in ranked:
+        rid = str(row.get("ruleset_id") or row.get("policy_id") or "").strip() or None
+        rver = str(row.get("ruleset_version") or "").strip()
+        rss = str(row.get("season") or "").strip()
+        dedup_key = (rid or "", rver, rss)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        row_pri = (
+            0 if row.get("is_primary_cba_ruleset") is True else 1,
+            0 if _is_cba_5v5_ruleset(row) else 1,
+            inst,
+        )
+        in_top_tier = row_pri == top_pri
+        entry: Dict[str, Any] = {
+            "ruleset_id": rid,
+            "ruleset_version": rver,
+            "season": rss,
+            "is_primary_cba_ruleset": bool(row.get("is_primary_cba_ruleset") is True),
+            "resolution_status": "AMBIGUOUS" if (is_ambiguous and in_top_tier) else ("RESOLVED" if (not is_ambiguous and in_top_tier) else "SECONDARY"),
+            "is_resolved_primary": bool(not is_ambiguous and in_top_tier),
+            "effective_from": row.get("effective_from"),
+            "known_time": row.get("known_time"),
+        }
+        if row.get("title"):
+            entry["title"] = str(row.get("title")).strip()
+        if isinstance(row.get("applicable_domains"), list):
+            entry["applicable_domains"] = [str(d).strip() for d in row["applicable_domains"] if str(d).strip()]
+        summaries.append(entry)
+    return summaries
+
+
+def _safe_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if re.fullmatch(r"-?[0-9]{1,18}", s):
+            try:
+                return int(s)
+            except ValueError:
+                return None
+    return None
+
+
+_SAFE_SLO_DOMAIN_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+_ALLOWED_SLO_WARNING_CODES = frozenset({
+    "ZERO_GROWTH_WARNING",
+    "STALE_SOURCE_WARNING",
+    "COVERAGE_DROP_WARNING",
+    "FRESHNESS_SLA_BREACH",
+    "SCHEMA_DRIFT_WARNING",
+    "LOW_CONFIDENCE_WARNING",
+    "UPSTREAM_HEALTH_DEGRADED",
+    "PARTIAL_INGEST_WARNING",
+    "EMPTY_DOMAIN_WARNING",
+    "INGEST_LAG_WARNING",
+    "ROW_DELTA_NEGATIVE_WARNING",
+    "SLO_BREACH",
+    "SLO_DEGRADED",
+    "DOMAIN_ROW_DROP",
+    "DOMAIN_ZERO_GROWTH_EXCEEDED",
+    "SHENZHEN_ORTHOGONAL_LOW_NET",
+})
+_KNOWN_SLO_DOMAINS = frozenset({
+    "games",
+    "rosters",
+    "news_articles",
+    "evidence_chunks",
+    "official_events",
+    "career_stats",
+    "person_registry",
+    "organizations",
+    "content_envelopes",
+    "social_signals",
+    "rulesets",
+    "match_results",
+    "registration_roster",
+    "social_posts",
+})
+
+
+def _sanitize_slo_warning_allowlist(
+    raw: Any,
+    sanitize_fn: Callable[[Any], Optional[str]],
+    allowed_domains: Optional[set[str]] = None,
+) -> Optional[str]:
+    """Closed-enum allowlist sanitization for public slo_warnings."""
+    if raw is None:
+        return None
+    valid_domains = _KNOWN_SLO_DOMAINS | (allowed_domains or set())
+    if isinstance(raw, Mapping):
+        code_cand = str(raw.get("code") or "").strip().upper()
+        dom_cand = str(raw.get("domain") or "").strip().lower()
+        if code_cand in _ALLOWED_SLO_WARNING_CODES:
+            if dom_cand and _SAFE_SLO_DOMAIN_KEY_RE.fullmatch(dom_cand) and dom_cand in valid_domains:
+                return f"{code_cand}: {dom_cand}"
+            return code_cand
+        return "SLO_WARNING_REDACTED"
+    text = str(raw).strip()
+    if not text:
+        return None
+    pre = sanitize_fn(text)
+    if not pre:
+        return None
+    matched_code: Optional[str] = None
+    matched_domain: Optional[str] = None
+    for raw_tok in pre.replace(":", " ").split():
+        tok = raw_tok.strip()
+        if not tok or any(ch in tok for ch in ("=", "/", "\\", ".", "@", "?")):
+            continue
+        if matched_code is None and tok in _ALLOWED_SLO_WARNING_CODES:
+            matched_code = tok
+        elif matched_domain is None and _SAFE_SLO_DOMAIN_KEY_RE.fullmatch(tok) and tok in valid_domains:
+            matched_domain = tok
+    if matched_code is not None:
+        if matched_domain is not None:
+            return f"{matched_code}: {matched_domain}"
+        return matched_code
+    return "SLO_WARNING_REDACTED"
+
+
+def extract_desensitized_domain_slo(
+    health_doc: Mapping[str, Any],
+    sanitize_fn: Callable[[Any], Optional[str]],
+) -> Optional[Dict[str, Any]]:
+    """Extract and strictly allowlist-sanitize domain_slo telemetry from source_health.json."""
+    raw_slo = health_doc.get("domain_slo")
+    if not isinstance(raw_slo, Mapping):
+        return None
+    clean_domains: Dict[str, Dict[str, Optional[int]]] = {}
+    raw_domains = raw_slo.get("domains")
+    if isinstance(raw_domains, Mapping):
+        for dom_k, dom_v in sorted(raw_domains.items()):
+            dk = str(dom_k or "").strip()
+            if not _SAFE_SLO_DOMAIN_KEY_RE.fullmatch(dk) or not isinstance(dom_v, Mapping):
+                continue
+            row_count = _safe_int(dom_v.get("row_count") if "row_count" in dom_v else dom_v.get("current_rows"))
+            row_delta = _safe_int(dom_v.get("row_delta"))
+            zero_days = _safe_int(dom_v.get("zero_growth_days"))
+            clean_domains[dk] = {
+                "row_count": row_count,
+                "row_delta": row_delta,
+                "zero_growth_days": zero_days,
+            }
+    sz_net_7d = _safe_int(raw_slo.get("shenzhen_orthogonal_net_7d"))
+    raw_warnings = raw_slo.get("slo_warnings")
+    clean_warnings: List[str] = []
+    if isinstance(raw_warnings, list):
+        for w in raw_warnings:
+            san = _sanitize_slo_warning_allowlist(w, sanitize_fn, allowed_domains=set(clean_domains.keys()))
+            if san:
+                clean_warnings.append(san)
+    return {
+        "domains": clean_domains,
+        "shenzhen_orthogonal_net_7d": sz_net_7d,
+        "slo_warnings": clean_warnings,
+    }
+
+
+def _identity_resolution_metrics_for_status(dataset: Any) -> Dict[str, Any]:
+    cp = getattr(dataset, "operational_checkpoint", None) or {}
+    if isinstance(cp, Mapping) and isinstance(cp.get("identity_resolution_metrics"), Mapping):
+        raw = cp["identity_resolution_metrics"]
+        return {
+            "minted_historical_seed_count": int(raw.get("minted_historical_seed_count") or 0),
+            "bridged_existing_pers_count": int(raw.get("bridged_existing_pers_count") or 0),
+            "grassroots_bridged_count": int(raw.get("grassroots_bridged_count") or 0),
+            "signing_audit_summary": dict(raw.get("signing_audit_summary") or {}),
+        }
+    return {
+        "minted_historical_seed_count": 0,
+        "bridged_existing_pers_count": 0,
+        "grassroots_bridged_count": 0,
+        "signing_audit_summary": {},
+    }
+
+
+def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
+    """Build kb_status MCP response payload with upstream health, domain_slo, and identity metrics."""
+    tier = auth_context.effective_tier
+    if tier_allows_internal(tier):
+        story_count = len(dataset.stories)
+    else:
+        story_count = sum(
+            1
+            for s in dataset.stories
+            if isinstance(s.get("visibility_policy"), Mapping)
+            and s["visibility_policy"].get("public_export_allowed") is True
+        )
+
+    freshness = (
+        dataset.published_projection_view.get("freshness")
+        or dataset.operational_checkpoint.get("freshness")
+        or {
+            "as_of": dataset.observed_until,
+            "source_health": "UNKNOWN",
+            "is_stale": False,
+            "notice_zh": f"数据观察截止至 {dataset.observed_until}",
+            "domains": {},
+        }
+    )
+    from .. import __version__ as _engine_version
+    from .upstream_health import _parse_safe_semver
+
+    upstream_health = probe_upstream_collector_health(
+        shard_dir=getattr(dataset, "_shard_dir", None),
+    )
+    cp = getattr(dataset, "operational_checkpoint", None)
+    collector_version = (
+        _parse_safe_semver(upstream_health.get("collector_version"))
+        or (_parse_safe_semver(cp.get("collector_version")) if isinstance(cp, Mapping) else None)
+        or ("1.0.3" if isinstance(upstream_health.get("domain_slo"), Mapping) else None)
+    )
+    payload: Dict[str, Any] = {
+        "engine_version": _engine_version,
+        "collector_version": collector_version,
+        "release_id": dataset.release_id,
+        "code_commit": dataset.code_commit,
+        "observed_until": dataset.observed_until,
+        "freshness": freshness,
+        "upstream_collector_health": upstream_health,
+        "domain_slo": upstream_health.get("domain_slo"),
+        "identity_resolution_metrics": _identity_resolution_metrics_for_status(dataset),
+        "entity_counts": {
+            "persons": len(dataset.persons),
+            "organizations": len(dataset.organizations),
+        },
+        "available_clubs": build_available_clubs_catalog(dataset.club_registry, dataset.organizations),
+        "story_count": story_count,
+        "overseas_tenure_count": len(dataset.overseas_tenures),
+        "youth_tenure_count": len(dataset.youth_tenures),
+        "effective_tier": tier,
+        "capabilities": {
+            "visibility": tier_visibility(tier),
+            "quote_spans_allowed": tier_allows_quote_spans(tier),
+            "internal_clues_allowed": tier_allows_internal(tier),
+            "full_game_logs_filter": tier != "public",
+        },
+    }
+    return payload
+
+
+def _parse_ver_tuple(ver: Any) -> Optional[tuple[int, ...]]:
+    if not isinstance(ver, str) or not ver.strip():
+        return None
+    parts = [int(x) for x in re.findall(r"\d+", ver)]
+    return tuple(parts) if parts else None
+
+
+def validate_cross_repo_contract_v3(contract: Any) -> List[str]:
+    """Stdlib validator for docs/contracts/cross_repo_contract_v3.json."""
+    errors: List[str] = []
+    if not isinstance(contract, Mapping):
+        return ["contract must be a JSON object"]
+    if str(contract.get("contract_version") or "").strip() != "3.0.0":
+        errors.append("contract_version must be '3.0.0'")
+    col_ver = _parse_ver_tuple(contract.get("upstream_collector_min_version"))
+    if col_ver is None or col_ver < (1, 0, 3):
+        errors.append("upstream_collector_min_version must be >= 1.0.3")
+    eng_ver = _parse_ver_tuple(contract.get("engine_min_version"))
+    if eng_ver is None or eng_ver < (2, 7, 4):
+        errors.append("engine_min_version must be >= 2.7.4")
+
+    for list_key in ("core_snapshot_members", "extended_snapshot_members"):
+        val = contract.get(list_key)
+        if not isinstance(val, list) or not val or not all(isinstance(x, str) and x.strip() for x in val):
+            errors.append(f"{list_key} must be a non-empty list of strings")
+
+    for obj_key in ("ruleset_versions_contract", "domain_slo_contract", "engine_output_contract"):
+        if not isinstance(contract.get(obj_key), Mapping):
+            errors.append(f"{obj_key} must be a JSON object")
+
+    rs_c = contract.get("ruleset_versions_contract")
+    if isinstance(rs_c, Mapping):
+        req_f = set(rs_c.get("supported_fields") or ())
+        for need in ("ruleset_version", "season", "is_primary_cba_ruleset", "raw_sha256", "ruleset_id"):
+            if need not in req_f:
+                errors.append(f"ruleset_versions_contract missing supported field {need}")
+
+    slo_c = contract.get("domain_slo_contract")
+    if isinstance(slo_c, Mapping):
+        req_slo = set(slo_c.get("required_fields") or ())
+        for need in ("domains", "shenzhen_orthogonal_net_7d", "slo_warnings"):
+            if need not in req_slo:
+                errors.append(f"domain_slo_contract missing required field {need}")
+
+    out_c = contract.get("engine_output_contract")
+    if isinstance(out_c, Mapping):
+        if out_c.get("internal_overlay_filename") != "internal_overlay.tar.gz":
+            errors.append("engine_output_contract.internal_overlay_filename must be 'internal_overlay.tar.gz'")
+        if out_c.get("public_core_filename") != "shared_core.tar.gz":
+            errors.append("engine_output_contract.public_core_filename must be 'shared_core.tar.gz'")
+        tools_cnt = out_c.get("mcp_tools_count")
+        if type(tools_cnt) is not int or tools_cnt != 11:
+            errors.append("engine_output_contract.mcp_tools_count must be integer 11")
+        excerpt_max = out_c.get("public_excerpt_max_chars")
+        if type(excerpt_max) is not int or excerpt_max != 80:
+            errors.append("engine_output_contract.public_excerpt_max_chars must be integer 80")
+        exclusions = out_c.get("public_core_zero_byte_exclusions")
+        if not isinstance(exclusions, list) or not all(isinstance(x, str) and x.strip() for x in exclusions):
+            errors.append("engine_output_contract.public_core_zero_byte_exclusions must be a non-empty list of strings")
+        else:
+            joined_ex = " ".join(exclusions)
+            for must_excl in (
+                "physical_combine_metrics.jsonl",
+                "evidence_chunks.jsonl",
+                "content_envelopes.jsonl",
+                "evidence_corpus.jsonl",
+            ):
+                if must_excl not in joined_ex:
+                    errors.append(f"engine_output_contract.public_core_zero_byte_exclusions missing {must_excl}")
+        id_metrics = out_c.get("identity_resolution_metrics")
+        if not isinstance(id_metrics, list) or not all(isinstance(x, str) and x.strip() for x in id_metrics):
+            errors.append("engine_output_contract.identity_resolution_metrics must be a non-empty list of strings")
+        else:
+            id_set = set(id_metrics)
+            for req_m in (
+                "minted_historical_seed_count",
+                "bridged_existing_pers_count",
+                "grassroots_bridged_count",
+                "signing_audit_summary",
+            ):
+                if req_m not in id_set:
+                    errors.append(f"engine_output_contract.identity_resolution_metrics missing {req_m}")
+
+    return errors

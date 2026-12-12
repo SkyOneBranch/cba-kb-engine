@@ -1228,6 +1228,7 @@ def _build_refresh_output(
 
     verified_ten_year_revocations: List[Dict[str, Any]] = []
     _coach_backfill_state: Dict[str, Any] = {}
+    _identity_resolution_metrics: Dict[str, Any] = {}
     wire_ten_year_veteran_bridges(
         staging=staging,
         source=source,
@@ -1243,6 +1244,7 @@ def _build_refresh_output(
         verified_ten_year_revocations=verified_ten_year_revocations,
         defer_coach_backfill=True,
         coach_backfill_state=_coach_backfill_state,
+        resolution_metrics_out=_identity_resolution_metrics,
     )
     if master_rows:
         _newly_anchored_cnt = _anchor_ten_year_registrations(

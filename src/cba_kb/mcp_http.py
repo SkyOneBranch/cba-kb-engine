@@ -64,18 +64,26 @@ def _extract_bearer(headers: Mapping[str, str]) -> str:
 
 
 def handle_mcp_http_request(
-    method: str,
-    path: str,
-    headers: Mapping[str, str],
-    body: bytes | str,
-    *,
-    server: TieredKnowledgeMCPServer,
-    acl: MCPACLConfig,
+    method: Any,
+    path: Any,
+    headers: Any = None,
+    body: Any = b"",
+    *extra_args: Any,
+    server: Optional[TieredKnowledgeMCPServer] = None,
+    acl: Optional[MCPACLConfig] = None,
     mcp_path: str = "/mcp",
     reload_manager: Optional[Any] = None,
     admin_credential: Optional[str] = None,
 ) -> Tuple[int, Dict[str, str], bytes]:
     """Stateless Streamable HTTP request handler for MCP JSON-RPC 2.0."""
+    if server is None and not isinstance(method, str) and hasattr(method, "dataset"):
+        server = method
+        method = path
+        path = headers
+        headers = body if isinstance(body, Mapping) else {}
+        body = extra_args[0] if extra_args else b""
+    if server is None:
+        raise TypeError("handle_mcp_http_request() missing required argument: 'server'")
     verb = (method or "GET").strip().upper()
     clean_path = _normalize_path(path)
     norm_mcp_path = _normalize_path(mcp_path)
@@ -96,6 +104,9 @@ def handle_mcp_http_request(
         club_count = getattr(dataset, "shard_club_count", None)
         if club_count is None:
             club_count = len(getattr(dataset, "club_contexts", {}) or {})
+        upstream_health = probe_upstream_collector_health(
+            shard_dir=getattr(dataset, "_shard_dir", None),
+        )
         health_payload = {
             "status": "ok",
             "release_id": dataset.release_id,
@@ -103,9 +114,8 @@ def handle_mcp_http_request(
             "entity_count": dataset.entity_count,
             "manifest_sha256_prefix": manifest_sha[:12] if manifest_sha else None,
             "club_count": club_count,
-            "upstream_collector_health": probe_upstream_collector_health(
-                shard_dir=getattr(dataset, "_shard_dir", None),
-            ),
+            "upstream_collector_health": upstream_health,
+            "domain_slo": upstream_health.get("domain_slo"),
         }
         return (
             200,
@@ -126,6 +136,12 @@ def handle_mcp_http_request(
         if expected_admin and cred and hmac.compare_digest(cred, expected_admin):
             authorized = True
         else:
+            if acl is None:
+                return (
+                    503,
+                    {"Content-Type": "application/json; charset=utf-8"},
+                    json.dumps({"error": "ACL_NOT_CONFIGURED"}).encode("utf-8"),
+                )
             if not cred:
                 return (
                     401,
@@ -206,6 +222,12 @@ def handle_mcp_http_request(
         )
 
     # Authenticate POST /mcp via dual-factor ACL gateway
+    if acl is None:
+        return (
+            503,
+            {"Content-Type": "application/json; charset=utf-8", **_CORS_HEADERS},
+            json.dumps({"error": "ACL_NOT_CONFIGURED"}).encode("utf-8"),
+        )
     try:
         auth_ctx = authenticate_http_headers(headers or {}, acl)
     except MCPAuthError as exc:

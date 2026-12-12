@@ -620,12 +620,21 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             else:
                 ev_chunks_for_build = list(ev_chunks)
                 chunks_attested = bool((audited_shards or chunks_manifest_attested) and controls_complete)
+            cp_attested_shas = (
+                {
+                    str(s).strip().lower()
+                    for s in (operational_checkpoint.get("verified_evidence_shas") or ())
+                    if isinstance(s, str) and len(s.strip()) == 64
+                }
+                if audited_shards
+                else set()
+            )
             evidence_docs = build_evidence_corpus_records(
                 stories=stories,
                 official_events_rows=ev_rows,
                 evidence_files=files,
                 club_honors=club_honors,
-                verified_shas=v_shas,
+                verified_shas=(v_shas | cp_attested_shas),
                 validated_rows=verified,
                 revocations=rev_rows,
                 deletions=del_rows,
@@ -667,8 +676,15 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 "official_events.jsonl" in files or bool(operational_checkpoint.get("official_events_enabled"))
                 or any(bool(context.get("seasons")) for context in club_contexts.values())
             ),
-            rulesets=[row for row in jsonl_rows(files.get("ruleset_versions.jsonl", b""))
-                      if evidence_verified(files, row, "evidence_sha256", verified) or bool(row.get("policy_id"))],
+            rulesets=[
+                row for row in jsonl_rows(files.get("ruleset_versions.jsonl", b""))
+                if (
+                    evidence_verified(files, row, "evidence_sha256", verified)
+                    or evidence_verified(files, row, "raw_sha256", verified)
+                    or bool(row.get("policy_id"))
+                    or bool(row.get("ruleset_id"))
+                )
+            ],
             match_results=match_results,
             physical_combine_metrics=physical_combine_metrics,
             person_relationships=person_relationships,
@@ -746,13 +762,14 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         *,
         clubs: Optional[Sequence[str]] = None,
         demand_ledger_path: Optional[Path | str] = None,
+        load_internal_overlay: bool = True,
     ) -> "KnowledgeDataset":
         from ..club_sharding import _load_manifest_members, _local_manifest, _parse_manifest
 
         root = Path(shard_dir)
         blob = _local_manifest(root)
         manifest = _parse_manifest(blob)
-        files = _load_manifest_members(root, manifest, clubs)
+        files = _load_manifest_members(root, manifest, clubs, load_internal_overlay=load_internal_overlay)
         if _local_manifest(root) != blob:
             raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
         dataset = cls._from_shard_snapshot(
@@ -763,21 +780,39 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         return dataset
 
     load_from_shards = from_sharded_dir
+    from_shards = from_sharded_dir
 
     @classmethod
     def _from_shard_snapshot(cls, files, manifest, blob, *, local_output, demand_ledger_path, clubs, shard_dir=None):
-        from ..club_sharding import _is_attested, find_shard_attestation_key, refresh_attestation_key
+        from ..club_sharding import (
+            _INTERNAL_OVERLAY_FILENAME,
+            _is_attested,
+            find_shard_attestation_key,
+            refresh_attestation_key,
+        )
 
-        key = find_shard_attestation_key(shard_dir, manifest=manifest) if shard_dir is not None else refresh_attestation_key(local_output)
-        audited = _is_attested(manifest, key)
-        if key is not None and not audited:
+        has_overlay = shard_dir is not None and (Path(shard_dir) / _INTERNAL_OVERLAY_FILENAME).exists()
+        bound_key = (
+            find_shard_attestation_key(shard_dir, manifest=manifest, allow_sibling_fallback=False)
+            if shard_dir is not None
+            else refresh_attestation_key(local_output)
+        )
+        instance_attested = _is_attested(manifest, bound_key)
+        if bound_key is not None and not instance_attested:
             raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
+        legacy_public_attested = False
+        if bound_key is None and shard_dir is not None and not has_overlay:
+            fallback_key = find_shard_attestation_key(shard_dir, manifest=manifest, allow_sibling_fallback=True)
+            legacy_public_attested = _is_attested(manifest, fallback_key)
         dataset = cls._from_file_map(
             files,
             demand_ledger_path=demand_ledger_path,
-            audited_shards=audited,
+            audited_shards=instance_attested,
             from_engine_shard=True,
         )
+        dataset.instance_attested = bool(instance_attested)
+        if legacy_public_attested and not instance_attested:
+            dataset.audited_shards = True
         dataset.shard_manifest_sha256 = hashlib.sha256(blob).hexdigest()
         dataset._publication_rights_root = local_output
         dataset._shard_dir = Path(shard_dir) if shard_dir is not None else None

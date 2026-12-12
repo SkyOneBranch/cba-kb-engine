@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from ..phase2_guardrails import resolve_ten_year_master_row_bridges
+from ..phase2_guardrails import resolve_grassroots_bridges, resolve_ten_year_master_row_bridges
 
 _SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 ATTESTED_SEED_HISTORY_SHAS: frozenset[str] = frozenset(
@@ -447,6 +447,7 @@ def apply_ten_year_veteran_bridges(
     matched_revocations: Optional[List[Dict[str, Any]]] = None,
     defer_coach_backfill: bool = False,
     coach_backfill_state: Optional[Dict[str, Any]] = None,
+    resolution_metrics_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, Set[str]]:
     """Apply signed TEN_YEAR_MASTER_ROW bridges, mint PERS-HIST-*, and backfill coach seats.
 
@@ -458,7 +459,18 @@ def apply_ten_year_veteran_bridges(
         verified_shas,
         matched_revocations=matched_revocations,
     )
+    grass_bridges = resolve_grassroots_bridges(resolver_decisions, unmerge_rows, verified_shas)
+    grass_decisions = [d for rows_g in grass_bridges.values() for d in rows_g]
     if not active_by_rk and not revoked_rks:
+        if resolution_metrics_out is not None:
+            resolution_metrics_out.update(
+                _summarize_identity_resolution_metrics(
+                    minted_hist_uids=set(),
+                    bridged_existing_count=0,
+                    grassroots_decisions=grass_decisions,
+                    active_ten_year_decisions=[],
+                )
+            )
         return 0, set()
 
     persons_by_uid: Dict[str, Dict[str, Any]] = {}
@@ -467,6 +479,9 @@ def apply_ten_year_veteran_bridges(
             persons_by_uid[str(p["person_uid"]).strip()] = p
 
     bound_count = 0
+    minted_hist_uids: Set[str] = set()
+    bridged_existing_count = 0
+    active_applied_decisions: List[Mapping[str, Any]] = []
     bridged_names_by_uid: Dict[str, Set[str]] = {}
     coach_eligible_uids: Set[str] = set()
 
@@ -514,6 +529,7 @@ def apply_ten_year_veteran_bridges(
         ):
             coach_eligible_uids.add(target_uid)
 
+        active_applied_decisions.append(dec)
         person = persons_by_uid.get(target_uid)
         if person is None:
             person = {
@@ -526,10 +542,15 @@ def apply_ten_year_veteran_bridges(
             }
             persons.append(person)
             persons_by_uid[target_uid] = person
-        elif pname:
-            aliases = person.setdefault("aliases", [])
-            if isinstance(aliases, list) and pname not in aliases:
-                aliases.append(pname)
+            if target_uid.startswith("PERS-HIST-"):
+                minted_hist_uids.add(target_uid)
+        else:
+            if not target_uid.startswith("PERS-HIST-"):
+                bridged_existing_count += 1
+            if pname:
+                aliases = person.setdefault("aliases", [])
+                if isinstance(aliases, list) and pname not in aliases:
+                    aliases.append(pname)
 
         if org_id and season:
             _append_tenure_unique(
@@ -595,7 +616,73 @@ def apply_ten_year_veteran_bridges(
                         "primary_role": p.get("primary_role") or "PLAYER",
                     }
 
+    if resolution_metrics_out is not None:
+        resolution_metrics_out.update(
+            _summarize_identity_resolution_metrics(
+                minted_hist_uids=minted_hist_uids,
+                bridged_existing_count=bridged_existing_count,
+                grassroots_decisions=grass_decisions,
+                active_ten_year_decisions=active_applied_decisions,
+            )
+        )
     return bound_count, revoked_rks
+
+
+def _summarize_identity_resolution_metrics(
+    *,
+    minted_hist_uids: Set[str],
+    bridged_existing_count: int,
+    grassroots_decisions: Sequence[Mapping[str, Any]],
+    active_ten_year_decisions: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    all_decs: List[Mapping[str, Any]] = [*active_ten_year_decisions, *grassroots_decisions]
+    by_signer_sec: Dict[Tuple[str, str], int] = {}
+    signers: Set[str] = set()
+    signed_ts_set: Set[str] = set()
+    for d in all_decs:
+        sb = str(d.get("signed_by") or "").strip()
+        sa = str(d.get("signed_at") or "").strip()
+        if sb:
+            signers.add(sb)
+        if sa:
+            sec_key = sa[:19]
+            signed_ts_set.add(sec_key)
+            by_signer_sec[(sb, sec_key)] = by_signer_sec.get((sb, sec_key), 0) + 1
+    same_second_batch_groups = sum(1 for c in by_signer_sec.values() if c > 1)
+    same_second_batch_count = sum(c for c in by_signer_sec.values() if c > 1)
+    per_row_signed_count = sum(c for c in by_signer_sec.values() if c == 1)
+    return {
+        "minted_historical_seed_count": len(minted_hist_uids),
+        "bridged_existing_pers_count": int(bridged_existing_count),
+        "grassroots_bridged_count": len(grassroots_decisions),
+        "signing_audit_summary": {
+            "total_active_decisions": len(all_decs),
+            "same_second_batch_groups": same_second_batch_groups,
+            "same_second_batch_count": same_second_batch_count,
+            "per_row_signed_count": per_row_signed_count,
+            "distinct_signers": sorted(signers),
+            "distinct_signed_at_count": len(signed_ts_set),
+        },
+    }
+
+
+def apply_output_dir_permissions(
+    out: Path, staging: Path, shards_dir: Path, cards_dir: Path, public_site_root: Path
+) -> None:
+    """Apply B8 Caddy/private permissions on published output directory."""
+    import os
+
+    os.chmod(out, 0o751)
+    for priv_dir in (staging, shards_dir, cards_dir):
+        if priv_dir.is_dir():
+            os.chmod(priv_dir, 0o700)
+    if public_site_root.is_dir():
+        os.chmod(public_site_root, 0o755)
+        for p in public_site_root.rglob("*"):
+            if p.is_dir():
+                os.chmod(p, 0o755)
+            elif p.is_file():
+                os.chmod(p, 0o644)
 
 
 def refresh_historical_person_last_registered(
@@ -691,6 +778,7 @@ def wire_ten_year_veteran_bridges(
     verified_ten_year_revocations: Optional[List[Dict[str, Any]]] = None,
     defer_coach_backfill: bool = False,
     coach_backfill_state: Optional[Dict[str, Any]] = None,
+    resolution_metrics_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, Set[str]]:
     """Load resolver_decisions + coach_role_facets from staging/inputs and apply E1 bridges."""
     import json
@@ -768,6 +856,7 @@ def wire_ten_year_veteran_bridges(
         matched_revocations=verified_ten_year_revocations,
         defer_coach_backfill=defer_coach_backfill,
         coach_backfill_state=coach_backfill_state,
+        resolution_metrics_out=resolution_metrics_out,
     )
     if revoked_rks:
         blocked_ten_year_targets.update(revoked_rks)

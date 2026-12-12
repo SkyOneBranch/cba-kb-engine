@@ -11,7 +11,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
-import yaml
 
 from .kc_consume import ConsumeSession, _content_digest
 from .kc_passages import build_routed_passage, evidence_chain
@@ -697,6 +696,7 @@ def load_curation_profile(path_or_instance: Any = None) -> Dict[str, Any]:
     if not target_path.is_file():
         raise ValueError(f"CURATION_PROFILE_MISSING: {target_path}")
     try:
+        import yaml
         parsed = yaml.safe_load(target_path.read_text(encoding="utf-8"))
     except Exception as exc:
         raise ValueError(f"CURATION_PROFILE_INVALID: {exc}") from exc

@@ -101,52 +101,9 @@ class _EntityAndRosterMixin:
     # Tool 1: kb_status
     # ------------------------------------------------------------------
     def tool_kb_status(self, arguments: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
-        tier = auth_context.effective_tier
-        if tier_allows_internal(tier):
-            story_count = len(self.stories)
-        else:
-            story_count = sum(
-                1
-                for s in self.stories
-                if isinstance(s.get("visibility_policy"), Mapping)
-                and s["visibility_policy"].get("public_export_allowed") is True
-            )
+        from .rulesets_and_slo import build_kb_status_payload
 
-        freshness = (
-            self.published_projection_view.get("freshness")
-            or self.operational_checkpoint.get("freshness")
-            or {
-                "as_of": self.observed_until,
-                "source_health": "UNKNOWN",
-                "is_stale": False,
-                "notice_zh": f"数据观察截止至 {self.observed_until}",
-                "domains": {},
-            }
-        )
-        return {
-            "release_id": self.release_id,
-            "code_commit": self.code_commit,
-            "observed_until": self.observed_until,
-            "freshness": freshness,
-            "upstream_collector_health": probe_upstream_collector_health(
-                shard_dir=getattr(self, "_shard_dir", None),
-            ),
-            "entity_counts": {
-                "persons": len(self.persons),
-                "organizations": len(self.organizations),
-            },
-            "available_clubs": build_available_clubs_catalog(self.club_registry, self.organizations),
-            "story_count": story_count,
-            "overseas_tenure_count": len(self.overseas_tenures),
-            "youth_tenure_count": len(self.youth_tenures),
-            "effective_tier": tier,
-            "capabilities": {
-                "visibility": tier_visibility(tier),
-                "quote_spans_allowed": tier_allows_quote_spans(tier),
-                "internal_clues_allowed": tier_allows_internal(tier),
-                "full_game_logs_filter": tier != "public",
-            },
-        }
+        return build_kb_status_payload(self, auth_context)
 
     # ------------------------------------------------------------------
     # Tool 2: resolve_entity
@@ -670,9 +627,15 @@ class _EntityAndRosterMixin:
                 _dedup_tenures.append(dict(_t))
             _origins = format_person_origins(person, bio, tier=tier, cutoff=self._cutoff)
             _prim_club, _eng_name, _bilingual_aliases = resolve_person_primary_club_and_names(self, person, bio)
+            _bday_sum = (
+                (person.get("birth_date") or (bio.get("birth_date") if isinstance(bio, Mapping) else None))
+                if not uid.upper().startswith("PERS-GRASS-")
+                else None
+            )
             result["summary"] = {
                 "person_uid": uid,
                 "canonical_name": person.get("canonical_name"),
+                **({"birth_date": _bday_sum} if _bday_sum else {}),
                 "english_name": _eng_name,
                 "aliases": _bilingual_aliases,
                 "primary_club": _prim_club,
@@ -695,6 +658,7 @@ class _EntityAndRosterMixin:
                 ],
             }
             result["person"] = dict(result["summary"])
+            result["origins"] = dict(_origins)
             result["role_tenures"] = _dedup_tenures
             from ..canonical_projection import collect_person_registration_history
             result["registration_history"] = collect_person_registration_history(
@@ -1165,6 +1129,11 @@ class _EntityAndRosterMixin:
             "recent_form": recent_form,
             "linked_content": collect_club_linked_content(self, org_id=org_id, club_query=club_query, tier=tier),
             "ruleset_version": self._ruleset_version(season),
+            "active_rulesets": __import__(
+                "cba_kb.mcp_domains.rulesets_and_slo", fromlist=["build_active_rulesets_summary"]
+            ).build_active_rulesets_summary(
+                self.rulesets, season, cutoff=self._cutoff, fallback_observed_until=obs_until
+            ),
             "observed_until": obs_until,
             "generation_id": gen_id,
             "freshness": freshness,

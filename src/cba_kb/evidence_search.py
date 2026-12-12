@@ -206,6 +206,40 @@ def classify_evidence_grade_and_badge(
     source_kind = str(c_src.get("source_kind") or record.get("source_kind") or "").strip().lower()
     src_url = str(c_src.get("url") or record.get("source_url") or "").strip()
     title = str(c_src.get("title") or record.get("title") or "").strip()
+    auth_tier = str(record.get("authority_tier") or c_src.get("authority_tier") or "").strip().upper()
+    c_kind = str(record.get("content_kind") or "").strip().upper()
+    e_kind = str(record.get("envelope_kind") or "").strip().upper()
+    ep_stat = str(record.get("epistemic_status") or "").strip().upper()
+
+    if c_kind == "PREGAME_CONSENSUS_SNAPSHOT" or e_kind == "PREGAME_CONSENSUS_SNAPSHOT" or ep_stat == "REFERENCE_BENCHMARK":
+        return ("C", "[C·赛前一致预期]", "REFERENCE_BENCHMARK")
+
+    if auth_tier == "OFFICIAL_CBA" or (not auth_tier and ep_stat == "OFFICIAL_FACT" and source_kind == "evidence_chunk"):
+        if c_kind in ("CBA_REGISTRATION", "DOMESTIC_REGISTRATION", "FOREIGN_REGISTRATION") or (
+            "CBA" in title.upper() and "注册" in title
+        ):
+            return ("A", "[A·CBA注册公示]", "OFFICIAL_FACT")
+        _non_reg_notice_kw = ("处罚", "纪律", "停赛", "罚款", "通报批评", "违规", "追罚", "禁赛", "裁决", "赛程", "赛果")
+        if (
+            "注册" in title
+            or c_kind in ("REGISTRATION_NOTICE", "OFFICIAL_REGISTRATION", "GRASSROOTS_REGISTRATION")
+            or (
+                "公示" in title
+                and ("名单" in title or "运动员" in title)
+                and not any(kw in title for kw in _non_reg_notice_kw)
+            )
+        ):
+            return ("A", "[A·官方注册公示]", "OFFICIAL_FACT")
+        return ("A", "[A·官方文献]", "OFFICIAL_FACT")
+
+    if auth_tier == "STATE_MEDIA":
+        return ("B", "[B·权威央媒]", "AUTHORITATIVE_MEDIA_REPORT")
+
+    if auth_tier == "CLUB_OFFICIAL":
+        return ("C", "[C·俱乐部官方]", "ATTRIBUTED_REPORT")
+
+    if auth_tier == "MEDIA_CHRONICLER":
+        return ("C", "[C·专业媒体]", "ATTRIBUTED_REPORT")
 
     if _is_official_host(src_url) or (
         source_kind in ("league_official", "official_notice", "official_stats", "cba_official")
@@ -718,7 +752,7 @@ def build_evidence_corpus_records(
                     }
 
     # First-class evidence_chunks.jsonl indexing (with dual-coord source_page + paragraph_index)
-    _PUBLIC_CHUNK_AUTHORITY_WHITELIST = frozenset({"OFFICIAL_CBA", "MEDIA_CHRONICLER"})
+    _PUBLIC_CHUNK_AUTHORITY_WHITELIST = frozenset({"OFFICIAL_CBA", "STATE_MEDIA", "CLUB_OFFICIAL", "MEDIA_CHRONICLER"})
     for c_idx, chunk in enumerate(evidence_chunks or ()):
         if not isinstance(chunk, Mapping):
             continue
@@ -801,6 +835,13 @@ def build_evidence_corpus_records(
                 orig_ok = True
         raw_c_ep = str(chunk.get("epistemic_status") or "").strip().upper()
         ep_blocked = raw_c_ep in _BLOCKED_PUBLIC_EPISTEMIC
+        c_rights = chunk.get("rights") if isinstance(chunk.get("rights"), Mapping) else {}
+        c_sens = str(chunk.get("sensitivity_domain") or "").strip().lower()
+        explicit_export_denied = (
+            chunk.get("public_export_allowed") is False
+            or c_rights.get("public_export_allowed") is False
+            or (bool(c_sens) and c_sens != "public")
+        )
         is_pub = bool(
             c_vis_raw == "public_safe"
             and c_urs == "PUBLIC_QUOTE_ALLOWED"
@@ -808,11 +849,12 @@ def build_evidence_corpus_records(
             and not has_grass_or_minor
             and not c_revoked
             and not ep_blocked
+            and not explicit_export_denied
             and (not c_auth_tier or c_auth_tier in _PUBLIC_CHUNK_AUTHORITY_WHITELIST)
         )
         c_vis = (
             "internal_full"
-            if (has_grass_or_minor or c_revoked or ep_blocked)
+            if (has_grass_or_minor or c_revoked or ep_blocked or explicit_export_denied)
             else ("public_safe" if is_pub else ("club_media" if c_vis_raw == "club_media" else "internal_full"))
         )
         s_page_raw = chunk.get("source_page")
@@ -830,9 +872,14 @@ def build_evidence_corpus_records(
         elif is_consensus:
             c_ep = "REFERENCE_BENCHMARK"
         else:
-            c_ep = str(chunk.get("epistemic_status") or ("OFFICIAL_FACT" if is_pub else "INTERNAL_RECORD"))
+            _default_pub_ep = (
+                "AUTHORITATIVE_MEDIA_REPORT"
+                if c_auth_tier == "STATE_MEDIA"
+                else ("ATTRIBUTED_REPORT" if c_auth_tier in ("CLUB_OFFICIAL", "MEDIA_CHRONICLER") else "OFFICIAL_FACT")
+            )
+            c_ep = str(chunk.get("epistemic_status") or (_default_pub_ep if is_pub else "INTERNAL_RECORD"))
         src_id = f"chunk:{cid}"
-        docs_by_id[src_id] = {
+        chunk_doc_payload = {
             "schema": "cba-kb.evidence-doc.v1",
             "source_id": src_id,
             "chunk_id": cid,
@@ -861,6 +908,12 @@ def build_evidence_corpus_records(
             "source_pages": [s_page],
             "paragraph_indices": [p_idx],
         }
+        ch_grade, ch_badge, ch_ep_cls = classify_evidence_grade_and_badge(chunk_doc_payload, domain="evidence_chunks")
+        chunk_doc_payload["evidence_grade"] = ch_grade
+        chunk_doc_payload["source_badge"] = ch_badge
+        if not ep_blocked and c_vis != "internal_full":
+            chunk_doc_payload["epistemic_status"] = ch_ep_cls
+        docs_by_id[src_id] = chunk_doc_payload
 
     # Remaining unlinked raw evidence files -> internal_full only (never leaked to public)
     for sha, text in sorted(ev_by_sha.items()):
@@ -896,7 +949,7 @@ def build_evidence_corpus_records(
 
 
 def _build_domain_vocab(
-    club_registry: ClubRegistry,
+    club_registry: Optional[ClubRegistry] = None,
     persons: Sequence[Mapping[str, Any]] = (),
     pinyin_lookup: Mapping[str, Any] | None = None,
 ) -> Tuple[List[str], Dict[str, Set[str]]]:
@@ -1163,7 +1216,7 @@ def search_evidence_corpus(
     query: str,
     *,
     tier: str,
-    club_registry: ClubRegistry,
+    club_registry: Optional[ClubRegistry] = None,
     persons: Sequence[Mapping[str, Any]] = (),
     pinyin_lookup: Mapping[str, Any] | None = None,
     limit: int = 10,
@@ -1174,6 +1227,8 @@ def search_evidence_corpus(
     club: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Search evidence corpus with Pre-Scoring Tier Gate and stdlib FTS5/BM25 ranking."""
+    if club_registry is None:
+        club_registry = ClubRegistry.builtin()
     q_clean = str(query or "").strip()
     if not q_clean:
         raise ValueError("SEARCH_QUERY_REQUIRED")
@@ -1566,6 +1621,9 @@ def read_evidence_paragraphs(
         "epistemic_status": d_ep or "ATTRIBUTED_STATEMENT",
         "evidence_grade": d_grade,
         "source_badge": d_badge,
+        "authority_tier": target_doc.get("authority_tier"),
+        "usage_rights_stage": target_doc.get("usage_rights_stage"),
+        "origin_source_key": target_doc.get("origin_source_key"),
         "source_url": target_doc.get("source_url"),
         "source_page": top_s_page,
         "paragraph_index": top_p_idx,
