@@ -224,6 +224,103 @@ def _run_unambiguous_coach_seat_backfill(
     return updated
 
 
+_VALID_ACTIVE_MASTER_STATUSES = frozenset({"ACTIVE", "RETAINED", "JOINED", "REGISTERED", ""})
+_INACTIVE_COACH_STATUSES = frozenset({"HISTORICAL", "INACTIVE", "DEPARTED", "REVOKED", "CANCELED", "CANCELLED"})
+_COACH_TENURE_ROLES = frozenset({
+    "COACH", "HEAD_COACH", "ASSISTANT_COACH", "ASSOCIATE_HEAD_COACH",
+    "ACTING_HEAD_COACH", "INTERIM_HEAD_COACH", "YOUTH_COACH",
+    "YOUTH_HEAD_COACH", "SKILLS_COACH", "STRENGTH_COACH",
+    "CONDITIONING_COACH", "VIDEO_COACH", "PLAYER_DEVELOPMENT_COACH",
+    "STAFF", "TEAM_STAFF", "TECHNICAL_ADVISOR",
+    "主教练", "教练", "助理教练", "助教", "主帅", "执行主教练",
+    "代理主教练", "青年队主教练", "青年队教练", "体能教练", "技术顾问",
+})
+
+
+def _sync_active_coach_current_club(
+    persons: Sequence[Dict[str, Any]],
+    *,
+    organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+    target_season: str = "2026-2027",
+    person_state_by_uid: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> bool:
+    """REQ-273-1: Sync current_club/current_organization_id for active target_season coaches."""
+    if not organizations:
+        return False
+    org_name_by_id = {
+        str(o.get("organization_id") or "").strip(): str(
+            o.get("short_name") or o.get("canonical_name") or ""
+        ).strip()
+        for o in organizations
+        if isinstance(o, Mapping) and o.get("organization_id")
+    }
+    changed = False
+    for p in persons or ():
+        if not isinstance(p, dict):
+            continue
+        if str(p.get("current_club") or "").strip():
+            continue
+        uid = str(p.get("person_uid") or "").strip()
+        for t in p.get("role_tenures") or ():
+            if not isinstance(t, Mapping):
+                continue
+            t_role = str(t.get("role") or "").strip().upper()
+            if not t_role or "PLAYER" in t_role or t_role not in _COACH_TENURE_ROLES:
+                continue
+            t_season = str(t.get("season") or "").strip()
+            t_end = str(t.get("season_end") or "").strip()
+            if t_season != target_season and t_end != target_season:
+                continue
+            t_status = str(t.get("status") or "ACTIVE").strip().upper()
+            if t_status in _INACTIVE_COACH_STATUSES:
+                continue
+            s_org = str(t.get("organization_id") or "").strip()
+            cname = org_name_by_id.get(s_org, "")
+            if not s_org or not cname:
+                continue
+            p["current_organization_id"] = s_org
+            p["primary_organization_id"] = s_org
+            p["current_club"] = cname
+            if person_state_by_uid is not None and uid in person_state_by_uid:
+                person_state_by_uid[uid]["current_club"] = cname
+            changed = True
+            break
+    return changed
+
+
+def collect_master_active_uids(
+    master_rows: Sequence[Mapping[str, Any]],
+    *,
+    oid: str,
+    target_season: str,
+    persons_by_uid: Mapping[str, Mapping[str, Any]],
+    departed_uids: Set[str] | Sequence[str] = (),
+) -> Set[str]:
+    """REQ-273-1: Collect active UIDs from master_rows only when current snapshot & registry agree."""
+    departed_set = set(departed_uids)
+    out: Set[str] = set()
+    for mr in master_rows or ():
+        if not isinstance(mr, Mapping):
+            continue
+        if str(mr.get("organization_id") or "").strip() != oid:
+            continue
+        if str(mr.get("season") or "").strip() != target_season:
+            continue
+        if mr.get("is_current_active") is False or mr.get("current_snapshot_evidence") is False:
+            continue
+        uid = str(mr.get("person_uid") or "").strip()
+        if not uid or uid in departed_set:
+            continue
+        mr_st = str(mr.get("status") or mr.get("status_code") or mr.get("registration_status") or "ACTIVE").strip().upper()
+        if mr_st not in _VALID_ACTIVE_MASTER_STATUSES:
+            continue
+        reg_p = persons_by_uid.get(uid)
+        if isinstance(reg_p, Mapping) and not str(reg_p.get("current_club") or "").strip():
+            continue
+        out.add(uid)
+    return out
+
+
 def backfill_coach_seats_after_anchoring(
     *,
     staging: Path,
@@ -233,6 +330,8 @@ def backfill_coach_seats_after_anchoring(
     reg_doc: Any,
     coach_backfill_state: Optional[Mapping[str, Any]] = None,
     organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+    target_season: str = "2026-2027",
+    person_state_by_uid: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> int:
     """REQ-272 E2: Run unambiguous coach seat backfill after Tier 2 _anchor_ten_year_registrations."""
     import json
@@ -297,7 +396,13 @@ def backfill_coach_seats_after_anchoring(
         if isinstance(facets_json_doc, dict)
         else False
     )
-    if updated > 0:
+    coach_club_synced = _sync_active_coach_current_club(
+        persons,
+        organizations=organizations,
+        target_season=target_season,
+        person_state_by_uid=person_state_by_uid,
+    )
+    if updated > 0 or coach_club_synced:
         atomic(
             staging / "person_registry.json",
             json.dumps(
@@ -310,6 +415,7 @@ def backfill_coach_seats_after_anchoring(
             ).encode("utf-8")
             + b"\n",
         )
+    if updated > 0:
         if team_staff_rows and [r.get("person_uid") for r in team_staff_rows] != before_team_uids:
             atomic(staging / "team_staff_snapshots.jsonl", jsonl_bytes(team_staff_rows))
         if facets_jsonl_rows and [r.get("person_uid") for r in facets_jsonl_rows] != before_jsonl_uids:

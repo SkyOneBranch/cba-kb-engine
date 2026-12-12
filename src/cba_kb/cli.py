@@ -487,6 +487,7 @@ def main():
     q.add_argument('--forbidden-folder-ids',default=None)
     q.add_argument('--output-dir',type=Path,default=None)
     q.add_argument('--game-stats-degraded',action='store_true',default=False)
+    q.add_argument('--clean-duplicates',action='store_true',default=False,help='Audit (dry-run in --plan-only) and archive duplicate _CURRENT.md / non-player cards')
     ref_grp=q.add_mutually_exclusive_group()
     ref_grp.add_argument('--plan-only',action='store_true',default=False,help='Build cards locally without Drive upsert (default)')
     ref_grp.add_argument('--execute',action='store_true',default=False,help='Build cards and upsert to Drive snowball folder (retiring legacy _unassigned_ cards)')
