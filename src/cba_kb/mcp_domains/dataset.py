@@ -792,20 +792,27 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         )
 
         has_overlay = shard_dir is not None and (Path(shard_dir) / _INTERNAL_OVERLAY_FILENAME).exists()
-        key = (
-            find_shard_attestation_key(shard_dir, manifest=manifest, allow_sibling_fallback=not has_overlay)
+        bound_key = (
+            find_shard_attestation_key(shard_dir, manifest=manifest, allow_sibling_fallback=False)
             if shard_dir is not None
             else refresh_attestation_key(local_output)
         )
-        audited = _is_attested(manifest, key)
-        if key is not None and not audited:
+        instance_attested = _is_attested(manifest, bound_key)
+        if bound_key is not None and not instance_attested:
             raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
+        legacy_public_attested = False
+        if bound_key is None and shard_dir is not None and not has_overlay:
+            fallback_key = find_shard_attestation_key(shard_dir, manifest=manifest, allow_sibling_fallback=True)
+            legacy_public_attested = _is_attested(manifest, fallback_key)
         dataset = cls._from_file_map(
             files,
             demand_ledger_path=demand_ledger_path,
-            audited_shards=audited,
+            audited_shards=instance_attested,
             from_engine_shard=True,
         )
+        dataset.instance_attested = bool(instance_attested)
+        if legacy_public_attested and not instance_attested:
+            dataset.audited_shards = True
         dataset.shard_manifest_sha256 = hashlib.sha256(blob).hexdigest()
         dataset._publication_rights_root = local_output
         dataset._shard_dir = Path(shard_dir) if shard_dir is not None else None

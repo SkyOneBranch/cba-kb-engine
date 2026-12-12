@@ -136,17 +136,17 @@ def handle_mcp_http_request(
         if expected_admin and cred and hmac.compare_digest(cred, expected_admin):
             authorized = True
         else:
-            if not cred:
-                return (
-                    401,
-                    {"Content-Type": "application/json; charset=utf-8", "WWW-Authenticate": "Bearer"},
-                    json.dumps({"error": "AUTHENTICATION_REQUIRED"}).encode("utf-8"),
-                )
             if acl is None:
                 return (
                     503,
                     {"Content-Type": "application/json; charset=utf-8"},
                     json.dumps({"error": "ACL_NOT_CONFIGURED"}).encode("utf-8"),
+                )
+            if not cred:
+                return (
+                    401,
+                    {"Content-Type": "application/json; charset=utf-8", "WWW-Authenticate": "Bearer"},
+                    json.dumps({"error": "AUTHENTICATION_REQUIRED"}).encode("utf-8"),
                 )
             try:
                 auth_ctx = authenticate_http_headers(headers or {}, acl)

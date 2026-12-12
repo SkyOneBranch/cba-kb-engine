@@ -219,10 +219,15 @@ def classify_evidence_grade_and_badge(
             "CBA" in title.upper() and "注册" in title
         ):
             return ("A", "[A·CBA注册公示]", "OFFICIAL_FACT")
+        _non_reg_notice_kw = ("处罚", "纪律", "停赛", "罚款", "通报批评", "违规", "追罚", "禁赛", "裁决", "赛程", "赛果")
         if (
             "注册" in title
             or c_kind in ("REGISTRATION_NOTICE", "OFFICIAL_REGISTRATION", "GRASSROOTS_REGISTRATION")
-            or ("公示" in title and ("名单" in title or "运动员" in title or "注册" in title))
+            or (
+                "公示" in title
+                and ("名单" in title or "运动员" in title)
+                and not any(kw in title for kw in _non_reg_notice_kw)
+            )
         ):
             return ("A", "[A·官方注册公示]", "OFFICIAL_FACT")
         return ("A", "[A·官方文献]", "OFFICIAL_FACT")
@@ -830,6 +835,13 @@ def build_evidence_corpus_records(
                 orig_ok = True
         raw_c_ep = str(chunk.get("epistemic_status") or "").strip().upper()
         ep_blocked = raw_c_ep in _BLOCKED_PUBLIC_EPISTEMIC
+        c_rights = chunk.get("rights") if isinstance(chunk.get("rights"), Mapping) else {}
+        c_sens = str(chunk.get("sensitivity_domain") or "").strip().lower()
+        explicit_export_denied = (
+            chunk.get("public_export_allowed") is False
+            or c_rights.get("public_export_allowed") is False
+            or (bool(c_sens) and c_sens != "public")
+        )
         is_pub = bool(
             c_vis_raw == "public_safe"
             and c_urs == "PUBLIC_QUOTE_ALLOWED"
@@ -837,11 +849,12 @@ def build_evidence_corpus_records(
             and not has_grass_or_minor
             and not c_revoked
             and not ep_blocked
+            and not explicit_export_denied
             and (not c_auth_tier or c_auth_tier in _PUBLIC_CHUNK_AUTHORITY_WHITELIST)
         )
         c_vis = (
             "internal_full"
-            if (has_grass_or_minor or c_revoked or ep_blocked)
+            if (has_grass_or_minor or c_revoked or ep_blocked or explicit_export_denied)
             else ("public_safe" if is_pub else ("club_media" if c_vis_raw == "club_media" else "internal_full"))
         )
         s_page_raw = chunk.get("source_page")

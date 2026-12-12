@@ -1534,31 +1534,76 @@ def run_semantic_invariants(
                         linked_content_games_count += 1
 
     # INV-17: Single-player physical combine metrics & internal_full chunks zero-byte public leak gate
-    _shared_core_tar = shards_dir / "shared_core.tar.gz"
-    if _shared_core_tar.is_file():
+    _inv17_public_tars = sorted(
+        p for p in shards_dir.glob("*.tar.gz")
+        if p.is_file() and p.name != "internal_overlay.tar.gz"
+    )
+    if _inv17_public_tars:
         import tarfile as _tarfile
-        from .club_sharding import _COMBINE_OVERLAY_FILES, _SPLIT_OVERLAY_JSONL_FILES, _row_is_public_core_allowed
 
-        with _tarfile.open(_shared_core_tar, "r:gz") as _core_tf:
-            for _m in _core_tf.getmembers():
-                if not _m.isfile():
-                    continue
-                _m_base = Path(_m.name).name.lower()
-                if _m_base in _COMBINE_OVERLAY_FILES:
-                    _add_violation("INV-17", f"shared_core_combine_file_leak:{_m.name}")
-                elif _m_base in _SPLIT_OVERLAY_JSONL_FILES:
-                    _ef = _core_tf.extractfile(_m)
-                    _raw_blob = _ef.read() if _ef is not None else b""
-                    for _lno, _raw_ln in enumerate(_raw_blob.splitlines(), 1):
-                        _st = _raw_ln.strip()
-                        if not _st:
-                            continue
-                        try:
-                            _row_obj = json.loads(_st.decode("utf-8"))
-                        except Exception:
-                            _row_obj = None
-                        if not _row_is_public_core_allowed(_row_obj, _m.name):
-                            _add_violation("INV-17", f"shared_core_restricted_row_leak:{_m.name}:{_lno}")
+        _inv17_combine_files = frozenset({"physical_combine_metrics.jsonl", "physical_combine_metrics.json"})
+        _inv17_split_jsonl = frozenset({"evidence_chunks.jsonl", "content_envelopes.jsonl", "evidence_corpus.jsonl"})
+        _inv17_blocked_ep = frozenset({"INTERNAL_RECORD", "INTERNAL_CLUE", "REVOKED", "DISPUTED_CONFLICT", "RETRACTED"})
+        _inv17_pub_urs = frozenset({"PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED"})
+
+        def _inv17_row_leak_reason(_obj: Any, _base: str) -> Optional[str]:
+            if not isinstance(_obj, Mapping):
+                return "malformed_row"
+            if str(_obj.get("visibility") or "").strip().lower() != "public_safe":
+                return "non_public_visibility"
+            if str(_obj.get("epistemic_status") or "").strip().upper() in _inv17_blocked_ep:
+                return "blocked_epistemic_status"
+            if _obj.get("public_export_allowed") is False:
+                return "explicit_export_denied"
+            _rts = _obj.get("rights")
+            if isinstance(_rts, Mapping) and _rts.get("public_export_allowed") is False:
+                return "rights_export_denied"
+            _sd = str(_obj.get("sensitivity_domain") or "").strip().lower()
+            if _sd and _sd != "public":
+                return "non_public_sensitivity_domain"
+            _urs = str(_obj.get("usage_rights_stage") or "").strip().upper()
+            if _urs and _urs not in _inv17_pub_urs:
+                return "non_public_usage_rights_stage"
+            if str(_obj.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-"):
+                return "grassroots_uid_leak"
+            _puids = _obj.get("person_uids")
+            if isinstance(_puids, list) and any(str(u or "").strip().upper().startswith("PERS-GRASS-") for u in _puids):
+                return "grassroots_uids_leak"
+            if _base == "evidence_corpus.jsonl" and _obj.get("public_export_allowed") is not True:
+                return "corpus_not_public_export_allowed"
+            if _base == "evidence_chunks.jsonl" and _urs != "PUBLIC_QUOTE_ALLOWED":
+                return "chunk_not_public_quote_allowed"
+            if _base == "content_envelopes.jsonl":
+                _env_ok = (_urs in _inv17_pub_urs) if _urs else (
+                    _obj.get("public_export_allowed") is True
+                    or (isinstance(_rts, Mapping) and _rts.get("public_export_allowed") is True)
+                )
+                if not _env_ok:
+                    return "envelope_not_public_allowed"
+            return None
+
+        for _pub_tar in _inv17_public_tars:
+            with _tarfile.open(_pub_tar, "r:gz") as _pub_tf:
+                for _m in _pub_tf.getmembers():
+                    if not _m.isfile():
+                        continue
+                    _m_base = Path(_m.name).name.lower()
+                    if _m_base in _inv17_combine_files:
+                        _add_violation("INV-17", f"public_archive_combine_file_leak:{_pub_tar.name}:{_m.name}")
+                    elif _m_base in _inv17_split_jsonl:
+                        _ef = _pub_tf.extractfile(_m)
+                        _raw_blob = _ef.read() if _ef is not None else b""
+                        for _lno, _raw_ln in enumerate(_raw_blob.splitlines(), 1):
+                            _st = _raw_ln.strip()
+                            if not _st:
+                                continue
+                            try:
+                                _row_obj = json.loads(_st.decode("utf-8"))
+                            except Exception:
+                                _row_obj = None
+                            _reason = _inv17_row_leak_reason(_row_obj, _m_base)
+                            if _reason is not None:
+                                _add_violation("INV-17", f"public_archive_restricted_row_leak:{_pub_tar.name}:{_m.name}:{_lno}:{_reason}")
     def _combine_num_re(val: float) -> re.Pattern[str]:
         if val == int(val):
             return re.compile(rf"(?<![0-9.]){re.escape(str(int(val)))}(?:\.0+)?(?![0-9.])")

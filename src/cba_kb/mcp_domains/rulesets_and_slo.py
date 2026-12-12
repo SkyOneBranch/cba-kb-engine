@@ -79,6 +79,26 @@ def _filter_season_rulesets(
     return out
 
 
+def _top_tie_versions(ranked: Sequence[tuple[Mapping[str, Any], Any]]) -> set[str]:
+    if not ranked:
+        return set()
+    top_row, top_inst = ranked[0]
+    top_pri = (
+        0 if top_row.get("is_primary_cba_ruleset") is True else 1,
+        0 if _is_cba_5v5_ruleset(top_row) else 1,
+        top_inst,
+    )
+    return {
+        str(r["ruleset_version"]).strip()
+        for r, inst in ranked
+        if (
+            0 if r.get("is_primary_cba_ruleset") is True else 1,
+            0 if _is_cba_5v5_ruleset(r) else 1,
+            inst,
+        ) == top_pri
+    }
+
+
 def resolve_ruleset_version(
     rulesets: Sequence[Mapping[str, Any]],
     season: str,
@@ -93,25 +113,7 @@ def resolve_ruleset_version(
         cutoff=cutoff,
         fallback_observed_until=fallback_observed_until,
     )
-    if not ranked:
-        return "UNKNOWN"
-
-    top_row, top_inst = ranked[0]
-    top_pri = (
-        0 if top_row.get("is_primary_cba_ruleset") is True else 1,
-        0 if _is_cba_5v5_ruleset(top_row) else 1,
-        top_inst,
-    )
-    tied_top = [
-        r
-        for r, inst in ranked
-        if (
-            0 if r.get("is_primary_cba_ruleset") is True else 1,
-            0 if _is_cba_5v5_ruleset(r) else 1,
-            inst,
-        ) == top_pri
-    ]
-    versions = {str(r["ruleset_version"]).strip() for r in tied_top}
+    versions = _top_tie_versions(ranked)
     if len(versions) == 1:
         return next(iter(versions))
     return "UNKNOWN"
@@ -124,7 +126,7 @@ def _rank_season_rulesets(
     cutoff: Any = None,
     fallback_observed_until: Optional[str] = None,
 ) -> List[tuple[Mapping[str, Any], Any]]:
-    """Unified precedence: is_primary_cba_ruleset > CBA_5V5 > latest timestamp > deterministic id."""
+    """Unified precedence: is_primary_cba_ruleset > CBA_5V5 > latest timestamp > deterministic version."""
     matched = _filter_season_rulesets(
         rulesets,
         season,
@@ -133,8 +135,8 @@ def _rank_season_rulesets(
     )
     if not matched:
         return []
-    # Sort descending by timestamp first (stable), then ascending by precedence & id
-    by_recency = sorted(matched, key=lambda item: item[1], reverse=True)
+    by_version = sorted(matched, key=lambda item: str(item[0].get("ruleset_version") or "").strip())
+    by_recency = sorted(by_version, key=lambda item: item[1], reverse=True)
     return sorted(
         by_recency,
         key=lambda item: (
@@ -151,13 +153,16 @@ def build_active_rulesets_summary(
     cutoff: Any = None,
     fallback_observed_until: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Return structured active ruleset summaries sorted with primary CBA ruleset first."""
+    """Return structured active ruleset summaries consistent with resolve_ruleset_version()."""
     ranked = _rank_season_rulesets(
         rulesets,
         season,
         cutoff=cutoff,
         fallback_observed_until=fallback_observed_until,
     )
+    top_versions = _top_tie_versions(ranked)
+    is_ambiguous = len(top_versions) > 1
+    resolved_ver = next(iter(top_versions)) if len(top_versions) == 1 else None
     summaries: List[Dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for row, _inst in ranked:
@@ -168,11 +173,14 @@ def build_active_rulesets_summary(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
+        in_top_tie = rver in top_versions
         entry: Dict[str, Any] = {
             "ruleset_id": rid,
             "ruleset_version": rver,
             "season": rss,
             "is_primary_cba_ruleset": bool(row.get("is_primary_cba_ruleset") is True),
+            "resolution_status": "AMBIGUOUS" if (is_ambiguous and in_top_tie) else ("RESOLVED" if rver == resolved_ver else "SECONDARY"),
+            "is_resolved_primary": bool(not is_ambiguous and rver == resolved_ver),
             "effective_from": row.get("effective_from"),
             "known_time": row.get("known_time"),
         }
@@ -200,11 +208,42 @@ def _safe_int(val: Any) -> Optional[int]:
 
 
 _SAFE_SLO_DOMAIN_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
-_SAFE_SLO_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}\Z")
+_ALLOWED_SLO_WARNING_CODES = frozenset({
+    "ZERO_GROWTH_WARNING",
+    "STALE_SOURCE_WARNING",
+    "COVERAGE_DROP_WARNING",
+    "FRESHNESS_SLA_BREACH",
+    "SCHEMA_DRIFT_WARNING",
+    "LOW_CONFIDENCE_WARNING",
+    "UPSTREAM_HEALTH_DEGRADED",
+    "PARTIAL_INGEST_WARNING",
+    "EMPTY_DOMAIN_WARNING",
+    "INGEST_LAG_WARNING",
+    "ROW_DELTA_NEGATIVE_WARNING",
+    "SLO_BREACH",
+    "SLO_DEGRADED",
+})
+_KNOWN_SLO_DOMAINS = frozenset({
+    "games",
+    "rosters",
+    "news_articles",
+    "evidence_chunks",
+    "official_events",
+    "career_stats",
+    "person_registry",
+    "organizations",
+    "content_envelopes",
+    "social_signals",
+    "rulesets",
+})
 
 
-def _sanitize_slo_warning_allowlist(raw: Any, sanitize_fn: Callable[[Any], Optional[str]]) -> Optional[str]:
-    """Allowlist-only sanitization for public slo_warnings: structured codes + safe domain identifiers only."""
+def _sanitize_slo_warning_allowlist(
+    raw: Any,
+    sanitize_fn: Callable[[Any], Optional[str]],
+    allowed_domains: Optional[set[str]] = None,
+) -> Optional[str]:
+    """Closed-enum allowlist sanitization for public slo_warnings."""
     if raw is None:
         return None
     text = str(raw).strip()
@@ -213,21 +252,21 @@ def _sanitize_slo_warning_allowlist(raw: Any, sanitize_fn: Callable[[Any], Optio
     pre = sanitize_fn(text)
     if not pre:
         return None
-    codes: List[str] = []
-    safe_domains: List[str] = []
+    valid_domains = _KNOWN_SLO_DOMAINS | (allowed_domains or set())
+    matched_code: Optional[str] = None
+    matched_domain: Optional[str] = None
     for raw_tok in pre.replace(":", " ").split():
         tok = raw_tok.strip()
         if not tok or any(ch in tok for ch in ("=", "/", "\\", ".", "@", "?")):
             continue
-        if _SAFE_SLO_CODE_RE.fullmatch(tok):
-            codes.append(tok)
-        elif _SAFE_SLO_DOMAIN_KEY_RE.fullmatch(tok):
-            safe_domains.append(tok)
-    if codes:
-        head = " ".join(codes[:2])
-        if safe_domains:
-            return f"{head}: {safe_domains[0]}"[:120]
-        return head[:120]
+        if matched_code is None and tok in _ALLOWED_SLO_WARNING_CODES:
+            matched_code = tok
+        elif matched_domain is None and _SAFE_SLO_DOMAIN_KEY_RE.fullmatch(tok) and tok in valid_domains:
+            matched_domain = tok
+    if matched_code is not None:
+        if matched_domain is not None:
+            return f"{matched_code}: {matched_domain}"
+        return matched_code
     return "SLO_WARNING_REDACTED"
 
 
@@ -259,7 +298,7 @@ def extract_desensitized_domain_slo(
     clean_warnings: List[str] = []
     if isinstance(raw_warnings, list):
         for w in raw_warnings:
-            san = _sanitize_slo_warning_allowlist(w, sanitize_fn)
+            san = _sanitize_slo_warning_allowlist(w, sanitize_fn, allowed_domains=set(clean_domains.keys()))
             if san:
                 clean_warnings.append(san)
     return {
@@ -392,10 +431,10 @@ def validate_cross_repo_contract_v3(contract: Any) -> List[str]:
         if out_c.get("public_core_filename") != "shared_core.tar.gz":
             errors.append("engine_output_contract.public_core_filename must be 'shared_core.tar.gz'")
         tools_cnt = out_c.get("mcp_tools_count")
-        if isinstance(tools_cnt, bool) or tools_cnt != 11:
+        if type(tools_cnt) is not int or tools_cnt != 11:
             errors.append("engine_output_contract.mcp_tools_count must be integer 11")
         excerpt_max = out_c.get("public_excerpt_max_chars")
-        if isinstance(excerpt_max, bool) or excerpt_max != 80:
+        if type(excerpt_max) is not int or excerpt_max != 80:
             errors.append("engine_output_contract.public_excerpt_max_chars must be integer 80")
         exclusions = out_c.get("public_core_zero_byte_exclusions")
         if not isinstance(exclusions, list) or not all(isinstance(x, str) and x.strip() for x in exclusions):

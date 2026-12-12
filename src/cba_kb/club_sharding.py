@@ -177,8 +177,11 @@ def _count_jsonl_rows(blob: bytes) -> int:
     return sum(1 for ln in blob.splitlines() if ln.strip())
 
 
+_PUBLIC_ALLOWED_URS = frozenset({"PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED"})
+
+
 def _row_is_public_core_allowed(obj: Any, rel_name: str) -> bool:
-    """Fail-closed allowlist determining whether a JSONL row may reside in shared_core.tar.gz."""
+    """Fail-closed allowlist with explicit-denial veto for public shard archives."""
     if not isinstance(obj, Mapping):
         return False
     vis = str(obj.get("visibility") or "").strip().lower()
@@ -186,6 +189,17 @@ def _row_is_public_core_allowed(obj: Any, rel_name: str) -> bool:
         return False
     ep = str(obj.get("epistemic_status") or "").strip().upper()
     if ep in _BLOCKED_PUBLIC_CORE_EPISTEMIC:
+        return False
+    if obj.get("public_export_allowed") is False:
+        return False
+    rights = obj.get("rights")
+    if isinstance(rights, Mapping) and rights.get("public_export_allowed") is False:
+        return False
+    sens = str(obj.get("sensitivity_domain") or "").strip().lower()
+    if sens and sens != "public":
+        return False
+    urs = str(obj.get("usage_rights_stage") or "").strip().upper()
+    if urs and urs not in _PUBLIC_ALLOWED_URS:
         return False
     p_uid = str(obj.get("person_uid") or "").strip().upper()
     if p_uid.startswith("PERS-GRASS-"):
@@ -195,19 +209,16 @@ def _row_is_public_core_allowed(obj: Any, rel_name: str) -> bool:
         return False
 
     base = PurePosixPath(rel_name).name.lower()
-    urs = str(obj.get("usage_rights_stage") or "").strip().upper()
     if base == "evidence_corpus.jsonl":
         return obj.get("public_export_allowed") is True
     if base == "evidence_chunks.jsonl":
         return urs == "PUBLIC_QUOTE_ALLOWED"
     if base == "content_envelopes.jsonl":
-        sens = str(obj.get("sensitivity_domain") or "public").strip().lower()
-        if sens != "public":
-            return False
         if urs:
-            return urs in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED")
-        rights = obj.get("rights")
-        return isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
+            return urs in _PUBLIC_ALLOWED_URS
+        return (obj.get("public_export_allowed") is True) or (
+            isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
+        )
     return False
 
 

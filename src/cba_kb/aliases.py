@@ -3,7 +3,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Optional
 import unicodedata
-import yaml
 
 CONFIG = 'config/club_aliases.yaml'
 
@@ -168,6 +167,7 @@ class Clubs:
         self.path = Path(path) if path else Path(root or '.') / CONFIG
         self.strict = strict
         self.unresolved = []
+        import yaml
         self.data = yaml.safe_load(self.path.read_text())
         self.clubs = self.data['clubs']
         self._index = {}
