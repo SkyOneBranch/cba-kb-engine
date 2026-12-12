@@ -784,9 +784,19 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
 
     @classmethod
     def _from_shard_snapshot(cls, files, manifest, blob, *, local_output, demand_ledger_path, clubs, shard_dir=None):
-        from ..club_sharding import _is_attested, find_shard_attestation_key, refresh_attestation_key
+        from ..club_sharding import (
+            _INTERNAL_OVERLAY_FILENAME,
+            _is_attested,
+            find_shard_attestation_key,
+            refresh_attestation_key,
+        )
 
-        key = find_shard_attestation_key(shard_dir, manifest=manifest) if shard_dir is not None else refresh_attestation_key(local_output)
+        has_overlay = shard_dir is not None and (Path(shard_dir) / _INTERNAL_OVERLAY_FILENAME).exists()
+        key = (
+            find_shard_attestation_key(shard_dir, manifest=manifest, allow_sibling_fallback=not has_overlay)
+            if shard_dir is not None
+            else refresh_attestation_key(local_output)
+        )
         audited = _is_attested(manifest, key)
         if key is not None and not audited:
             raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")

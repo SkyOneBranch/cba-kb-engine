@@ -64,8 +64,19 @@ def _read_attestation_key_file(path: Path) -> bytes:
     return hashlib.sha256(stripped).digest()
 
 
-def find_shard_attestation_key(shard_dir: Path | str | None, *, manifest: dict | None = None) -> bytes | None:
-    """Discover and validate the shard attestation key for any shard directory name."""
+def find_shard_attestation_key(
+    shard_dir: Path | str | None,
+    *,
+    manifest: dict | None = None,
+    allow_sibling_fallback: bool = False,
+) -> bytes | None:
+    """Discover and validate the shard attestation key for any shard directory name.
+
+    By default (`allow_sibling_fallback=False`), only explicit env var or exact-path
+    sidecar keys bound to `shard_dir` are accepted so sibling instances cannot cross-match.
+    Public-only legacy attestation callers (when no `internal_overlay.tar.gz` is present)
+    may opt into `allow_sibling_fallback=True`.
+    """
     setting = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
     if setting:
         return _read_attestation_key_file(Path(setting))
@@ -83,6 +94,14 @@ def find_shard_attestation_key(shard_dir: Path | str | None, *, manifest: dict |
             return _read_attestation_key_file(cand)
         except FileNotFoundError:
             continue
+    if allow_sibling_fallback and manifest is not None and isinstance(manifest.get("engine_attestation"), str):
+        for cand in sorted(root.parent.glob(".*.shard-attestation-key")):
+            try:
+                key = _read_attestation_key_file(cand)
+            except (FileNotFoundError, OSError, ValueError):
+                continue
+            if _is_attested(manifest, key):
+                return key
     return None
 
 
