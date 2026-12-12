@@ -162,10 +162,18 @@ def build_active_rulesets_summary(
     )
     top_versions = _top_tie_versions(ranked)
     is_ambiguous = len(top_versions) > 1
-    resolved_ver = next(iter(top_versions)) if len(top_versions) == 1 else None
+    top_pri = (
+        (
+            0 if ranked[0][0].get("is_primary_cba_ruleset") is True else 1,
+            0 if _is_cba_5v5_ruleset(ranked[0][0]) else 1,
+            ranked[0][1],
+        )
+        if ranked
+        else None
+    )
     summaries: List[Dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
-    for row, _inst in ranked:
+    for row, inst in ranked:
         rid = str(row.get("ruleset_id") or row.get("policy_id") or "").strip() or None
         rver = str(row.get("ruleset_version") or "").strip()
         rss = str(row.get("season") or "").strip()
@@ -173,14 +181,19 @@ def build_active_rulesets_summary(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
-        in_top_tie = rver in top_versions
+        row_pri = (
+            0 if row.get("is_primary_cba_ruleset") is True else 1,
+            0 if _is_cba_5v5_ruleset(row) else 1,
+            inst,
+        )
+        in_top_tier = row_pri == top_pri
         entry: Dict[str, Any] = {
             "ruleset_id": rid,
             "ruleset_version": rver,
             "season": rss,
             "is_primary_cba_ruleset": bool(row.get("is_primary_cba_ruleset") is True),
-            "resolution_status": "AMBIGUOUS" if (is_ambiguous and in_top_tie) else ("RESOLVED" if rver == resolved_ver else "SECONDARY"),
-            "is_resolved_primary": bool(not is_ambiguous and rver == resolved_ver),
+            "resolution_status": "AMBIGUOUS" if (is_ambiguous and in_top_tier) else ("RESOLVED" if (not is_ambiguous and in_top_tier) else "SECONDARY"),
+            "is_resolved_primary": bool(not is_ambiguous and in_top_tier),
             "effective_from": row.get("effective_from"),
             "known_time": row.get("known_time"),
         }

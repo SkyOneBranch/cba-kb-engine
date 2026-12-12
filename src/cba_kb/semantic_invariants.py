@@ -1534,10 +1534,40 @@ def run_semantic_invariants(
                         linked_content_games_count += 1
 
     # INV-17: Single-player physical combine metrics & internal_full chunks zero-byte public leak gate
-    _inv17_public_tars = sorted(
-        p for p in shards_dir.glob("*.tar.gz")
-        if p.is_file() and p.name != "internal_overlay.tar.gz"
-    )
+    _inv17_public_tars: List[Path] = []
+    _mf_path = shards_dir / "shard_manifest.json"
+    if _mf_path.is_file():
+        try:
+            _mf_doc = json.loads(_mf_path.read_text(encoding="utf-8"))
+        except Exception:
+            _mf_doc = None
+        if isinstance(_mf_doc, Mapping):
+            _declared_rels: List[str] = []
+            _sc_entry = _mf_doc.get("shared_core")
+            if isinstance(_sc_entry, Mapping) and isinstance(_sc_entry.get("path"), str):
+                _declared_rels.append(_sc_entry["path"])
+            _sh_map = _mf_doc.get("shards")
+            if isinstance(_sh_map, Mapping):
+                for _cid in sorted(_sh_map):
+                    _se = _sh_map[_cid]
+                    if isinstance(_se, Mapping) and isinstance(_se.get("path"), str):
+                        _declared_rels.append(_se["path"])
+            _sroot_res = shards_dir.resolve()
+            for _rel in _declared_rels:
+                _cand = (shards_dir / _rel).resolve()
+                if _cand.name == "internal_overlay.tar.gz":
+                    continue
+                if _sroot_res not in _cand.parents or not _cand.is_file():
+                    _add_violation("INV-17", f"public_archive_missing_or_invalid:{_rel}")
+                else:
+                    _inv17_public_tars.append(_cand)
+            if len(_inv17_public_tars) != len(_declared_rels):
+                _add_violation("INV-17", f"public_archive_coverage_mismatch:{len(_inv17_public_tars)}!={len(_declared_rels)}")
+    else:
+        _inv17_public_tars = sorted(
+            p for p in shards_dir.rglob("*.tar.gz")
+            if p.is_file() and p.name != "internal_overlay.tar.gz"
+        )
     if _inv17_public_tars:
         import tarfile as _tarfile
 
