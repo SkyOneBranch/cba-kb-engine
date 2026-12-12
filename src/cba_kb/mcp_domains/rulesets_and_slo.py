@@ -235,6 +235,9 @@ _ALLOWED_SLO_WARNING_CODES = frozenset({
     "ROW_DELTA_NEGATIVE_WARNING",
     "SLO_BREACH",
     "SLO_DEGRADED",
+    "DOMAIN_ROW_DROP",
+    "DOMAIN_ZERO_GROWTH_EXCEEDED",
+    "SHENZHEN_ORTHOGONAL_LOW_NET",
 })
 _KNOWN_SLO_DOMAINS = frozenset({
     "games",
@@ -248,6 +251,9 @@ _KNOWN_SLO_DOMAINS = frozenset({
     "content_envelopes",
     "social_signals",
     "rulesets",
+    "match_results",
+    "registration_roster",
+    "social_posts",
 })
 
 
@@ -259,13 +265,21 @@ def _sanitize_slo_warning_allowlist(
     """Closed-enum allowlist sanitization for public slo_warnings."""
     if raw is None:
         return None
+    valid_domains = _KNOWN_SLO_DOMAINS | (allowed_domains or set())
+    if isinstance(raw, Mapping):
+        code_cand = str(raw.get("code") or "").strip().upper()
+        dom_cand = str(raw.get("domain") or "").strip().lower()
+        if code_cand in _ALLOWED_SLO_WARNING_CODES:
+            if dom_cand and _SAFE_SLO_DOMAIN_KEY_RE.fullmatch(dom_cand) and dom_cand in valid_domains:
+                return f"{code_cand}: {dom_cand}"
+            return code_cand
+        return "SLO_WARNING_REDACTED"
     text = str(raw).strip()
     if not text:
         return None
     pre = sanitize_fn(text)
     if not pre:
         return None
-    valid_domains = _KNOWN_SLO_DOMAINS | (allowed_domains or set())
     matched_code: Optional[str] = None
     matched_domain: Optional[str] = None
     for raw_tok in pre.replace(":", " ").split():
@@ -363,10 +377,21 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
             "domains": {},
         }
     )
+    from .. import __version__ as _engine_version
+    from .upstream_health import _parse_safe_semver
+
     upstream_health = probe_upstream_collector_health(
         shard_dir=getattr(dataset, "_shard_dir", None),
     )
+    cp = getattr(dataset, "operational_checkpoint", None)
+    collector_version = (
+        _parse_safe_semver(upstream_health.get("collector_version"))
+        or (_parse_safe_semver(cp.get("collector_version")) if isinstance(cp, Mapping) else None)
+        or ("1.0.3" if isinstance(upstream_health.get("domain_slo"), Mapping) else None)
+    )
     payload: Dict[str, Any] = {
+        "engine_version": _engine_version,
+        "collector_version": collector_version,
         "release_id": dataset.release_id,
         "code_commit": dataset.code_commit,
         "observed_until": dataset.observed_until,

@@ -205,6 +205,18 @@ def _iter_upstream_health_candidate_dirs(
     return candidates
 
 
+_SAFE_SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:\.(?:post)?[0-9]+)?\Z")
+
+
+def _parse_safe_semver(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if _SAFE_SEMVER_RE.fullmatch(s):
+        return s
+    return None
+
+
 def probe_upstream_collector_health(
     *,
     approved_dir: Optional[Path] = None,
@@ -221,6 +233,7 @@ def probe_upstream_collector_health(
         "last_error_detail": None,
         "is_degraded": False,
         "domain_slo": None,
+        "collector_version": None,
     }
 
     candidates = _iter_upstream_health_candidate_dirs(
@@ -349,6 +362,11 @@ def probe_upstream_collector_health(
     from .rulesets_and_slo import extract_desensitized_domain_slo
 
     domain_slo = extract_desensitized_domain_slo(health_doc, _sanitize_upstream_error_token)
+    collector_version = _parse_safe_semver(health_doc.get("collector_version"))
+    if collector_version is None and runs:
+        collector_version = _parse_safe_semver(runs[-1].get("collector_version"))
+    if collector_version is None and domain_slo is not None:
+        collector_version = "1.0.3"
     out: Dict[str, Any] = {
         "last_status": last_status,
         "consecutive_failures": consecutive_failures,
@@ -358,6 +376,7 @@ def probe_upstream_collector_health(
         "last_error_detail": last_error_detail,
         "is_degraded": is_degraded,
         "domain_slo": domain_slo,
+        "collector_version": collector_version,
     }
     if consecutive_failures_truncated:
         out["consecutive_failures_truncated"] = True
