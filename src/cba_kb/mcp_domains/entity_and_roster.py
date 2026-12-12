@@ -978,7 +978,7 @@ class _EntityAndRosterMixin:
                     for en in _entry_names(entry):
                         if e_ts >= inactive_domestic_ts_by_name.get(en, ""):
                             inactive_domestic_ts_by_name[en] = e_ts
-            elif str(entry.get("status") or "").upper() == "ACTIVE" and reg_type != "STAFF":
+            elif str(entry.get("status") or "").upper() == "ACTIVE" and reg_type != "STAFF" and entry.get("current_snapshot_evidence") is not False:
                 active_domestic.append(entry)
 
         def _superseded_by_inactive(row: Mapping[str, Any], uid_map: Mapping[str, str], name_map: Mapping[str, str]) -> bool:
@@ -1002,7 +1002,7 @@ class _EntityAndRosterMixin:
         # Supplement from master_rows / foreign_rows (using pre-built index when available)
         if not active_domestic:
             for row in master_source:
-                if row.get("is_current_active") is False:
+                if row.get("is_current_active") is False or row.get("current_snapshot_evidence") is False:
                     continue
                 if not record_visible_to_tier(row, tier):
                     continue

@@ -1268,6 +1268,8 @@ def _build_refresh_output(
             reg_doc=reg_doc,
             coach_backfill_state=_coach_backfill_state,
             organizations=clubs,
+            target_season=target_season,
+            person_state_by_uid=_person_state_by_uid,
         )
         _hist_last_reg_updated = refresh_historical_person_last_registered(
             persons,
