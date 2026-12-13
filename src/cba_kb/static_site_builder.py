@@ -1973,6 +1973,7 @@ def build_multi_club_public_site(
     freshness_notice: Optional[str] = None,
     local_archive_viewer: bool = True,
     evidence_search_dirs: Optional[Sequence[Path | str]] = None,
+    reusable_person_html: Optional[Mapping[str, Path | str]] = None,
 ) -> Dict[str, Any]:
     """Build a multi-club PUBLIC_SAFE static site with a shared lifetime `persons/pers-*.html` pool."""
     if not isinstance(club_entries, Sequence) or isinstance(club_entries, (str, bytes)) or not club_entries:
@@ -2364,9 +2365,20 @@ def build_multi_club_public_site(
 
     # 4. Render shared lifetime person pages at persons/<slug>.html
     rendered_persons: List[Tuple[Dict[str, Any], str]] = []
+    reused_person_uids: List[str] = []
     stories_for_rel = list(story_records or ())
     shared_person_links = _build_person_entity_links(validated_persons, href_prefix="")
     for person in validated_persons:
+        _reuse_src = (reusable_person_html or {}).get(person["person_uid"])
+        if _reuse_src is not None:
+            _reuse_path = Path(_reuse_src)
+            if _reuse_path.is_file() and not _reuse_path.is_symlink():
+                person_html = _reuse_path.read_text(encoding="utf-8")
+                _verify_public_text_strict(person_html, label=f"persons/{person['slug']}.html")
+                _assert_no_redacted_links(person_html, label=f"persons/{person['slug']}.html")
+                rendered_persons.append((person, person_html))
+                reused_person_uids.append(str(person["person_uid"]))
+                continue
         p_obs = resolved_observed_until or person["observed_until"]
         p_is_wiki_v241 = person["card_style"] == "wiki_v241"
         p_sub = person.get("person") or {}
@@ -2763,6 +2775,8 @@ def build_multi_club_public_site(
         "index_path": str(index_path),
         "css_path": str(css_path),
         "sitemap_path": str(sitemap_path),
+        "reused_person_uids": reused_person_uids,
+        "reused_person_count": len(reused_person_uids),
         "llms_txt_path": str(llms_txt_path),
         "broken_links_count": broken_links_count,
         "broken_internal_links": broken_links_count,

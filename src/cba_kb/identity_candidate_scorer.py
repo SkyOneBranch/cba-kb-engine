@@ -129,8 +129,22 @@ def export_scored_identity_candidates_file(
     min_score: float = 0.25,
 ) -> Dict[str, Any]:
     """Read-only export of scored UNDECIDED identity candidates to a .draft.jsonl file."""
-    in_dir = Path(input_dir)
+    in_dir = Path(input_dir).resolve()
     out_file = Path(output_path)
+    if not out_file.name.lower().endswith(".draft.jsonl"):
+        raise ValueError(f"INVALID_CANDIDATE_DRAFT_OUTPUT_SUFFIX: must end with .draft.jsonl ({out_file.name})")
+    resolved_out = out_file.resolve()
+    _AUTHORITATIVE_NAMES = frozenset({
+        "person_registry.json", "organization_profiles.json", "identity_registry.json",
+        "person_bio_profiles.json", "master_rows.jsonl", "foreign_rows.jsonl",
+        "club_season_roster_ledger.jsonl", "external_entity_ids.jsonl", "roster_change_events.jsonl",
+    })
+    if resolved_out.name.lower() in _AUTHORITATIVE_NAMES or (
+        resolved_out.parent == in_dir and resolved_out.exists()
+    ):
+        raise ValueError(f"REFUSE_OVERWRITE_AUTHORITATIVE_FILE: {out_file}")
+    if out_file.exists() or out_file.is_symlink():
+        raise ValueError(f"REFUSE_OVERWRITE_EXISTING_FILE: {out_file}")
 
     persons: List[Dict[str, Any]] = []
     reg_path = in_dir / "person_registry.json"

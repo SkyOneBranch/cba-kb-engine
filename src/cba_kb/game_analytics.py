@@ -739,13 +739,25 @@ def _summarize_player_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     fgm_tot = totals.get("fgm")
     fg3m_tot = totals.get("fg3m")
 
-    ts_denom = (2.0 * (fga_tot + 0.44 * (fta_tot or 0.0))) if fga_tot is not None else None
-    ts_pct = _safe_div(pts_tot, ts_denom, ndigits=4)
-    efg_pct = (
-        _safe_div((fgm_tot + 0.5 * (fg3m_tot or 0.0)), fga_tot, ndigits=4)
-        if fgm_tot is not None and fga_tot is not None
-        else None
+    ts_complete = (
+        pts_tot is not None
+        and fga_tot is not None
+        and fta_tot is not None
+        and counts.get("pts") == n
+        and counts.get("fga") == n
+        and counts.get("fta") == n
     )
+    ts_denom = (2.0 * (fga_tot + 0.44 * fta_tot)) if ts_complete else None
+    ts_pct = _safe_div(pts_tot, ts_denom, ndigits=4) if ts_complete else None
+    efg_complete = (
+        fgm_tot is not None
+        and fg3m_tot is not None
+        and fga_tot is not None
+        and counts.get("fgm") == n
+        and counts.get("fg3m") == n
+        and counts.get("fga") == n
+    )
+    efg_pct = _safe_div((fgm_tot + 0.5 * fg3m_tot), fga_tot, ndigits=4) if efg_complete else None
 
     return {
         "games_played": n,
@@ -811,15 +823,18 @@ def compute_player_form(
     uid = str(person_uid or "").strip()
     lookup = build_team_org_resolver(organizations)
 
+    all_match_ids = set()
     final_match_by_id: Dict[str, Mapping[str, Any]] = {}
     for mr in match_results or ():
         if not isinstance(mr, Mapping):
             continue
-        if str(mr.get("status") or "").strip().upper() != "FINAL":
-            continue
         gid = str(mr.get("game_id") or "").strip()
-        if gid:
+        if not gid:
+            continue
+        all_match_ids.add(gid)
+        if str(mr.get("status") or "").strip().upper() == "FINAL":
             final_match_by_id[gid] = mr
+    has_match_table = bool(all_match_ids)
 
     player_rows: List[Dict[str, Any]] = []
     for row in game_logs or ():
@@ -829,16 +844,18 @@ def compute_player_form(
             continue
         if row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip():
             continue
+        row_status = str(row.get("status") or row.get("game_status") or "").strip().upper()
+        if row_status and row_status != "FINAL":
+            continue
         if season and str(row.get("season") or "").strip() != season:
             continue
         gid = str(row.get("game_id") or "").strip()
-        if final_match_by_id and gid and gid not in final_match_by_id:
-            # Exclude non-FINAL (e.g. SCHEDULED) games when match_results exist for that game_id
-            if any(str(m.get("game_id") or "").strip() == gid for m in (match_results or ())):
+        if has_match_table:
+            if not gid or gid not in final_match_by_id:
                 continue
-        gdate = _parse_iso_ymd(row.get("game_date")) or (
+        gdate = (
             _parse_iso_ymd(final_match_by_id[gid].get("game_date")) if gid in final_match_by_id else None
-        )
+        ) or _parse_iso_ymd(row.get("game_date"))
         if not _within_horizon(gdate, gid, as_of=as_of, as_of_game=as_of_game):
             continue
         enriched = dict(row)
@@ -887,10 +904,11 @@ def compute_player_form(
         per_36[k] = round(sum(vals) * 36.0 / total_mins, 1) if (vals and total_mins > 0) else None
 
     # Approximate usage rate: player possessions used / (player_min/48 * 88.0 estimated CBA team possessions)
+    n_rows = len(player_rows)
     fga_vals = [v for r in player_rows if (v := _metric_of(r, "field_goals_attempted")) is not None]
     fta_vals = [v for r in player_rows if (v := _metric_of(r, "free_throws_attempted")) is not None]
     tov_vals = [v for r in player_rows if (v := _metric_of(r, "turnovers")) is not None]
-    if fga_vals and total_mins > 0:
+    if len(fga_vals) == n_rows and len(fta_vals) == n_rows and len(tov_vals) == n_rows and total_mins > 0:
         player_poss = sum(fga_vals) + 0.44 * sum(fta_vals) + sum(tov_vals)
         est_team_poss_while_on = (total_mins / 48.0) * 88.0
         approx_usg_pct = _safe_div(player_poss, est_team_poss_while_on, ndigits=4)
@@ -1019,11 +1037,22 @@ def compute_player_form(
                     }
                 )
 
+    has_any_derived = any(
+        v is not None
+        for v in (
+            season_avg.get("ts_pct"),
+            season_avg.get("efg_pct"),
+            approx_usg_pct,
+            *(per_36.values()),
+        )
+    )
+    insufficient_sample = (total_mins <= 0) or (not has_any_derived)
+
     return {
         "person_uid": uid,
         "season": season,
         "as_of": as_of,
-        "insufficient_sample": False,
+        "insufficient_sample": insufficient_sample,
         "season_averages": season_avg,
         "ts_pct": season_avg["ts_pct"],
         "efg_pct": season_avg["efg_pct"],
@@ -1120,7 +1149,13 @@ def compute_team_profile(
     sum_tov = 0.0
     sum_orb = 0.0
     sum_reb = 0.0
-    has_box = False
+    box_games = 0
+    games_with_fgm = 0
+    games_with_fg3m = 0
+    games_with_fta = 0
+    games_with_tov = 0
+    games_with_orb = 0
+    games_with_reb = 0
 
     for mr, is_home in team_matches:
         hs = mr.get("home_score")
@@ -1141,27 +1176,40 @@ def compute_team_profile(
             gl for gl in logs_by_gid.get(gid, ())
             if resolve_team_org_id(gl.get("team_id"), gl.get("club"), gl.get("team_name"), resolver=lookup) == oid
         ]
-        g_fga = sum(v for gl in t_logs if (v := _metric_of(gl, "field_goals_attempted")) is not None)
-        g_fgm = sum(v for gl in t_logs if (v := _metric_of(gl, "field_goals_made")) is not None)
-        g_fg3m = sum(v for gl in t_logs if (v := _metric_of(gl, "three_point_made")) is not None)
-        g_fta = sum(v for gl in t_logs if (v := _metric_of(gl, "free_throws_attempted")) is not None)
-        g_tov = sum(v for gl in t_logs if (v := _metric_of(gl, "turnovers")) is not None)
-        g_orb = sum(v for gl in t_logs if (v := _metric_of(gl, "offensive_rebounds")) is not None)
-        g_reb = sum(v for gl in t_logs if (v := _metric_of(gl, "rebounds")) is not None)
+        fga_v = [v for gl in t_logs if (v := _metric_of(gl, "field_goals_attempted")) is not None]
+        fgm_v = [v for gl in t_logs if (v := _metric_of(gl, "field_goals_made")) is not None]
+        fg3m_v = [v for gl in t_logs if (v := _metric_of(gl, "three_point_made")) is not None]
+        fta_v = [v for gl in t_logs if (v := _metric_of(gl, "free_throws_attempted")) is not None]
+        tov_v = [v for gl in t_logs if (v := _metric_of(gl, "turnovers")) is not None]
+        orb_v = [v for gl in t_logs if (v := _metric_of(gl, "offensive_rebounds")) is not None]
+        reb_v = [v for gl in t_logs if (v := _metric_of(gl, "rebounds")) is not None]
 
-        if g_fga > 0:
-            has_box = True
-            sum_fgm += g_fgm
+        g_fga = sum(fga_v) if fga_v else 0.0
+        if fga_v and g_fga > 0:
+            box_games += 1
             sum_fga += g_fga
-            sum_fg3m += g_fg3m
-            sum_fta += g_fta
-            sum_tov += g_tov
-            sum_orb += g_orb
-            sum_reb += g_reb
+            if fgm_v:
+                games_with_fgm += 1
+                sum_fgm += sum(fgm_v)
+            if fg3m_v:
+                games_with_fg3m += 1
+                sum_fg3m += sum(fg3m_v)
+            if fta_v:
+                games_with_fta += 1
+                sum_fta += sum(fta_v)
+            if tov_v:
+                games_with_tov += 1
+                sum_tov += sum(tov_v)
+            if orb_v:
+                games_with_orb += 1
+                sum_orb += sum(orb_v)
+            if reb_v:
+                games_with_reb += 1
+                sum_reb += sum(reb_v)
 
-        # Estimate possessions: full boxscore formula when >=5 players logged, else score-calibrated pace estimate
-        if len(t_logs) >= 5 and g_fga > 0:
-            poss_g = max(40.0, g_fga + 0.44 * g_fta - g_orb + g_tov)
+        # Estimate possessions: full boxscore formula when >=5 players logged with complete inputs, else score-calibrated pace estimate
+        if len(t_logs) >= 5 and fga_v and fta_v and orb_v and tov_v and g_fga > 0:
+            poss_g = max(40.0, g_fga + 0.44 * sum(fta_v) - sum(orb_v) + sum(tov_v))
         else:
             poss_g = max(60.0, (pf + pa) / 2.2)
         tot_poss += poss_g
@@ -1188,11 +1236,28 @@ def compute_team_profile(
     def_rtg = round((tot_pa / tot_poss) * 100.0, 1)
     net_rtg = round(off_rtg - def_rtg, 1)
 
-    efg_pct = _safe_div(sum_fgm + 0.5 * sum_fg3m, sum_fga, ndigits=4) if has_box else None
+    has_box = box_games > 0
+    efg_pct = (
+        _safe_div(sum_fgm + 0.5 * sum_fg3m, sum_fga, ndigits=4)
+        if has_box and games_with_fgm == box_games and games_with_fg3m == box_games
+        else None
+    )
     tov_denom = sum_fga + 0.44 * sum_fta + sum_tov
-    tov_pct = _safe_div(sum_tov, tov_denom, ndigits=4) if has_box and tov_denom > 0 else None
-    orb_pct_est = _safe_div(sum_orb, sum_reb, ndigits=4) if has_box and sum_reb > 0 else None
-    ftr = _safe_div(sum_fta, sum_fga, ndigits=4) if has_box else None
+    tov_pct = (
+        _safe_div(sum_tov, tov_denom, ndigits=4)
+        if has_box and games_with_tov == box_games and games_with_fta == box_games and tov_denom > 0
+        else None
+    )
+    orb_pct_est = (
+        _safe_div(sum_orb, sum_reb, ndigits=4)
+        if has_box and games_with_orb == box_games and games_with_reb == box_games and sum_reb > 0
+        else None
+    )
+    ftr = (
+        _safe_div(sum_fta, sum_fga, ndigits=4)
+        if has_box and games_with_fta == box_games
+        else None
+    )
 
     last_5_net = round(sum(per_game_net[-5:]) / len(per_game_net[-5:]), 1)
     last_10_net = round(sum(per_game_net[-10:]) / len(per_game_net[-10:]), 1)

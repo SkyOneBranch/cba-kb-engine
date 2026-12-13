@@ -183,6 +183,55 @@ def save_dirty_hashes(out_dir: Path, hashes: Mapping[str, str]) -> None:
     )
 
 
+def collect_reusable_person_html(
+    cur_hashes: Mapping[str, str],
+    prev_hashes: Mapping[str, str],
+    previous_dir: Optional[Path],
+) -> Dict[str, Path]:
+    """Return {person_uid: prev_html_path} for unchanged persons with an existing HTML artifact."""
+    if previous_dir is None or not cur_hashes or not prev_hashes:
+        return {}
+    persons_dir = Path(previous_dir) / "public_site" / "persons"
+    if not persons_dir.is_dir() or persons_dir.is_symlink():
+        return {}
+    reusable: Dict[str, Path] = {}
+    for uid, ch in cur_hashes.items():
+        if not ch or prev_hashes.get(uid) != ch:
+            continue
+        src_html = persons_dir / f"{uid.lower()}.html"
+        if src_html.is_file() and not src_html.is_symlink():
+            reusable[uid] = src_html
+    return reusable
+
+
+def resolve_public_birth_date(
+    person_uid: str,
+    person_record: Optional[Mapping[str, Any]],
+    raw_bio: Optional[Mapping[str, Any]],
+    prebuckets: Mapping[str, Any],
+) -> Optional[str]:
+    """Resolve validated public YYYY-MM-DD birth_date (youth <18 kept; PERS-GRASS & restricted bio blocked)."""
+    uid = str(person_uid or "").strip()
+    if not uid or uid.upper().startswith("PERS-GRASS-"):
+        return None
+    anoms = prebuckets.get("anomalies_by_uid", {}).get(uid, ())
+    if any(isinstance(a, Mapping) and str(a.get("field") or "") == "birth_date" for a in anoms):
+        return None
+    bio = raw_bio if isinstance(raw_bio, Mapping) else {}
+    bio_rights = bio.get("rights") if isinstance(bio.get("rights"), Mapping) else {}
+    bio_vis = bio.get("visibility")
+    bio_bday = bio.get("birth_date") if (bio_rights.get("public_export_allowed") is True and bio_vis in (None, "public_safe")) else None
+    master_bday = next(
+        (str(mr.get("birth_date") or "").strip() for mr in prebuckets.get("master_by_uid", {}).get(uid, ()) if isinstance(mr, Mapping) and mr.get("birth_date")),
+        None,
+    )
+    reg_bday = (person_record or {}).get("birth_date") if isinstance(person_record, Mapping) else None
+    eff = reg_bday or master_bday or bio_bday
+    if isinstance(eff, str) and len(eff.strip()) == 10 and eff.strip()[:4].isdigit() and 1940 <= int(eff.strip()[:4]) <= 2025:
+        return eff.strip()
+    return None
+
+
 def try_reuse_person_html(
     person_uid: str,
     *,

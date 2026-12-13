@@ -901,6 +901,8 @@ def build_evidence_corpus_records(
             "original_verified": orig_ok,
             "public_export_allowed": is_pub,
             "visibility": c_vis,
+            "raw_visibility": c_vis_raw,
+            "explicit_export_denied": explicit_export_denied,
             "epistemic_status": c_ep,
             "organization_ids": [str(o).strip() for o in (chunk.get("organization_ids") or ()) if str(o).strip()],
             "person_uids": [str(u).strip() for u in (chunk.get("person_uids") or ()) if str(u).strip()],

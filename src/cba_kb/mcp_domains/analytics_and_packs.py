@@ -9,13 +9,15 @@ from __future__ import annotations
 from pathlib import Path
 
 import copy
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..content_envelope import truncate_public_excerpt
 from ..evidence_search import classify_evidence_grade_and_badge, tier_can_access_doc
 from ..game_analytics import _metric_of, _parse_iso_ymd, compute_player_form, compute_team_profile
 from ..game_stats import build_team_org_resolver, resolve_team_org_id
+from ..kc_visibility import project_public_bio
 from ..mcp_auth import AuthContext, tier_allows_internal
+from ..runtime_sqlite import _doc_allowed_for_low_tier
 from .rulesets_and_slo import build_active_rulesets_summary
 from .tier_guardrails import stat_visible_to_tier
 
@@ -76,11 +78,28 @@ class _AnalyticsAndPacksMixin:
     def _visible_game_logs(self, tier: str) -> List[Dict[str, Any]]:
         return [g for g in self.game_logs if stat_visible_to_tier(g, tier)]
 
+    def _resolve_as_of_game(self, as_of_game_arg: Any) -> Optional[Tuple[str, str]]:
+        if not as_of_game_arg or not str(as_of_game_arg).strip():
+            return None
+        gid = str(as_of_game_arg).strip()
+        for mr in self.match_results or ():
+            if isinstance(mr, Mapping) and str(mr.get("game_id") or "").strip() == gid:
+                gd = _parse_iso_ymd(mr.get("game_date"))
+                if gd:
+                    return (gd, gid)
+        for gl in self.game_logs or ():
+            if isinstance(gl, Mapping) and str(gl.get("game_id") or "").strip() == gid:
+                gd = _parse_iso_ymd(gl.get("game_date"))
+                if gd:
+                    return (gd, gid)
+        raise ValueError(f"AS_OF_GAME_NOT_FOUND: {gid}")
+
     def tool_get_player_form(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
         uid = self._resolve_person_uid_for_analytics(args.get("person_uid"), args.get("name"))
         if not uid:
             raise ValueError("PLAYER_NOT_FOUND")
         tier = auth_context.effective_tier
+        as_of_game = self._resolve_as_of_game(args.get("as_of_game"))
         return compute_player_form(
             uid,
             game_logs=self._visible_game_logs(tier),
@@ -88,6 +107,7 @@ class _AnalyticsAndPacksMixin:
             organizations=self.organizations,
             season=args.get("season"),
             as_of=args.get("as_of"),
+            as_of_game=as_of_game,
             window_games=int(args.get("window_games") or 5),
         )
 
@@ -96,6 +116,7 @@ class _AnalyticsAndPacksMixin:
         if not oid:
             raise ValueError("ORGANIZATION_NOT_FOUND")
         tier = auth_context.effective_tier
+        as_of_game = self._resolve_as_of_game(args.get("as_of_game"))
         return compute_team_profile(
             oid,
             match_results=self.match_results,
@@ -103,6 +124,7 @@ class _AnalyticsAndPacksMixin:
             organizations=self.organizations,
             season=args.get("season"),
             as_of=args.get("as_of"),
+            as_of_game=as_of_game,
         )
 
     def _build_orthogonal_evidence_pack(
@@ -140,9 +162,7 @@ class _AnalyticsAndPacksMixin:
             vis = str(doc.get("visibility") or "public_safe").strip().lower()
             urs = str(doc.get("usage_rights_stage") or "").strip().upper()
             if not allow_internal:
-                if urs == "INTERNAL_MODEL_ALLOWED":
-                    continue
-                if vis == "internal_full" and urs not in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED", "METADATA_LINK_ONLY"):
+                if not _doc_allowed_for_low_tier(doc):
                     continue
                 if not tier_can_access_doc(doc, tier) and urs not in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED", "METADATA_LINK_ONLY"):
                     continue
@@ -191,9 +211,9 @@ class _AnalyticsAndPacksMixin:
                 }
             else:
                 entry = grouped[origin_key]
-                entry["corroborating_repost_count"] += 1
                 if url and url != entry.get("source_url") and url not in entry["repost_urls"]:
                     entry["repost_urls"].append(url)
+                    entry["corroborating_repost_count"] = len(entry["repost_urls"])
         return [grouped[k] for k in order]
 
     def tool_get_research_pack(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
@@ -230,16 +250,44 @@ class _AnalyticsAndPacksMixin:
 
         if person_uid:
             p = dict(self.by_person_uid.get(person_uid) or {})
-            bio = dict(self.bio_profiles.get(person_uid) or {})
+            raw_bio = dict(self.bio_profiles.get(person_uid) or {})
+            bio = raw_bio if allow_internal else project_public_bio(raw_bio)
             ext = dict(ext_map.get(person_uid) or {})
             primary_org = str(p.get("primary_organization_id") or p.get("organization_id") or "").strip() or None
+
+            ppv_bday = next(
+                (
+                    str(pp.get("birth_date") or "").strip()
+                    for pp in ((getattr(self, "published_projection_view", None) or {}).get("persons") or ())
+                    if isinstance(pp, Mapping) and str(pp.get("person_uid") or "").strip() == person_uid and pp.get("birth_date")
+                ),
+                None,
+            )
+            master_bday = next(
+                (
+                    str(mr.get("birth_date") or "").strip()
+                    for mr in (getattr(self, "master_rows", None) or ())
+                    if isinstance(mr, Mapping) and str(mr.get("person_uid") or "").strip() == person_uid and mr.get("birth_date")
+                ),
+                None,
+            )
+            cand_bday = bio.get("birth_date") or p.get("birth_date") or master_bday or ppv_bday
+            eff_bday: Optional[str] = None
+            if isinstance(cand_bday, str) and len(cand_bday.strip()) >= 10:
+                b_str = cand_bday.strip()[:10]
+                try:
+                    yr = int(b_str[:4])
+                    if 1940 <= yr <= 2025:
+                        eff_bday = b_str
+                except ValueError:
+                    eff_bday = None
 
             entity_profile = {
                 "entity_kind": "person",
                 "person_uid": person_uid,
                 "canonical_name": p.get("canonical_name") or bio.get("canonical_name"),
                 "organization_id": primary_org,
-                "birth_date": bio.get("birth_date") or p.get("birth_date"),  # Youth <18 keeps exact YYYY-MM-DD
+                "birth_date": eff_bday,  # Youth <18 keeps exact YYYY-MM-DD; legacy/restricted bio stripped for low tiers
                 "height_cm": bio.get("height_cm"),
                 "weight_kg": bio.get("weight_kg"),
                 "native_place": bio.get("native_place"),  # NEVER overwritten by external birth_place!
@@ -402,7 +450,6 @@ class _AnalyticsAndPacksMixin:
         )
 
         return {
-            "effective_tier": tier,
             "entity_profile": entity_profile,
             "advanced_form": advanced_form,
             "event_timeline": event_timeline,
@@ -420,12 +467,18 @@ class _AnalyticsAndPacksMixin:
         vis_logs = self._visible_game_logs(tier)
         lookup = build_team_org_resolver(self.organizations)
 
+        all_match_ids = set()
         final_matches: Dict[str, Mapping[str, Any]] = {}
         for mr in self.match_results or ():
-            if isinstance(mr, Mapping) and str(mr.get("status") or "").strip().upper() == "FINAL":
-                gid = str(mr.get("game_id") or "").strip()
-                if gid:
-                    final_matches[gid] = mr
+            if not isinstance(mr, Mapping):
+                continue
+            gid = str(mr.get("game_id") or "").strip()
+            if not gid:
+                continue
+            all_match_ids.add(gid)
+            if str(mr.get("status") or "").strip().upper() == "FINAL":
+                final_matches[gid] = mr
+        has_match_table = bool(all_match_ids)
 
         results: List[Dict[str, Any]] = []
         for idx, item in enumerate(assertions):
@@ -480,12 +533,18 @@ class _AnalyticsAndPacksMixin:
                 for gl in vis_logs:
                     if str(gl.get("person_uid") or gl.get("player_uid") or "").strip() != entity_id:
                         continue
+                    if gl.get("did_not_play") is True or str(gl.get("dnp_reason") or "").strip():
+                        continue
+                    row_status = str(gl.get("status") or gl.get("game_status") or "").strip().upper()
+                    if row_status and row_status != "FINAL":
+                        continue
                     if season and str(gl.get("season") or "").strip() != season:
                         continue
                     gid = str(gl.get("game_id") or "").strip()
-                    if final_matches and gid not in final_matches:
-                        continue
-                    gd = _parse_iso_ymd(gl.get("game_date")) or (_parse_iso_ymd(final_matches[gid].get("game_date")) if gid in final_matches else None)
+                    if has_match_table:
+                        if not gid or gid not in final_matches:
+                            continue
+                    gd = (_parse_iso_ymd(final_matches[gid].get("game_date")) if gid in final_matches else None) or _parse_iso_ymd(gl.get("game_date"))
                     if baseline_date and (not gd or gd <= baseline_date):
                         continue
                     post_logs.append(gl)
@@ -510,11 +569,13 @@ class _AnalyticsAndPacksMixin:
                     vals = [v for r in post_logs if (v := _metric_of(r, mkey)) is not None]
                     obs = round(sum(vals) / len(vals), 2) if vals else None
                 elif metric == "ts_pct":
+                    n_pl = len(post_logs)
                     pts_v = [v for r in post_logs if (v := _metric_of(r, "points")) is not None]
                     fga_v = [v for r in post_logs if (v := _metric_of(r, "field_goals_attempted")) is not None]
                     fta_v = [v for r in post_logs if (v := _metric_of(r, "free_throws_attempted")) is not None]
-                    denom = 2.0 * (sum(fga_v) + 0.44 * sum(fta_v))
-                    obs = round(sum(pts_v) / denom, 4) if (pts_v and fga_v and denom > 0) else None
+                    if len(pts_v) == n_pl and len(fga_v) == n_pl and len(fta_v) == n_pl:
+                        denom = 2.0 * (sum(fga_v) + 0.44 * sum(fta_v))
+                        obs = round(sum(pts_v) / denom, 4) if denom > 0 else None
 
                 if obs is None or not isinstance(target, (int, float)):
                     results.append({"assertion_id": aid, "status": "INCONCLUSIVE", "observed_value": obs, "evaluated_game_ids": eval_gids})

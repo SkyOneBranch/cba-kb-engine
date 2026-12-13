@@ -154,8 +154,9 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     norm_season, norm_games = _u['norm_season'], _u['norm_games']
     del _u
     from .dirty_cache import (
-        build_person_prebuckets, compute_person_dirty_hash, finalize_runtime_sqlite_and_manifest,
-        load_previous_dirty_hashes, save_dirty_hashes, stage_v31_optional_inputs,
+        build_person_prebuckets, collect_reusable_person_html, compute_person_dirty_hash,
+        finalize_runtime_sqlite_and_manifest, load_previous_dirty_hashes, resolve_public_birth_date,
+        save_dirty_hashes, stage_v31_optional_inputs,
     )
     _ext_id_rows, _rce_rows, _cross_season_gl, _has_cross_gl_backfill = stage_v31_optional_inputs(files, staging)
     if _cross_season_gl:
@@ -229,7 +230,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         stories=stories, social_posts=social_posts, withheld_anomalies=withheld_anomalies_all,
         external_entity_ids=_ext_id_rows, roster_change_events=_rce_rows,
     )
-    _prev_dirty_hashes = load_previous_dirty_hashes(ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else (previous if previous.is_dir() else None))
+    _prev_dir_for_cache = ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else (previous if previous.is_dir() else None)
+    _prev_dirty_hashes = load_previous_dirty_hashes(_prev_dir_for_cache)
     _cur_dirty_hashes: Dict[str, str] = {}
     _dirty_cache_reused_persons = 0
     _bio_by_uid: Dict[str, Mapping[str, Any]] = {}
@@ -312,35 +314,19 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         _built_uid = str(pcard.get("person_uid") or "").strip()
         if _built_uid and not _built_uid.upper().startswith("PERS-GRASS-"):
             _bio_rec = _bio_by_uid.get(_built_uid) or {}
-            _reg_rec = registry_by_uid.get(_built_uid) or {}
-            _bio_rights = _bio_rec.get("rights") if isinstance(_bio_rec.get("rights"), Mapping) else {}
-            _bio_bday_allowed = _bio_rec.get("birth_date") if _bio_rights.get("public_export_allowed") is True else None
-            _master_bday = next(
-                (str(mr.get("birth_date") or "").strip() for mr in _prebuckets["master_by_uid"].get(_built_uid, ()) if isinstance(mr, Mapping) and mr.get("birth_date")),
-                None,
-            )
-            _eff_bday = _reg_rec.get("birth_date") or _master_bday or _bio_bday_allowed
-            if (
-                isinstance(_eff_bday, str)
-                and len(_eff_bday.strip()) == 10
-                and _eff_bday[:4].isdigit()
-                and 1940 <= int(_eff_bday[:4]) <= 2025
-                and not any(isinstance(_a, Mapping) and str(_a.get("field") or "") == "birth_date" for _a in _b_anom)
-            ):
-                pcard["birth_date"] = _eff_bday.strip()
+            _eff_bday = resolve_public_birth_date(_built_uid, registry_by_uid.get(_built_uid), _bio_rec, _prebuckets)
+            if _eff_bday:
+                pcard["birth_date"] = _eff_bday
                 if isinstance(pcard.get("bio_profile"), dict) and not pcard["bio_profile"].get("birth_date"):
-                    pcard["bio_profile"]["birth_date"] = _eff_bday.strip()
+                    pcard["bio_profile"]["birth_date"] = _eff_bday
             if _built_uid in _prebuckets["ext_ids_by_uid"]:
                 pcard["external_entity_ids"] = dict(_prebuckets["ext_ids_by_uid"][_built_uid])
             if _built_uid in _prebuckets["rce_by_uid"]:
                 pcard["roster_change_events"] = list(_prebuckets["rce_by_uid"][_built_uid])
-            _dh = compute_person_dirty_hash(
+            _cur_dirty_hashes[_built_uid] = compute_person_dirty_hash(
                 _built_uid, person_record=registry_by_uid.get(_built_uid), bio_profile=_bio_rec,
                 prebuckets=_prebuckets, observed_until=observed_until, target_season=target_season,
             )
-            _cur_dirty_hashes[_built_uid] = _dh
-            if _prev_dirty_hashes.get(_built_uid) == _dh:
-                _dirty_cache_reused_persons += 1
         all_person_cards.append(pcard)
 
     master_seasons_by_org: Dict[str, set[str]] = defaultdict(set)
@@ -578,6 +564,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "build_multi_club_public_site",
             build_multi_club_public_site,
         )
+        _reusable_html = collect_reusable_person_html(_cur_dirty_hashes, _prev_dirty_hashes, _prev_dir_for_cache)
+        _sb_extra = {"reusable_person_html": _reusable_html} if (_reusable_html and site_builder is build_multi_club_public_site) else {}
         site_receipt = site_builder(
             club_entries=club_entries,
             person_cards=all_person_cards,
@@ -588,7 +576,9 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             freshness_notice=_freshness_summary["notice_zh"],
             local_archive_viewer=local_archive_viewer,
             evidence_search_dirs=_ev_search_dirs,
+            **_sb_extra,
         )
+        _dirty_cache_reused_persons = int(site_receipt.get("reused_person_count") or 0)
         broken_links_total += int(site_receipt.get("broken_internal_links") or 0)
     pages, actual_broken = site_pages(public_site_root)
     broken_links_total = max(broken_links_total, actual_broken)
@@ -709,6 +699,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 _honors_clubs_map.get(str(c.get("organization_id") or "")) if isinstance(_honors_clubs_map, Mapping) else None,
                 verified_shas=_early_verified_shas,
             ),
+            "roster_change_events": list(_prebuckets["rce_by_org"].get(str(c.get("organization_id") or ""), ())),
         }
         for c in organizations
         if isinstance(c, Mapping) and c.get("organization_id")
@@ -793,7 +784,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         return {
             "person_uid": uid,
             "display_name": str(p.get("canonical_name") or ""),
-            "birth_date": None if is_grass else p.get("birth_date"),
+            "birth_date": None if is_grass else resolve_public_birth_date(uid, p, _raw_ppv_bio, _prebuckets),
             "current_club": p.get("current_club"),
             **_ppv_origins,
             "display_role": display_role_zh(
@@ -812,6 +803,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "social_profiles": social_profiles_pub,
             "relationships": rels_pub,
             "combine_metrics": [],
+            "external_entity_ids": {} if is_grass else dict(_prebuckets["ext_ids_by_uid"].get(uid) or {}),
+            "roster_change_events": [] if is_grass else list(_prebuckets["rce_by_uid"].get(uid) or ()),
         }
 
     projected_persons = tuple(

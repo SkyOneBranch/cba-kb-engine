@@ -457,6 +457,27 @@ def query_roster_events_ro(
         conn.close()
 
 
+def _doc_allowed_for_low_tier(doc: Mapping[str, Any]) -> bool:
+    """Unified fail-closed visibility gate for public / club_media tiers (INV-17)."""
+    urs = str(doc.get("usage_rights_stage") or "").strip().upper()
+    if urs == "INTERNAL_MODEL_ALLOWED":
+        return False
+    if doc.get("explicit_export_denied") is True:
+        return False
+    rights = doc.get("rights")
+    if isinstance(rights, Mapping) and rights.get("public_export_allowed") is False:
+        return False
+    has_raw_vis = "raw_visibility" in doc and doc.get("raw_visibility") is not None
+    src_vis = str(doc.get("raw_visibility") if has_raw_vis else (doc.get("visibility") or "public_safe")).strip().lower()
+    if src_vis == "internal_full":
+        return False
+    if not has_raw_vis and doc.get("public_export_allowed") is False and urs != "METADATA_LINK_ONLY":
+        return False
+    if urs and urs not in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED", "METADATA_LINK_ONLY"):
+        return False
+    return True
+
+
 def load_evidence_meta_ro(
     db_path: Path,
     *,
@@ -473,10 +494,6 @@ def load_evidence_meta_ro(
                 """
                 SELECT doc_json FROM evidence_meta
                 WHERE UPPER(COALESCE(usage_rights_stage, '')) != 'INTERNAL_MODEL_ALLOWED'
-                  AND (
-                      LOWER(COALESCE(visibility, '')) != 'internal_full'
-                      OR UPPER(COALESCE(usage_rights_stage, '')) IN ('PUBLIC_QUOTE_ALLOWED', 'PUBLIC_ALLOWED', 'METADATA_LINK_ONLY')
-                  )
                 ORDER BY rowid_id ASC
                 """
             )
@@ -487,6 +504,8 @@ def load_evidence_meta_ro(
             except ValueError:
                 continue
             if not isinstance(obj, Mapping):
+                continue
+            if not allow_internal and not _doc_allowed_for_low_tier(obj):
                 continue
             d = dict(obj)
             if not allow_internal and str(d.get("usage_rights_stage") or "").strip().upper() == "METADATA_LINK_ONLY":
