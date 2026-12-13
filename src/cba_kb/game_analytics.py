@@ -640,3 +640,586 @@ def compute_club_recent_form(
         "streak_label": streak_label,
         "recent_games": recent_games,
     }
+
+
+# ---------------------------------------------------------------------------
+# REQ-275 ENG-275-E2: Deterministic causal player form & team profile engine
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_ymd(raw: Any) -> Optional[str]:
+    s = str(raw or "").strip()
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        return s[:10]
+    return None
+
+
+def _days_between(d1: Optional[str], d2: Optional[str]) -> Optional[int]:
+    if not d1 or not d2:
+        return None
+    from datetime import date
+
+    try:
+        a = date.fromisoformat(d1)
+        b = date.fromisoformat(d2)
+        return (b - a).days
+    except ValueError:
+        return None
+
+
+def _within_horizon(
+    game_date: Optional[str],
+    game_id: str,
+    *,
+    as_of: Optional[str] = None,
+    as_of_game: Optional[Tuple[str, str]] = None,
+) -> bool:
+    gd = _parse_iso_ymd(game_date)
+    if as_of:
+        cutoff_d = _parse_iso_ymd(as_of)
+        if cutoff_d and (not gd or gd > cutoff_d):
+            return False
+    if as_of_game is not None:
+        ref_d, ref_gid = as_of_game
+        if not gd or (gd, game_id) > (ref_d, ref_gid):
+            return False
+    return True
+
+
+def _safe_div(num: Optional[float], den: Optional[float], *, ndigits: int = 4) -> Optional[float]:
+    if num is None or den is None or den <= 0:
+        return None
+    return round(float(num) / float(den), ndigits)
+
+
+def _metric_of(row: Mapping[str, Any], key: str) -> Optional[float]:
+    metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
+    return _stat_num(dict(metrics), dict(row), key)
+
+
+def _summarize_player_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    n = len(rows)
+    if n == 0:
+        return {
+            "games_played": 0,
+            "minutes": None,
+            "pts": None,
+            "reb": None,
+            "ast": None,
+            "stl": None,
+            "blk": None,
+            "tov": None,
+            "ts_pct": None,
+            "efg_pct": None,
+        }
+    totals: Dict[str, float] = {}
+    counts: Dict[str, int] = {}
+    for k, mkey in (
+        ("minutes", "minutes_played"),
+        ("pts", "points"),
+        ("reb", "rebounds"),
+        ("ast", "assists"),
+        ("stl", "steals"),
+        ("blk", "blocks"),
+        ("tov", "turnovers"),
+        ("fgm", "field_goals_made"),
+        ("fga", "field_goals_attempted"),
+        ("fg3m", "three_point_made"),
+        ("ftm", "free_throws_made"),
+        ("fta", "free_throws_attempted"),
+    ):
+        vals = [v for r in rows if (v := _metric_of(r, mkey)) is not None]
+        if vals:
+            totals[k] = sum(vals)
+            counts[k] = len(vals)
+
+    pts_tot = totals.get("pts")
+    fga_tot = totals.get("fga")
+    fta_tot = totals.get("fta")
+    fgm_tot = totals.get("fgm")
+    fg3m_tot = totals.get("fg3m")
+
+    ts_denom = (2.0 * (fga_tot + 0.44 * (fta_tot or 0.0))) if fga_tot is not None else None
+    ts_pct = _safe_div(pts_tot, ts_denom, ndigits=4)
+    efg_pct = (
+        _safe_div((fgm_tot + 0.5 * (fg3m_tot or 0.0)), fga_tot, ndigits=4)
+        if fgm_tot is not None and fga_tot is not None
+        else None
+    )
+
+    return {
+        "games_played": n,
+        "minutes": round(totals["minutes"] / counts["minutes"], 1) if "minutes" in totals else None,
+        "pts": round(totals["pts"] / counts["pts"], 1) if "pts" in totals else None,
+        "reb": round(totals["reb"] / counts["reb"], 1) if "reb" in totals else None,
+        "ast": round(totals["ast"] / counts["ast"], 1) if "ast" in totals else None,
+        "stl": round(totals["stl"] / counts["stl"], 1) if "stl" in totals else None,
+        "blk": round(totals["blk"] / counts["blk"], 1) if "blk" in totals else None,
+        "tov": round(totals["tov"] / counts["tov"], 1) if "tov" in totals else None,
+        "ts_pct": ts_pct,
+        "efg_pct": efg_pct,
+    }
+
+
+def _compute_team_win_pcts_as_of(
+    match_results: Sequence[Mapping[str, Any]],
+    *,
+    team_lookup: Mapping[str, str],
+    season: Optional[str] = None,
+    as_of: Optional[str] = None,
+    as_of_game: Optional[Tuple[str, str]] = None,
+) -> Dict[str, float]:
+    wl: Dict[str, List[int]] = {}
+    for mr in match_results or ():
+        if not isinstance(mr, Mapping):
+            continue
+        if str(mr.get("status") or "").strip().upper() != "FINAL":
+            continue
+        if season and str(mr.get("season") or "").strip() != season:
+            continue
+        gid = str(mr.get("game_id") or "").strip()
+        if not _within_horizon(mr.get("game_date"), gid, as_of=as_of, as_of_game=as_of_game):
+            continue
+        hs, aws = mr.get("home_score"), mr.get("away_score")
+        if not isinstance(hs, (int, float)) or not isinstance(aws, (int, float)) or hs == aws:
+            continue
+        h_oid = resolve_team_org_id(
+            mr.get("home_org_id"), mr.get("home_team"), mr.get("home_team_name"), resolver=team_lookup
+        )
+        a_oid = resolve_team_org_id(
+            mr.get("away_org_id"), mr.get("away_team"), mr.get("away_team_name"), resolver=team_lookup
+        )
+        if h_oid:
+            wl.setdefault(h_oid, [0, 0])[0 if hs > aws else 1] += 1
+        if a_oid:
+            wl.setdefault(a_oid, [0, 0])[0 if aws > hs else 1] += 1
+    return {oid: w / (w + l) for oid, (w, l) in wl.items() if (w + l) > 0}
+
+
+def compute_player_form(
+    person_uid: str,
+    *,
+    game_logs: Sequence[Mapping[str, Any]],
+    match_results: Sequence[Mapping[str, Any]] = (),
+    organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+    season: Optional[str] = None,
+    as_of: Optional[str] = None,
+    as_of_game: Optional[Tuple[str, str]] = None,
+    window_games: int = 5,
+) -> Dict[str, Any]:
+    """Deterministic causal player advanced form & inflection detector (REQ-275 ENG-275-E2)."""
+    uid = str(person_uid or "").strip()
+    lookup = build_team_org_resolver(organizations)
+
+    final_match_by_id: Dict[str, Mapping[str, Any]] = {}
+    for mr in match_results or ():
+        if not isinstance(mr, Mapping):
+            continue
+        if str(mr.get("status") or "").strip().upper() != "FINAL":
+            continue
+        gid = str(mr.get("game_id") or "").strip()
+        if gid:
+            final_match_by_id[gid] = mr
+
+    player_rows: List[Dict[str, Any]] = []
+    for row in game_logs or ():
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("person_uid") or row.get("player_uid") or "").strip() != uid:
+            continue
+        if row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip():
+            continue
+        if season and str(row.get("season") or "").strip() != season:
+            continue
+        gid = str(row.get("game_id") or "").strip()
+        if final_match_by_id and gid and gid not in final_match_by_id:
+            # Exclude non-FINAL (e.g. SCHEDULED) games when match_results exist for that game_id
+            if any(str(m.get("game_id") or "").strip() == gid for m in (match_results or ())):
+                continue
+        gdate = _parse_iso_ymd(row.get("game_date")) or (
+            _parse_iso_ymd(final_match_by_id[gid].get("game_date")) if gid in final_match_by_id else None
+        )
+        if not _within_horizon(gdate, gid, as_of=as_of, as_of_game=as_of_game):
+            continue
+        enriched = dict(row)
+        enriched["_eff_date"] = gdate or ""
+        player_rows.append(enriched)
+
+    player_rows.sort(key=lambda r: (str(r.get("_eff_date") or ""), str(r.get("game_id") or "")))
+
+    if not player_rows:
+        return {
+            "person_uid": uid,
+            "season": season,
+            "as_of": as_of,
+            "insufficient_sample": True,
+            "season_averages": _summarize_player_rows([]),
+            "ts_pct": None,
+            "efg_pct": None,
+            "approx_usg_pct": None,
+            "per_36": {"pts": None, "reb": None, "ast": None, "stl": None, "blk": None, "tov": None},
+            "rolling_5": _summarize_player_rows([]),
+            "rolling_10": _summarize_player_rows([]),
+            "rolling_deltas": {"pts": None, "reb": None, "ast": None, "ts_pct": None, "efg_pct": None},
+            "splits": {
+                "home": _summarize_player_rows([]),
+                "away": _summarize_player_rows([]),
+                "back_to_back": _summarize_player_rows([]),
+                "vs_winning_teams": _summarize_player_rows([]),
+                "vs_losing_teams": _summarize_player_rows([]),
+            },
+            "form_inflection_flags": [],
+            "angle_candidates": [],
+        }
+
+    season_avg = _summarize_player_rows(player_rows)
+    total_mins = sum(v for r in player_rows if (v := _metric_of(r, "minutes_played")) is not None)
+    per_36: Dict[str, Optional[float]] = {}
+    for k, mkey in (
+        ("pts", "points"),
+        ("reb", "rebounds"),
+        ("ast", "assists"),
+        ("stl", "steals"),
+        ("blk", "blocks"),
+        ("tov", "turnovers"),
+    ):
+        vals = [v for r in player_rows if (v := _metric_of(r, mkey)) is not None]
+        per_36[k] = round(sum(vals) * 36.0 / total_mins, 1) if (vals and total_mins > 0) else None
+
+    # Approximate usage rate: player possessions used / (player_min/48 * 88.0 estimated CBA team possessions)
+    fga_vals = [v for r in player_rows if (v := _metric_of(r, "field_goals_attempted")) is not None]
+    fta_vals = [v for r in player_rows if (v := _metric_of(r, "free_throws_attempted")) is not None]
+    tov_vals = [v for r in player_rows if (v := _metric_of(r, "turnovers")) is not None]
+    if fga_vals and total_mins > 0:
+        player_poss = sum(fga_vals) + 0.44 * sum(fta_vals) + sum(tov_vals)
+        est_team_poss_while_on = (total_mins / 48.0) * 88.0
+        approx_usg_pct = _safe_div(player_poss, est_team_poss_while_on, ndigits=4)
+    else:
+        approx_usg_pct = None
+
+    w5 = max(1, int(window_games or 5))
+    recent_5_rows = player_rows[-w5:]
+    recent_10_rows = player_rows[-10:]
+    rolling_5 = _summarize_player_rows(recent_5_rows)
+    rolling_10 = _summarize_player_rows(recent_10_rows)
+
+    def _delta(a: Optional[float], b: Optional[float], ndigits: int = 2) -> Optional[float]:
+        if a is None or b is None:
+            return None
+        return round(float(a) - float(b), ndigits)
+
+    rolling_deltas = {
+        "pts": _delta(rolling_5["pts"], season_avg["pts"], 1),
+        "reb": _delta(rolling_5["reb"], season_avg["reb"], 1),
+        "ast": _delta(rolling_5["ast"], season_avg["ast"], 1),
+        "ts_pct": _delta(rolling_5["ts_pct"], season_avg["ts_pct"], 4),
+        "efg_pct": _delta(rolling_5["efg_pct"], season_avg["efg_pct"], 4),
+    }
+
+    # Splits: home / away / back_to_back / vs_winning_teams / vs_losing_teams
+    opp_win_pcts = _compute_team_win_pcts_as_of(
+        match_results, team_lookup=lookup, season=season, as_of=as_of, as_of_game=as_of_game
+    )
+    home_rows: List[Dict[str, Any]] = []
+    away_rows: List[Dict[str, Any]] = []
+    b2b_rows: List[Dict[str, Any]] = []
+    vs_win_rows: List[Dict[str, Any]] = []
+    vs_lose_rows: List[Dict[str, Any]] = []
+
+    prev_date: Optional[str] = None
+    for r in player_rows:
+        ha = str(r.get("home_away") or "").strip().upper()
+        if ha == "HOME":
+            home_rows.append(r)
+        elif ha == "AWAY":
+            away_rows.append(r)
+        cur_d = r.get("_eff_date") or None
+        if prev_date and cur_d and _days_between(prev_date, cur_d) == 1:
+            b2b_rows.append(r)
+        prev_date = cur_d
+
+        opp_oid = resolve_team_org_id(r.get("opponent_org_id"), r.get("opponent"), resolver=lookup)
+        if not opp_oid:
+            gid = str(r.get("game_id") or "").strip()
+            mr = final_match_by_id.get(gid)
+            if mr:
+                t_oid = resolve_team_org_id(r.get("team_id"), r.get("club"), resolver=lookup)
+                h_oid = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), resolver=lookup)
+                a_oid = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), resolver=lookup)
+                opp_oid = a_oid if t_oid == h_oid else (h_oid if t_oid == a_oid else "")
+        if opp_oid and opp_oid in opp_win_pcts:
+            if opp_win_pcts[opp_oid] >= 0.50:
+                vs_win_rows.append(r)
+            else:
+                vs_lose_rows.append(r)
+
+    # Form inflection flags + high-confidence angle_candidates[]
+    inflection_flags: List[Dict[str, Any]] = []
+    angle_candidates: List[Dict[str, Any]] = []
+    recent_gids = [str(r.get("game_id") or "") for r in recent_5_rows if r.get("game_id")]
+
+    if len(player_rows) >= 5:
+        pts_d = rolling_deltas["pts"]
+        if pts_d is not None and abs(pts_d) >= 4.0:
+            direction = "SURGE" if pts_d > 0 else "SLUMP"
+            flag = {
+                "flag_type": f"SCORING_{direction}",
+                "metric": "pts",
+                "direction": direction,
+                "delta": pts_d,
+                "season_value": season_avg["pts"],
+                "recent_value": rolling_5["pts"],
+                "confidence": "HIGH" if abs(pts_d) >= 5.0 else "MEDIUM",
+                "summary_zh": f"近{len(recent_5_rows)}场场均{rolling_5['pts']}分，较赛季均值{season_avg['pts']}分变动{pts_d:+.1f}分",
+                "claims": [
+                    {"entity_id": uid, "metric": "rolling_5_pts", "value": rolling_5["pts"]},
+                    {"entity_id": uid, "metric": "season_avg_pts", "value": season_avg["pts"]},
+                ],
+                "game_ids": recent_gids,
+            }
+            inflection_flags.append(flag)
+            if flag["confidence"] == "HIGH":
+                angle_candidates.append(
+                    {
+                        "angle_type": flag["flag_type"],
+                        "headline_zh": flag["summary_zh"],
+                        "confidence": "HIGH",
+                        "claims": flag["claims"],
+                        "game_ids": recent_gids,
+                    }
+                )
+
+        ts_d = rolling_deltas["ts_pct"]
+        if ts_d is not None and abs(ts_d) >= 0.06:
+            direction = "SURGE" if ts_d > 0 else "SLUMP"
+            flag = {
+                "flag_type": f"EFFICIENCY_{direction}",
+                "metric": "ts_pct",
+                "direction": direction,
+                "delta": ts_d,
+                "season_value": season_avg["ts_pct"],
+                "recent_value": rolling_5["ts_pct"],
+                "confidence": "HIGH" if abs(ts_d) >= 0.08 else "MEDIUM",
+                "summary_zh": f"近{len(recent_5_rows)}场真实命中率{rolling_5['ts_pct']:.3f}，较赛季均值变动{ts_d:+.3f}",
+                "claims": [
+                    {"entity_id": uid, "metric": "rolling_5_ts_pct", "value": rolling_5["ts_pct"]},
+                    {"entity_id": uid, "metric": "season_ts_pct", "value": season_avg["ts_pct"]},
+                ],
+                "game_ids": recent_gids,
+            }
+            inflection_flags.append(flag)
+            if flag["confidence"] == "HIGH":
+                angle_candidates.append(
+                    {
+                        "angle_type": flag["flag_type"],
+                        "headline_zh": flag["summary_zh"],
+                        "confidence": "HIGH",
+                        "claims": flag["claims"],
+                        "game_ids": recent_gids,
+                    }
+                )
+
+    return {
+        "person_uid": uid,
+        "season": season,
+        "as_of": as_of,
+        "insufficient_sample": False,
+        "season_averages": season_avg,
+        "ts_pct": season_avg["ts_pct"],
+        "efg_pct": season_avg["efg_pct"],
+        "approx_usg_pct": approx_usg_pct,
+        "per_36": per_36,
+        "rolling_5": rolling_5,
+        "rolling_10": rolling_10,
+        "rolling_deltas": rolling_deltas,
+        "splits": {
+            "home": _summarize_player_rows(home_rows),
+            "away": _summarize_player_rows(away_rows),
+            "back_to_back": _summarize_player_rows(b2b_rows),
+            "vs_winning_teams": _summarize_player_rows(vs_win_rows),
+            "vs_losing_teams": _summarize_player_rows(vs_lose_rows),
+        },
+        "form_inflection_flags": inflection_flags,
+        "angle_candidates": angle_candidates,
+    }
+
+
+def compute_team_profile(
+    organization_id: str,
+    *,
+    match_results: Sequence[Mapping[str, Any]],
+    game_logs: Sequence[Mapping[str, Any]] = (),
+    organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+    season: Optional[str] = None,
+    as_of: Optional[str] = None,
+    as_of_game: Optional[Tuple[str, str]] = None,
+) -> Dict[str, Any]:
+    """Deterministic causal team profile: pace, OffRtg/DefRtg/NetRtg, Four Factors & rolling NetRtg."""
+    oid = str(organization_id or "").strip()
+    lookup = build_team_org_resolver(organizations)
+
+    team_matches: List[Tuple[Mapping[str, Any], bool]] = []
+    for mr in match_results or ():
+        if not isinstance(mr, Mapping):
+            continue
+        if str(mr.get("status") or "").strip().upper() != "FINAL":
+            continue
+        if season and str(mr.get("season") or "").strip() != season:
+            continue
+        gid = str(mr.get("game_id") or "").strip()
+        if not _within_horizon(mr.get("game_date"), gid, as_of=as_of, as_of_game=as_of_game):
+            continue
+        h_oid = resolve_team_org_id(
+            mr.get("home_org_id"), mr.get("home_team"), mr.get("home_team_name"), resolver=lookup
+        )
+        a_oid = resolve_team_org_id(
+            mr.get("away_org_id"), mr.get("away_team"), mr.get("away_team_name"), resolver=lookup
+        )
+        if h_oid == oid:
+            team_matches.append((mr, True))
+        elif a_oid == oid:
+            team_matches.append((mr, False))
+
+    team_matches.sort(key=lambda item: (str(item[0].get("game_date") or ""), str(item[0].get("game_id") or "")))
+
+    if not team_matches:
+        return {
+            "organization_id": oid,
+            "season": season,
+            "as_of": as_of,
+            "insufficient_sample": True,
+            "record": {"games_played": 0, "wins": 0, "losses": 0, "win_pct": None},
+            "pace_est": None,
+            "off_rtg_est": None,
+            "def_rtg_est": None,
+            "net_rtg_est": None,
+            "four_factors": {"efg_pct": None, "tov_pct": None, "orb_pct_est": None, "ftr": None},
+            "rolling_net_rtg": {"last_5": None, "last_10": None},
+        }
+
+    # Pre-index game_logs by game_id for team boxscore stats
+    logs_by_gid: Dict[str, List[Mapping[str, Any]]] = {}
+    for gl in game_logs or ():
+        if not isinstance(gl, Mapping):
+            continue
+        gid = str(gl.get("game_id") or "").strip()
+        if gid:
+            logs_by_gid.setdefault(gid, []).append(gl)
+
+    wins = 0
+    losses = 0
+    tot_pf = 0.0
+    tot_pa = 0.0
+    tot_poss = 0.0
+    per_game_net: List[float] = []
+
+    sum_fgm = 0.0
+    sum_fga = 0.0
+    sum_fg3m = 0.0
+    sum_fta = 0.0
+    sum_tov = 0.0
+    sum_orb = 0.0
+    sum_reb = 0.0
+    has_box = False
+
+    for mr, is_home in team_matches:
+        hs = mr.get("home_score")
+        aws = mr.get("away_score")
+        if not isinstance(hs, (int, float)) or not isinstance(aws, (int, float)):
+            continue
+        pf = float(hs if is_home else aws)
+        pa = float(aws if is_home else hs)
+        if pf > pa:
+            wins += 1
+        elif pa > pf:
+            losses += 1
+        tot_pf += pf
+        tot_pa += pa
+
+        gid = str(mr.get("game_id") or "").strip()
+        t_logs = [
+            gl for gl in logs_by_gid.get(gid, ())
+            if resolve_team_org_id(gl.get("team_id"), gl.get("club"), gl.get("team_name"), resolver=lookup) == oid
+        ]
+        g_fga = sum(v for gl in t_logs if (v := _metric_of(gl, "field_goals_attempted")) is not None)
+        g_fgm = sum(v for gl in t_logs if (v := _metric_of(gl, "field_goals_made")) is not None)
+        g_fg3m = sum(v for gl in t_logs if (v := _metric_of(gl, "three_point_made")) is not None)
+        g_fta = sum(v for gl in t_logs if (v := _metric_of(gl, "free_throws_attempted")) is not None)
+        g_tov = sum(v for gl in t_logs if (v := _metric_of(gl, "turnovers")) is not None)
+        g_orb = sum(v for gl in t_logs if (v := _metric_of(gl, "offensive_rebounds")) is not None)
+        g_reb = sum(v for gl in t_logs if (v := _metric_of(gl, "rebounds")) is not None)
+
+        if g_fga > 0:
+            has_box = True
+            sum_fgm += g_fgm
+            sum_fga += g_fga
+            sum_fg3m += g_fg3m
+            sum_fta += g_fta
+            sum_tov += g_tov
+            sum_orb += g_orb
+            sum_reb += g_reb
+
+        # Estimate possessions: full boxscore formula when >=5 players logged, else score-calibrated pace estimate
+        if len(t_logs) >= 5 and g_fga > 0:
+            poss_g = max(40.0, g_fga + 0.44 * g_fta - g_orb + g_tov)
+        else:
+            poss_g = max(60.0, (pf + pa) / 2.2)
+        tot_poss += poss_g
+        per_game_net.append(((pf - pa) / poss_g) * 100.0)
+
+    gp = len(per_game_net)
+    if gp == 0 or tot_poss <= 0:
+        return {
+            "organization_id": oid,
+            "season": season,
+            "as_of": as_of,
+            "insufficient_sample": True,
+            "record": {"games_played": 0, "wins": 0, "losses": 0, "win_pct": None},
+            "pace_est": None,
+            "off_rtg_est": None,
+            "def_rtg_est": None,
+            "net_rtg_est": None,
+            "four_factors": {"efg_pct": None, "tov_pct": None, "orb_pct_est": None, "ftr": None},
+            "rolling_net_rtg": {"last_5": None, "last_10": None},
+        }
+
+    pace_est = round(tot_poss / gp, 1)
+    off_rtg = round((tot_pf / tot_poss) * 100.0, 1)
+    def_rtg = round((tot_pa / tot_poss) * 100.0, 1)
+    net_rtg = round(off_rtg - def_rtg, 1)
+
+    efg_pct = _safe_div(sum_fgm + 0.5 * sum_fg3m, sum_fga, ndigits=4) if has_box else None
+    tov_denom = sum_fga + 0.44 * sum_fta + sum_tov
+    tov_pct = _safe_div(sum_tov, tov_denom, ndigits=4) if has_box and tov_denom > 0 else None
+    orb_pct_est = _safe_div(sum_orb, sum_reb, ndigits=4) if has_box and sum_reb > 0 else None
+    ftr = _safe_div(sum_fta, sum_fga, ndigits=4) if has_box else None
+
+    last_5_net = round(sum(per_game_net[-5:]) / len(per_game_net[-5:]), 1)
+    last_10_net = round(sum(per_game_net[-10:]) / len(per_game_net[-10:]), 1)
+
+    return {
+        "organization_id": oid,
+        "season": season,
+        "as_of": as_of,
+        "insufficient_sample": False,
+        "record": {
+            "games_played": gp,
+            "wins": wins,
+            "losses": losses,
+            "win_pct": round(wins / gp, 4),
+        },
+        "pace_est": pace_est,
+        "off_rtg_est": off_rtg,
+        "def_rtg_est": def_rtg,
+        "net_rtg_est": net_rtg,
+        "four_factors": {
+            "efg_pct": efg_pct,
+            "tov_pct": tov_pct,
+            "orb_pct_est": orb_pct_est,
+            "ftr": ftr,
+        },
+        "rolling_net_rtg": {
+            "last_5": last_5_net,
+            "last_10": last_10_net,
+        },
+    }

@@ -321,6 +321,8 @@ def extract_desensitized_domain_slo(
                 "zero_growth_days": zero_days,
             }
     sz_net_7d = _safe_int(raw_slo.get("shenzhen_orthogonal_net_7d"))
+    media_net_7d = _safe_int(raw_slo.get("media_orthogonal_net_7d"))
+    distinct_media_7d = _safe_int(raw_slo.get("distinct_media_sources_7d"))
     raw_warnings = raw_slo.get("slo_warnings")
     clean_warnings: List[str] = []
     if isinstance(raw_warnings, list):
@@ -331,6 +333,8 @@ def extract_desensitized_domain_slo(
     return {
         "domains": clean_domains,
         "shenzhen_orthogonal_net_7d": sz_net_7d,
+        "media_orthogonal_net_7d": media_net_7d,
+        "distinct_media_sources_7d": distinct_media_7d,
         "slo_warnings": clean_warnings,
     }
 
@@ -501,4 +505,46 @@ def validate_cross_repo_contract_v3(contract: Any) -> List[str]:
                 if req_m not in id_set:
                     errors.append(f"engine_output_contract.identity_resolution_metrics missing {req_m}")
 
+    return errors
+
+
+def validate_cross_repo_contract_v3_1(contract: Any) -> List[str]:
+    """Stdlib validator for docs/contracts/cross_repo_contract_v3_1.json (REQ-275 ENG-275-E5)."""
+    errors: List[str] = []
+    if not isinstance(contract, Mapping):
+        return ["contract must be a JSON object"]
+    if str(contract.get("contract_version") or "").strip() != "3.1.0":
+        errors.append("contract_version must be '3.1.0'")
+    col_ver = _parse_ver_tuple(contract.get("upstream_collector_min_version"))
+    if col_ver is None or col_ver < (1, 0, 4):
+        errors.append("upstream_collector_min_version must be >= 1.0.4")
+    eng_ver = _parse_ver_tuple(contract.get("engine_min_version"))
+    if eng_ver is None or eng_ver < (2, 7, 5):
+        errors.append("engine_min_version must be >= 2.7.5")
+    agt_ver = _parse_ver_tuple(contract.get("downstream_agent_min_version"))
+    if agt_ver is None or agt_ver < (0, 3, 1):
+        errors.append("downstream_agent_min_version must be >= 0.3.1")
+    slo_c = contract.get("domain_slo_contract")
+    if not isinstance(slo_c, Mapping):
+        errors.append("domain_slo_contract must be a JSON object")
+    else:
+        req_slo = set(slo_c.get("required_fields") or ())
+        for need in ("domains", "shenzhen_orthogonal_net_7d", "media_orthogonal_net_7d", "distinct_media_sources_7d", "slo_warnings"):
+            if need not in req_slo:
+                errors.append(f"domain_slo_contract missing {need}")
+    wire = contract.get("wire_schema_v3_1")
+    if not isinstance(wire, Mapping):
+        errors.append("wire_schema_v3_1 must be a JSON object")
+    else:
+        if wire.get("mcp_tools_count") != 15:
+            errors.append("wire_schema_v3_1.mcp_tools_count must be 15")
+        if set(wire.get("new_tools") or ()) != {"get_player_form", "get_team_profile", "get_research_pack", "resolve_assertions"}:
+            errors.append("wire_schema_v3_1.new_tools mismatch")
+        if set(wire.get("research_pack_top_level_blocks") or ()) != {
+            "entity_profile", "advanced_form", "event_timeline", "matchup_context", "orthogonal_evidence", "claims_whitelist"
+        }:
+            errors.append("wire_schema_v3_1.research_pack_top_level_blocks mismatch")
+    sq_c = contract.get("runtime_sqlite_contract")
+    if not isinstance(sq_c, Mapping) or sq_c.get("filename") != "runtime_index.sqlite3" or sq_c.get("journal_mode") != "DELETE":
+        errors.append("runtime_sqlite_contract invalid")
     return errors

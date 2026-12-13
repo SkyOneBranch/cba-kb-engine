@@ -976,6 +976,40 @@ def _is_chronicler_person(person: Mapping[str, Any]) -> bool:
     return role in CHRONICLER_ROLES
 
 
+def _render_external_ids_html(person: Mapping[str, Any]) -> str:
+    ext = person.get("external_entity_ids")
+    if not isinstance(ext, Mapping):
+        ext = {}
+    items: List[str] = []
+    for label, key in (
+        ("Wikidata", "wikidata_qid"),
+        ("国籍", "nationality"),
+        ("出生地", "birth_place"),
+        ("FIBA 编号", "fiba_id"),
+        ("RealGM 编号", "realgm_id"),
+        ("Proballers 编号", "proballers_id"),
+        ("Basketball-Reference 编号", "basketball_reference_id"),
+    ):
+        val = str(ext.get(key) or "").strip()
+        if val:
+            items.append(f"<li><strong>{label}</strong>：{html.escape(val)}</li>")
+    body = "<ul>" + "".join(items) + "</ul>" if items else "<p>暂无已核验跨库外部编号记录。</p>"
+    return f'<section class="external-ids"><h2>跨库外部编号 / 国籍出生地</h2>{body}</section>'
+
+
+def _render_roster_events_html(events: Sequence[Mapping[str, Any]]) -> str:
+    items: List[str] = []
+    for ev in events or ():
+        if not isinstance(ev, Mapping):
+            continue
+        edate = html.escape(str(ev.get("event_date") or "待核实"))
+        etype = html.escape(str(ev.get("event_type") or "注册事件"))
+        summary = html.escape(str(ev.get("summary") or etype))
+        items.append(f"<li><span>{edate}</span> · <strong>{etype}</strong>：{summary}</li>")
+    body = "<ul>" + "".join(items) + "</ul>" if items else "<p>暂无已核验注册及人员事件记录。</p>"
+    return f'<section class="roster-events"><h2>注册及人员事件时间线</h2>{body}</section>'
+
+
 def _render_wiki_infobox(
     person: Mapping[str, Any],
     *,
@@ -1005,7 +1039,7 @@ def _render_wiki_infobox(
         rows.append(("身份", "媒体记录者"))
     else:
         _add("英文名", bio_map.get("english_name") or reg_map.get("player_name_en"))
-        _add("出生日期", bio_map.get("birth_date"))
+        _add("出生日期", bio_map.get("birth_date") or person.get("birth_date"))
         from .mcp_domains.roster_and_origins import format_person_origins
 
         _html_origins = format_person_origins(p_sub, bio_map, tier="public")
@@ -1496,6 +1530,9 @@ def build_public_site(
                 "lead_plain_text": lead_plain,
                 "projected_stories": list(pcard.get("projected_stories") or ()),
                 "person": dict(person_sub) if person_sub else {},
+                "birth_date": pcard.get("birth_date"),
+                "external_entity_ids": dict(pcard.get("external_entity_ids") or {}) if isinstance(pcard.get("external_entity_ids"), Mapping) else {},
+                "roster_change_events": list(pcard.get("roster_change_events") or ()),
             }
         )
 
@@ -1626,10 +1663,14 @@ def build_public_site(
             f"  {infobox_html}\n"
             "</header>"
         )
+        p_ext_html = _render_external_ids_html(person)
+        p_rce_html = _render_roster_events_html(person.get("roster_change_events") or ())
         p_article_html = (
             '<article class="card-body">\n'
             f"{p_masthead}\n"
             f"{p_body_html}\n"
+            f"{p_ext_html}\n"
+            f"{p_rce_html}\n"
             f"{p_ref_bar}\n"
             "</article>"
         )
@@ -1712,7 +1753,7 @@ def build_public_site(
         job_title = format_role_zh(raw_job_title) if raw_job_title else ""
         if _is_displayable_infobox_value(job_title):
             person_json_ld["jobTitle"] = job_title
-        birth_date = str(bio_map.get("birth_date") or "").strip()
+        birth_date = str(bio_map.get("birth_date") or person.get("birth_date") or "").strip()
         if _is_displayable_infobox_value(birth_date):
             person_json_ld["birthDate"] = birth_date
         from .common import coerce_int_metric
@@ -1737,6 +1778,9 @@ def build_public_site(
                 for c in person["citations"]
                 if c.get("url") or c.get("label")
             ]
+        _p_bday_ld = str(bio_map.get("birth_date") or person.get("birth_date") or "").strip()
+        if _is_displayable_infobox_value(_p_bday_ld):
+            person_json_ld["birthDate"] = _p_bday_ld
         if p_obs:
             person_json_ld["dateModified"] = p_obs
             person_json_ld["additionalProperty"] = [
@@ -2027,6 +2071,9 @@ def build_multi_club_public_site(
                 "lead_plain_text": lead_plain,
                 "projected_stories": list(pcard.get("projected_stories") or ()),
                 "person": dict(person_sub) if person_sub else {},
+                "birth_date": pcard.get("birth_date"),
+                "external_entity_ids": dict(pcard.get("external_entity_ids") or {}) if isinstance(pcard.get("external_entity_ids"), Mapping) else {},
+                "roster_change_events": list(pcard.get("roster_change_events") or ()),
             }
         )
 
@@ -2086,6 +2133,7 @@ def build_multi_club_public_site(
             "historical_members": [
                 p for p in roster_persons if p["person_uid"] in historical
             ],
+            "roster_change_events": list(club_card.get("roster_change_events") or ()),
         }
         validated_clubs.append(c_info)
         for tok in (org_id, club_name, short_name, org_slug):
@@ -2278,12 +2326,14 @@ def build_multi_club_public_site(
             if c_nav_items
             else ""
         )
+        c_events_html = _render_roster_events_html(c_info.get("roster_change_events") or ())
         c_article_html = (
             '<article class="card-body">\n'
             f"{c_masthead}\n"
             f"{c_signal_row}\n"
             f"{c_filters_html}\n"
             f"{c_body_html}\n"
+            f"{c_events_html}\n"
             f"{c_ref_bar}\n"
             "</article>"
         )
@@ -2389,9 +2439,13 @@ def build_multi_club_public_site(
             f"  {infobox_html}\n"
             "</header>"
         )
+        p_ext_html = _render_external_ids_html(person)
+        p_rce_html = _render_roster_events_html(person.get("roster_change_events") or ())
         p_article_html = (
             '<article class="card-body">\n'
             f"{p_masthead}\n"
+            f"{p_ext_html}\n"
+            f"{p_rce_html}\n"
             f"{p_body_html}\n"
             f"{p_ref_bar}\n"
             "</article>"

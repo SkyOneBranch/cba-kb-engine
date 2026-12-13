@@ -369,6 +369,81 @@ TIERED_TOOL_DEFINITIONS.extend([
         },
     },
 ])
+TIERED_TOOL_DEFINITIONS.extend([
+    {
+        "name": "get_player_form",
+        "description": (
+            "确定性计算球员高阶统计（ts_pct、efg_pct、approx_usg_pct、per_36）、近5/10场滚动均值与差值、"
+            "主客场/背靠背/强弱对手拆分及状态拐点标签 form_inflection_flags（严格遵循 as_of 因果视界与 Unknown != 0）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "person_uid": {"type": "string", "description": "球员唯一标识符 person_uid。"},
+                "name": {"type": "string", "description": "球员姓名或别名（未提供 person_uid 时使用）。"},
+                "season": {"type": "string", "description": "可选赛季，如 2026-2027。"},
+                "as_of": {"type": "string", "description": "可选因果截止日期 YYYY-MM-DD。"},
+                "window_games": {"type": "integer", "minimum": 1, "maximum": 30, "default": 5},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_team_profile",
+        "description": (
+            "确定性计算球队高阶轮廓：pace_est、off_rtg_est/def_rtg_est/net_rtg_est、四因素（efg_pct、tov_pct、"
+            "orb_pct_est、ftr）及近5/10场净效率走势（严格遵循 as_of 因果视界与 Unknown != 0）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "club": {"type": "string", "description": "俱乐部名称、简称或 organization_id。"},
+                "organization_id": {"type": "string", "description": "可选 organization_id 别名。"},
+                "season": {"type": "string", "description": "可选赛季，如 2026-2027。"},
+                "as_of": {"type": "string", "description": "可选因果截止日期 YYYY-MM-DD。"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_research_pack",
+        "description": (
+            "按调用方 effective_tier 前置物理裁剪，单次返回 Wire Schema v3.1 规定的 6 大顶层研究块："
+            "entity_profile、advanced_form、event_timeline、matchup_context、orthogonal_evidence、claims_whitelist。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "subject": {"type": "string", "description": "目标人物 person_uid/姓名或俱乐部 organization_id/名称。"},
+                "season": {"type": "string", "description": "可选赛季。"},
+                "window_games": {"type": "integer", "minimum": 1, "maximum": 30, "default": 5},
+                "opponent": {"type": "string", "description": "可选对位俱乐部（用于构建 matchup_context）。"},
+                "as_of": {"type": "string", "description": "可选因果截止日期 YYYY-MM-DD。"},
+            },
+            "required": ["subject"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "resolve_assertions",
+        "description": (
+            "对定量断言列表读取 baseline_generation_id / baseline_date 之后的 FINAL 官方赛果进行确定性判卷，"
+            "返回 CONFIRMED / REFUTED / PENDING_GAMES / INCONCLUSIVE 与核验场次列表。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "assertions": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "待判卷的定量断言对象数组。",
+                },
+            },
+            "required": ["assertions"],
+            "additionalProperties": False,
+        },
+    },
+])
 for definition in TIERED_TOOL_DEFINITIONS:
     definition["inputSchema"].setdefault("properties", {})["expected_generation_id"] = {
         "type": "string",

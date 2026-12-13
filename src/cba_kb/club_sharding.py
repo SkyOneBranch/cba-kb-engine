@@ -246,7 +246,7 @@ def _split_public_and_overlay_jsonl(blob: bytes, rel_name: str = "") -> Tuple[by
 def _is_forbidden_shard_member(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/")
     low = norm.lower()
-    if low.endswith(".shard-attestation-key") or any(low.endswith(ext) for ext in _FORBIDDEN_MEDIA_EXTS):
+    if low.endswith((".shard-attestation-key", ".sqlite3", ".sqlite", "-wal", "-shm")) or any(low.endswith(ext) for ext in _FORBIDDEN_MEDIA_EXTS):
         return True
     parts = [p.lower() for p in PurePosixPath(norm).parts if p and p != "."]
     if any(kw in part for part in parts for kw in _FORBIDDEN_KEYWORDS):
@@ -360,7 +360,7 @@ def _is_excluded_bundle_source_rel(rel_path: str) -> bool:
         return True
     if norm in ("shared_core.tar.gz", "shard_manifest.json", "single_bundle.tar.gz", "instance_bundle.tar.gz"):
         return True
-    if norm.lower().endswith(".tar.gz"):
+    if norm.lower().endswith((".tar.gz", ".sqlite3", ".sqlite", "-wal", "-shm")):
         return True
     return False
 

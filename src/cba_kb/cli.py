@@ -13,7 +13,7 @@ from .transport import stage
 from .instance import load_instance
 
 
-def main():
+def main(argv=None):
     p=argparse.ArgumentParser(prog='cba-kb')
     p.add_argument('--root',type=Path,default=Path.cwd())
     p.add_argument('--instance-root',type=Path)
@@ -604,6 +604,10 @@ def main():
     q.add_argument('--production-floors',action='store_true',default=False)
     q.add_argument('--previous-output-dir',type=Path,default=None)
     q.add_argument('--profile-config',type=Path,default=None)
+    q=sub.add_parser('export-scored-identity-candidates')
+    q.add_argument('--input-dir', type=Path, required=True)
+    q.add_argument('--output', type=Path, required=True)
+    q.add_argument('--min-score', type=float, default=0.25)
     q=sub.add_parser('prune-instance-runtime')
     q.add_argument('--runtime-dir',type=Path,required=True)
     q.add_argument('--keep-generations',type=int,default=3)
@@ -631,7 +635,7 @@ def main():
     q.add_argument('--execution-authority-sha256',required=True)
     q.add_argument('--reason',default='AUTHORIZED_RELEASE_ENGINEERING_RECOVERY')
     q.add_argument('--single-writer',action='store_true')
-    a=p.parse_args(); root=a.root.resolve()
+    a=p.parse_args(argv); root=a.root.resolve()
     def private_instance():
         return load_instance(root,a.instance_root)
     stage(a.command,'start')
@@ -2640,6 +2644,13 @@ def main():
         elif a.command == 'assemble-history-seed':
             from .canonical_projection import assemble_history_seed
             result = assemble_history_seed(a.source, a.output)
+        elif a.command == 'export-scored-identity-candidates':
+            from .identity_candidate_scorer import export_scored_identity_candidates_file
+            result = export_scored_identity_candidates_file(
+                a.input_dir,
+                a.output,
+                min_score=float(getattr(a, 'min_score', 0.25)),
+            )
         elif a.command == 'refresh-instance-shards':
             from .instance_refresh import refresh_instance_shards
             result = refresh_instance_shards(
@@ -2794,6 +2805,7 @@ def main():
                 result=fn(drive,a.release,**kwargs)
         stage(a.command,'done')
         print(json.dumps(result,ensure_ascii=False,indent=2))
+        return 0
     except Exception as exc:
         # OAuth/HTTP errors may contain sensitive parameters: never log raw transport errors.
         if isinstance(exc,(ValueError,RuntimeError)):
