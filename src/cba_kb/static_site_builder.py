@@ -2368,17 +2368,39 @@ def build_multi_club_public_site(
     reused_person_uids: List[str] = []
     stories_for_rel = list(story_records or ())
     shared_person_links = _build_person_entity_links(validated_persons, href_prefix="")
+    _base_valid_paths = {
+        "index.html",
+        *(f"clubs/{c['org_slug']}/index.html" for c in validated_clubs),
+        *(f"clubs/{c['org_slug']}.html" for c in validated_clubs),
+        *(f"persons/{p['slug']}.html" for p in validated_persons),
+    }
     for person in validated_persons:
         _reuse_src = (reusable_person_html or {}).get(person["person_uid"])
         if _reuse_src is not None:
             _reuse_path = Path(_reuse_src)
             if _reuse_path.is_file() and not _reuse_path.is_symlink():
-                person_html = _reuse_path.read_text(encoding="utf-8")
-                _verify_public_text_strict(person_html, label=f"persons/{person['slug']}.html")
-                _assert_no_redacted_links(person_html, label=f"persons/{person['slug']}.html")
-                rendered_persons.append((person, person_html))
-                reused_person_uids.append(str(person["person_uid"]))
-                continue
+                _p_dedup_cites, _ = _deduplicate_citations_with_remap(person["citations"])
+                for _p_item in _p_dedup_cites:
+                    _register_source_entry(_p_item, person["person_name"])
+                _cand_html = _reuse_path.read_text(encoding="utf-8")
+                _cur_valid = _base_valid_paths | {
+                    *(f"sources/{slug}.html" for slug in sources_registry),
+                    *(f"sources/raw/{pdf_name}" for pdf_name in raw_pdfs_to_copy),
+                }
+                _links_ok = True
+                for _href in re.findall(r'href="([^"#]+)"', _cand_html):
+                    if _href.startswith(("http://", "https://", "mailto:", "../assets/")):
+                        continue
+                    _res_href = _href[3:] if _href.startswith("../") else f"persons/{_href}"
+                    if _res_href not in _cur_valid:
+                        _links_ok = False
+                        break
+                if _links_ok:
+                    _verify_public_text_strict(_cand_html, label=f"persons/{person['slug']}.html")
+                    _assert_no_redacted_links(_cand_html, label=f"persons/{person['slug']}.html")
+                    rendered_persons.append((person, _cand_html))
+                    reused_person_uids.append(str(person["person_uid"]))
+                    continue
         p_obs = resolved_observed_until or person["observed_until"]
         p_is_wiki_v241 = person["card_style"] == "wiki_v241"
         p_sub = person.get("person") or {}
