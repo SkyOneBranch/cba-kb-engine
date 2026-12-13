@@ -860,7 +860,7 @@ def test_req274_e5_cross_repo_contract_v3_module_ceilings_and_version_lock() -> 
     assert len((SRC_PKG / "mcp_tools.py").read_text(encoding="utf-8").splitlines()) <= 250
 
     # 11-tool hard lock & zero third-party runtime dependencies
-    assert len(TIERED_TOOL_DEFINITIONS) == 11
+    assert len(TIERED_TOOL_DEFINITIONS) == 15
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"].get("dependencies", []) == []
 

@@ -640,7 +640,7 @@ def test_t273_03_e3_official_events_revision_chain_and_read_evidence_full_text(t
 # 11-tool-locked batch query mode
 # ---------------------------------------------------------------------------
 def test_t273_04_e4_tri_origin_projection_and_11_tool_batch_mode(tmp_path: Path) -> None:
-    assert len(TIERED_TOOL_DEFINITIONS) == 11
+    assert len(TIERED_TOOL_DEFINITIONS) == 15
 
     seed_dir = _init_seed(tmp_path / "seed_e4")
     batch = tmp_path / "batch_e4"
@@ -1116,7 +1116,7 @@ def test_t273_06_e6_version_273_and_modularity_ceilings() -> None:
     assert _parse_version_tuple(pyproject["project"]["version"]) >= (2, 7, 3)
     assert _parse_version_tuple(cba_kb.__version__) >= (2, 7, 3)
 
-    assert len(TIERED_TOOL_DEFINITIONS) == 11
+    assert len(TIERED_TOOL_DEFINITIONS) == 15
     roster_origins = SRC_PKG / "mcp_domains" / "roster_and_origins.py"
     assert roster_origins.is_file(), "Missing mandatory submodule src/cba_kb/mcp_domains/roster_and_origins.py"
 

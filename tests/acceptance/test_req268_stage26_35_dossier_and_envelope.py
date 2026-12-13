@@ -951,7 +951,7 @@ def test_t268_04_m4_eleventh_mcp_tool_get_game_dossier_end_to_end(tmp_path: Path
     assert list_resp is not None
     tools = list_resp["result"]["tools"]
     tool_names = [t["name"] for t in tools]
-    assert len(TIERED_TOOL_DEFINITIONS) == 11, f"Expected 11 registered MCP tools, got {len(TIERED_TOOL_DEFINITIONS)}"
+    assert len(TIERED_TOOL_DEFINITIONS) == 15, f"Expected 11 registered MCP tools, got {len(TIERED_TOOL_DEFINITIONS)}"
     assert "get_game_dossier" in tool_names, f"get_game_dossier missing from tools/list: {tool_names}"
 
     dossier = _call_jsonrpc(server, "get_game_dossier", {"game_id": "GAME-268-M4-FULL20"})

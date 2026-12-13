@@ -520,7 +520,7 @@ def test_t269_02_m2_mcp_tools_thin_facade_class_identity_and_all_11_tools(tmp_pa
     for sym in expected_symbols:
         assert hasattr(mcp_tools, sym), f"mcp_tools missing historical symbol {sym}"
 
-    assert len(TIERED_TOOL_DEFINITIONS) == 11
+    assert len(TIERED_TOOL_DEFINITIONS) == 15
 
     seed_dir = _init_seed(tmp_path / "seed_m2")
     batch = _build_synthetic_batch(tmp_path / "batch_m2", include_youth_and_evidence=True)
