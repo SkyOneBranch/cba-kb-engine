@@ -558,3 +558,79 @@ def validate_cross_repo_contract_v3_1(contract: Any) -> List[str]:
     if not isinstance(sq_c, Mapping) or sq_c.get("filename") != "runtime_index.sqlite3" or sq_c.get("journal_mode") != "DELETE":
         errors.append("runtime_sqlite_contract invalid")
     return errors
+
+
+def validate_cross_repo_contract_v3_2(contract: Any) -> List[str]:
+    """Stdlib validator for docs/contracts/cross_repo_contract_v3_2.json (REQ-280 ENG-280-E4)."""
+    errors: List[str] = []
+    if not isinstance(contract, Mapping):
+        return ["contract must be a JSON object"]
+    if str(contract.get("schema") or "").strip() != "cba-kb.cross-repo-contract.v3.2":
+        errors.append("schema must be 'cba-kb.cross-repo-contract.v3.2'")
+    if str(contract.get("contract_version") or "").strip() != "3.2.0":
+        errors.append("contract_version must be '3.2.0'")
+    if list(contract.get("backward_compatible_with") or []) != ["3.1.0", "3.0.0"]:
+        errors.append("backward_compatible_with must be ['3.1.0', '3.0.0']")
+    if str(contract.get("official_pbp_status") or "").strip() != "UNAVAILABLE_404_SEALED":
+        errors.append("official_pbp_status must be 'UNAVAILABLE_404_SEALED'")
+
+    min_vers = contract.get("min_versions")
+    if not isinstance(min_vers, Mapping):
+        errors.append("min_versions must be a JSON object")
+    else:
+        for repo_k, floor in (
+            ("cba-kb-collector", (1, 1, 0)),
+            ("cba-kb-engine", (2, 8, 0)),
+            ("cba-kb-research-agent", (0, 4, 0)),
+        ):
+            vt = _parse_ver_tuple(min_vers.get(repo_k))
+            if vt is None or vt < floor:
+                errors.append(f"min_versions[{repo_k}] must be >= {'.'.join(map(str, floor))}")
+
+    cs_opt = contract.get("career_stats_v3_2_optional_fields")
+    if not isinstance(cs_opt, Mapping):
+        errors.append("career_stats_v3_2_optional_fields must be a JSON object")
+    else:
+        if list(cs_opt.get("competition_phase") or []) != ["REGULAR", "PLAYOFFS"]:
+            errors.append("career_stats_v3_2_optional_fields.competition_phase invalid")
+        for fld in ("rim_fgm", "rim_fga", "mid_fgm", "mid_fga", "games_started"):
+            if cs_opt.get(fld) != "int | null":
+                errors.append(f"career_stats_v3_2_optional_fields.{fld} must be 'int | null'")
+
+    id_v2 = contract.get("identity_candidate_draft_v2")
+    if not isinstance(id_v2, Mapping):
+        errors.append("identity_candidate_draft_v2 must be a JSON object")
+    else:
+        if set(id_v2.get("tracks") or ()) != {
+            "B1_ACTIVE_BRIDGE",
+            "B2_RETIRED_SINGLE_CLUB_CLUSTER",
+            "B2_RETIRED_CROSS_CLUB_REVIEW",
+        }:
+            errors.append("identity_candidate_draft_v2.tracks mismatch")
+        if id_v2.get("auto_merged") is not False:
+            errors.append("identity_candidate_draft_v2.auto_merged must be False")
+        if id_v2.get("requires_human_signature") is not True:
+            errors.append("identity_candidate_draft_v2.requires_human_signature must be True")
+
+    eng_c = contract.get("engine_mcp_contract_v3_2")
+    if not isinstance(eng_c, Mapping):
+        errors.append("engine_mcp_contract_v3_2 must be a JSON object")
+    else:
+        if eng_c.get("mcp_tools_count") != 15:
+            errors.append("engine_mcp_contract_v3_2.mcp_tools_count must be 15")
+        if eng_c.get("runtime_sqlite_filename") != "runtime_index.sqlite3":
+            errors.append("engine_mcp_contract_v3_2.runtime_sqlite_filename must be 'runtime_index.sqlite3'")
+        if eng_c.get("runtime_sqlite_zero_wal_shm") is not True:
+            errors.append("engine_mcp_contract_v3_2.runtime_sqlite_zero_wal_shm must be True")
+        if set(eng_c.get("research_pack_v3_2_additions") or ()) != {
+            "career_seasons_summary",
+            "shot_zone_profile",
+            "external_ids",
+        }:
+            errors.append("engine_mcp_contract_v3_2.research_pack_v3_2_additions mismatch")
+
+    agt_c = contract.get("agent_mcp_contract_v1")
+    if not isinstance(agt_c, Mapping) or agt_c.get("agent_mcp_tools_count") != 5:
+        errors.append("agent_mcp_contract_v1.agent_mcp_tools_count must be 5")
+
+    return errors

@@ -1430,8 +1430,23 @@ def deduplicate_stats(rows, *, games=False, merges=None):
     dimensions += (("game_id", "team_id") if games else ("match_type", "scope", "team_id"))
     dimensions += ("semantic_grain",)
     records = {}
+    def _dim_val(r, name):
+        if not games and name == "match_type":
+            v = r.get("competition_phase") if r.get("competition_phase") is not None else (
+                r.get("match_type") if r.get("match_type") is not None else r.get("phase")
+            )
+            if v is None:
+                return None
+            su = str(v).strip().upper()
+            if su in ("PLAYOFFS", "PLAYOFF", "2", "季后赛"):
+                return "PLAYOFFS"
+            if su in ("REGULAR", "REGULAR_SEASON", "1", "常规赛"):
+                return "REGULAR"
+            return str(v)
+        return r.get(name)
+
     for row in rows:
-        grain = tuple(row.get(name) for name in dimensions)
+        grain = tuple(_dim_val(row, name) for name in dimensions)
         identifier = row.get("record_id")
         if identifier:
             # IDs are only interchangeable within the same fact. Keep unresolved legacy keys.

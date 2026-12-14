@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..evidence_search import classify_evidence_grade_and_badge, tier_can_access_doc
-from ..game_analytics import _metric_of, _parse_iso_ymd, compute_player_form, compute_team_profile
+from ..game_analytics import (
+    _metric_of,
+    _parse_iso_ymd,
+    compute_career_seasons_summary,
+    compute_player_form,
+    compute_team_profile,
+    select_primary_shot_zone_profile,
+)
 from ..game_stats import build_team_org_resolver, resolve_team_org_id
 from ..kc_visibility import project_public_bio
 from ..mcp_auth import AuthContext, tier_allows_internal
@@ -174,6 +181,11 @@ class _AnalyticsAndPacksMixin:
             fcopy["claims"] = dec_claims
             dec_flags.append(fcopy)
         out["form_inflection_flags"] = dec_flags
+        vis_season_stats = [
+            s for s in (getattr(self, "season_stats", ()) or ())
+            if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, "public")
+        ]
+        out["shot_zone_profile"] = select_primary_shot_zone_profile(vis_season_stats, season=out.get("season"))
         return out
 
     def _club_roster_uids(self, oid: str, season: Optional[str] = None) -> List[str]:
@@ -485,6 +497,9 @@ class _AnalyticsAndPacksMixin:
         advanced_form: Dict[str, Any] = {}
         claims_whitelist: List[Dict[str, Any]] = []
         primary_org: Optional[str] = org_id
+        career_seasons_summary: Dict[str, Any] = compute_career_seasons_summary(())
+        shot_zone_profile: Dict[str, Any] = select_primary_shot_zone_profile(())
+        external_ids_block: Dict[str, Any] = {}
 
         if person_uid:
             p = dict(self.by_person_uid.get(person_uid) or {})
@@ -585,6 +600,34 @@ class _AnalyticsAndPacksMixin:
                             "metric": cl.get("metric"),
                             "value": cl.get("value"),
                             "source_kind": "FORM_INFLECTION",
+                        }
+                    )
+            person_sstats = [
+                s for s in (getattr(self, "season_stats", ()) or ())
+                if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() == person_uid and stat_visible_to_tier(s, tier)
+            ]
+            career_seasons_summary = compute_career_seasons_summary(person_sstats)
+            shot_zone_profile = select_primary_shot_zone_profile(person_sstats, season=season)
+            external_ids_block = {fk: ext.get(fk) for fk in _EXTERNAL_ID_FIELDS}
+            if ext.get("source_url"):
+                external_ids_block["source_url"] = ext.get("source_url")
+
+            for c_metric, c_val in (
+                ("career_points_total", career_seasons_summary.get("career_points_total")),
+                ("career_games_played", career_seasons_summary.get("career_games_played")),
+                ("seasons_count", career_seasons_summary.get("seasons_count")),
+                ("rim_fg_pct", (shot_zone_profile.get("rim") or {}).get("fg_pct")),
+                ("mid_range_fg_pct", (shot_zone_profile.get("mid_range") or {}).get("fg_pct")),
+                ("three_point_fg_pct", (shot_zone_profile.get("three_point") or {}).get("fg_pct")),
+            ):
+                if c_val is not None:
+                    claims_whitelist.append(
+                        {
+                            "claim_id": f"{person_uid}:{c_metric}",
+                            "entity_id": person_uid,
+                            "metric": c_metric,
+                            "value": c_val,
+                            "source_kind": "OFFICIAL_CAREER_STATS",
                         }
                     )
         elif org_id:
@@ -703,6 +746,9 @@ class _AnalyticsAndPacksMixin:
             "matchup_context": matchup_context,
             "orthogonal_evidence": orthogonal_evidence,
             "claims_whitelist": claims_whitelist,
+            "career_seasons_summary": career_seasons_summary,
+            "shot_zone_profile": shot_zone_profile,
+            "external_ids": external_ids_block,
         }
 
     def _resolve_assertion_entity_id(self, item: Mapping[str, Any], lookup: Mapping[str, str]) -> str:

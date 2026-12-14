@@ -1870,6 +1870,19 @@ def build_changes_ledger(
     prior_game_log_ids: Set[str] = set()
     prior_social_hashes: Dict[str, str] = {}
 
+    def _norm_stat_phase_key(row: Mapping[str, Any]) -> str:
+        raw_p = (
+            row.get("competition_phase")
+            if row.get("competition_phase") is not None
+            else (row.get("phase") if row.get("phase") is not None else row.get("match_type"))
+        )
+        sp = str(raw_p if raw_p is not None else "REGULAR").strip().upper()
+        if sp in ("PLAYOFFS", "PLAYOFF", "2", "季后赛"):
+            return "PLAYOFFS"
+        if sp in ("REGULAR", "REGULAR_SEASON", "1", "常规赛", ""):
+            return "REGULAR"
+        return sp
+
     def _stat_item_key(row: Mapping[str, Any]) -> str:
         rk = str(row.get("record_id") or row.get("record_key") or "").strip()
         if rk:
@@ -1877,11 +1890,18 @@ def build_changes_ledger(
         return "|".join(
             [
                 str(row.get("person_uid") or row.get("player_name") or "").strip(),
-                str(row.get("organization_id") or row.get("club") or row.get("team_name") or "").strip(),
+                str(row.get("organization_id") or row.get("team_id") or row.get("club") or row.get("team_name") or "").strip(),
                 str(row.get("season") or "").strip(),
-                str(row.get("phase") or row.get("match_type") or "").strip(),
+                _norm_stat_phase_key(row),
             ]
         )
+
+    def _stat_semantic_digest(row: Mapping[str, Any]) -> str:
+        canonical = dict(row)
+        canonical["competition_phase"] = _norm_stat_phase_key(row)
+        for meta_k in ("record_id", "captured_at", "ingested_at", "provenance"):
+            canonical.pop(meta_k, None)
+        return _record_digest(canonical)
 
     if previous_dir is not None and previous_dir.is_dir():
         prev_manifest_path = previous_dir / "shards" / "shard_manifest.json"
@@ -2000,7 +2020,7 @@ def build_changes_ledger(
         for sr in _read_prev_jsonl("season_stats.jsonl"):
             sk_p = _stat_item_key(sr)
             if sk_p:
-                prior_stat_hashes[sk_p] = _record_digest(sr)
+                prior_stat_hashes[sk_p] = _stat_semantic_digest(sr)
         for sp in _read_prev_jsonl("social_posts.jsonl"):
             sp_id = str(sp.get("post_id") or sp.get("record_id") or "").strip()
             if sp_id:
@@ -2027,7 +2047,7 @@ def build_changes_ledger(
                         if isinstance(sr, Mapping):
                             sk_p = _stat_item_key(sr)
                             if sk_p:
-                                prior_stat_hashes[sk_p] = _record_digest(sr)
+                                prior_stat_hashes[sk_p] = _stat_semantic_digest(sr)
                 except (OSError, ValueError):
                     pass
 
@@ -2159,6 +2179,7 @@ def build_changes_ledger(
 
     newly_occurred: List[Dict[str, Any]] = []
     historical_backfills: List[Dict[str, Any]] = []
+    has_historical_season_stats_backfill = False
 
     def _append_change(entry: Dict[str, Any]) -> None:
         if not (
@@ -2376,6 +2397,17 @@ def build_changes_ledger(
                 _append_change(entry_payload)
 
         club_reg_stats = ClubRegistry.builtin()
+        def _is_historical_season_stat_row(row_s: Mapping[str, Any]) -> bool:
+            if row_s.get("is_historical_backfill") is True:
+                return True
+            m_s = re.match(r"^(\d{4})[-–](\d{4})$", str(row_s.get("season") or "").strip())
+            obs_s = str(current_observed_until or "").strip()
+            if m_s and len(obs_s) >= 7 and obs_s[:4].isdigit() and obs_s[5:7].isdigit():
+                s_start, s_end = int(m_s.group(1)), int(m_s.group(2))
+                o_yr, o_mo = int(obs_s[:4]), int(obs_s[5:7])
+                return (s_start < o_yr) if o_mo >= 9 else (s_end < o_yr)
+            return False
+
         for sr in current_season_stats or ():
             if not isinstance(sr, Mapping):
                 continue
@@ -2385,16 +2417,19 @@ def build_changes_ledger(
             s_stat_key = f"season_stats:{sk_s}"
             if s_stat_key in current_deleted_keys:
                 continue
-            cur_digest = _record_digest(sr)
+            cur_digest = _stat_semantic_digest(sr)
             prev_digest = prior_stat_hashes.get(sk_s)
             if prev_digest == cur_digest:
                 continue
             is_correction = prev_digest is not None
+            is_hist_season = _is_historical_season_stat_row(sr)
+            if is_hist_season:
+                has_historical_season_stats_backfill = True
             occ = sr.get("occurred_at") or sr.get("effective_at")
             ing = sr.get("ingested_at")
             ck = (
                 "HISTORICAL_BACKFILL"
-                if is_correction
+                if (is_correction or is_hist_season)
                 else _classify_change_temporal(
                     occurred_raw=occ,
                     ingested_raw=ing,
@@ -2653,7 +2688,12 @@ def build_changes_ledger(
         )
     generation_kind = (
         "BULK_HISTORICAL_INGEST"
-        if (new_chunks_count >= 100 or has_rce_backfill or has_historical_season_gamelog_backfill)
+        if (
+            new_chunks_count >= 100
+            or has_rce_backfill
+            or has_historical_season_gamelog_backfill
+            or has_historical_season_stats_backfill
+        )
         else "INCREMENTAL"
     )
     if previous_dir is None:

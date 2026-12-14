@@ -1,0 +1,83 @@
+{
+  "schema": "cba-kb.cross-repo-contract.v3.2",
+  "contract_version": "3.2.0",
+  "backward_compatible_with": [
+    "3.1.0",
+    "3.0.0"
+  ],
+  "transport": "immutable_snapshot_and_one_way_jsonl",
+  "min_versions": {
+    "cba-kb-collector": "1.1.0",
+    "cba-kb-engine": "2.8.0",
+    "cba-kb-research-agent": "0.4.0"
+  },
+  "official_pbp_status": "UNAVAILABLE_404_SEALED",
+  "activated_snapshot_extensions_v3_2": [
+    "external_entity_ids.jsonl",
+    "game_logs_by_season/<season>.jsonl",
+    "roster_change_events.jsonl"
+  ],
+  "career_stats_v3_2_optional_fields": {
+    "competition_phase": [
+      "REGULAR",
+      "PLAYOFFS"
+    ],
+    "rim_fgm": "int | null",
+    "rim_fga": "int | null",
+    "mid_fgm": "int | null",
+    "mid_fga": "int | null",
+    "games_started": "int | null"
+  },
+  "content_envelopes_v3_2_source_kinds": [
+    "rss",
+    "html_list",
+    "json_list"
+  ],
+  "identity_candidate_draft_v2": {
+    "tracks": [
+      "B1_ACTIVE_BRIDGE",
+      "B2_RETIRED_SINGLE_CLUB_CLUSTER",
+      "B2_RETIRED_CROSS_CLUB_REVIEW"
+    ],
+    "auto_merged": false,
+    "requires_human_signature": true
+  },
+  "engine_mcp_contract_v3_2": {
+    "mcp_tools_count": 15,
+    "runtime_sqlite_filename": "runtime_index.sqlite3",
+    "runtime_sqlite_zero_wal_shm": true,
+    "runtime_sqlite_forbidden_in_tarballs": [
+      "*.sqlite3",
+      "*-wal",
+      "*-shm"
+    ],
+    "research_pack_v3_2_additions": [
+      "career_seasons_summary",
+      "shot_zone_profile",
+      "external_ids"
+    ]
+  },
+  "agent_mcp_contract_v1": {
+    "agent_mcp_tools_count": 5,
+    "agent_mcp_tools": [
+      "get_briefing_pack",
+      "verify_draft",
+      "commit_delivery",
+      "start_research",
+      "get_research_result"
+    ],
+    "supported_audiences": [
+      "club_scout",
+      "club_media"
+    ],
+    "entrypoints": [
+      "cli",
+      "agent_mcp",
+      "dingtalk_stream"
+    ],
+    "anti_self_ingestion_markers": [
+      "DERIVED_BRIEFING_DO_NOT_INGEST",
+      "cba_kb_generated_briefing"
+    ]
+  }
+}

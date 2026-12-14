@@ -1040,6 +1040,31 @@ def _render_wiki_v241_card(
             if po_tbl:
                 lines.extend(["", "### 季后赛", *po_tbl])
 
+        sz_rows_to_render = [
+            (r, "常规赛") for r in reg_rows if isinstance(r.get("shot_zone_profile"), Mapping) and r["shot_zone_profile"].get("zone_breakdown_available")
+        ] + [
+            (r, "季后赛") for r in po_rows if isinstance(r.get("shot_zone_profile"), Mapping) and r["shot_zone_profile"].get("zone_breakdown_available")
+        ]
+        if sz_rows_to_render:
+            def _fmt_sz_cell(z: Mapping[str, Any]) -> str:
+                fgm, fga = z.get("fgm"), z.get("fga")
+                if fgm is None or fga is None:
+                    return "-"
+                pct_s = f"{float(z['fg_pct']) * 100:.1f}%" if z.get("fg_pct") is not None else "—"
+                sh_s = f"{float(z['fga_share']) * 100:.1f}%" if z.get("fga_share") is not None else "—"
+                return f"{fgm}/{fga} ({pct_s} · 占比{sh_s})"
+
+            sz_lines = [
+                "| 赛季 | 阶段 | 篮下 | 中距离 | 三分 |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+            for r_sz, phase_zh in sz_rows_to_render:
+                szp = r_sz["shot_zone_profile"]
+                sz_lines.append(
+                    f"| {r_sz.get('season') or '-'} | {phase_zh} | {_fmt_sz_cell(szp.get('rim') or {})} | {_fmt_sz_cell(szp.get('mid_range') or {})} | {_fmt_sz_cell(szp.get('three_point') or {})} |"
+                )
+            lines.extend(["", "### 投篮空间构成", *sz_lines])
+
     # 2. Recent Single-Game Log (default-collapsed <details class="gamelog-drawer">)
     if has_game_stats and not is_pure_coach and not is_chronicler:
         games_list = recent_games.get("games") or []

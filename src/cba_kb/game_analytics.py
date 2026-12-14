@@ -1294,3 +1294,214 @@ def compute_team_profile(
             "last_10": last_10_net,
         },
     }
+
+
+def normalize_competition_phase(row_or_val: Any) -> str:
+    """Normalize competition_phase / match_type / phase into 'REGULAR' or 'PLAYOFFS'."""
+    if isinstance(row_or_val, Mapping):
+        raw = None
+        for k in ("competition_phase", "match_type", "phase"):
+            if row_or_val.get(k) is not None and str(row_or_val.get(k)).strip() != "":
+                raw = row_or_val.get(k)
+                break
+    else:
+        raw = row_or_val
+    s = str(raw if raw is not None else "").strip().upper()
+    if s in ("PLAYOFFS", "PLAYOFF", "2", "季后赛"):
+        return "PLAYOFFS"
+    return "REGULAR"
+
+
+def _opt_stat_number(row: Mapping[str, Any], metrics: Mapping[str, Any], *keys: str) -> Optional[int | float]:
+    """Read numeric stat preserving integer 0 and Unknown -> None (never using `or`)."""
+    for k in keys:
+        val = None
+        if k in row and row[k] is not None:
+            val = row[k]
+        elif k in metrics and metrics[k] is not None:
+            val = metrics[k]
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, int):
+            return val
+        if isinstance(val, float):
+            return int(val) if val.is_integer() else val
+        if isinstance(val, str):
+            sv = val.strip()
+            if not sv:
+                continue
+            try:
+                fv = float(sv)
+                return int(fv) if fv.is_integer() else fv
+            except ValueError:
+                continue
+    return None
+
+
+def compute_shot_zone_profile(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """Compute rim / mid_range / three_point shot-zone efficiency and FGA share (Unknown != 0)."""
+    r = row if isinstance(row, Mapping) else {}
+    metrics = r.get("metrics") if isinstance(r.get("metrics"), Mapping) else {}
+
+    rim_fgm = _opt_stat_number(r, metrics, "rim_fgm")
+    rim_fga = _opt_stat_number(r, metrics, "rim_fga")
+    mid_fgm = _opt_stat_number(r, metrics, "mid_fgm")
+    mid_fga = _opt_stat_number(r, metrics, "mid_fga")
+    fg3m = _opt_stat_number(r, metrics, "three_point_made", "fg3m")
+    fg3a = _opt_stat_number(r, metrics, "three_point_attempted", "fg3a")
+    tot_fgm = _opt_stat_number(r, metrics, "field_goals_made", "fgm")
+    tot_fga = _opt_stat_number(r, metrics, "field_goals_attempted", "fga")
+
+    if tot_fga is None and rim_fga is not None and mid_fga is not None and fg3a is not None:
+        tot_fga = rim_fga + mid_fga + fg3a
+    if tot_fgm is None and rim_fgm is not None and mid_fgm is not None and fg3m is not None:
+        tot_fgm = rim_fgm + mid_fgm + fg3m
+
+    zone_available = (rim_fga is not None) or (mid_fga is not None)
+
+    def _zone(z_m: Optional[int | float], z_a: Optional[int | float], *, enabled: bool) -> Dict[str, Any]:
+        if not enabled:
+            return {"fgm": None, "fga": None, "fg_pct": None, "fga_share": None}
+        pct = (
+            round(float(z_m) / float(z_a), 4)
+            if (z_m is not None and z_a is not None and float(z_a) > 0.0)
+            else None
+        )
+        share = (
+            round(float(z_a) / float(tot_fga), 4)
+            if (z_a is not None and tot_fga is not None and float(tot_fga) > 0.0)
+            else None
+        )
+        return {"fgm": z_m, "fga": z_a, "fg_pct": pct, "fga_share": share}
+
+    return {
+        "zone_breakdown_available": zone_available,
+        "total_fgm": tot_fgm,
+        "total_fga": tot_fga,
+        "rim": _zone(rim_fgm, rim_fga, enabled=zone_available),
+        "mid_range": _zone(mid_fgm, mid_fga, enabled=zone_available),
+        "three_point": _zone(fg3m, fg3a, enabled=True),
+    }
+
+
+def select_primary_shot_zone_profile(
+    stat_rows: Sequence[Mapping[str, Any]],
+    *,
+    season: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Select primary shot_zone_profile for a player (preferring requested/latest REGULAR season)."""
+    rows = [r for r in (stat_rows or ()) if isinstance(r, Mapping)]
+    if not rows:
+        return compute_shot_zone_profile({})
+    season_s = str(season or "").strip()
+    scoped = [r for r in rows if str(r.get("season") or "").strip() == season_s] if season_s else []
+    if not scoped:
+        latest_season = max(str(r.get("season") or "").strip() for r in rows)
+        scoped = [r for r in rows if str(r.get("season") or "").strip() == latest_season]
+    reg_scoped = [r for r in scoped if normalize_competition_phase(r) == "REGULAR"]
+    chosen_pool = reg_scoped if reg_scoped else scoped
+    if len(chosen_pool) == 1:
+        return compute_shot_zone_profile(chosen_pool[0])
+
+    # Aggregate multiple club stints within the same (season, phase) if all have zone breakdown
+    profs = [compute_shot_zone_profile(r) for r in chosen_pool]
+    avail = [pr for pr in profs if pr.get("zone_breakdown_available")]
+    if not avail:
+        return profs[-1]
+    if len(avail) == 1:
+        return avail[0]
+
+    def _sum_opt(items: Sequence[Dict[str, Any]], zkey: str, fkey: str) -> Optional[int | float]:
+        vals = [it[zkey][fkey] for it in items if it.get(zkey, {}).get(fkey) is not None]
+        if len(vals) != len(items):
+            return None
+        s = sum(vals)
+        return int(s) if all(isinstance(v, int) for v in vals) else round(float(s), 1)
+
+    agg_row = {
+        "rim_fgm": _sum_opt(avail, "rim", "fgm"),
+        "rim_fga": _sum_opt(avail, "rim", "fga"),
+        "mid_fgm": _sum_opt(avail, "mid_range", "fgm"),
+        "mid_fga": _sum_opt(avail, "mid_range", "fga"),
+        "three_point_made": _sum_opt(avail, "three_point", "fgm"),
+        "three_point_attempted": _sum_opt(avail, "three_point", "fga"),
+        "field_goals_made": sum(it["total_fgm"] for it in avail if it.get("total_fgm") is not None) if all(it.get("total_fgm") is not None for it in avail) else None,
+        "field_goals_attempted": sum(it["total_fga"] for it in avail if it.get("total_fga") is not None) if all(it.get("total_fga") is not None for it in avail) else None,
+    }
+    return compute_shot_zone_profile(agg_row)
+
+
+def compute_career_seasons_summary(stat_rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Build full career summary across REGULAR and PLAYOFFS without swallowing integer 0 or phase rows."""
+    dedup: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+    for raw in stat_rows or ():
+        if not isinstance(raw, Mapping):
+            continue
+        season_s = str(raw.get("season") or "").strip()
+        phase = normalize_competition_phase(raw)
+        team_key = str(raw.get("organization_id") or raw.get("team_id") or raw.get("club") or raw.get("team_name") or "").strip()
+        scope_key = str(raw.get("scope") or "WHOLE_SEASON").strip()
+        dedup[(season_s, phase, team_key, scope_key)] = dict(raw)
+
+    ordered = sorted(
+        dedup.values(),
+        key=lambda r: (
+            str(r.get("season") or ""),
+            0 if normalize_competition_phase(r) == "REGULAR" else 1,
+            str(r.get("organization_id") or r.get("team_id") or r.get("club") or ""),
+        ),
+    )
+
+    entries: List[Dict[str, Any]] = []
+    for r in ordered:
+        metrics = r.get("metrics") if isinstance(r.get("metrics"), Mapping) else {}
+        phase = normalize_competition_phase(r)
+        gp = _opt_stat_number(r, metrics, "games_played")
+        gs = _opt_stat_number(r, metrics, "games_started")
+        pts_tot = _opt_stat_number(r, metrics, "points_total")
+        ppg = _opt_stat_number(r, metrics, "points_per_game")
+        if pts_tot is None and gp is not None and ppg is not None:
+            pts_tot = int(round(float(gp) * float(ppg)))
+        sz = compute_shot_zone_profile(r)
+        entry = dict(r)
+        entry["season"] = str(r.get("season") or "").strip()
+        entry["competition_phase"] = phase
+        entry["games_played"] = gp
+        entry["games_started"] = gs
+        entry["points_total"] = pts_tot
+        entry["points_per_game"] = ppg
+        entry["rebounds_per_game"] = _opt_stat_number(r, metrics, "rebounds_per_game")
+        entry["assists_per_game"] = _opt_stat_number(r, metrics, "assists_per_game")
+        entry["field_goals_made"] = _opt_stat_number(r, metrics, "field_goals_made", "fgm")
+        entry["field_goals_attempted"] = _opt_stat_number(r, metrics, "field_goals_attempted", "fga")
+        entry["three_point_made"] = _opt_stat_number(r, metrics, "three_point_made", "fg3m")
+        entry["three_point_attempted"] = _opt_stat_number(r, metrics, "three_point_attempted", "fg3a")
+        entry["rim_fgm"] = _opt_stat_number(r, metrics, "rim_fgm")
+        entry["rim_fga"] = _opt_stat_number(r, metrics, "rim_fga")
+        entry["mid_fgm"] = _opt_stat_number(r, metrics, "mid_fgm")
+        entry["mid_fga"] = _opt_stat_number(r, metrics, "mid_fga")
+        entry["shot_zone_profile"] = sz
+        entries.append(entry)
+
+    distinct_seasons = sorted({e["season"] for e in entries if e.get("season")})
+    reg_seasons = sorted({e["season"] for e in entries if e.get("season") and e["competition_phase"] == "REGULAR"})
+    po_seasons = sorted({e["season"] for e in entries if e.get("season") and e["competition_phase"] == "PLAYOFFS"})
+    reg_gp = sum(int(e["games_played"]) for e in entries if e["competition_phase"] == "REGULAR" and e.get("games_played") is not None)
+    po_gp = sum(int(e["games_played"]) for e in entries if e["competition_phase"] == "PLAYOFFS" and e.get("games_played") is not None)
+    pts_vals = [e["points_total"] for e in entries if e.get("points_total") is not None]
+    if pts_vals:
+        pts_sum = sum(pts_vals)
+        career_pts: Optional[int | float] = int(pts_sum) if all(float(v).is_integer() for v in pts_vals) else round(float(pts_sum), 1)
+    else:
+        career_pts = 0 if not entries else None
+
+    return {
+        "seasons_count": len(distinct_seasons),
+        "regular_seasons_count": len(reg_seasons),
+        "playoff_seasons_count": len(po_seasons),
+        "career_games_played": reg_gp + po_gp,
+        "regular_games_played": reg_gp,
+        "playoff_games_played": po_gp,
+        "career_points_total": career_pts,
+        "seasons": entries,
+    }

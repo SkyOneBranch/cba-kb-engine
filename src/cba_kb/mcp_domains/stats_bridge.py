@@ -259,8 +259,12 @@ def _normalize_and_bridge_stats_records(
             if club_disp:
                 item["club"] = club_disp
         metrics = item.get("metrics") if isinstance(item.get("metrics"), Mapping) else {}
-        for fld in ("games_played", "points_per_game", "rebounds_per_game", "assists_per_game"):
-            if item.get(fld) is None and fld in metrics:
+        for fld in (
+            "games_played", "games_started", "points_per_game", "rebounds_per_game", "assists_per_game",
+            "points_total", "field_goals_made", "field_goals_attempted", "three_point_made", "three_point_attempted",
+            "rim_fgm", "rim_fga", "mid_fgm", "mid_fga",
+        ):
+            if item.get(fld) is None and fld in metrics and metrics[fld] is not None:
                 item[fld] = metrics[fld]
         norm_season.append(item)
 

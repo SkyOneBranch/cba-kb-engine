@@ -1571,14 +1571,34 @@ def build_career_season_stats_tables(
         else:
             resolved_team_name = "-"
 
-        mt_raw = str(rec.get("match_type") or rec.get("phase") or "").strip()
+        from .game_analytics import compute_shot_zone_profile
+
+        mt_val = (
+            rec.get("competition_phase")
+            if rec.get("competition_phase") is not None
+            else (rec.get("match_type") if rec.get("match_type") is not None else rec.get("phase"))
+        )
+        mt_raw = str(mt_val if mt_val is not None else "").strip()
         mt_norm = mt_raw.upper()
         if mt_norm in ("PLAYOFFS", "PLAYOFF", "2", "季后赛"):
             bucket = playoffs_rows
+            comp_phase = "PLAYOFFS"
         elif mt_norm in ("REGULAR", "REGULAR_SEASON", "1", "常规赛"):
             bucket = regular_rows
+            comp_phase = "REGULAR"
         else:
             continue
+
+        for m_col, a_col, p_col in (
+            ("field_goals_made", "field_goals_attempted", "fg_pct"),
+            ("three_point_made", "three_point_attempted", "three_pt_pct"),
+            ("free_throws_made", "free_throws_attempted", "ft_pct"),
+        ):
+            if core_metrics.get(p_col) is None:
+                mv = rec_metrics.get(m_col) if rec_metrics.get(m_col) is not None else rec.get(m_col)
+                av = rec_metrics.get(a_col) if rec_metrics.get(a_col) is not None else rec.get(a_col)
+                if isinstance(mv, (int, float)) and not isinstance(mv, bool) and isinstance(av, (int, float)) and not isinstance(av, bool) and float(av) > 0:
+                    core_metrics[p_col] = round((float(mv) / float(av)) * 100.0, 1)
 
         if s_str:
             seasons_seen.add(s_str)
@@ -1591,7 +1611,8 @@ def build_career_season_stats_tables(
 
         row_obj: Dict[str, Any] = {
             "season": s_str,
-            "match_type": mt_raw,
+            "match_type": mt_raw or comp_phase,
+            "competition_phase": comp_phase,
             "scope": str(rec.get("scope") or "").strip() or "UNKNOWN",
             "team_id": raw_tid,
             "team_name": resolved_team_name,
@@ -1599,6 +1620,7 @@ def build_career_season_stats_tables(
             "captured_at": cap_at,
             "locator": prov.get("locator") or rec.get("record_id"),
             "metrics": core_metrics,
+            "shot_zone_profile": compute_shot_zone_profile(rec),
         }
         bucket.append(row_obj)
 

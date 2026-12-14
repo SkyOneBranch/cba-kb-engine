@@ -177,6 +177,9 @@ def handle_mcp_http_request(
                 json.dumps({"error": "HOT_RELOAD_NOT_CONFIGURED"}).encode("utf-8"),
             )
         receipt = mgr.maybe_reload(server, force=True)
+        if receipt.get("reloaded"):
+            import gc
+            gc.collect()
         status_code = 422 if receipt.get("error") else 200
         return (
             status_code,

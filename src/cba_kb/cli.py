@@ -608,6 +608,9 @@ def main(argv=None):
     q.add_argument('--input-dir', type=Path, required=True)
     q.add_argument('--output', type=Path, required=True)
     q.add_argument('--min-score', type=float, default=0.25)
+    q.add_argument('--include-retired-clusters', action='store_true', default=False)
+    q.add_argument('--clubs', default='')
+    q.add_argument('--history-dir', type=Path, action='append', default=[])
     q=sub.add_parser('prune-instance-runtime')
     q.add_argument('--runtime-dir',type=Path,required=True)
     q.add_argument('--keep-generations',type=int,default=3)
@@ -2646,10 +2649,14 @@ def main(argv=None):
             result = assemble_history_seed(a.source, a.output)
         elif a.command == 'export-scored-identity-candidates':
             from .identity_candidate_scorer import export_scored_identity_candidates_file
+            clubs_arg = [c.strip() for c in str(getattr(a, 'clubs', '') or '').split(',') if c.strip()] or None
             result = export_scored_identity_candidates_file(
                 a.input_dir,
                 a.output,
                 min_score=float(getattr(a, 'min_score', 0.25)),
+                include_retired_clusters=bool(getattr(a, 'include_retired_clusters', False)),
+                clubs=clubs_arg,
+                history_dirs=getattr(a, 'history_dir', ()) or (),
             )
         elif a.command == 'refresh-instance-shards':
             from .instance_refresh import refresh_instance_shards
