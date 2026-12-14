@@ -10,6 +10,7 @@ Enforces SHA-256 verification, path traversal/symlink rejection, and zero secret
 """
 from __future__ import annotations
 
+import gc
 import gzip
 import hashlib
 import hmac
@@ -246,7 +247,7 @@ def _split_public_and_overlay_jsonl(blob: bytes, rel_name: str = "") -> Tuple[by
 def _is_forbidden_shard_member(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/")
     low = norm.lower()
-    if low.endswith(".shard-attestation-key") or any(low.endswith(ext) for ext in _FORBIDDEN_MEDIA_EXTS):
+    if low.endswith((".shard-attestation-key", ".sqlite3", ".sqlite", "-wal", "-shm")) or any(low.endswith(ext) for ext in _FORBIDDEN_MEDIA_EXTS):
         return True
     parts = [p.lower() for p in PurePosixPath(norm).parts if p and p != "."]
     if any(kw in part for part in parts for kw in _FORBIDDEN_KEYWORDS):
@@ -360,7 +361,7 @@ def _is_excluded_bundle_source_rel(rel_path: str) -> bool:
         return True
     if norm in ("shared_core.tar.gz", "shard_manifest.json", "single_bundle.tar.gz", "instance_bundle.tar.gz"):
         return True
-    if norm.lower().endswith(".tar.gz"):
+    if norm.lower().endswith((".tar.gz", ".sqlite3", ".sqlite", "-wal", "-shm")):
         return True
     return False
 
@@ -839,13 +840,16 @@ class ShardedHotReloadManager:
             self._assert_revocations(server.dataset, dataset)
             dataset.record_loaded_supply()
             self._prepared_candidate = None
+            release_id = dataset.release_id
             server.dataset = dataset
             self._active_dataset = dataset
+            del dataset, candidate
+            gc.collect()
             self.current_manifest_sha256 = digest
             self.club_count = club_count
             self.last_check_ts = self._clock()
             self.last_error = None
-            return {"reloaded": True, "current_manifest_sha256": digest, "release_id": dataset.release_id}
+            return {"reloaded": True, "current_manifest_sha256": digest, "release_id": release_id}
 
     def maybe_reload(self, server: Any, *, force: bool = False) -> Dict[str, Any]:
         """Check manifest (respecting TTL unless force=True) and atomically swap server.dataset."""
@@ -920,8 +924,11 @@ class ShardedHotReloadManager:
                 }
 
             # Atomic reference swap
+            release_id = getattr(new_ds, "release_id", None)
             server.dataset = new_ds
             self._active_dataset = new_ds
+            del new_ds
+            gc.collect()
             self.current_manifest_sha256 = loaded_sha
             self.club_count = club_count
             self.last_error = None
@@ -930,7 +937,7 @@ class ShardedHotReloadManager:
                 "reloaded": True,
                 "previous_manifest_sha256": prev_sha,
                 "current_manifest_sha256": loaded_sha,
-                "release_id": getattr(new_ds, "release_id", None),
+                "release_id": release_id,
                 "club_count": club_count,
             }
 

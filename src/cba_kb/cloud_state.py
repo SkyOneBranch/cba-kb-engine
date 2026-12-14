@@ -469,6 +469,8 @@ def _is_bundle_member_allowed(rel_posix: str, allowlisted_exact_names: frozenset
         for ext in (".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".mp3", ".wav", ".m4a", ".aac")
     ):
         return False
+    if name_lower.endswith((".sqlite3", ".sqlite", "-wal", "-shm")):
+        return False
     if name_lower == "production.json":
         return False
     if name_lower == "mcp_acl.json" or name_lower.startswith("mcp_acl"):

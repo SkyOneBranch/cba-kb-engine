@@ -127,93 +127,40 @@ from .projections import (
 
 
 def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
-    globals_backup = {}
-    _unpack = dict(ctx)
-    source = _unpack['source']
-    out = _unpack['out']
-    previous = _unpack['previous']
-    ledger_previous = _unpack['ledger_previous']
-    target_season = _unpack['target_season']
-    previous_season = _unpack['previous_season']
-    reference_year = _unpack['reference_year']
-    observed_until = _unpack['observed_until']
-    staging = _unpack['staging']
-    cards_dir = _unpack['cards_dir']
-    public_site_root = _unpack['public_site_root']
-    reject_synthetic_stubs = _unpack['reject_synthetic_stubs']
-    build_single_bundle = _unpack['build_single_bundle']
-    local_archive_viewer = _unpack['local_archive_viewer']
-    counter_baselines = _unpack['counter_baselines']
-    enforce_production_floors = _unpack['enforce_production_floors']
-    persons = _unpack['persons']
-    organizations = _unpack['organizations']
-    clubs = _unpack['clubs']
-    club_ids = _unpack['club_ids']
-    club_tokens_by_oid = _unpack['club_tokens_by_oid']
-    master_rows = _unpack['master_rows']
-    foreign_rows = _unpack['foreign_rows']
-    roster_ledger = _unpack['roster_ledger']
-    staff_snapshots = _unpack['staff_snapshots']
-    identity_registry = _unpack['identity_registry']
-    bio_profiles = _unpack['bio_profiles']
-    overseas_tenures = _unpack['overseas_tenures']
-    youth_tenures = _unpack['youth_tenures']
-    social_profiles_doc = _unpack['social_profiles_doc']
-    social_posts = _unpack['social_posts']
-    stories = _unpack['stories']
-    shard_stories = _unpack['shard_stories']
-    story_count = _unpack['story_count']
-    notices = _unpack['notices']
-    notices_by_person = _unpack['notices_by_person']
-    notices_by_org = _unpack['notices_by_org']
-    match_results_list = _unpack['match_results_list']
-    public_match_results = _unpack['public_match_results']
-    public_combine_rows = _unpack['public_combine_rows']
-    withheld_anomalies_all = _unpack['withheld_anomalies_all']
-    managed_registrations = _unpack['managed_registrations']
-    historic_uids_by_org = _unpack['historic_uids_by_org']
-    seed_uids = _unpack['seed_uids']
-    retired = _unpack['retired']
-    _effective_roster_ledger = _unpack['_effective_roster_ledger']
-    _person_state_by_uid = _unpack['_person_state_by_uid']
-    _bio_reported_clubs = _unpack['_bio_reported_clubs']
-    _player_uids_evidence = _unpack['_player_uids_evidence']
-    pre_revocation_person_orgs = _unpack['pre_revocation_person_orgs']
-    undecided_by_org = _unpack['undecided_by_org']
-    blocked_ten_year_targets = _unpack['blocked_ten_year_targets']
-    verified_ten_year_revocations = _unpack.get('verified_ten_year_revocations') or ()
-    req260_canonical_facts = _unpack['req260_canonical_facts']
-    req260_reg_dispositions = _unpack['req260_reg_dispositions']
-    ten_year_lineage_inputs = _unpack['ten_year_lineage_inputs']
-    registration_transitions = _unpack['registration_transitions']
-    stats_dispositions = _unpack['stats_dispositions']
-    minor_blocked_posts = _unpack['minor_blocked_posts']
-    overseas_profile_links_absorbed = _unpack['overseas_profile_links_absorbed']
-    youth_placeholders_isolated = _unpack['youth_placeholders_isolated']
-    source_manifest = _unpack['source_manifest']
-    collector_manifest = _unpack['collector_manifest']
-    checkpoint = _unpack['checkpoint']
-    files = _unpack['files']
-    copied_files = _unpack['copied_files']
-    history = _unpack['history']
-    merges = _unpack['merges']
-    revocations = _unpack['revocations']
-    unmerge_rows = _unpack['unmerge_rows']
-    deletions = _unpack['deletions']
-    quarantine = _unpack['quarantine']
-    source_quarantine = _unpack['source_quarantine']
-    contract_admission = _unpack['contract_admission']
-    admission_digest = _unpack['admission_digest']
-    control_digest = _unpack['control_digest']
-    business_digest = _unpack['business_digest']
-    operational_freshness_digest = _unpack['operational_freshness_digest']
-    public_rights_generation = _unpack['public_rights_generation']
-    attestation_key = _unpack['attestation_key']
-    broken_links_total = _unpack['broken_links_total']
-    reg_doc = _unpack['reg_doc']
-    norm_season = _unpack['norm_season']
-    norm_games = _unpack['norm_games']
-    del globals_backup, _unpack
+    _u = dict(ctx)
+    source, out, previous, ledger_previous = _u['source'], _u['out'], _u['previous'], _u['ledger_previous']
+    target_season, previous_season, reference_year, observed_until = _u['target_season'], _u['previous_season'], _u['reference_year'], _u['observed_until']
+    staging, cards_dir, public_site_root = _u['staging'], _u['cards_dir'], _u['public_site_root']
+    reject_synthetic_stubs, build_single_bundle, local_archive_viewer = _u['reject_synthetic_stubs'], _u['build_single_bundle'], _u['local_archive_viewer']
+    counter_baselines, enforce_production_floors = _u['counter_baselines'], _u['enforce_production_floors']
+    persons, organizations, clubs, club_ids, club_tokens_by_oid = _u['persons'], _u['organizations'], _u['clubs'], _u['club_ids'], _u['club_tokens_by_oid']
+    master_rows, foreign_rows, roster_ledger, staff_snapshots = _u['master_rows'], _u['foreign_rows'], _u['roster_ledger'], _u['staff_snapshots']
+    identity_registry, bio_profiles, overseas_tenures, youth_tenures = _u['identity_registry'], _u['bio_profiles'], _u['overseas_tenures'], _u['youth_tenures']
+    social_profiles_doc, social_posts, stories, shard_stories, story_count = _u['social_profiles_doc'], _u['social_posts'], _u['stories'], _u['shard_stories'], _u['story_count']
+    notices, notices_by_person, notices_by_org = _u['notices'], _u['notices_by_person'], _u['notices_by_org']
+    match_results_list, public_match_results, public_combine_rows, withheld_anomalies_all = _u['match_results_list'], _u['public_match_results'], _u['public_combine_rows'], _u['withheld_anomalies_all']
+    managed_registrations, historic_uids_by_org, seed_uids, retired = _u['managed_registrations'], _u['historic_uids_by_org'], _u['seed_uids'], _u['retired']
+    _effective_roster_ledger, _person_state_by_uid, _bio_reported_clubs, _player_uids_evidence = _u['_effective_roster_ledger'], _u['_person_state_by_uid'], _u['_bio_reported_clubs'], _u['_player_uids_evidence']
+    pre_revocation_person_orgs, undecided_by_org, blocked_ten_year_targets = _u['pre_revocation_person_orgs'], _u['undecided_by_org'], _u['blocked_ten_year_targets']
+    verified_ten_year_revocations = _u.get('verified_ten_year_revocations') or ()
+    req260_canonical_facts, req260_reg_dispositions, ten_year_lineage_inputs = _u['req260_canonical_facts'], _u['req260_reg_dispositions'], _u['ten_year_lineage_inputs']
+    registration_transitions, stats_dispositions, minor_blocked_posts = _u['registration_transitions'], _u['stats_dispositions'], _u['minor_blocked_posts']
+    overseas_profile_links_absorbed, youth_placeholders_isolated = _u['overseas_profile_links_absorbed'], _u['youth_placeholders_isolated']
+    source_manifest, collector_manifest, checkpoint, files, copied_files = _u['source_manifest'], _u['collector_manifest'], _u['checkpoint'], _u['files'], _u['copied_files']
+    history, merges, revocations, unmerge_rows, deletions = _u['history'], _u['merges'], _u['revocations'], _u['unmerge_rows'], _u['deletions']
+    quarantine, source_quarantine, contract_admission = _u['quarantine'], _u['source_quarantine'], _u['contract_admission']
+    admission_digest, control_digest, business_digest, operational_freshness_digest = _u['admission_digest'], _u['control_digest'], _u['business_digest'], _u['operational_freshness_digest']
+    public_rights_generation, attestation_key, broken_links_total, reg_doc = _u['public_rights_generation'], _u['attestation_key'], _u['broken_links_total'], _u['reg_doc']
+    norm_season, norm_games = _u['norm_season'], _u['norm_games']
+    del _u
+    from .dirty_cache import (
+        build_person_prebuckets, build_site_display_digest, collect_reusable_person_html, compute_person_dirty_hash,
+        finalize_runtime_sqlite_and_manifest, load_previous_dirty_hashes, resolve_public_birth_date,
+        save_dirty_hashes, stage_v31_optional_inputs,
+    )
+    _ext_id_rows, _rce_rows, _cross_season_gl, _has_cross_gl_backfill = stage_v31_optional_inputs(files, staging)
+    if _cross_season_gl:
+        norm_games = [*norm_games, *_cross_season_gl]
     # Collect union of all person queries across person_registry, master_rows, foreign_rows, roster_ledger, staff_snapshots
     person_queries: List[str] = []
     seen_queries: set[str] = set()
@@ -278,6 +225,28 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
 
     public_stats = [project_public_stat_row(row) for row in norm_season if stat_visible_to_tier(row, "public")]
     public_games = [project_public_stat_row(row) for row in norm_games if stat_visible_to_tier(row, "public")]
+    _prebuckets = build_person_prebuckets(
+        master_rows=master_rows, public_games=public_games, public_stats=public_stats,
+        stories=stories, social_posts=social_posts, withheld_anomalies=withheld_anomalies_all,
+        external_entity_ids=_ext_id_rows, roster_change_events=_rce_rows,
+    )
+    _prev_dir_for_cache = ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else (previous if previous.is_dir() else None)
+    _prev_dirty_hashes = load_previous_dirty_hashes(_prev_dir_for_cache)
+    _freshness_summary = _compute_freshness_summary(source, observed_until)
+    _site_display_digest = build_site_display_digest(persons=persons, clubs=organizations, freshness_notice=_freshness_summary["notice_zh"], local_archive_viewer=local_archive_viewer)
+    _cur_dirty_hashes: Dict[str, str] = {}
+    _dirty_cache_reused_persons = 0
+    _bio_by_uid: Dict[str, Mapping[str, Any]] = {}
+    if isinstance(bio_profiles, Mapping):
+        _profs_raw = bio_profiles.get("profiles") if isinstance(bio_profiles.get("profiles"), (list, dict)) else bio_profiles
+        if isinstance(_profs_raw, list):
+            for _bp in _profs_raw:
+                if isinstance(_bp, Mapping) and _bp.get("person_uid"):
+                    _bio_by_uid[str(_bp["person_uid"]).strip()] = _bp
+        elif isinstance(_profs_raw, Mapping):
+            for _bk, _bp in _profs_raw.items():
+                if isinstance(_bp, Mapping):
+                    _bio_by_uid[str(_bp.get("person_uid") or _bk).strip()] = _bp
     def _has_verified_public_overseas_ref(ot: Mapping[str, Any]) -> bool:
         raw_refs = list(ot.get("evidence_refs") or [])
         if isinstance(ot.get("evidence_ref"), Mapping):
@@ -309,40 +278,27 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             if not local_roster and q not in managed_registrations:
                 name = str(resolved.get("player_name") or "").strip().casefold()
                 local_roster = roster_by_name[name]
+        _puid_hint = q if q in registry_by_uid else str((resolved or {}).get("person_uid") or "").strip()
+        _q_low = q.casefold()
+        _b_master = (_prebuckets["master_by_uid"].get(_puid_hint) or _prebuckets["master_by_name"].get(_q_low)) if _puid_hint else master_rows
+        _b_stats = (_prebuckets["stats_by_uid"].get(_puid_hint) or _prebuckets["stats_by_name"].get(_q_low)) if _puid_hint else public_stats
+        _b_games = (_prebuckets["games_by_uid"].get(_puid_hint) or _prebuckets["games_by_name"].get(_q_low)) if _puid_hint else public_games
+        _b_stories = _prebuckets["stories_by_uid"].get(_puid_hint, []) if _puid_hint else stories
+        _b_social = _prebuckets["social_by_uid"].get(_puid_hint, []) if _puid_hint else social_posts
+        _b_anom = _prebuckets["anomalies_by_uid"].get(_puid_hint, []) if _puid_hint else withheld_anomalies_all
         pcard = build_person_card(
-            q,
-            season=target_season,
-            master_rows=master_rows,
-            foreign_rows=foreign_rows,
-            identity_registry=identity_registry,
-            season_stats_records=public_stats,
-            game_stats_records=public_games,
-            person_registry=local_registry,
-            story_records=stories,
+            q, season=target_season, master_rows=_b_master or master_rows, foreign_rows=foreign_rows,
+            identity_registry=identity_registry, season_stats_records=_b_stats, game_stats_records=_b_games,
+            person_registry=local_registry, story_records=_b_stories,
             person_bio_profiles=bio_profiles if isinstance(bio_profiles, Mapping) else None,
-            overseas_tenures=_public_overseas_tenures or None,
-            youth_national_tenures=youth_tenures or None,
-            social_profiles=social_profiles_doc if social_profiles_doc else None,
-            social_posts=social_posts or None,
-            roster_ledger=local_roster or None,
-            resolved_candidate=resolved,
-            managed_current_club=(
-                (registry_by_uid.get(q if q in registry_by_uid else str((resolved or {}).get("person_uid") or "").strip()) or {}).get("current_club")
-                if (q in registry_by_uid or str((resolved or {}).get("person_uid") or "").strip() in registry_by_uid)
-                else ""
-            ),
-            visibility="public_safe",
-            card_style="wiki_v241",
-            output_dir=cards_dir / "persons",
-            precomputed_pool=shared_candidate_pool,
-            match_results=public_match_results or None,
-            combine_metrics=None,
-            withheld_anomalies=withheld_anomalies_all or None,
-            data_quality_flags=sorted({
-                str(a.get("flag") or "")
-                for a in withheld_anomalies_all
-                if str(a.get("person_uid") or "") == q and a.get("flag")
-            }) or None,
+            overseas_tenures=_public_overseas_tenures or None, youth_national_tenures=youth_tenures or None,
+            social_profiles=social_profiles_doc if social_profiles_doc else None, social_posts=_b_social or None,
+            roster_ledger=local_roster or None, resolved_candidate=resolved,
+            managed_current_club=((registry_by_uid.get(_puid_hint) or {}).get("current_club") if _puid_hint in registry_by_uid else ""),
+            visibility="public_safe", card_style="wiki_v241", output_dir=cards_dir / "persons",
+            precomputed_pool=shared_candidate_pool, match_results=public_match_results or None,
+            combine_metrics=None, withheld_anomalies=_b_anom or None,
+            data_quality_flags=sorted({str(a.get("flag") or "") for a in _b_anom if a.get("flag")}) or None,
         )
         if pcard.get("status") != "BUILT":
             status_val = str(pcard.get("status") or "UNKNOWN")
@@ -357,6 +313,24 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             seen_built_keys.add(dedup_key)
         _append_registration_sources(pcard, roster_by_person.get(pcard.get("person_uid"), ()))
         _append_notices(pcard, notices_by_person.get(pcard.get("person_uid"), []))
+        _built_uid = str(pcard.get("person_uid") or "").strip()
+        if _built_uid and not _built_uid.upper().startswith("PERS-GRASS-"):
+            _bio_rec = _bio_by_uid.get(_built_uid) or {}
+            _eff_bday = resolve_public_birth_date(_built_uid, registry_by_uid.get(_built_uid), _bio_rec, _prebuckets)
+            if _eff_bday:
+                pcard["birth_date"] = _eff_bday
+                if isinstance(pcard.get("bio_profile"), dict) and not pcard["bio_profile"].get("birth_date"):
+                    pcard["bio_profile"]["birth_date"] = _eff_bday
+            if _built_uid in _prebuckets["ext_ids_by_uid"]:
+                pcard["external_entity_ids"] = dict(_prebuckets["ext_ids_by_uid"][_built_uid])
+            if _built_uid in _prebuckets["rce_by_uid"]:
+                pcard["roster_change_events"] = list(_prebuckets["rce_by_uid"][_built_uid])
+            _cur_dirty_hashes[_built_uid] = compute_person_dirty_hash(
+                _built_uid, person_record=registry_by_uid.get(_built_uid), bio_profile=_bio_rec,
+                prebuckets=_prebuckets, observed_until=observed_until, target_season=target_season,
+                site_display_digest=_site_display_digest, card_markdown=str(pcard.get("markdown") or ""),
+                card_citations=pcard.get("citations"),
+            )
         all_person_cards.append(pcard)
 
     master_seasons_by_org: Dict[str, set[str]] = defaultdict(set)
@@ -544,6 +518,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             if cur_club and cur_club in org_tokens:
                 active_uids.add(puid)
 
+        if oid in _prebuckets["rce_by_org"]:
+            club_card["roster_change_events"] = list(_prebuckets["rce_by_org"][oid])
         club_entries.append({
             "club_card": club_card,
             "org_slug": oid.lower(),
@@ -572,8 +548,6 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         except (ValueError, UnicodeDecodeError):
             _rs_path.unlink(missing_ok=True)
 
-    # REQ-261 C5 / REQ-261-1 Cut 2: Prefer domain_coverage.json["freshness"]["sources"], fallback to runs.jsonl
-    _freshness_summary = _compute_freshness_summary(source, observed_until)
 
     if club_entries:
         _ev_search_dirs = [
@@ -592,6 +566,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "build_multi_club_public_site",
             build_multi_club_public_site,
         )
+        _reusable_html = collect_reusable_person_html(_cur_dirty_hashes, _prev_dirty_hashes, _prev_dir_for_cache)
+        _sb_extra = {"reusable_person_html": _reusable_html} if (_reusable_html and site_builder is build_multi_club_public_site) else {}
         site_receipt = site_builder(
             club_entries=club_entries,
             person_cards=all_person_cards,
@@ -602,7 +578,9 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             freshness_notice=_freshness_summary["notice_zh"],
             local_archive_viewer=local_archive_viewer,
             evidence_search_dirs=_ev_search_dirs,
+            **_sb_extra,
         )
+        _dirty_cache_reused_persons = int(site_receipt.get("reused_person_count") or 0)
         broken_links_total += int(site_receipt.get("broken_internal_links") or 0)
     pages, actual_broken = site_pages(public_site_root)
     broken_links_total = max(broken_links_total, actual_broken)
@@ -723,6 +701,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 _honors_clubs_map.get(str(c.get("organization_id") or "")) if isinstance(_honors_clubs_map, Mapping) else None,
                 verified_shas=_early_verified_shas,
             ),
+            "roster_change_events": list(_prebuckets["rce_by_org"].get(str(c.get("organization_id") or ""), ())),
         }
         for c in organizations
         if isinstance(c, Mapping) and c.get("organization_id")
@@ -807,7 +786,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         return {
             "person_uid": uid,
             "display_name": str(p.get("canonical_name") or ""),
-            "birth_date": None if is_grass else p.get("birth_date"),
+            "birth_date": None if is_grass else resolve_public_birth_date(uid, p, _raw_ppv_bio, _prebuckets),
             "current_club": p.get("current_club"),
             **_ppv_origins,
             "display_role": display_role_zh(
@@ -826,6 +805,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "social_profiles": social_profiles_pub,
             "relationships": rels_pub,
             "combine_metrics": [],
+            "external_entity_ids": {} if is_grass else dict(_prebuckets["ext_ids_by_uid"].get(uid) or {}),
+            "roster_change_events": [] if is_grass else list(_prebuckets["rce_by_uid"].get(uid) or ()),
         }
 
     projected_persons = tuple(
@@ -1210,6 +1191,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         current_club_season_standings=_club_season_standings,
         current_social_posts=social_posts,
         current_evidence_chunks=_ev_chunks_rows,
+        current_roster_change_events=_rce_rows,
+        has_historical_season_gamelog_backfill=_has_cross_gl_backfill,
         current_observed_until=observed_until,
         current_public_rights_generation=public_rights_generation,
         revocations=revocations,
@@ -1225,6 +1208,11 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         staging, shards_dir, reject_synthetic_stubs=reject_synthetic_stubs, attestation_key=attestation_key,
         public_rights_generation=public_rights_generation,
         public_projection_view=projection_view,
+    )
+    save_dirty_hashes(out, _cur_dirty_hashes)
+    _runtime_sq_meta = finalize_runtime_sqlite_and_manifest(
+        out, shards_dir, attestation_key=attestation_key,
+        evidence_docs=_evidence_docs, game_logs=norm_games, roster_events=_rce_rows,
     )
     single_sha: Optional[str] = None
     if build_single_bundle:
@@ -1466,6 +1454,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         "bridged_existing_pers_count": int(_id_res_metrics.get("bridged_existing_pers_count") or 0),
         "grassroots_bridged_count": int(_id_res_metrics.get("grassroots_bridged_count") or 0),
         "identity_resolution_metrics": dict(_id_res_metrics),
+        "runtime_index_sha256": _runtime_sq_meta["runtime_index_sha256"],
+        "dirty_cache_reused_persons": _dirty_cache_reused_persons,
     }
     if source_manifest is not None:
         receipt["source_manifest_sha256"] = source_manifest

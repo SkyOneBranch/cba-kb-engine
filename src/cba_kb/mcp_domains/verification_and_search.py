@@ -738,8 +738,20 @@ class _VerificationAndSearchMixin:
     def tool_search_evidence(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
         from ..evidence_search import search_evidence_corpus
 
+        docs_pool = self.evidence_docs
+        sqlite_path = getattr(self, "_runtime_sqlite_path", None)
+        if sqlite_path is not None:
+            from ..runtime_sqlite import query_evidence_docs_ro
+
+            docs_pool = query_evidence_docs_ro(
+                sqlite_path,
+                query=str(args.get("query") or ""),
+                tier=auth_context.effective_tier,
+                expected_sha256=getattr(self, "_runtime_sqlite_sha256", None),
+                limit=int(args.get("limit") or 10),
+            )
         return search_evidence_corpus(
-            self.evidence_docs,
+            docs_pool,
             str(args.get("query") or ""),
             tier=auth_context.effective_tier,
             club_registry=self.club_registry,

@@ -1,0 +1,108 @@
+{
+  "schema": "cba-kb.cross-repo-contract.v3.1",
+  "contract_version": "3.1.0",
+  "upstream_collector_min_version": "1.0.4",
+  "engine_min_version": "2.7.5",
+  "downstream_agent_min_version": "0.3.1",
+  "transport": "immutable_snapshot_and_one_way_jsonl",
+  "core_snapshot_members": [
+    "manifest.json",
+    "operational_checkpoint.json",
+    "organization_profiles.json",
+    "person_registry.json",
+    "person_bio_profiles.json",
+    "club_season_roster_ledger.json",
+    "master_rows.jsonl",
+    "foreign_rows.jsonl",
+    "career_stats.json",
+    "domain_coverage.json"
+  ],
+  "extended_snapshot_members": [
+    "ruleset_versions.jsonl",
+    "match_results.jsonl",
+    "physical_combine_metrics.jsonl",
+    "person_relationships.jsonl",
+    "evidence_chunks.jsonl",
+    "content_envelopes.jsonl",
+    "resolver_decisions.jsonl",
+    "identity_unmerge_ledger.jsonl",
+    "grassroots_registrations_2025.jsonl",
+    "external_entity_ids.jsonl",
+    "roster_change_events.jsonl",
+    "game_logs_by_season/<season>.jsonl",
+    "source_health.json",
+    "runs.jsonl"
+  ],
+  "domain_slo_contract": {
+    "file": "source_health.json",
+    "required_fields": [
+      "domains",
+      "shenzhen_orthogonal_net_7d",
+      "media_orthogonal_net_7d",
+      "distinct_media_sources_7d",
+      "slo_warnings"
+    ],
+    "per_domain_fields": [
+      "row_count",
+      "row_delta",
+      "zero_growth_days"
+    ],
+    "desensitization_policy": "strip host paths, filenames, and secrets before exposing in kb_status or /healthz"
+  },
+  "runtime_sqlite_contract": {
+    "filename": "runtime_index.sqlite3",
+    "journal_mode": "DELETE",
+    "zero_wal_shm": true,
+    "open_mode": "mode=ro",
+    "sha256_verified": true,
+    "tables": [
+      "evidence_fts",
+      "game_logs_indexed",
+      "roster_events_indexed"
+    ],
+    "forbidden_in_tarballs": [
+      "*.sqlite3",
+      "*-wal",
+      "*-shm"
+    ]
+  },
+  "wire_schema_v3_1": {
+    "mcp_tools_count": 15,
+    "new_tools": [
+      "get_player_form",
+      "get_team_profile",
+      "get_research_pack",
+      "resolve_assertions"
+    ],
+    "research_pack_top_level_blocks": [
+      "entity_profile",
+      "advanced_form",
+      "event_timeline",
+      "matchup_context",
+      "orthogonal_evidence",
+      "claims_whitelist"
+    ],
+    "resolve_assertions_statuses": [
+      "CONFIRMED",
+      "REFUTED",
+      "PENDING_GAMES",
+      "INCONCLUSIVE"
+    ]
+  },
+  "engine_output_contract": {
+    "public_core_filename": "shared_core.tar.gz",
+    "internal_overlay_filename": "internal_overlay.tar.gz",
+    "public_core_zero_byte_exclusions": [
+      "physical_combine_metrics.jsonl",
+      "evidence_chunks.jsonl[visibility!=public_safe or usage_rights_stage!=PUBLIC_QUOTE_ALLOWED]",
+      "content_envelopes.jsonl[visibility!=public_safe or missing explicit public rights]",
+      "evidence_corpus.jsonl[visibility!=public_safe or public_export_allowed!=true]",
+      "runtime_index.sqlite3",
+      "*-wal",
+      "*-shm"
+    ],
+    "youth_equality_guarantee": "All registered youth players (PERS-* / PERS-HIST-*, including <18) retain exact YYYY-MM-DD birth_date and full verified stats/evidence across HTML, PPV, and MCP; unbridged PERS-GRASS-* remain isolated under INV-18.",
+    "mcp_tools_count": 15,
+    "public_excerpt_max_chars": 80
+  }
+}

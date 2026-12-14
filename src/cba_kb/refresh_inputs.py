@@ -214,6 +214,29 @@ CONSUMABLE_DOMAIN_CONTRACTS: dict[str, dict[str, Any]] = {
         "merge_strategy": "table_by_key",
         "historical": True,
     },
+    "external_entity_ids.jsonl": {
+        "contract_family": "3.1",
+        "required_fields": (),
+        "optional_fields": ("person_uid", "wikidata_qid", "nationality", "birth_place", "fiba_id", "realgm_id", "proballers_id", "basketball_reference_id"),
+        "merge_strategy": "table_by_key",
+        "key_field": "person_uid",
+        "historical": True,
+    },
+    "roster_change_events.jsonl": {
+        "contract_family": "3.1",
+        "required_fields": (),
+        "optional_fields": ("event_id", "person_uid", "organization_id", "event_type", "effective_date", "season"),
+        "merge_strategy": "table_by_key",
+        "key_field": "event_id",
+        "historical": True,
+    },
+    "game_logs_by_season": {
+        "contract_family": "3.1",
+        "required_fields": (),
+        "optional_fields": ("game_id", "season", "game_date", "person_uid"),
+        "merge_strategy": "table_by_key",
+        "historical": True,
+    },
     "youth_national_tenures": {
         "contract_family": "0.2.x",
         "required_fields": (),
@@ -663,6 +686,8 @@ def match_domain_contract(relative_path: str) -> str | None:
         return "season_stats"
     if "game_logs" in p.parts[:-1] and p.suffix in {".json", ".jsonl"}:
         return "game_logs"
+    if "game_logs_by_season" in p.parts[:-1] and p.suffix in {".json", ".jsonl"}:
+        return "game_logs_by_season"
     if p.parts and p.parts[0] == "clubs" and fname in {"club_pack.json", "club_context.json"}:
         return "organization_profiles.json"
     if stem == "domestic_registrations":

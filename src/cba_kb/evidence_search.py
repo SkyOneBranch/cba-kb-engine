@@ -901,6 +901,8 @@ def build_evidence_corpus_records(
             "original_verified": orig_ok,
             "public_export_allowed": is_pub,
             "visibility": c_vis,
+            "raw_visibility": c_vis_raw,
+            "explicit_export_denied": explicit_export_denied,
             "epistemic_status": c_ep,
             "organization_ids": [str(o).strip() for o in (chunk.get("organization_ids") or ()) if str(o).strip()],
             "person_uids": [str(u).strip() for u in (chunk.get("person_uids") or ()) if str(u).strip()],
@@ -1814,19 +1816,21 @@ def _classify_match_result_temporal(
 
 def build_changes_ledger(
     *,
-    previous_dir: Optional[Path],
-    current_stories: Sequence[Mapping[str, Any]],
-    current_master_rows: Sequence[Mapping[str, Any]],
-    current_foreign_rows: Sequence[Mapping[str, Any]],
-    current_official_events: Sequence[Mapping[str, Any]],
-    current_observed_until: str,
-    current_public_rights_generation: Optional[str],
+    previous_dir: Optional[Path] = None,
+    current_stories: Sequence[Mapping[str, Any]] = (),
+    current_master_rows: Sequence[Mapping[str, Any]] = (),
+    current_foreign_rows: Sequence[Mapping[str, Any]] = (),
+    current_official_events: Sequence[Mapping[str, Any]] = (),
+    current_observed_until: str = "",
+    current_public_rights_generation: Optional[str] = None,
     current_season_stats: Sequence[Mapping[str, Any]] = (),
     current_match_results: Sequence[Mapping[str, Any]] = (),
     current_game_logs: Sequence[Mapping[str, Any]] = (),
     current_club_season_standings: Sequence[Mapping[str, Any]] = (),
     current_social_posts: Sequence[Mapping[str, Any]] = (),
     current_evidence_chunks: Sequence[Mapping[str, Any]] = (),
+    current_roster_change_events: Sequence[Mapping[str, Any]] = (),
+    has_historical_season_gamelog_backfill: bool = False,
     revocations: Sequence[Mapping[str, Any]] = (),
     deletions: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
@@ -2618,7 +2622,40 @@ def build_changes_ledger(
         and str(ch.get("chunk_id") or "").strip()
         and (previous_dir is None or str(ch.get("chunk_id") or "").strip() not in prior_chunk_ids)
     )
-    generation_kind = "BULK_HISTORICAL_INGEST" if new_chunks_count >= 100 else "INCREMENTAL"
+    has_rce_backfill = False
+    for rce in current_roster_change_events or ():
+        if not isinstance(rce, Mapping):
+            continue
+        eid = str(rce.get("event_id") or "").strip()
+        if not eid:
+            continue
+        is_hist_bf = bool(rce.get("is_historical_backfill") is True)
+        if is_hist_bf:
+            has_rce_backfill = True
+        rce_ck = "HISTORICAL_BACKFILL" if is_hist_bf else "NEWLY_OCCURRED"
+        _append_change(
+            {
+                "change_id": f"roster_change_events:{eid}",
+                "domain": "roster_change_events",
+                "item_id": eid,
+                "record_id": eid,
+                "person_uid": rce.get("person_uid"),
+                "organization_ids": [rce["organization_id"]] if rce.get("organization_id") else [],
+                "occurred_at": rce.get("event_date"),
+                "ingested_at": current_observed_until,
+                "visibility": "public_safe",
+                "epistemic_status": "OFFICIAL_FACT",
+                "change_type": "ADDED",
+                "change_kind": rce_ck,
+                "classification": rce_ck,
+                "since_generation_id": prior_generation_id,
+            }
+        )
+    generation_kind = (
+        "BULK_HISTORICAL_INGEST"
+        if (new_chunks_count >= 100 or has_rce_backfill or has_historical_season_gamelog_backfill)
+        else "INCREMENTAL"
+    )
     if previous_dir is None:
         uid_redirect_map = {}
         suppressed_anchor_bindings_count = 0

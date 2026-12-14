@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import hashlib
 import io
 import json
@@ -42,10 +43,11 @@ from .stats_bridge import (
     _validate_tar_member_name,
 )
 from .tier_guardrails import _sanitize_value_for_tier, record_visible_to_tier, stat_visible_to_tier
+from .analytics_and_packs import _AnalyticsAndPacksMixin
 from .verification_and_search import _VerificationAndSearchMixin
 
 
-class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _VerificationAndSearchMixin):
+class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _VerificationAndSearchMixin, _AnalyticsAndPacksMixin):
     """Read-only tiered knowledge dataset loaded from directory, shards, or bundle tarball."""
 
     def __init__(
@@ -93,6 +95,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         content_envelopes: Optional[List[Dict[str, Any]]] = None,
         news_articles: Optional[List[Dict[str, Any]]] = None,
         grassroots_registrations_2025: Optional[List[Dict[str, Any]]] = None,
+        external_entity_ids: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        roster_change_events: Optional[List[Dict[str, Any]]] = None,
         _from_disk_cache: bool = False,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
@@ -180,6 +184,10 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         self.content_envelopes = list(content_envelopes or [])
         self.news_articles = list(news_articles or [])
         self.grassroots_registrations_2025 = list(grassroots_registrations_2025 or [])
+        self.external_entity_ids: Dict[str, Dict[str, Any]] = {str(k): dict(v) for k, v in (external_entity_ids or {}).items() if isinstance(v, Mapping)}
+        self.roster_change_events: List[Dict[str, Any]] = [dict(r) for r in (roster_change_events or ()) if isinstance(r, Mapping)]
+        self._runtime_sqlite_path: Optional[Path] = None
+        self._runtime_sqlite_sha256: Optional[str] = None
         self.club_season_standings = list(club_season_standings or [])
         self.club_honors = dict(club_honors or {})
         if demand_ledger_path is not None:
@@ -414,6 +422,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         content_envelopes: List[Dict[str, Any]] = []
         news_articles: List[Dict[str, Any]] = []
         grassroots_registrations_2025: List[Dict[str, Any]] = []
+        ext_ids_map: Dict[str, Dict[str, Any]] = {}
+        rce_rows: List[Dict[str, Any]] = []
 
         for rel_path in sorted(files.keys()):
             data = files[rel_path]
@@ -536,6 +546,14 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 physical_combine_metrics.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("grassroots_registrations_2025.jsonl", "grassroots_registrations_2025.json"):
                 grassroots_registrations_2025.extend(_parse_json_or_jsonl_bytes(data))
+            elif fname_low == "external_entity_ids.jsonl":
+                for _er in _parse_json_or_jsonl_bytes(data):
+                    if isinstance(_er, Mapping) and _er.get("person_uid"):
+                        ext_ids_map[str(_er["person_uid"]).strip()] = dict(_er)
+            elif fname_low == "roster_change_events.jsonl":
+                rce_rows.extend(dict(_rr) for _rr in _parse_json_or_jsonl_bytes(data) if isinstance(_rr, Mapping))
+            elif "game_logs_by_season" in parent_names and fname_low.endswith(".jsonl"):
+                game_logs.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("person_relationships.jsonl", "person_relationships.json"):
                 person_relationships.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("resolver_decisions.jsonl", "resolver_decisions.json"):
@@ -694,6 +712,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             content_envelopes=content_envelopes,
             news_articles=news_articles,
             grassroots_registrations_2025=grassroots_registrations_2025,
+            external_entity_ids=ext_ids_map,
+            roster_change_events=rce_rows,
             verified_evidence_shas=(
                 v_shas | {
                     str(s).strip().lower()
@@ -776,6 +796,10 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             files, manifest, blob, local_output=root.parent if root.name == "shards" else None,
             demand_ledger_path=demand_ledger_path, clubs=clubs, shard_dir=root,
         )
+        if isinstance(files, dict):
+            files.clear()
+        del files, blob, manifest
+        gc.collect()
         dataset.record_loaded_supply()
         return dataset
 
@@ -810,6 +834,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             audited_shards=instance_attested,
             from_engine_shard=True,
         )
+        if isinstance(files, dict):
+            files.clear()
+        del files
         dataset.instance_attested = bool(instance_attested)
         if legacy_public_attested and not instance_attested:
             dataset.audited_shards = True
@@ -820,6 +847,20 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         if not dataset.public_rights_current():
             raise ValueError("PUBLIC_SCOPE_BLOCKED")
         dataset.shard_club_count = len(set(clubs)) if clubs else len(manifest.get("shards") or {})
+        expected_sq_sha = manifest.get("runtime_index_sha256")
+        sq_base = Path(local_output) if local_output is not None else (Path(shard_dir).parent if shard_dir is not None else None)
+        sq_candidate = (sq_base / "runtime_index.sqlite3") if sq_base is not None else None
+        if sq_candidate is not None and (sq_candidate.is_file() or expected_sq_sha):
+            from ..runtime_sqlite import verify_and_open_runtime_sqlite_ro
+
+            if sq_candidate.is_file():
+                _conn = verify_and_open_runtime_sqlite_ro(sq_candidate, expected_sha256=expected_sq_sha)
+                _conn.close()
+                dataset._runtime_sqlite_path = sq_candidate
+                dataset._runtime_sqlite_sha256 = str(expected_sq_sha) if expected_sq_sha else None
+            elif expected_sq_sha and local_output is not None:
+                raise ValueError("RUNTIME_INDEX_SHA256_MISMATCH")
+        gc.collect()
         return dataset
 
     def public_rights_current(self) -> bool:
@@ -921,6 +962,10 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             "read_evidence": "ATTRIBUTED_STATEMENT",
             "list_changes": "FACT",
             "get_game_dossier": "MIXED_FACT_AND_STATEMENT",
+            "get_player_form": "FACT",
+            "get_team_profile": "FACT",
+            "get_research_pack": "MIXED_FACT_AND_STATEMENT",
+            "resolve_assertions": "FACT",
         }.get(tool_name, "FACT")
         out.setdefault("epistemic_status", default_ep)
         out.setdefault("truncated", bool(out.get("next_cursor") is not None))
@@ -963,6 +1008,10 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             "read_evidence": self.tool_read_evidence,
             "list_changes": self.tool_list_changes,
             "get_game_dossier": self.tool_get_game_dossier,
+            "get_player_form": self.tool_get_player_form,
+            "get_team_profile": self.tool_get_team_profile,
+            "get_research_pack": self.tool_get_research_pack,
+            "resolve_assertions": self.tool_resolve_assertions,
         }
         handler = dispatch.get(tool_name)
         if handler is None or (tool_name == "query_official_events" and not self.supports_official_events):

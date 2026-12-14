@@ -976,6 +976,40 @@ def _is_chronicler_person(person: Mapping[str, Any]) -> bool:
     return role in CHRONICLER_ROLES
 
 
+def _render_external_ids_html(person: Mapping[str, Any]) -> str:
+    ext = person.get("external_entity_ids")
+    if not isinstance(ext, Mapping):
+        ext = {}
+    items: List[str] = []
+    for label, key in (
+        ("Wikidata", "wikidata_qid"),
+        ("国籍", "nationality"),
+        ("出生地", "birth_place"),
+        ("FIBA 编号", "fiba_id"),
+        ("RealGM 编号", "realgm_id"),
+        ("Proballers 编号", "proballers_id"),
+        ("Basketball-Reference 编号", "basketball_reference_id"),
+    ):
+        val = str(ext.get(key) or "").strip()
+        if val:
+            items.append(f"<li><strong>{label}</strong>：{html.escape(val)}</li>")
+    body = "<ul>" + "".join(items) + "</ul>" if items else "<p>暂无已核验跨库外部编号记录。</p>"
+    return f'<section class="external-ids"><h2>跨库外部编号 / 国籍出生地</h2>{body}</section>'
+
+
+def _render_roster_events_html(events: Sequence[Mapping[str, Any]]) -> str:
+    items: List[str] = []
+    for ev in events or ():
+        if not isinstance(ev, Mapping):
+            continue
+        edate = html.escape(str(ev.get("event_date") or "待核实"))
+        etype = html.escape(str(ev.get("event_type") or "注册事件"))
+        summary = html.escape(str(ev.get("summary") or etype))
+        items.append(f"<li><span>{edate}</span> · <strong>{etype}</strong>：{summary}</li>")
+    body = "<ul>" + "".join(items) + "</ul>" if items else "<p>暂无已核验注册及人员事件记录。</p>"
+    return f'<section class="roster-events"><h2>注册及人员事件时间线</h2>{body}</section>'
+
+
 def _render_wiki_infobox(
     person: Mapping[str, Any],
     *,
@@ -1005,7 +1039,7 @@ def _render_wiki_infobox(
         rows.append(("身份", "媒体记录者"))
     else:
         _add("英文名", bio_map.get("english_name") or reg_map.get("player_name_en"))
-        _add("出生日期", bio_map.get("birth_date"))
+        _add("出生日期", bio_map.get("birth_date") or person.get("birth_date"))
         from .mcp_domains.roster_and_origins import format_person_origins
 
         _html_origins = format_person_origins(p_sub, bio_map, tier="public")
@@ -1496,6 +1530,9 @@ def build_public_site(
                 "lead_plain_text": lead_plain,
                 "projected_stories": list(pcard.get("projected_stories") or ()),
                 "person": dict(person_sub) if person_sub else {},
+                "birth_date": pcard.get("birth_date"),
+                "external_entity_ids": dict(pcard.get("external_entity_ids") or {}) if isinstance(pcard.get("external_entity_ids"), Mapping) else {},
+                "roster_change_events": list(pcard.get("roster_change_events") or ()),
             }
         )
 
@@ -1626,10 +1663,14 @@ def build_public_site(
             f"  {infobox_html}\n"
             "</header>"
         )
+        p_ext_html = _render_external_ids_html(person)
+        p_rce_html = _render_roster_events_html(person.get("roster_change_events") or ())
         p_article_html = (
             '<article class="card-body">\n'
             f"{p_masthead}\n"
             f"{p_body_html}\n"
+            f"{p_ext_html}\n"
+            f"{p_rce_html}\n"
             f"{p_ref_bar}\n"
             "</article>"
         )
@@ -1712,7 +1753,7 @@ def build_public_site(
         job_title = format_role_zh(raw_job_title) if raw_job_title else ""
         if _is_displayable_infobox_value(job_title):
             person_json_ld["jobTitle"] = job_title
-        birth_date = str(bio_map.get("birth_date") or "").strip()
+        birth_date = str(bio_map.get("birth_date") or person.get("birth_date") or "").strip()
         if _is_displayable_infobox_value(birth_date):
             person_json_ld["birthDate"] = birth_date
         from .common import coerce_int_metric
@@ -1737,6 +1778,9 @@ def build_public_site(
                 for c in person["citations"]
                 if c.get("url") or c.get("label")
             ]
+        _p_bday_ld = str(bio_map.get("birth_date") or person.get("birth_date") or "").strip()
+        if _is_displayable_infobox_value(_p_bday_ld):
+            person_json_ld["birthDate"] = _p_bday_ld
         if p_obs:
             person_json_ld["dateModified"] = p_obs
             person_json_ld["additionalProperty"] = [
@@ -1929,6 +1973,7 @@ def build_multi_club_public_site(
     freshness_notice: Optional[str] = None,
     local_archive_viewer: bool = True,
     evidence_search_dirs: Optional[Sequence[Path | str]] = None,
+    reusable_person_html: Optional[Mapping[str, Path | str]] = None,
 ) -> Dict[str, Any]:
     """Build a multi-club PUBLIC_SAFE static site with a shared lifetime `persons/pers-*.html` pool."""
     if not isinstance(club_entries, Sequence) or isinstance(club_entries, (str, bytes)) or not club_entries:
@@ -2027,6 +2072,9 @@ def build_multi_club_public_site(
                 "lead_plain_text": lead_plain,
                 "projected_stories": list(pcard.get("projected_stories") or ()),
                 "person": dict(person_sub) if person_sub else {},
+                "birth_date": pcard.get("birth_date"),
+                "external_entity_ids": dict(pcard.get("external_entity_ids") or {}) if isinstance(pcard.get("external_entity_ids"), Mapping) else {},
+                "roster_change_events": list(pcard.get("roster_change_events") or ()),
             }
         )
 
@@ -2086,6 +2134,7 @@ def build_multi_club_public_site(
             "historical_members": [
                 p for p in roster_persons if p["person_uid"] in historical
             ],
+            "roster_change_events": list(club_card.get("roster_change_events") or ()),
         }
         validated_clubs.append(c_info)
         for tok in (org_id, club_name, short_name, org_slug):
@@ -2278,12 +2327,14 @@ def build_multi_club_public_site(
             if c_nav_items
             else ""
         )
+        c_events_html = _render_roster_events_html(c_info.get("roster_change_events") or ())
         c_article_html = (
             '<article class="card-body">\n'
             f"{c_masthead}\n"
             f"{c_signal_row}\n"
             f"{c_filters_html}\n"
             f"{c_body_html}\n"
+            f"{c_events_html}\n"
             f"{c_ref_bar}\n"
             "</article>"
         )
@@ -2314,9 +2365,42 @@ def build_multi_club_public_site(
 
     # 4. Render shared lifetime person pages at persons/<slug>.html
     rendered_persons: List[Tuple[Dict[str, Any], str]] = []
+    reused_person_uids: List[str] = []
     stories_for_rel = list(story_records or ())
     shared_person_links = _build_person_entity_links(validated_persons, href_prefix="")
+    _base_valid_paths = {
+        "index.html",
+        *(f"clubs/{c['org_slug']}/index.html" for c in validated_clubs),
+        *(f"clubs/{c['org_slug']}.html" for c in validated_clubs),
+        *(f"persons/{p['slug']}.html" for p in validated_persons),
+    }
     for person in validated_persons:
+        _reuse_src = (reusable_person_html or {}).get(person["person_uid"])
+        if _reuse_src is not None:
+            _reuse_path = Path(_reuse_src)
+            if _reuse_path.is_file() and not _reuse_path.is_symlink():
+                _p_dedup_cites, _ = _deduplicate_citations_with_remap(person["citations"])
+                for _p_item in _p_dedup_cites:
+                    _register_source_entry(_p_item, person["person_name"])
+                _cand_html = _reuse_path.read_text(encoding="utf-8")
+                _cur_valid = _base_valid_paths | {
+                    *(f"sources/{slug}.html" for slug in sources_registry),
+                    *(f"sources/raw/{pdf_name}" for pdf_name in raw_pdfs_to_copy),
+                }
+                _links_ok = True
+                for _href in re.findall(r'href="([^"#]+)"', _cand_html):
+                    if _href.startswith(("http://", "https://", "mailto:", "../assets/")):
+                        continue
+                    _res_href = _href[3:] if _href.startswith("../") else f"persons/{_href}"
+                    if _res_href not in _cur_valid:
+                        _links_ok = False
+                        break
+                if _links_ok:
+                    _verify_public_text_strict(_cand_html, label=f"persons/{person['slug']}.html")
+                    _assert_no_redacted_links(_cand_html, label=f"persons/{person['slug']}.html")
+                    rendered_persons.append((person, _cand_html))
+                    reused_person_uids.append(str(person["person_uid"]))
+                    continue
         p_obs = resolved_observed_until or person["observed_until"]
         p_is_wiki_v241 = person["card_style"] == "wiki_v241"
         p_sub = person.get("person") or {}
@@ -2389,9 +2473,13 @@ def build_multi_club_public_site(
             f"  {infobox_html}\n"
             "</header>"
         )
+        p_ext_html = _render_external_ids_html(person)
+        p_rce_html = _render_roster_events_html(person.get("roster_change_events") or ())
         p_article_html = (
             '<article class="card-body">\n'
             f"{p_masthead}\n"
+            f"{p_ext_html}\n"
+            f"{p_rce_html}\n"
             f"{p_body_html}\n"
             f"{p_ref_bar}\n"
             "</article>"
@@ -2709,6 +2797,8 @@ def build_multi_club_public_site(
         "index_path": str(index_path),
         "css_path": str(css_path),
         "sitemap_path": str(sitemap_path),
+        "reused_person_uids": reused_person_uids,
+        "reused_person_count": len(reused_person_uids),
         "llms_txt_path": str(llms_txt_path),
         "broken_links_count": broken_links_count,
         "broken_internal_links": broken_links_count,

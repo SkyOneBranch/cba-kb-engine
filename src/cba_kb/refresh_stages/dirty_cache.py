@@ -1,0 +1,402 @@
+"""Pre-bucketed refresh indexes and per-person SHA-256 dirty-cache reuse (REQ-275 ENG-275-E1)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+DIRTY_CACHE_FILENAME = "person_dirty_hashes.json"
+
+
+def _norm_key(val: Any) -> str:
+    return str(val or "").strip().casefold()
+
+
+def build_person_prebuckets(
+    *,
+    master_rows: Sequence[Mapping[str, Any]] = (),
+    public_games: Sequence[Mapping[str, Any]] = (),
+    public_stats: Sequence[Mapping[str, Any]] = (),
+    stories: Sequence[Mapping[str, Any]] = (),
+    social_posts: Sequence[Mapping[str, Any]] = (),
+    withheld_anomalies: Sequence[Mapping[str, Any]] = (),
+    external_entity_ids: Sequence[Mapping[str, Any]] = (),
+    roster_change_events: Sequence[Mapping[str, Any]] = (),
+) -> Dict[str, Any]:
+    """Build O(M) one-pass by_person_uid and by_name memory dictionaries before the person loop."""
+    master_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    master_by_name: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in master_rows or ():
+        if not isinstance(row, Mapping):
+            continue
+        r = dict(row)
+        uid = str(r.get("person_uid") or r.get("player_uid") or "").strip()
+        if uid:
+            master_by_uid[uid].append(r)
+        for nk in ("player", "player_name", "canonical_name"):
+            nv = _norm_key(r.get(nk))
+            if nv:
+                master_by_name[nv].append(r)
+
+    games_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    games_by_name: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in public_games or ():
+        if not isinstance(row, Mapping):
+            continue
+        r = dict(row)
+        uid = str(r.get("person_uid") or r.get("player_uid") or "").strip()
+        if uid:
+            games_by_uid[uid].append(r)
+        nv = _norm_key(r.get("player_name"))
+        if nv:
+            games_by_name[nv].append(r)
+
+    stats_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    stats_by_name: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in public_stats or ():
+        if not isinstance(row, Mapping):
+            continue
+        r = dict(row)
+        uid = str(r.get("person_uid") or r.get("player_uid") or "").strip()
+        if uid:
+            stats_by_uid[uid].append(r)
+        nv = _norm_key(r.get("player_name"))
+        if nv:
+            stats_by_name[nv].append(r)
+
+    stories_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in stories or ():
+        if not isinstance(row, Mapping):
+            continue
+        r = dict(row)
+        for pt in r.get("participants") or ():
+            if isinstance(pt, Mapping) and pt.get("person_uid"):
+                stories_by_uid[str(pt["person_uid"]).strip()].append(r)
+
+    social_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in social_posts or ():
+        if not isinstance(row, Mapping):
+            continue
+        r = dict(row)
+        uid = str(r.get("person_uid") or "").strip()
+        if uid:
+            social_by_uid[uid].append(r)
+
+    anomalies_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in withheld_anomalies or ():
+        if not isinstance(row, Mapping):
+            continue
+        r = dict(row)
+        uid = str(r.get("person_uid") or r.get("entity_id") or "").strip()
+        if uid:
+            anomalies_by_uid[uid].append(r)
+
+    ext_ids_by_uid: Dict[str, Dict[str, Any]] = {}
+    for row in external_entity_ids or ():
+        if not isinstance(row, Mapping):
+            continue
+        uid = str(row.get("person_uid") or "").strip()
+        if uid:
+            ext_ids_by_uid[uid] = dict(row)
+
+    rce_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    rce_by_org: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in roster_change_events or ():
+        if not isinstance(row, Mapping):
+            continue
+        r = dict(row)
+        uid = str(r.get("person_uid") or "").strip()
+        oid = str(r.get("organization_id") or "").strip()
+        if uid:
+            rce_by_uid[uid].append(r)
+        if oid:
+            rce_by_org[oid].append(r)
+
+    return {
+        "master_by_uid": master_by_uid,
+        "master_by_name": master_by_name,
+        "games_by_uid": games_by_uid,
+        "games_by_name": games_by_name,
+        "stats_by_uid": stats_by_uid,
+        "stats_by_name": stats_by_name,
+        "stories_by_uid": stories_by_uid,
+        "social_by_uid": social_by_uid,
+        "anomalies_by_uid": anomalies_by_uid,
+        "ext_ids_by_uid": ext_ids_by_uid,
+        "rce_by_uid": rce_by_uid,
+        "rce_by_org": rce_by_org,
+    }
+
+
+def build_site_display_digest(
+    *,
+    persons: Sequence[Mapping[str, Any]],
+    clubs: Sequence[Mapping[str, Any]],
+    freshness_notice: str = "",
+    local_archive_viewer: bool = True,
+) -> str:
+    """Digest of site-wide entity display names and notices that can appear in linked person HTML."""
+    payload = {
+        "freshness_notice": str(freshness_notice or ""),
+        "local_archive_viewer": bool(local_archive_viewer),
+        "persons": sorted(
+            (str(p.get("person_uid") or "").strip(), str(p.get("canonical_name") or "").strip())
+            for p in (persons or ())
+            if isinstance(p, Mapping) and p.get("person_uid")
+        ),
+        "clubs": sorted(
+            (
+                str(c.get("organization_id") or "").strip(),
+                str(c.get("canonical_name") or "").strip(),
+                str(c.get("short_name") or "").strip(),
+            )
+            for c in (clubs or ())
+            if isinstance(c, Mapping) and c.get("organization_id")
+        ),
+    }
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def compute_person_dirty_hash(
+    person_uid: str,
+    *,
+    person_record: Optional[Mapping[str, Any]],
+    bio_profile: Optional[Mapping[str, Any]],
+    prebuckets: Mapping[str, Any],
+    observed_until: str,
+    target_season: str,
+    site_display_digest: str = "",
+    card_markdown: str = "",
+    card_citations: Optional[Sequence[Any]] = None,
+) -> str:
+    """Compute deterministic SHA-256 fingerprint of a person's refresh & cross-link display inputs."""
+    payload = {
+        "person_uid": person_uid,
+        "observed_until": observed_until,
+        "target_season": target_season,
+        "site_display_digest": site_display_digest,
+        "card_markdown_sha256": hashlib.sha256(str(card_markdown or "").encode("utf-8")).hexdigest(),
+        "card_citations_sha256": hashlib.sha256(
+            json.dumps(list(card_citations or ()), ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest(),
+        "person": person_record or {},
+        "bio": bio_profile or {},
+        "master": prebuckets.get("master_by_uid", {}).get(person_uid, []),
+        "games": prebuckets.get("games_by_uid", {}).get(person_uid, []),
+        "stats": prebuckets.get("stats_by_uid", {}).get(person_uid, []),
+        "stories": prebuckets.get("stories_by_uid", {}).get(person_uid, []),
+        "social": prebuckets.get("social_by_uid", {}).get(person_uid, []),
+        "anomalies": prebuckets.get("anomalies_by_uid", {}).get(person_uid, []),
+        "external_entity_ids": prebuckets.get("ext_ids_by_uid", {}).get(person_uid, {}),
+        "roster_change_events": prebuckets.get("rce_by_uid", {}).get(person_uid, []),
+    }
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def load_previous_dirty_hashes(previous_dir: Optional[Path]) -> Dict[str, str]:
+    if previous_dir is None:
+        return {}
+    path = Path(previous_dir) / DIRTY_CACHE_FILENAME
+    if not path.is_file() or path.is_symlink():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(doc, Mapping) and isinstance(doc.get("hashes"), Mapping):
+            return {str(k): str(v) for k, v in doc["hashes"].items()}
+    except (OSError, ValueError):
+        return {}
+    return {}
+
+
+def save_dirty_hashes(out_dir: Path, hashes: Mapping[str, str]) -> None:
+    path = Path(out_dir) / DIRTY_CACHE_FILENAME
+    path.write_text(
+        json.dumps({"schema": "cba-kb.person-dirty-hashes.v1", "hashes": dict(sorted(hashes.items()))}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def collect_reusable_person_html(
+    cur_hashes: Mapping[str, str],
+    prev_hashes: Mapping[str, str],
+    previous_dir: Optional[Path],
+) -> Dict[str, Path]:
+    """Return {person_uid: prev_html_path} for unchanged persons with an existing HTML artifact."""
+    if previous_dir is None or not cur_hashes or not prev_hashes:
+        return {}
+    persons_dir = Path(previous_dir) / "public_site" / "persons"
+    if not persons_dir.is_dir() or persons_dir.is_symlink():
+        return {}
+    reusable: Dict[str, Path] = {}
+    for uid, ch in cur_hashes.items():
+        if not ch or prev_hashes.get(uid) != ch:
+            continue
+        src_html = persons_dir / f"{uid.lower()}.html"
+        if src_html.is_file() and not src_html.is_symlink():
+            reusable[uid] = src_html
+    return reusable
+
+
+def resolve_public_birth_date(
+    person_uid: str,
+    person_record: Optional[Mapping[str, Any]],
+    raw_bio: Optional[Mapping[str, Any]],
+    prebuckets: Mapping[str, Any],
+) -> Optional[str]:
+    """Resolve validated public YYYY-MM-DD birth_date (youth <18 kept; PERS-GRASS & restricted bio blocked)."""
+    uid = str(person_uid or "").strip()
+    if not uid or uid.upper().startswith("PERS-GRASS-"):
+        return None
+    anoms = prebuckets.get("anomalies_by_uid", {}).get(uid, ())
+    if any(isinstance(a, Mapping) and str(a.get("field") or "") == "birth_date" for a in anoms):
+        return None
+    bio = raw_bio if isinstance(raw_bio, Mapping) else {}
+    bio_rights = bio.get("rights") if isinstance(bio.get("rights"), Mapping) else {}
+    bio_vis = bio.get("visibility")
+    bio_bday = bio.get("birth_date") if (bio_rights.get("public_export_allowed") is True and bio_vis in (None, "public_safe")) else None
+    master_bday = next(
+        (str(mr.get("birth_date") or "").strip() for mr in prebuckets.get("master_by_uid", {}).get(uid, ()) if isinstance(mr, Mapping) and mr.get("birth_date")),
+        None,
+    )
+    reg_bday = (person_record or {}).get("birth_date") if isinstance(person_record, Mapping) else None
+    eff = reg_bday or master_bday or bio_bday
+    if isinstance(eff, str) and len(eff.strip()) == 10 and eff.strip()[:4].isdigit() and 1940 <= int(eff.strip()[:4]) <= 2025:
+        return eff.strip()
+    return None
+
+
+def try_reuse_person_html(
+    person_uid: str,
+    *,
+    current_hash: str,
+    prev_hashes: Mapping[str, str],
+    previous_dir: Optional[Path],
+    public_site_root: Path,
+) -> bool:
+    """Reuse unchanged person HTML artifact from previous_dir when SHA-256 matches."""
+    if previous_dir is None or not current_hash:
+        return False
+    if prev_hashes.get(person_uid) != current_hash:
+        return False
+    fname = f"{person_uid.lower()}.html"
+    src_html = Path(previous_dir) / "public_site" / "persons" / fname
+    if not src_html.is_file() or src_html.is_symlink():
+        return False
+    dst_dir = Path(public_site_root) / "persons"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_html, dst_dir / fname)
+    return True
+
+
+def load_optional_jsonl_rows(base_dir: Path, filename: str) -> List[Dict[str, Any]]:
+    path = Path(base_dir) / filename
+    if not path.is_file() or path.is_symlink():
+        return []
+    rows: List[Dict[str, Any]] = []
+    for ln in path.read_text(encoding="utf-8").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, Mapping):
+            rows.append(dict(obj))
+    return rows
+
+
+def load_cross_season_game_logs(base_dir: Path) -> Tuple[List[Dict[str, Any]], bool]:
+    """Load optional game_logs_by_season/<season>.jsonl files; return (rows, has_backfill)."""
+    folder = Path(base_dir) / "game_logs_by_season"
+    if not folder.is_dir() or folder.is_symlink():
+        return ([], False)
+    rows: List[Dict[str, Any]] = []
+    for path in sorted(folder.glob("*.jsonl")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        for ln in path.read_text(encoding="utf-8").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(obj, Mapping):
+                rows.append(dict(obj))
+    return (rows, len(rows) > 0)
+
+
+def _parse_jsonl_bytes(blob: bytes) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for ln in blob.decode("utf-8", errors="replace").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, Mapping):
+            rows.append(dict(obj))
+    return rows
+
+
+def stage_v31_optional_inputs(
+    files: Mapping[str, bytes],
+    staging_dir: Path,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """Load and stage optional v3.1 inputs (external_entity_ids, roster_change_events, game_logs_by_season)."""
+    ext_rows: List[Dict[str, Any]] = []
+    rce_rows: List[Dict[str, Any]] = []
+    cross_gl: List[Dict[str, Any]] = []
+
+    if "external_entity_ids.jsonl" in files:
+        ext_rows = _parse_jsonl_bytes(files["external_entity_ids.jsonl"])
+        (staging_dir / "external_entity_ids.jsonl").write_bytes(files["external_entity_ids.jsonl"])
+    if "roster_change_events.jsonl" in files:
+        rce_rows = _parse_jsonl_bytes(files["roster_change_events.jsonl"])
+        (staging_dir / "roster_change_events.jsonl").write_bytes(files["roster_change_events.jsonl"])
+    for rel, blob in sorted(files.items()):
+        if rel.startswith("game_logs_by_season/") and rel.endswith(".jsonl"):
+            cross_gl.extend(_parse_jsonl_bytes(blob))
+            dst = staging_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+    return (ext_rows, rce_rows, cross_gl, len(cross_gl) > 0)
+
+
+def finalize_runtime_sqlite_and_manifest(
+    out_dir: Path,
+    shards_dir: Path,
+    *,
+    attestation_key: Optional[bytes],
+    evidence_docs: Sequence[Mapping[str, Any]],
+    game_logs: Sequence[Mapping[str, Any]],
+    roster_events: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Build immutable runtime_index.sqlite3 in out_dir and record its SHA-256 in shard_manifest.json."""
+    from ..club_sharding import _attestation
+    from ..common import atomic, canonical_json_bytes
+    from ..runtime_sqlite import build_runtime_sqlite_index
+
+    meta = build_runtime_sqlite_index(
+        out_dir,
+        evidence_docs=evidence_docs,
+        game_logs=game_logs,
+        roster_events=roster_events,
+    )
+    manifest_path = shards_dir / "shard_manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["runtime_index_sha256"] = meta["runtime_index_sha256"]
+        if attestation_key is not None:
+            manifest["engine_attestation"] = _attestation(manifest, attestation_key)
+        atomic(manifest_path, canonical_json_bytes(manifest) + b"\n")
+    return meta

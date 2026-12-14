@@ -1294,4 +1294,4 @@ def test_t270_06_deterministic_comparisons_4_closure_details_and_modularity_ceil
         assert len(py_file.read_text(encoding="utf-8").splitlines()) <= 1500
     for py_file in (SRC_PKG / "mcp_domains").glob("*.py"):
         assert len(py_file.read_text(encoding="utf-8").splitlines()) <= 1200
-    assert len(TIERED_TOOL_DEFINITIONS) == 11
+    assert len(TIERED_TOOL_DEFINITIONS) == 15
