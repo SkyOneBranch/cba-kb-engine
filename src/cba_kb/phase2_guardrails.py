@@ -439,13 +439,35 @@ def resolve_ten_year_master_row_bridges(
         "CONFIRMED_SAME_PERSON",
         "MINT_HISTORICAL_SEED_AND_BRIDGE",
         "BRIDGE_EXISTING_PERS",
+        "BRIDGE_TO_EXISTING_PERSON",
     })
+
+    expanded_rows: List[Dict[str, Any]] = []
+    for raw_r in resolver_decisions or ():
+        if not isinstance(raw_r, Mapping):
+            continue
+        r_copy = dict(raw_r)
+        if not r_copy.get("record_key") and r_copy.get("source_row_key"):
+            r_copy["record_key"] = r_copy["source_row_key"]
+        if not r_copy.get("decision_id") and r_copy.get("candidate_id"):
+            r_copy["decision_id"] = r_copy["candidate_id"]
+        if not r_copy.get("target_uid") and r_copy.get("target_person_uid"):
+            r_copy["target_uid"] = r_copy["target_person_uid"]
+        if not r_copy.get("record_key") and isinstance(r_copy.get("member_record_keys"), (list, tuple)):
+            base_did = str(r_copy.get("decision_id") or "").strip()
+            for idx_m, mrk in enumerate(r_copy["member_record_keys"]):
+                if isinstance(mrk, str) and mrk.strip():
+                    sub = dict(r_copy)
+                    sub["record_key"] = mrk.strip()
+                    if base_did:
+                        sub["decision_id"] = base_did if len(r_copy["member_record_keys"]) == 1 else f"{base_did}:{idx_m}"
+                    expanded_rows.append(sub)
+        else:
+            expanded_rows.append(r_copy)
 
     active: Dict[str, Dict[str, Any]] = {}
     verified_revoked_rks: Set[str] = set()
-    for row in resolver_decisions or ():
-        if not isinstance(row, Mapping):
-            continue
+    for row in expanded_rows:
         scope_raw = row.get("bridge_scope")
         dec_raw = row.get("decision")
         if not isinstance(scope_raw, str) or scope_raw.strip().upper() not in _ALLOWED_SCOPES:
@@ -453,7 +475,8 @@ def resolve_ten_year_master_row_bridges(
         if not isinstance(dec_raw, str) or dec_raw.strip().upper() not in _ALLOWED_DECISIONS:
             continue
         scope_u = scope_raw.strip().upper()
-        dec_u = dec_raw.strip().upper()
+        dec_u = "BRIDGE_EXISTING_PERS" if dec_raw.strip().upper() == "BRIDGE_TO_EXISTING_PERSON" else dec_raw.strip().upper()
+        row["decision"] = dec_u
         did_raw = row.get("decision_id")
         rk_raw = row.get("record_key")
         dst_raw = row.get("target_uid")

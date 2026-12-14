@@ -123,7 +123,7 @@ def handle_mcp_http_request(
             json.dumps(health_payload, ensure_ascii=False).encode("utf-8"),
         )
 
-    if clean_path == "/internal/reload-shards":
+    if clean_path in ("/internal/reload-shards", "/internal/reload"):
         if verb != "POST":
             return (
                 405,

@@ -225,10 +225,16 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
 
     public_stats = [project_public_stat_row(row) for row in norm_season if stat_visible_to_tier(row, "public")]
     public_games = [project_public_stat_row(row) for row in norm_games if stat_visible_to_tier(row, "public")]
+    _staged_rdec = load_optional_jsonl_rows(staging, "resolver_decisions.jsonl") if "load_optional_jsonl_rows" in dir() else []
+    if not _staged_rdec and (staging / "resolver_decisions.jsonl").is_file():
+        for _rln in (staging / "resolver_decisions.jsonl").read_text(encoding="utf-8").splitlines():
+            if _rln.strip():
+                _staged_rdec.append(json.loads(_rln))
     _prebuckets = build_person_prebuckets(
         master_rows=master_rows, public_games=public_games, public_stats=public_stats,
         stories=stories, social_posts=social_posts, withheld_anomalies=withheld_anomalies_all,
         external_entity_ids=_ext_id_rows, roster_change_events=_rce_rows,
+        resolver_decisions=_staged_rdec,
     )
     _prev_dir_for_cache = ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else (previous if previous.is_dir() else None)
     _prev_dirty_hashes = load_previous_dirty_hashes(_prev_dir_for_cache)
@@ -316,7 +322,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         _built_uid = str(pcard.get("person_uid") or "").strip()
         if _built_uid and not _built_uid.upper().startswith("PERS-GRASS-"):
             _bio_rec = _bio_by_uid.get(_built_uid) or {}
-            _eff_bday = resolve_public_birth_date(_built_uid, registry_by_uid.get(_built_uid), _bio_rec, _prebuckets)
+            _eff_bday = resolve_public_birth_date(_built_uid, registry_by_uid.get(_built_uid), _bio_rec, _prebuckets, observed_until=observed_until)
             if _eff_bday:
                 pcard["birth_date"] = _eff_bday
                 if isinstance(pcard.get("bio_profile"), dict) and not pcard["bio_profile"].get("birth_date"):

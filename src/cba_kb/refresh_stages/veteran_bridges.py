@@ -514,7 +514,7 @@ def apply_ten_year_veteran_bridges(
         mrow["anchoring_tier"] = "SIGNED_RESOLVER_DECISION"
         bound_count += 1
 
-        pname = str(mrow.get("player_name") or dec.get("player_name") or "").strip()
+        pname = str(mrow.get("player_name") or mrow.get("player") or dec.get("player_name") or dec.get("source_player_name") or "").strip()
         org_id = str(mrow.get("organization_id") or dec.get("organization_id") or "").strip()
         season = str(mrow.get("season") or dec.get("season") or "").strip()
         if pname:

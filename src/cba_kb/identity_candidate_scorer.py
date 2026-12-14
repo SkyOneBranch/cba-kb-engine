@@ -2,27 +2,35 @@
 
 Read-only CLI helper:
 - Track B1 (`B1_ACTIVE_BRIDGE`): scores UNDECIDED rows against known PERS-* records
-  using name, exact YYYY-MM-DD birth_date (including traceable player-clause proximity
-  injection from whitepaper `evidence_chunks.jsonl`, `grassroots_registrations_2025.jsonl`,
-  and `external_entity_ids.jsonl`), height_cm, and club timeline overlap.
+  using name, exact YYYY-MM-DD birth_date (including entity-bounded player-clause
+  extraction from whitepaper `evidence_chunks.jsonl`, `grassroots_registrations_2025.jsonl`,
+  and `external_entity_ids.jsonl` with zero cross-player bleed and multi-date ambiguity veto),
+  height_cm, and club timeline overlap.
 - Track B2 (`B2_RETIRED_SINGLE_CLUB_CLUSTER` / `B2_RETIRED_CROSS_CLUB_REVIEW`): clusters
-  remaining retired/historical UNDECIDED rows by normalized name, minting deterministic
-  `PERS-HIST-<16hex>` seed proposals only for zero-conflict single-club clusters while
-  routing cross-club homonyms or conflicting attributes to manual review.
-Emits `.draft.jsonl` with `signed_by: ""` for manual human signing; NEVER auto-merges or
-mutates `person_registry.json`.
+  remaining retired/historical UNDECIDED rows across the full league by normalized name
+  before applying `--clubs` filtering, minting deterministic `PERS-HIST-<16hex>` seed proposals
+  only for zero-conflict single-club clusters while routing cross-club homonyms or conflicting
+  attributes to manual review.
+Emits `.draft.jsonl` with `signed_by: ""` and `resolve_ten_year_master_row_bridges`-compatible
+fields for manual human signing; NEVER auto-merges or mutates `person_registry.json`.
 """
 from __future__ import annotations
 
+from datetime import date as _dt_date
 import hashlib
 import json
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
-_ISO_DATE_RE = re.compile(r"\b((?:19[5-9]\d|20[0-2]\d)-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))\b")
-_CN_DATE_RE = re.compile(r"((?:19[5-9]\d|20[0-2]\d))年(0?[1-9]|1[0-2])月(0?[1-9]|[12]\d|3[01])日")
+_ISO_DATE_RE = re.compile(r"\b((?:19[4-9]\d|20[0-2]\d)-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))\b")
+_CN_DATE_RE = re.compile(r"((?:19[4-9]\d|20[0-2]\d))年(0?[1-9]|1[0-2])月(0?[1-9]|[12]\d|3[01])日")
 _CLAUSE_SPLIT_RE = re.compile(r"[;；。\r\n]+")
+_NEXT_PERSON_BIRTH_RE = re.compile(
+    r"[，,、/|]\s*(?!(?:出生|生日|生于|身高|体重|司职|位置|号码|籍贯|民族|国籍|球衣|注册|合同|birth|dob))"
+    r"[^\s，,、：:（(0-9]{2,12}\s*(?:[（(，,\s]{0,3})(?:出生|生日|生于|(?:19|20)\d{2}[-年])",
+    re.IGNORECASE,
+)
 
 _AUTHORITATIVE_NAMES = frozenset({
     "person_registry.json",
@@ -36,11 +44,25 @@ _AUTHORITATIVE_NAMES = frozenset({
     "roster_change_events.jsonl",
     "evidence_chunks.jsonl",
     "grassroots_registrations_2025.jsonl",
+    "resolver_decisions.jsonl",
 })
 
 
 def _norm(val: Any) -> str:
     return str(val or "").strip().casefold()
+
+
+def _valid_iso_bday(ymd: str) -> Optional[str]:
+    s = str(ymd or "").strip()
+    if len(s) != 10:
+        return None
+    try:
+        d = _dt_date.fromisoformat(s)
+    except ValueError:
+        return None
+    if d < _dt_date(1940, 1, 1) or d.year > 2025:
+        return None
+    return s
 
 
 def _parse_height(val: Any) -> Optional[float]:
@@ -68,31 +90,78 @@ def _person_orgs(person: Mapping[str, Any]) -> set[str]:
     return orgs
 
 
-def _extract_dates_in_snippet(snippet: str) -> List[str]:
-    found: List[str] = []
+def _extract_dates_with_spans(snippet: str) -> List[tuple[int, int, str]]:
+    found: List[tuple[int, int, str]] = []
+    seen: set[tuple[int, str]] = set()
     for m in _ISO_DATE_RE.finditer(snippet):
-        d = m.group(1)
-        if d not in found:
-            found.append(d)
+        v = _valid_iso_bday(m.group(1))
+        if v and (m.start(), v) not in seen:
+            seen.add((m.start(), v))
+            found.append((m.start(), m.end(), v))
     for m in _CN_DATE_RE.finditer(snippet):
-        d = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-        if d not in found:
-            found.append(d)
+        cand = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        v = _valid_iso_bday(cand)
+        if v and (m.start(), v) not in seen:
+            seen.add((m.start(), v))
+            found.append((m.start(), m.end(), v))
+    found.sort(key=lambda item: item[0])
     return found
+
+
+def _truncate_at_next_entity_boundary(
+    tail: str,
+    *,
+    current_name: str,
+    known_entity_names: Sequence[str],
+) -> str:
+    """Truncate post-name snippet right before any subsequent player entity or comma-separated person entry."""
+    cut = len(tail)
+    tail_cf = tail.casefold()
+
+    # 1. Cut at any known distinct player name appearing after current_name
+    for other in known_entity_names:
+        if other == current_name or len(other) < 2:
+            continue
+        idx_o = tail_cf.find(other)
+        if idx_o >= 0 and idx_o < cut:
+            cut = idx_o
+
+    # 2. Cut at syntactic `<comma> <NextPersonName> 出生/生日/YYYY` boundary even for unknown names
+    m_next = _NEXT_PERSON_BIRTH_RE.search(tail)
+    if m_next and m_next.start() < cut:
+        cut = m_next.start()
+
+    bounded = tail[:cut]
+
+    # 3. Once the first date is captured, stop at the next comma/delimiter so subsequent list items never bleed in
+    spans = _extract_dates_with_spans(bounded)
+    if spans:
+        first_end = spans[0][1]
+        m_delim = re.search(r"[，,、/|]", bounded[first_end:])
+        if m_delim:
+            bounded = bounded[: first_end + m_delim.start()]
+    return bounded
 
 
 def extract_corroborated_birth_dates_by_name(
     *,
     target_names: Iterable[str],
+    all_entity_names: Iterable[str] = (),
     evidence_chunks: Sequence[Mapping[str, Any]] = (),
     grassroots_rows: Sequence[Mapping[str, Any]] = (),
     external_id_rows: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Extract traceable YYYY-MM-DD birth dates per normalized player name without cross-player bleed."""
+    """Extract traceable YYYY-MM-DD birth dates per normalized player name with strict entity-boundary isolation."""
     norm_targets = {_norm(n) for n in target_names if _norm(n)}
     by_name: Dict[str, List[Dict[str, Any]]] = {n: [] for n in norm_targets}
     if not norm_targets:
         return by_name
+
+    known_names = sorted(
+        norm_targets | {_norm(n) for n in (all_entity_names or ()) if len(_norm(n)) >= 2},
+        key=len,
+        reverse=True,
+    )
 
     for chunk in evidence_chunks or ():
         if not isinstance(chunk, Mapping):
@@ -111,12 +180,24 @@ def extract_corroborated_birth_dates_by_name(
                 continue
             clause_cf = clause_stripped.casefold()
             for t_name in norm_targets:
-                pos = clause_cf.find(t_name)
-                if pos < 0:
-                    continue
-                # Strict forward proximity window from matched player name within this clause
-                window = clause_stripped[pos : pos + len(t_name) + 72]
-                for bday in _extract_dates_in_snippet(window):
+                search_from = 0
+                while True:
+                    pos = clause_cf.find(t_name, search_from)
+                    if pos < 0:
+                        break
+                    name_end = pos + len(t_name)
+                    search_from = name_end
+                    raw_tail = clause_stripped[name_end : name_end + 80]
+                    window = _truncate_at_next_entity_boundary(
+                        raw_tail,
+                        current_name=t_name,
+                        known_entity_names=known_names,
+                    )
+                    dates_in_window = [d for _, _, d in _extract_dates_with_spans(window)]
+                    # Ambiguity guard: if a single bounded window still contains >1 distinct dates, skip attribution
+                    if len(set(dates_in_window)) != 1:
+                        continue
+                    bday = dates_in_window[0]
                     rec = {
                         "birth_date": bday,
                         "source_kind": "EVIDENCE_CHUNK",
@@ -132,8 +213,8 @@ def extract_corroborated_birth_dates_by_name(
         if not isinstance(gr, Mapping):
             continue
         g_name = _norm(gr.get("canonical_name") or gr.get("player") or gr.get("player_name"))
-        g_bday = str(gr.get("birth_date") or "").strip()
-        if g_name in by_name and _ISO_DATE_RE.fullmatch(g_bday):
+        g_bday = _valid_iso_bday(str(gr.get("birth_date") or "").strip())
+        if g_name in by_name and g_bday:
             rec = {
                 "birth_date": g_bday,
                 "source_kind": "GRASSROOTS_REGISTRATION",
@@ -149,8 +230,8 @@ def extract_corroborated_birth_dates_by_name(
         if not isinstance(ex, Mapping):
             continue
         e_name = _norm(ex.get("canonical_name") or ex.get("player") or ex.get("player_name"))
-        e_bday = str(ex.get("birth_date") or "").strip()
-        if e_name in by_name and _ISO_DATE_RE.fullmatch(e_bday):
+        e_bday = _valid_iso_bday(str(ex.get("birth_date") or "").strip())
+        if e_name in by_name and e_bday:
             rec = {
                 "birth_date": e_bday,
                 "source_kind": "EXTERNAL_ENTITY_ID",
@@ -186,11 +267,17 @@ def score_unresolved_identity_candidates(
         r_name = _norm(row.get("player") or row.get("player_name") or row.get("canonical_name"))
         if not r_name:
             continue
-        r_bday = str(row.get("birth_date") or "").strip()
+        r_bday = _valid_iso_bday(str(row.get("birth_date") or "").strip()) or ""
         r_height = _parse_height(row.get("height_cm"))
         r_org = str(row.get("organization_id") or "").strip()
         r_key = str(row.get("record_key") or f"UNDECIDED-{idx:04d}").strip()
         corroborated_list = [dict(c) for c in (corroborated_map.get(r_name) or ())]
+        corroborated_dates = {
+            str(c.get("birth_date") or "").strip()
+            for c in corroborated_list
+            if _valid_iso_bday(str(c.get("birth_date") or "").strip())
+        }
+        ambiguous_corroboration = len(corroborated_dates) > 1
 
         scored_for_row: List[Dict[str, Any]] = []
         for p in persons or ():
@@ -206,15 +293,28 @@ def score_unresolved_identity_candidates(
 
             bio = bio_profiles.get(uid) or {}
             ext = ext_map.get(uid) or {}
-            p_bday = str(bio.get("birth_date") or ext.get("birth_date") or p.get("birth_date") or "").strip()
+            p_bday = _valid_iso_bday(str(bio.get("birth_date") or ext.get("birth_date") or p.get("birth_date") or "").strip()) or ""
             effective_bday = r_bday
+            matched_ev_sha = ""
             if r_bday and p_bday:
                 bday_score = 0.35 if r_bday == p_bday else -0.25
-            elif not r_bday and p_bday and corroborated_list:
-                corroborated_dates = {str(c.get("birth_date") or "").strip() for c in corroborated_list}
-                if p_bday in corroborated_dates:
+            elif not r_bday and p_bday and corroborated_dates:
+                if ambiguous_corroboration:
+                    # Conflicting multi-date corroboration is held for human review with 0 boost
+                    bday_score = 0.0
+                    effective_bday = ""
+                elif p_bday in corroborated_dates:
                     bday_score = 0.35
                     effective_bday = p_bday
+                    matched_ev_sha = next(
+                        (
+                            str(c.get("evidence_raw_sha256") or "").strip()
+                            for c in corroborated_list
+                            if str(c.get("birth_date") or "").strip() == p_bday
+                            and str(c.get("evidence_raw_sha256") or "").strip()
+                        ),
+                        "",
+                    )
                 else:
                     bday_score = -0.25
             else:
@@ -233,20 +333,30 @@ def score_unresolved_identity_candidates(
             total = round(max(0.0, min(1.0, name_score + bday_score + height_score + club_score)), 4)
             if total >= min_score:
                 cand_seq += 1
+                cid = f"CAND-280-B1-{cand_seq:05d}"
+                src_pname = str(row.get("player") or row.get("player_name") or "")
                 scored_for_row.append(
                     {
-                        "candidate_id": f"CAND-280-B1-{cand_seq:05d}",
+                        "candidate_id": cid,
+                        "decision_id": cid,
                         "track": "B1_ACTIVE_BRIDGE",
-                        "decision": "BRIDGE_TO_EXISTING_PERSON",
+                        "decision": "BRIDGE_EXISTING_PERS",
                         "bridge_scope": "TEN_YEAR_MASTER_ROW",
                         "source_row_key": r_key,
-                        "source_player_name": str(row.get("player") or row.get("player_name") or ""),
+                        "record_key": r_key,
+                        "source_player_name": src_pname,
+                        "player_name": src_pname,
                         "source_season": row.get("season"),
+                        "season": row.get("season"),
                         "source_organization_id": r_org or None,
+                        "organization_id": r_org or None,
                         "effective_birth_date": effective_bday or None,
                         "corroborated_birth_dates": corroborated_list,
+                        "corroboration_ambiguous": ambiguous_corroboration,
                         "target_person_uid": uid,
+                        "target_uid": uid,
                         "target_canonical_name": str(p.get("canonical_name") or ""),
+                        "evidence_raw_sha256": matched_ev_sha,
                         "score": total,
                         "score_breakdown": {
                             "name_match": name_score,
@@ -309,6 +419,7 @@ def build_retired_identity_clusters(
         has_bday_conflict = len(bdays) > 1
         has_height_conflict = (max(heights) - min(heights) > 5.0) if len(heights) >= 2 else False
         seq += 1
+        cid = f"CAND-280-B2-{seq:05d}"
 
         if len(orgs) == 1 and not has_bday_conflict and not has_height_conflict:
             org_id = orgs[0]
@@ -317,18 +428,23 @@ def build_retired_identity_clusters(
             hist_uid = f"PERS-HIST-{seed_hex}"
             clusters.append(
                 {
-                    "candidate_id": f"CAND-280-B2-{seq:05d}",
+                    "candidate_id": cid,
+                    "decision_id": cid,
                     "track": "B2_RETIRED_SINGLE_CLUB_CLUSTER",
                     "decision": "MINT_HISTORICAL_SEED_AND_BRIDGE",
                     "bridge_scope": "TEN_YEAR_MASTER_ROW",
                     "source_player_name": display_name,
+                    "player_name": display_name,
                     "source_organization_id": org_id,
+                    "organization_id": org_id,
                     "organizations": orgs,
                     "seasons": seasons,
                     "member_record_keys": member_keys,
                     "member_count": len(member_keys),
                     "target_person_uid": hist_uid,
+                    "target_uid": hist_uid,
                     "target_canonical_name": display_name,
+                    "evidence_raw_sha256": "",
                     "score": 0.85 if len(member_keys) >= 2 else 0.75,
                     "signed_by": "",
                     "signed_at": "",
@@ -340,18 +456,22 @@ def build_retired_identity_clusters(
             reason = "CROSS_CLUB_HOMONYM" if len(orgs) > 1 else ("MISSING_ORGANIZATION" if not orgs else "ATTRIBUTE_CONFLICT")
             clusters.append(
                 {
-                    "candidate_id": f"CAND-280-B2-{seq:05d}",
+                    "candidate_id": cid,
+                    "decision_id": cid,
                     "track": "B2_RETIRED_CROSS_CLUB_REVIEW",
                     "decision": "MANUAL_SPLIT_REVIEW_REQUIRED",
                     "bridge_scope": "TEN_YEAR_MASTER_ROW",
                     "review_reason": reason,
                     "source_player_name": display_name,
+                    "player_name": display_name,
                     "source_organization_id": orgs[0] if len(orgs) == 1 else None,
+                    "organization_id": orgs[0] if len(orgs) == 1 else None,
                     "organizations": orgs,
                     "seasons": seasons,
                     "member_record_keys": member_keys,
                     "member_count": len(member_keys),
                     "target_person_uid": None,
+                    "target_uid": None,
                     "target_canonical_name": display_name,
                     "score": 0.40,
                     "signed_by": "",
@@ -401,6 +521,7 @@ def export_scored_identity_candidates_file(
 
     persons: List[Dict[str, Any]] = []
     seen_uids: set[str] = set()
+    all_known_names: set[str] = set()
     for root in search_roots:
         reg_path = root / "person_registry.json"
         if reg_path.is_file():
@@ -408,6 +529,11 @@ def export_scored_identity_candidates_file(
             for p in reg_doc.get("persons") or []:
                 if isinstance(p, Mapping):
                     uid = str(p.get("person_uid") or "").strip()
+                    if p.get("canonical_name"):
+                        all_known_names.add(_norm(p.get("canonical_name")))
+                    for al in p.get("aliases") or ():
+                        if al:
+                            all_known_names.add(_norm(al))
                     if uid and uid not in seen_uids:
                         seen_uids.add(uid)
                         persons.append(dict(p))
@@ -422,10 +548,14 @@ def export_scored_identity_candidates_file(
                 for pr in profs:
                     if isinstance(pr, Mapping) and pr.get("person_uid"):
                         bio_profiles[str(pr["person_uid"]).strip()] = dict(pr)
+                        if pr.get("canonical_name"):
+                            all_known_names.add(_norm(pr.get("canonical_name")))
             elif isinstance(profs, Mapping):
                 for k, pr in profs.items():
                     if isinstance(pr, Mapping):
                         bio_profiles[str(k).strip()] = dict(pr)
+                        if pr.get("canonical_name"):
+                            all_known_names.add(_norm(pr.get("canonical_name")))
 
     ext_ids: Dict[str, Dict[str, Any]] = {}
     ext_rows_all: List[Dict[str, Any]] = []
@@ -437,12 +567,19 @@ def export_scored_identity_candidates_file(
             if obj.get("person_uid"):
                 ext_ids.setdefault(str(obj["person_uid"]).strip(), obj)
         evidence_chunks_all.extend(_read_jsonl_if_exists(root / "evidence_chunks.jsonl"))
-        grassroots_all.extend(_read_jsonl_if_exists(root / "grassroots_registrations_2025.jsonl"))
+        for gr in _read_jsonl_if_exists(root / "grassroots_registrations_2025.jsonl"):
+            grassroots_all.append(gr)
+            gn = _norm(gr.get("canonical_name") or gr.get("player") or gr.get("player_name"))
+            if gn:
+                all_known_names.add(gn)
 
     undecided: List[Dict[str, Any]] = []
     seen_rkeys: set[str] = set()
     for root in search_roots:
         for obj in _read_jsonl_if_exists(root / "master_rows.jsonl"):
+            mn = _norm(obj.get("player") or obj.get("player_name") or obj.get("canonical_name"))
+            if mn:
+                all_known_names.add(mn)
             if str(obj.get("identity_track") or "").strip().upper() == "UNDECIDED":
                 rk = str(obj.get("record_key") or "").strip()
                 if rk and rk in seen_rkeys:
@@ -457,6 +594,7 @@ def export_scored_identity_candidates_file(
     }
     corroborated_by_name = extract_corroborated_birth_dates_by_name(
         target_names=undecided_names,
+        all_entity_names=all_known_names,
         evidence_chunks=evidence_chunks_all,
         grassroots_rows=grassroots_all,
         external_id_rows=ext_rows_all,

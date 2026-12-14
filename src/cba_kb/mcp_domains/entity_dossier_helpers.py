@@ -274,11 +274,14 @@ def build_person_dossier_payload(
             _dedup_tenures.append(dict(_t))
         _origins = format_person_origins(person, bio, tier=tier, cutoff=self._cutoff)
         _prim_club, _eng_name, _bilingual_aliases = resolve_person_primary_club_and_names(self, person, bio)
-        _bday_sum = (
+        from ..game_analytics import validate_calendar_birth_date
+
+        _raw_bday_sum = (
             (person.get("birth_date") or (bio.get("birth_date") if isinstance(bio, Mapping) else None))
             if not uid.upper().startswith("PERS-GRASS-")
             else None
         )
+        _bday_sum = validate_calendar_birth_date(_raw_bday_sum, reference_date=obs_until)
         result["summary"] = {
             "person_uid": uid,
             "canonical_name": person.get("canonical_name"),
@@ -441,10 +444,17 @@ def build_person_dossier_payload(
         if tier_allows_internal(tier)
         else [project_public_stat_row(s) for s in stats_rows]
     )
-    result["career_seasons_summary"] = compute_career_seasons_summary(projected_stats_for_summary)
+    _dossier_as_of = arguments.get("as_of") or (getattr(self._cutoff, "raw", None) if self._cutoff is not None else None)
+    _req_season = arguments.get("season")
+    result["career_seasons_summary"] = compute_career_seasons_summary(
+        projected_stats_for_summary,
+        as_of=_dossier_as_of,
+    )
     result["shot_zone_profile"] = select_primary_shot_zone_profile(
         projected_stats_for_summary,
-        season=arguments.get("season"),
+        season=_req_season,
+        explicit_season=(_req_season is not None and str(_req_season).strip() != ""),
+        as_of=_dossier_as_of,
     )
     ext_raw = dict((getattr(self, "external_entity_ids", {}) or {}).get(uid) or {})
     result["external_ids"] = {

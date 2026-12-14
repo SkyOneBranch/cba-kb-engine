@@ -1871,30 +1871,30 @@ def build_changes_ledger(
     prior_social_hashes: Dict[str, str] = {}
 
     def _norm_stat_phase_key(row: Mapping[str, Any]) -> str:
-        raw_p = (
-            row.get("competition_phase")
-            if row.get("competition_phase") is not None
-            else (row.get("phase") if row.get("phase") is not None else row.get("match_type"))
-        )
-        sp = str(raw_p if raw_p is not None else "REGULAR").strip().upper()
+        raw_p = None
+        for pk in ("competition_phase", "phase", "match_type"):
+            pv = row.get(pk)
+            if pv is not None and str(pv).strip() != "":
+                raw_p = pv
+                break
+        if raw_p is None:
+            return "UNKNOWN"
+        sp = str(raw_p).strip().upper()
         if sp in ("PLAYOFFS", "PLAYOFF", "2", "季后赛"):
             return "PLAYOFFS"
-        if sp in ("REGULAR", "REGULAR_SEASON", "1", "常规赛", ""):
+        if sp in ("REGULAR", "REGULAR_SEASON", "1", "常规赛"):
             return "REGULAR"
-        return sp
+        return f"UNKNOWN:{sp}"
 
     def _stat_item_key(row: Mapping[str, Any]) -> str:
+        person_k = str(row.get("person_uid") or row.get("player_uid") or row.get("player_name") or "").strip()
+        org_k = str(row.get("organization_id") or row.get("team_id") or row.get("club") or row.get("team_name") or "").strip()
+        season_k = str(row.get("season") or "").strip()
+        phase_k = _norm_stat_phase_key(row)
+        scope_k = str(row.get("scope") or "WHOLE_SEASON").strip().upper()
         rk = str(row.get("record_id") or row.get("record_key") or "").strip()
-        if rk:
-            return rk
-        return "|".join(
-            [
-                str(row.get("person_uid") or row.get("player_name") or "").strip(),
-                str(row.get("organization_id") or row.get("team_id") or row.get("club") or row.get("team_name") or "").strip(),
-                str(row.get("season") or "").strip(),
-                _norm_stat_phase_key(row),
-            ]
-        )
+        base = "|".join([person_k, org_k, season_k, phase_k, scope_k])
+        return f"{base}|{rk}" if rk else base
 
     def _stat_semantic_digest(row: Mapping[str, Any]) -> str:
         canonical = dict(row)
@@ -2415,7 +2415,8 @@ def build_changes_ledger(
             if not sk_s:
                 continue
             s_stat_key = f"season_stats:{sk_s}"
-            if s_stat_key in current_deleted_keys:
+            raw_rk_s = str(sr.get("record_id") or sr.get("record_key") or "").strip()
+            if s_stat_key in current_deleted_keys or (raw_rk_s and f"season_stats:{raw_rk_s}" in current_deleted_keys):
                 continue
             cur_digest = _stat_semantic_digest(sr)
             prev_digest = prior_stat_hashes.get(sk_s)

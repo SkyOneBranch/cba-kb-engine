@@ -19,6 +19,7 @@ from ..game_analytics import (
     compute_player_form,
     compute_team_profile,
     select_primary_shot_zone_profile,
+    validate_calendar_birth_date,
 )
 from ..game_stats import build_team_org_resolver, resolve_team_org_id
 from ..kc_visibility import project_public_bio
@@ -154,8 +155,16 @@ class _AnalyticsAndPacksMixin:
                 return nm
         return uid
 
-    def _decorate_player_form(self, uid: str, form: Dict[str, Any]) -> Dict[str, Any]:
-        """Attach wire v3.1 backwards-compatible aliases onto player form & inflection flags."""
+    def _decorate_player_form(
+        self,
+        uid: str,
+        form: Dict[str, Any],
+        *,
+        tier: str = "public",
+        explicit_season: Optional[str] = None,
+        as_of: Any = None,
+    ) -> Dict[str, Any]:
+        """Attach wire v3.1/v3.2 aliases & tier-aligned shot_zone_profile onto player form."""
         out = dict(form)
         pname = self._person_display_name(uid)
         out["player_name"] = pname
@@ -183,9 +192,15 @@ class _AnalyticsAndPacksMixin:
         out["form_inflection_flags"] = dec_flags
         vis_season_stats = [
             s for s in (getattr(self, "season_stats", ()) or ())
-            if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, "public")
+            if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, tier)
         ]
-        out["shot_zone_profile"] = select_primary_shot_zone_profile(vis_season_stats, season=out.get("season"))
+        has_exp_s = explicit_season is not None and str(explicit_season).strip() != ""
+        out["shot_zone_profile"] = select_primary_shot_zone_profile(
+            vis_season_stats,
+            season=explicit_season if has_exp_s else out.get("season"),
+            explicit_season=has_exp_s,
+            as_of=as_of if as_of is not None else out.get("as_of"),
+        )
         return out
 
     def _club_roster_uids(self, oid: str, season: Optional[str] = None) -> List[str]:
@@ -230,6 +245,7 @@ class _AnalyticsAndPacksMixin:
                 raise ValueError("ORGANIZATION_NOT_FOUND")
             players: List[Dict[str, Any]] = []
             all_flags: List[Dict[str, Any]] = []
+            eff_as_of = as_of or (as_of_game[0] if as_of_game else None)
             for uid in self._club_roster_uids(oid, season):
                 pf = self._decorate_player_form(
                     uid,
@@ -243,6 +259,9 @@ class _AnalyticsAndPacksMixin:
                         as_of_game=as_of_game,
                         window_games=window_games,
                     ),
+                    tier=tier,
+                    explicit_season=season,
+                    as_of=eff_as_of,
                 )
                 players.append(pf)
                 all_flags.extend(pf.get("form_inflection_flags") or ())
@@ -266,7 +285,13 @@ class _AnalyticsAndPacksMixin:
             as_of_game=as_of_game,
             window_games=window_games,
         )
-        return self._decorate_player_form(uid, raw_form)
+        return self._decorate_player_form(
+            uid,
+            raw_form,
+            tier=tier,
+            explicit_season=season,
+            as_of=as_of or (as_of_game[0] if as_of_game else None),
+        )
 
     def tool_get_team_profile(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
         oid = self._resolve_org_id_for_analytics(args.get("club") or args.get("organization_id"))
@@ -319,6 +344,9 @@ class _AnalyticsAndPacksMixin:
                     as_of_game=as_of_game,
                     window_games=5,
                 ),
+                tier=tier,
+                explicit_season=season,
+                as_of=as_of or (as_of_game[0] if as_of_game else None),
             )
             team_flags.extend(pf.get("form_inflection_flags") or ())
 
@@ -524,16 +552,14 @@ class _AnalyticsAndPacksMixin:
                 ),
                 None,
             )
-            cand_bday = bio.get("birth_date") or p.get("birth_date") or master_bday or ppv_bday
-            eff_bday: Optional[str] = None
-            if isinstance(cand_bday, str) and len(cand_bday.strip()) >= 10:
-                b_str = cand_bday.strip()[:10]
-                try:
-                    yr = int(b_str[:4])
-                    if 1940 <= yr <= 2025:
-                        eff_bday = b_str
-                except ValueError:
-                    eff_bday = None
+            anoms = [
+                a for a in (getattr(self, "withheld_anomalies", ()) or ())
+                if isinstance(a, Mapping) and str(a.get("person_uid") or a.get("entity_id") or "").strip() == person_uid
+            ]
+            bday_withheld = any(str(a.get("field") or "") == "birth_date" for a in anoms)
+            cand_bday = None if bday_withheld else (bio.get("birth_date") or p.get("birth_date") or master_bday or ppv_bday)
+            ref_horizon = as_of or getattr(self, "observed_until", None)
+            eff_bday = validate_calendar_birth_date(cand_bday, reference_date=ref_horizon)
 
             canon_name = p.get("canonical_name") or bio.get("canonical_name")
             entity_profile = {
@@ -543,7 +569,7 @@ class _AnalyticsAndPacksMixin:
                 "name": canon_name,
                 "organization_id": primary_org,
                 "club": primary_org,
-                "birth_date": eff_bday,  # Youth <18 keeps exact YYYY-MM-DD; legacy/restricted bio stripped for low tiers
+                "birth_date": eff_bday,  # Youth <18 keeps exact YYYY-MM-DD; invalid calendar or future dates rejected
                 "height_cm": bio.get("height_cm"),
                 "weight_kg": bio.get("weight_kg"),
                 "native_place": bio.get("native_place"),  # NEVER overwritten by external birth_place!
@@ -559,6 +585,10 @@ class _AnalyticsAndPacksMixin:
                 ]
                 entity_profile["physical_combine_metrics"] = combines
 
+            as_of_game_pack = self._resolve_as_of_game(args.get("as_of_game"))
+            eff_as_of = as_of or (as_of_game_pack[0] if as_of_game_pack else None)
+            has_exp_season = season is not None and str(season).strip() != ""
+
             advanced_form = self._decorate_player_form(
                 person_uid,
                 compute_player_form(
@@ -568,8 +598,12 @@ class _AnalyticsAndPacksMixin:
                     organizations=self.organizations,
                     season=season,
                     as_of=as_of,
+                    as_of_game=as_of_game_pack,
                     window_games=window_games,
                 ),
+                tier=tier,
+                explicit_season=season,
+                as_of=eff_as_of,
             )
             if advanced_form.get("season_averages", {}).get("pts") is not None:
                 claims_whitelist.append(
@@ -606,30 +640,43 @@ class _AnalyticsAndPacksMixin:
                 s for s in (getattr(self, "season_stats", ()) or ())
                 if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() == person_uid and stat_visible_to_tier(s, tier)
             ]
-            career_seasons_summary = compute_career_seasons_summary(person_sstats)
-            shot_zone_profile = select_primary_shot_zone_profile(person_sstats, season=season)
+            career_seasons_summary = compute_career_seasons_summary(person_sstats, as_of=eff_as_of)
+            shot_zone_profile = select_primary_shot_zone_profile(
+                person_sstats,
+                season=season,
+                explicit_season=has_exp_season,
+                as_of=eff_as_of,
+            )
             external_ids_block = {fk: ext.get(fk) for fk in _EXTERNAL_ID_FIELDS}
             if ext.get("source_url"):
                 external_ids_block["source_url"] = ext.get("source_url")
 
-            for c_metric, c_val in (
-                ("career_points_total", career_seasons_summary.get("career_points_total")),
-                ("career_games_played", career_seasons_summary.get("career_games_played")),
-                ("seasons_count", career_seasons_summary.get("seasons_count")),
+            has_confirmed_career = int(career_seasons_summary.get("seasons_count") or 0) > 0
+            career_claim_candidates = []
+            if has_confirmed_career:
+                if career_seasons_summary.get("points_total_complete") and career_seasons_summary.get("career_points_total") is not None:
+                    career_claim_candidates.append(("career_points_total", career_seasons_summary["career_points_total"]))
+                if career_seasons_summary.get("games_played_complete") and career_seasons_summary.get("career_games_played") is not None:
+                    career_claim_candidates.append(("career_games_played", career_seasons_summary["career_games_played"]))
+                career_claim_candidates.append(("seasons_count", career_seasons_summary["seasons_count"]))
+            for z_metric, z_val in (
                 ("rim_fg_pct", (shot_zone_profile.get("rim") or {}).get("fg_pct")),
                 ("mid_range_fg_pct", (shot_zone_profile.get("mid_range") or {}).get("fg_pct")),
                 ("three_point_fg_pct", (shot_zone_profile.get("three_point") or {}).get("fg_pct")),
             ):
-                if c_val is not None:
-                    claims_whitelist.append(
-                        {
-                            "claim_id": f"{person_uid}:{c_metric}",
-                            "entity_id": person_uid,
-                            "metric": c_metric,
-                            "value": c_val,
-                            "source_kind": "OFFICIAL_CAREER_STATS",
-                        }
-                    )
+                if z_val is not None:
+                    career_claim_candidates.append((z_metric, z_val))
+
+            for c_metric, c_val in career_claim_candidates:
+                claims_whitelist.append(
+                    {
+                        "claim_id": f"{person_uid}:{c_metric}",
+                        "entity_id": person_uid,
+                        "metric": c_metric,
+                        "value": c_val,
+                        "source_kind": "OFFICIAL_CAREER_STATS",
+                    }
+                )
         elif org_id:
             o = dict(self.by_org_id.get(org_id) or {})
             canon_name = o.get("canonical_name")
