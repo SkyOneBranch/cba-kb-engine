@@ -192,6 +192,9 @@ def _iter_upstream_health_candidate_dirs(
             sd.parent.parent / "approved",
             sd.parent / "approved",
             sd.parent.parent.parent / "approved",
+            sd.parent,
+            sd.parent / "state",
+            sd.parent.parent / "pipeline",
         ])
         try:
             sd_res = sd.resolve()
@@ -199,6 +202,9 @@ def _iter_upstream_health_candidate_dirs(
                 sd_res.parent.parent / "approved",
                 sd_res.parent / "approved",
                 sd_res.parent.parent.parent / "approved",
+                sd_res.parent,
+                sd_res.parent / "state",
+                sd_res.parent.parent / "pipeline",
             ])
         except OSError:
             pass
@@ -365,8 +371,14 @@ def probe_upstream_collector_health(
     collector_version = _parse_safe_semver(health_doc.get("collector_version"))
     if collector_version is None and runs:
         collector_version = _parse_safe_semver(runs[-1].get("collector_version"))
-    if collector_version is None and domain_slo is not None:
-        collector_version = "1.0.3"
+    if collector_version is None and isinstance(domain_slo, Mapping):
+        if (
+            domain_slo.get("media_orthogonal_net_7d") is not None
+            or domain_slo.get("distinct_media_sources_7d") is not None
+        ):
+            collector_version = "1.0.4"
+        else:
+            collector_version = "1.0.3"
     out: Dict[str, Any] = {
         "last_status": last_status,
         "consecutive_failures": consecutive_failures,

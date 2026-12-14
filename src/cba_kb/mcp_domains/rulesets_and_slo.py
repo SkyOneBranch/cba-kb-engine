@@ -388,10 +388,20 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
         shard_dir=getattr(dataset, "_shard_dir", None),
     )
     cp = getattr(dataset, "operational_checkpoint", None)
+    _dom_slo = upstream_health.get("domain_slo")
+    _inferred_col_ver = None
+    if isinstance(_dom_slo, Mapping):
+        if (
+            _dom_slo.get("media_orthogonal_net_7d") is not None
+            or _dom_slo.get("distinct_media_sources_7d") is not None
+        ):
+            _inferred_col_ver = "1.0.4"
+        else:
+            _inferred_col_ver = "1.0.3"
     collector_version = (
         _parse_safe_semver(upstream_health.get("collector_version"))
         or (_parse_safe_semver(cp.get("collector_version")) if isinstance(cp, Mapping) else None)
-        or ("1.0.3" if isinstance(upstream_health.get("domain_slo"), Mapping) else None)
+        or _inferred_col_ver
     )
     payload: Dict[str, Any] = {
         "engine_version": _engine_version,

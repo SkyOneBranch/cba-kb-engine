@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import hashlib
 import io
 import json
@@ -795,6 +796,10 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             files, manifest, blob, local_output=root.parent if root.name == "shards" else None,
             demand_ledger_path=demand_ledger_path, clubs=clubs, shard_dir=root,
         )
+        if isinstance(files, dict):
+            files.clear()
+        del files, blob, manifest
+        gc.collect()
         dataset.record_loaded_supply()
         return dataset
 
@@ -829,6 +834,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             audited_shards=instance_attested,
             from_engine_shard=True,
         )
+        if isinstance(files, dict):
+            files.clear()
+        del files
         dataset.instance_attested = bool(instance_attested)
         if legacy_public_attested and not instance_attested:
             dataset.audited_shards = True
@@ -852,6 +860,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 dataset._runtime_sqlite_sha256 = str(expected_sq_sha) if expected_sq_sha else None
             elif expected_sq_sha and local_output is not None:
                 raise ValueError("RUNTIME_INDEX_SHA256_MISMATCH")
+        gc.collect()
         return dataset
 
     def public_rights_current(self) -> bool:

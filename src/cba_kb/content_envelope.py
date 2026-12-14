@@ -123,12 +123,13 @@ def normalize_content_envelopes(
         env_id = str(raw.get("envelope_id") or raw.get("post_id") or raw.get("record_id") or "").strip()
         if not env_id:
             return
-        src_url = str(raw.get("source_url") or raw.get("url") or "").strip()
+        src_url = str(raw.get("source_url") or raw.get("canonical_url") or raw.get("url") or "").strip()
         pub_at = raw.get("published_at")
         pub_s = str(pub_at).strip() if pub_at is not None else ""
         title = str(raw.get("title") or "").strip()
         excerpt = str(
             raw.get("short_excerpt")
+            or raw.get("excerpt")
             or raw.get("summary")
             or raw.get("text")
             or raw.get("content")
@@ -210,7 +211,17 @@ def normalize_content_envelopes(
             "revoked_channels",
             "raw_full_text",
             "origin_source_key",
+            "corroborating_repost_count",
+            "repost_urls",
             "usage_rights_stage",
+            "person_uids",
+            "organization_ids",
+            "club_ids",
+            "source_id",
+            "source_name",
+            "epistemic_status",
+            "evidence_grade",
+            "authority_tier",
             "content_kind",
             "envelope_kind",
             "source_kind",

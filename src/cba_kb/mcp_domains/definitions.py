@@ -381,6 +381,8 @@ TIERED_TOOL_DEFINITIONS.extend([
             "properties": {
                 "person_uid": {"type": "string", "description": "球员唯一标识符 person_uid。"},
                 "name": {"type": "string", "description": "球员姓名或别名（未提供 person_uid 时使用）。"},
+                "club": {"type": "string", "description": "可选俱乐部名称、简称或 organization_id（未提供 person_uid/name 时返回该队在册球员批量状态）。"},
+                "organization_id": {"type": "string", "description": "可选俱乐部 organization_id 别名。"},
                 "season": {"type": "string", "description": "可选赛季，如 2026-2027。"},
                 "as_of": {"type": "string", "description": "可选因果截止日期 YYYY-MM-DD。"},
                 "as_of_game": {"type": "string", "description": "可选因果截止场次 game_id（仅纳入该场及之前的完赛记录）。"},
