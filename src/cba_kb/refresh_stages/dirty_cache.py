@@ -136,10 +136,12 @@ def build_site_display_digest(
     persons: Sequence[Mapping[str, Any]],
     clubs: Sequence[Mapping[str, Any]],
     freshness_notice: str = "",
+    local_archive_viewer: bool = True,
 ) -> str:
     """Digest of site-wide entity display names and notices that can appear in linked person HTML."""
     payload = {
         "freshness_notice": str(freshness_notice or ""),
+        "local_archive_viewer": bool(local_archive_viewer),
         "persons": sorted(
             (str(p.get("person_uid") or "").strip(), str(p.get("canonical_name") or "").strip())
             for p in (persons or ())
