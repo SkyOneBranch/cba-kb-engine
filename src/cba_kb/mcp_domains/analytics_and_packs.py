@@ -541,9 +541,8 @@ class _AnalyticsAndPacksMixin:
                     if season and str(gl.get("season") or "").strip() != season:
                         continue
                     gid = str(gl.get("game_id") or "").strip()
-                    if has_match_table:
-                        if not gid or gid not in final_matches:
-                            continue
+                    if not gid or gid not in final_matches:
+                        continue
                     gd = (_parse_iso_ymd(final_matches[gid].get("game_date")) if gid in final_matches else None) or _parse_iso_ymd(gl.get("game_date"))
                     if baseline_date and (not gd or gd <= baseline_date):
                         continue

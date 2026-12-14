@@ -131,6 +131,34 @@ def build_person_prebuckets(
     }
 
 
+def build_site_display_digest(
+    *,
+    persons: Sequence[Mapping[str, Any]],
+    clubs: Sequence[Mapping[str, Any]],
+    freshness_notice: str = "",
+) -> str:
+    """Digest of site-wide entity display names and notices that can appear in linked person HTML."""
+    payload = {
+        "freshness_notice": str(freshness_notice or ""),
+        "persons": sorted(
+            (str(p.get("person_uid") or "").strip(), str(p.get("canonical_name") or "").strip())
+            for p in (persons or ())
+            if isinstance(p, Mapping) and p.get("person_uid")
+        ),
+        "clubs": sorted(
+            (
+                str(c.get("organization_id") or "").strip(),
+                str(c.get("canonical_name") or "").strip(),
+                str(c.get("short_name") or "").strip(),
+            )
+            for c in (clubs or ())
+            if isinstance(c, Mapping) and c.get("organization_id")
+        ),
+    }
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
 def compute_person_dirty_hash(
     person_uid: str,
     *,
@@ -139,12 +167,20 @@ def compute_person_dirty_hash(
     prebuckets: Mapping[str, Any],
     observed_until: str,
     target_season: str,
+    site_display_digest: str = "",
+    card_markdown: str = "",
+    card_citations: Optional[Sequence[Any]] = None,
 ) -> str:
-    """Compute deterministic SHA-256 fingerprint of a person's refresh inputs."""
+    """Compute deterministic SHA-256 fingerprint of a person's refresh & cross-link display inputs."""
     payload = {
         "person_uid": person_uid,
         "observed_until": observed_until,
         "target_season": target_season,
+        "site_display_digest": site_display_digest,
+        "card_markdown_sha256": hashlib.sha256(str(card_markdown or "").encode("utf-8")).hexdigest(),
+        "card_citations_sha256": hashlib.sha256(
+            json.dumps(list(card_citations or ()), ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest(),
         "person": person_record or {},
         "bio": bio_profile or {},
         "master": prebuckets.get("master_by_uid", {}).get(person_uid, []),

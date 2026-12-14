@@ -154,7 +154,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     norm_season, norm_games = _u['norm_season'], _u['norm_games']
     del _u
     from .dirty_cache import (
-        build_person_prebuckets, collect_reusable_person_html, compute_person_dirty_hash,
+        build_person_prebuckets, build_site_display_digest, collect_reusable_person_html, compute_person_dirty_hash,
         finalize_runtime_sqlite_and_manifest, load_previous_dirty_hashes, resolve_public_birth_date,
         save_dirty_hashes, stage_v31_optional_inputs,
     )
@@ -232,6 +232,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     )
     _prev_dir_for_cache = ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else (previous if previous.is_dir() else None)
     _prev_dirty_hashes = load_previous_dirty_hashes(_prev_dir_for_cache)
+    _site_display_digest = build_site_display_digest(persons=persons, clubs=organizations)
     _cur_dirty_hashes: Dict[str, str] = {}
     _dirty_cache_reused_persons = 0
     _bio_by_uid: Dict[str, Mapping[str, Any]] = {}
@@ -326,6 +327,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             _cur_dirty_hashes[_built_uid] = compute_person_dirty_hash(
                 _built_uid, person_record=registry_by_uid.get(_built_uid), bio_profile=_bio_rec,
                 prebuckets=_prebuckets, observed_until=observed_until, target_season=target_season,
+                site_display_digest=_site_display_digest, card_markdown=str(pcard.get("markdown") or ""),
+                card_citations=pcard.get("citations"),
             )
         all_person_cards.append(pcard)
 
