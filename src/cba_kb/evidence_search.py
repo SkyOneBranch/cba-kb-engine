@@ -1854,6 +1854,8 @@ def build_changes_ledger(
         "season_stats": "season_stats",
         "social_post": "social_posts",
         "social_posts": "social_posts",
+        "roster_change_event": "roster_change_events",
+        "roster_change_events": "roster_change_events",
     }
     current_revoked_channels: Dict[str, Set[str]] = {}
     current_deleted_keys: Set[str] = set()
@@ -1869,19 +1871,40 @@ def build_changes_ledger(
     prior_matches_by_gid: Dict[str, Mapping[str, Any]] = {}
     prior_game_log_ids: Set[str] = set()
     prior_social_hashes: Dict[str, str] = {}
+    prior_rce_hashes: Dict[str, str] = {}
+
+    def _norm_stat_phase_key(row: Mapping[str, Any]) -> str:
+        raw_p = None
+        for pk in ("competition_phase", "phase", "match_type"):
+            pv = row.get(pk)
+            if pv is not None and str(pv).strip() != "":
+                raw_p = pv
+                break
+        if raw_p is None:
+            return "UNKNOWN"
+        sp = str(raw_p).strip().upper()
+        if sp in ("PLAYOFFS", "PLAYOFF", "2", "季后赛"):
+            return "PLAYOFFS"
+        if sp in ("REGULAR", "REGULAR_SEASON", "1", "常规赛"):
+            return "REGULAR"
+        return f"UNKNOWN:{sp}"
 
     def _stat_item_key(row: Mapping[str, Any]) -> str:
+        person_k = str(row.get("person_uid") or row.get("player_uid") or row.get("player_name") or "").strip()
+        org_k = str(row.get("organization_id") or row.get("team_id") or row.get("club") or row.get("team_name") or "").strip()
+        season_k = str(row.get("season") or "").strip()
+        phase_k = _norm_stat_phase_key(row)
+        scope_k = str(row.get("scope") or "WHOLE_SEASON").strip().upper()
         rk = str(row.get("record_id") or row.get("record_key") or "").strip()
-        if rk:
-            return rk
-        return "|".join(
-            [
-                str(row.get("person_uid") or row.get("player_name") or "").strip(),
-                str(row.get("organization_id") or row.get("club") or row.get("team_name") or "").strip(),
-                str(row.get("season") or "").strip(),
-                str(row.get("phase") or row.get("match_type") or "").strip(),
-            ]
-        )
+        base = "|".join([person_k, org_k, season_k, phase_k, scope_k])
+        return f"{base}|{rk}" if rk else base
+
+    def _stat_semantic_digest(row: Mapping[str, Any]) -> str:
+        canonical = dict(row)
+        canonical["competition_phase"] = _norm_stat_phase_key(row)
+        for meta_k in ("record_id", "captured_at", "ingested_at", "provenance"):
+            canonical.pop(meta_k, None)
+        return _record_digest(canonical)
 
     if previous_dir is not None and previous_dir.is_dir():
         prev_manifest_path = previous_dir / "shards" / "shard_manifest.json"
@@ -1999,12 +2022,17 @@ def build_changes_ledger(
                 prior_event_revs.setdefault(eid_p, {})[rev_p] = _record_digest(ev)
         for sr in _read_prev_jsonl("season_stats.jsonl"):
             sk_p = _stat_item_key(sr)
-            if sk_p:
-                prior_stat_hashes[sk_p] = _record_digest(sr)
+            raw_rk_p = str(sr.get("record_id") or sr.get("record_key") or "").strip()
+            if sk_p and f"season_stats:{sk_p}" not in current_deleted_keys and not (raw_rk_p and f"season_stats:{raw_rk_p}" in current_deleted_keys):
+                prior_stat_hashes[sk_p] = _stat_semantic_digest(sr)
         for sp in _read_prev_jsonl("social_posts.jsonl"):
             sp_id = str(sp.get("post_id") or sp.get("record_id") or "").strip()
-            if sp_id:
+            if sp_id and f"social_posts:{sp_id}" not in current_deleted_keys:
                 prior_social_hashes[sp_id] = _record_digest(sp)
+        for rce_p in _read_prev_jsonl("roster_change_events.jsonl"):
+            rce_id = str(rce_p.get("event_id") or "").strip()
+            if rce_id and f"roster_change_events:{rce_id}" not in current_deleted_keys:
+                prior_rce_hashes[rce_id] = _record_digest(rce_p)
         if not prior_social_hashes:
             prev_sp_json = previous_dir / "staging" / "social_posts.json"
             if prev_sp_json.is_file():
@@ -2026,8 +2054,9 @@ def build_changes_ledger(
                     for sr in (cs_obj.get("season_stats") or ()) if isinstance(cs_obj, Mapping) else ():
                         if isinstance(sr, Mapping):
                             sk_p = _stat_item_key(sr)
-                            if sk_p:
-                                prior_stat_hashes[sk_p] = _record_digest(sr)
+                            raw_rk_p = str(sr.get("record_id") or sr.get("record_key") or "").strip()
+                            if sk_p and f"season_stats:{sk_p}" not in current_deleted_keys and not (raw_rk_p and f"season_stats:{raw_rk_p}" in current_deleted_keys):
+                                prior_stat_hashes[sk_p] = _stat_semantic_digest(sr)
                 except (OSError, ValueError):
                     pass
 
@@ -2100,15 +2129,29 @@ def build_changes_ledger(
         for r in current_foreign_rows
         if isinstance(r, Mapping) and str(r.get("record_key") or "").strip()
     }
+    for rk_m in cur_master_keys:
+        current_deleted_keys.discard(f"domestic_registrations:{rk_m}")
+    for rk_f in cur_foreign_keys:
+        current_deleted_keys.discard(f"foreign_registrations:{rk_f}")
     cur_stat_keys: Set[str] = set()
     for sr in current_season_stats or ():
         if not isinstance(sr, Mapping):
             continue
+        raw_rk_cur = str(sr.get("record_id") or sr.get("record_key") or "").strip()
+        if raw_rk_cur:
+            current_deleted_keys.discard(f"season_stats:{raw_rk_cur}")
         sk_cur = _stat_item_key(sr)
         if sk_cur:
             cur_stat_keys.add(sk_cur)
             current_deleted_keys.discard(f"season_stats:{sk_cur}")
             current_item_visibility[f"season_stats:{sk_cur}"] = _stat_visibility(sr)
+    cur_rce_ids: Set[str] = set()
+    for rce_cur in current_roster_change_events or ():
+        if isinstance(rce_cur, Mapping):
+            eid_cur = str(rce_cur.get("event_id") or "").strip()
+            if eid_cur:
+                cur_rce_ids.add(eid_cur)
+                current_deleted_keys.discard(f"roster_change_events:{eid_cur}")
 
     if prior_generation_id is not None:
         for gone in prior_story_hashes.keys() - cur_story_ids:
@@ -2121,6 +2164,8 @@ def build_changes_ledger(
             current_deleted_keys.add(f"foreign_registrations:{gone}")
         for gone in prior_stat_hashes.keys() - cur_stat_keys:
             current_deleted_keys.add(f"season_stats:{gone}")
+        for gone in prior_rce_hashes.keys() - cur_rce_ids:
+            current_deleted_keys.add(f"roster_change_events:{gone}")
 
     for op in revocations or ():
         if not isinstance(op, Mapping):
@@ -2150,8 +2195,11 @@ def build_changes_ledger(
     revoked_since_prior = bool(
         revocations
         or deletions
-        or current_deleted_keys != prior_deleted_snapshot
-        or current_revoked_channels != prior_revoked_snapshot
+        or bool(current_deleted_keys - prior_deleted_snapshot)
+        or any(
+            current_revoked_channels.get(k, set()) - prior_revoked_snapshot.get(k, set())
+            for k in current_revoked_channels
+        )
         or (prior_generation_id and prior_rights_gen != current_public_rights_generation)
     )
     if prior_generation_id and revoked_since_prior and prior_generation_id not in revoked_generations:
@@ -2159,6 +2207,7 @@ def build_changes_ledger(
 
     newly_occurred: List[Dict[str, Any]] = []
     historical_backfills: List[Dict[str, Any]] = []
+    has_historical_season_stats_backfill = False
 
     def _append_change(entry: Dict[str, Any]) -> None:
         if not (
@@ -2376,6 +2425,17 @@ def build_changes_ledger(
                 _append_change(entry_payload)
 
         club_reg_stats = ClubRegistry.builtin()
+        def _is_historical_season_stat_row(row_s: Mapping[str, Any]) -> bool:
+            if row_s.get("is_historical_backfill") is True:
+                return True
+            m_s = re.match(r"^(\d{4})[-–](\d{4})$", str(row_s.get("season") or "").strip())
+            obs_s = str(current_observed_until or "").strip()
+            if m_s and len(obs_s) >= 7 and obs_s[:4].isdigit() and obs_s[5:7].isdigit():
+                s_start, s_end = int(m_s.group(1)), int(m_s.group(2))
+                o_yr, o_mo = int(obs_s[:4]), int(obs_s[5:7])
+                return (s_start < o_yr) if o_mo >= 9 else (s_end < o_yr)
+            return False
+
         for sr in current_season_stats or ():
             if not isinstance(sr, Mapping):
                 continue
@@ -2383,18 +2443,22 @@ def build_changes_ledger(
             if not sk_s:
                 continue
             s_stat_key = f"season_stats:{sk_s}"
-            if s_stat_key in current_deleted_keys:
+            raw_rk_s = str(sr.get("record_id") or sr.get("record_key") or "").strip()
+            if s_stat_key in current_deleted_keys or (raw_rk_s and f"season_stats:{raw_rk_s}" in current_deleted_keys):
                 continue
-            cur_digest = _record_digest(sr)
+            cur_digest = _stat_semantic_digest(sr)
             prev_digest = prior_stat_hashes.get(sk_s)
             if prev_digest == cur_digest:
                 continue
             is_correction = prev_digest is not None
+            is_hist_season = _is_historical_season_stat_row(sr)
+            if is_hist_season:
+                has_historical_season_stats_backfill = True
             occ = sr.get("occurred_at") or sr.get("effective_at")
             ing = sr.get("ingested_at")
             ck = (
                 "HISTORICAL_BACKFILL"
-                if is_correction
+                if (is_correction or is_hist_season)
                 else _classify_change_temporal(
                     occurred_raw=occ,
                     ingested_raw=ing,
@@ -2629,23 +2693,36 @@ def build_changes_ledger(
         eid = str(rce.get("event_id") or "").strip()
         if not eid:
             continue
+        rce_key = f"roster_change_events:{eid}"
+        rce_orgs = [str(rce["organization_id"]).strip()] if rce.get("organization_id") else []
+        if rce_key in current_deleted_keys or any(f"org:roster_change_events:{o}" in current_deleted_keys for o in rce_orgs):
+            continue
         is_hist_bf = bool(rce.get("is_historical_backfill") is True)
+        if prior_generation_id is None:
+            if is_hist_bf:
+                has_rce_backfill = True
+            continue
+        cur_rce_digest = _record_digest(rce)
+        prev_rce_digest = prior_rce_hashes.get(eid)
+        if prev_rce_digest == cur_rce_digest:
+            continue
+        is_rce_corr = prev_rce_digest is not None
         if is_hist_bf:
             has_rce_backfill = True
-        rce_ck = "HISTORICAL_BACKFILL" if is_hist_bf else "NEWLY_OCCURRED"
+        rce_ck = "HISTORICAL_BACKFILL" if (is_hist_bf or is_rce_corr) else "NEWLY_OCCURRED"
         _append_change(
             {
-                "change_id": f"roster_change_events:{eid}",
+                "change_id": f"roster_change_events:{eid}" + (f":correction:{cur_rce_digest[:8]}" if is_rce_corr else ""),
                 "domain": "roster_change_events",
                 "item_id": eid,
                 "record_id": eid,
                 "person_uid": rce.get("person_uid"),
-                "organization_ids": [rce["organization_id"]] if rce.get("organization_id") else [],
+                "organization_ids": rce_orgs,
                 "occurred_at": rce.get("event_date"),
                 "ingested_at": current_observed_until,
                 "visibility": "public_safe",
                 "epistemic_status": "OFFICIAL_FACT",
-                "change_type": "ADDED",
+                "change_type": "CORRECTION" if is_rce_corr else "ADDED",
                 "change_kind": rce_ck,
                 "classification": rce_ck,
                 "since_generation_id": prior_generation_id,
@@ -2653,7 +2730,12 @@ def build_changes_ledger(
         )
     generation_kind = (
         "BULK_HISTORICAL_INGEST"
-        if (new_chunks_count >= 100 or has_rce_backfill or has_historical_season_gamelog_backfill)
+        if (
+            new_chunks_count >= 100
+            or has_rce_backfill
+            or has_historical_season_gamelog_backfill
+            or has_historical_season_stats_backfill
+        )
         else "INCREMENTAL"
     )
     if previous_dir is None:
@@ -2674,9 +2756,12 @@ def build_changes_ledger(
         and prior_observed_until == current_observed_until
         and prior_rights_gen == current_public_rights_generation
         and not current_deleted_keys
+        and current_deleted_keys == prior_deleted_snapshot
         and not current_revoked_channels
         and not uid_redirect_map
         and new_chunks_count == 0
+        and not prev_ledger.get("newly_occurred_changes")
+        and not prev_ledger.get("historical_backfills_and_corrections")
     ):
         return dict(prev_ledger)
 

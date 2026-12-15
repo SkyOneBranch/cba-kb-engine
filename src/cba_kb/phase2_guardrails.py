@@ -439,13 +439,54 @@ def resolve_ten_year_master_row_bridges(
         "CONFIRMED_SAME_PERSON",
         "MINT_HISTORICAL_SEED_AND_BRIDGE",
         "BRIDGE_EXISTING_PERS",
+        "BRIDGE_TO_EXISTING_PERSON",
     })
+
+    expanded_rows: List[Dict[str, Any]] = []
+    seen_raw_dids: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
+    for raw_r in resolver_decisions or ():
+        if not isinstance(raw_r, Mapping):
+            continue
+        r_copy = dict(raw_r)
+        if not r_copy.get("record_key") and r_copy.get("source_row_key"):
+            r_copy["record_key"] = r_copy["source_row_key"]
+        if not r_copy.get("decision_id") and r_copy.get("candidate_id"):
+            r_copy["decision_id"] = r_copy["candidate_id"]
+        if not r_copy.get("target_uid") and r_copy.get("target_person_uid"):
+            r_copy["target_uid"] = r_copy["target_person_uid"]
+        _chk_did = str(r_copy.get("decision_id") or "").strip()
+        if _chk_did:
+            _chk_dst = str(r_copy.get("target_uid") or "").strip()
+            _chk_mrks = r_copy.get("member_record_keys")
+            _chk_rks = (
+                tuple(sorted(str(x).strip() for x in _chk_mrks if isinstance(x, str) and str(x).strip()))
+                if (not r_copy.get("record_key") and isinstance(_chk_mrks, (list, tuple)))
+                else ((str(r_copy.get("record_key") or "").strip(),) if str(r_copy.get("record_key") or "").strip() else ())
+            )
+            if _chk_rks:
+                _chk_sig = (_chk_dst, _chk_rks)
+                if _chk_did in seen_raw_dids and seen_raw_dids[_chk_did] != _chk_sig:
+                    raise ValueError(f"CONFLICTING_RESOLVER_DECISION_ID:{_chk_did}")
+                seen_raw_dids[_chk_did] = _chk_sig
+        if not r_copy.get("record_key") and isinstance(r_copy.get("member_record_keys"), (list, tuple)):
+            base_did = str(r_copy.get("decision_id") or "").strip()
+            for idx_m, mrk in enumerate(r_copy["member_record_keys"]):
+                if isinstance(mrk, str) and mrk.strip():
+                    mrk_s = mrk.strip()
+                    sub = dict(r_copy)
+                    sub["record_key"] = mrk_s
+                    if base_did:
+                        sub["decision_id"] = base_did
+                        sub["parent_decision_id"] = base_did
+                        sub["member_decision_id"] = f"{base_did}#{mrk_s}"
+                        sub["_legacy_member_decision_id"] = f"{base_did}:{idx_m}"
+                    expanded_rows.append(sub)
+        else:
+            expanded_rows.append(r_copy)
 
     active: Dict[str, Dict[str, Any]] = {}
     verified_revoked_rks: Set[str] = set()
-    for row in resolver_decisions or ():
-        if not isinstance(row, Mapping):
-            continue
+    for row in expanded_rows:
         scope_raw = row.get("bridge_scope")
         dec_raw = row.get("decision")
         if not isinstance(scope_raw, str) or scope_raw.strip().upper() not in _ALLOWED_SCOPES:
@@ -453,7 +494,8 @@ def resolve_ten_year_master_row_bridges(
         if not isinstance(dec_raw, str) or dec_raw.strip().upper() not in _ALLOWED_DECISIONS:
             continue
         scope_u = scope_raw.strip().upper()
-        dec_u = dec_raw.strip().upper()
+        dec_u = "BRIDGE_EXISTING_PERS" if dec_raw.strip().upper() == "BRIDGE_TO_EXISTING_PERSON" else dec_raw.strip().upper()
+        row["decision"] = dec_u
         did_raw = row.get("decision_id")
         rk_raw = row.get("record_key")
         dst_raw = row.get("target_uid")
@@ -484,13 +526,19 @@ def resolve_ten_year_master_row_bridges(
             continue
         if not _SHA256_RE.fullmatch(ev_sha) or ev_sha not in normalized_verified:
             continue
+        parent_did = str(row.get("parent_decision_id") or did).strip()
+        member_did = str(row.get("member_decision_id") or "").strip()
+        legacy_idx_did = str(row.get("_legacy_member_decision_id") or "").strip()
+        row_did_tokens = {tok for tok in (did, parent_did, member_did, legacy_idx_did) if tok}
         matched_rev: Optional[Dict[str, Any]] = None
         for rev in revoked_entries:
-            if rev["did"]:
-                if rev["did"] == did:
+            if rev["dst"] and rev["dst"] != dst:
+                continue
+            if rev["rk"]:
+                if rev["rk"] == rk and (not rev["did"] or rev["did"] in row_did_tokens):
                     matched_rev = rev["raw"]
                     break
-            elif rev["rk"] and rev["rk"] == rk and (not rev["dst"] or rev["dst"] == dst):
+            elif rev["did"] and rev["did"] in row_did_tokens:
                 matched_rev = rev["raw"]
                 break
         if matched_rev is not None:
@@ -504,7 +552,8 @@ def resolve_ten_year_master_row_bridges(
                     enriched.setdefault("organization_id", row["organization_id"].strip())
                 matched_revocations.append(enriched)
             continue
-        active[rk] = dict(row)
+        clean_row = {k: v for k, v in row.items() if k != "_legacy_member_decision_id"}
+        active[rk] = clean_row
     return active, verified_revoked_rks
 
 

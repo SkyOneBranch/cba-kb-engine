@@ -925,9 +925,10 @@ class ShardedHotReloadManager:
 
             # Atomic reference swap
             release_id = getattr(new_ds, "release_id", None)
+            old_ds = getattr(server, "dataset", None)
             server.dataset = new_ds
             self._active_dataset = new_ds
-            del new_ds
+            del new_ds, old_ds, manifest_bytes
             gc.collect()
             self.current_manifest_sha256 = loaded_sha
             self.club_count = club_count

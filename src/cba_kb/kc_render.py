@@ -185,12 +185,24 @@ _UNASSIGNED_PAREN_RE = re.compile(r"\(unassigned\)", re.IGNORECASE)
 
 
 def _resolve_team_name_zh(team_id_or_name: Any, fallback_name: Optional[str] = None) -> str:
-    """Resolve numeric CBA team ID or club_id to Chinese team name via aliases."""
+    """Resolve numeric CBA team ID, club_id, or ORG-CBA-* ID to Chinese team name."""
     safe_fallback = (
         fallback_name.strip()
-        if isinstance(fallback_name, str) and fallback_name.strip() and not fallback_name.strip().isdigit()
+        if (
+            isinstance(fallback_name, str)
+            and fallback_name.strip()
+            and not fallback_name.strip().isdigit()
+            and not fallback_name.strip().upper().startswith("ORG-")
+        )
         else None
     )
+    raw = "" if team_id_or_name is None else str(team_id_or_name).strip()
+    if raw.upper().startswith("ORG-"):
+        from .club_registry import ClubRegistry
+
+        creg = ClubRegistry.builtin().resolve_strict(raw)
+        if creg.is_resolved and creg.canonical_name:
+            return creg.canonical_name
     try:
         from .aliases import resolve_cba_team_name
 
@@ -199,12 +211,11 @@ def _resolve_team_name_zh(team_id_or_name: Any, fallback_name: Optional[str] = N
         from .aliases import resolve_team_id_zh
 
         resolved = str(resolve_team_id_zh(team_id_or_name) or "").strip()
-    if resolved and not resolved.isdigit():
+    if resolved and not resolved.isdigit() and not resolved.upper().startswith("ORG-"):
         return resolved
     if safe_fallback:
         return safe_fallback
-    raw = "" if team_id_or_name is None else str(team_id_or_name).strip()
-    if raw and raw.isdigit():
+    if raw and (raw.isdigit() or raw.upper().startswith("ORG-")):
         return "未知球队"
     return raw or "-"
 
@@ -854,7 +865,7 @@ def _render_wiki_career_table_lines(
         s_val = str(r.get("season") or "-")
         raw_tname = str(r.get("team_name") or "").strip()
         raw_tid = r.get("team_id")
-        if raw_tname and not raw_tname.isdigit():
+        if raw_tname and not raw_tname.isdigit() and not raw_tname.upper().startswith("ORG-"):
             team_disp = raw_tname
         elif raw_tid is not None and str(raw_tid).strip():
             team_disp = _resolve_team_name_zh(raw_tid, fallback_name=raw_tname or None)
@@ -966,10 +977,11 @@ def _render_wiki_v241_card(
     career_stats = payload.get("career_season_stats") if isinstance(payload.get("career_season_stats"), Mapping) else {}
     reg_rows = list(career_stats.get("regular_season_rows") or [])
     po_rows = list(career_stats.get("playoffs_rows") or [])
+    unclassified_rows = list(career_stats.get("unclassified_phase_rows") or [])
     reg_summary = career_stats.get("regular_career_summary")
     po_summary = career_stats.get("playoffs_career_summary")
 
-    if not reg_rows and not po_rows:
+    if not reg_rows and not po_rows and not unclassified_rows:
         fallback_table = payload.get("season_stats_table")
         if isinstance(fallback_table, list) and fallback_table:
             for r in fallback_table:
@@ -981,7 +993,7 @@ def _render_wiki_v241_card(
                     reg_rows.append(dict(r))
 
     recent_games = payload.get("recent_games_summary")
-    has_career_stats = bool(reg_rows or po_rows)
+    has_career_stats = bool(reg_rows or po_rows or unclassified_rows)
     has_game_stats = isinstance(recent_games, Mapping) and bool(recent_games.get("games"))
     is_chronicler = entity_role_norm in CHRONICLER_ROLES
     is_pure_coach = (
@@ -992,7 +1004,7 @@ def _render_wiki_v241_card(
 
     if has_career_stats and not is_pure_coach and not is_chronicler:
         stats_ref_indices: List[int] = []
-        for r in [*reg_rows, *po_rows]:
+        for r in [*reg_rows, *po_rows, *unclassified_rows]:
             loc = r.get("locator")
             if isinstance(loc, str) and loc.strip().startswith(("https://", "http://")):
                 idx = cit_reg.register(
@@ -1039,6 +1051,41 @@ def _render_wiki_v241_card(
             )
             if po_tbl:
                 lines.extend(["", "### 季后赛", *po_tbl])
+        if unclassified_rows:
+            unk_tbl = _render_wiki_career_table_lines(
+                unclassified_rows,
+                summary=None,
+                coverage_mode=coverage_mode,
+                as_of_date=stats_as_of,
+                seasons_count=None,
+            )
+            if unk_tbl:
+                lines.extend(["", "### 未标注阶段", *unk_tbl])
+
+        sz_rows_to_render = [
+            (r, "常规赛") for r in reg_rows if isinstance(r.get("shot_zone_profile"), Mapping) and r["shot_zone_profile"].get("zone_breakdown_available")
+        ] + [
+            (r, "季后赛") for r in po_rows if isinstance(r.get("shot_zone_profile"), Mapping) and r["shot_zone_profile"].get("zone_breakdown_available")
+        ]
+        if sz_rows_to_render:
+            def _fmt_sz_cell(z: Mapping[str, Any]) -> str:
+                fgm, fga = z.get("fgm"), z.get("fga")
+                if fgm is None or fga is None:
+                    return "-"
+                pct_s = f"{float(z['fg_pct']) * 100:.1f}%" if z.get("fg_pct") is not None else "—"
+                sh_s = f"{float(z['fga_share']) * 100:.1f}%" if z.get("fga_share") is not None else "—"
+                return f"{fgm}/{fga} ({pct_s} · 占比{sh_s})"
+
+            sz_lines = [
+                "| 赛季 | 阶段 | 篮下 | 中距离 | 三分 |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+            for r_sz, phase_zh in sz_rows_to_render:
+                szp = r_sz["shot_zone_profile"]
+                sz_lines.append(
+                    f"| {r_sz.get('season') or '-'} | {phase_zh} | {_fmt_sz_cell(szp.get('rim') or {})} | {_fmt_sz_cell(szp.get('mid_range') or {})} | {_fmt_sz_cell(szp.get('three_point') or {})} |"
+                )
+            lines.extend(["", "### 投篮空间构成", *sz_lines])
 
     # 2. Recent Single-Game Log (default-collapsed <details class="gamelog-drawer">)
     if has_game_stats and not is_pure_coach and not is_chronicler:

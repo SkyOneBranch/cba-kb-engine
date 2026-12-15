@@ -69,6 +69,8 @@ def build_runtime_sqlite_index(
     evidence_docs: Sequence[Mapping[str, Any]] = (),
     game_logs: Sequence[Mapping[str, Any]] = (),
     roster_events: Sequence[Mapping[str, Any]] = (),
+    season_stats: Sequence[Mapping[str, Any]] = (),
+    external_entity_ids: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Build immutable runtime_index.sqlite3 in DELETE journal mode, VACUUM, and return metadata."""
     out = Path(output_dir)
@@ -285,6 +287,95 @@ def build_runtime_sqlite_index(
                 ),
             )
             rce_count += 1
+
+        conn.execute(
+            """
+            CREATE TABLE season_stats_indexed (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                person_uid TEXT,
+                season TEXT,
+                competition_phase TEXT,
+                organization_id TEXT,
+                games_played INTEGER,
+                games_started INTEGER,
+                rim_fgm INTEGER,
+                rim_fga INTEGER,
+                mid_fgm INTEGER,
+                mid_fga INTEGER,
+                three_point_made INTEGER,
+                three_point_attempted INTEGER,
+                row_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX idx_season_stats_person_season ON season_stats_indexed(person_uid, season, competition_phase);")
+
+        conn.execute(
+            """
+            CREATE TABLE external_entity_ids_indexed (
+                person_uid TEXT PRIMARY KEY,
+                wikidata_qid TEXT,
+                fiba_id TEXT,
+                nationality TEXT,
+                birth_place TEXT,
+                row_json TEXT NOT NULL
+            )
+            """
+        )
+
+        from .game_analytics import _opt_stat_number, normalize_competition_phase
+
+        for raw_ss in season_stats or ():
+            if not isinstance(raw_ss, Mapping):
+                continue
+            ss = dict(raw_ss)
+            m_ss = ss.get("metrics") if isinstance(ss.get("metrics"), Mapping) else {}
+            conn.execute(
+                """
+                INSERT INTO season_stats_indexed (
+                    person_uid, season, competition_phase, organization_id,
+                    games_played, games_started, rim_fgm, rim_fga, mid_fgm, mid_fga,
+                    three_point_made, three_point_attempted, row_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(ss.get("person_uid") or "").strip(),
+                    str(ss.get("season") or "").strip(),
+                    normalize_competition_phase(ss),
+                    str(ss.get("organization_id") or ss.get("team_id") or "").strip(),
+                    _opt_stat_number(ss, m_ss, "games_played"),
+                    _opt_stat_number(ss, m_ss, "games_started"),
+                    _opt_stat_number(ss, m_ss, "rim_fgm"),
+                    _opt_stat_number(ss, m_ss, "rim_fga"),
+                    _opt_stat_number(ss, m_ss, "mid_fgm"),
+                    _opt_stat_number(ss, m_ss, "mid_fga"),
+                    _opt_stat_number(ss, m_ss, "three_point_made"),
+                    _opt_stat_number(ss, m_ss, "three_point_attempted"),
+                    json.dumps(ss, ensure_ascii=False),
+                ),
+            )
+
+        for raw_ext in external_entity_ids or ():
+            if not isinstance(raw_ext, Mapping):
+                continue
+            puid_e = str(raw_ext.get("person_uid") or "").strip()
+            if not puid_e:
+                continue
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO external_entity_ids_indexed (
+                    person_uid, wikidata_qid, fiba_id, nationality, birth_place, row_json
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    puid_e,
+                    str(raw_ext.get("wikidata_qid") or "").strip() or None,
+                    str(raw_ext.get("fiba_id") or "").strip() or None,
+                    str(raw_ext.get("nationality") or "").strip() or None,
+                    str(raw_ext.get("birth_place") or "").strip() or None,
+                    json.dumps(dict(raw_ext), ensure_ascii=False),
+                ),
+            )
 
         conn.commit()
         conn.execute("VACUUM;")

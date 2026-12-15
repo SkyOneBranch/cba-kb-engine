@@ -25,6 +25,7 @@ def build_person_prebuckets(
     withheld_anomalies: Sequence[Mapping[str, Any]] = (),
     external_entity_ids: Sequence[Mapping[str, Any]] = (),
     roster_change_events: Sequence[Mapping[str, Any]] = (),
+    resolver_decisions: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Build O(M) one-pass by_person_uid and by_name memory dictionaries before the person loop."""
     master_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -128,7 +129,22 @@ def build_person_prebuckets(
         "ext_ids_by_uid": ext_ids_by_uid,
         "rce_by_uid": rce_by_uid,
         "rce_by_org": rce_by_org,
+        "decisions_by_uid": {
+            uid_d: rows_d
+            for uid_d, rows_d in _group_decisions_by_uid(resolver_decisions).items()
+        },
     }
+
+
+def _group_decisions_by_uid(resolver_decisions: Sequence[Mapping[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in resolver_decisions or ():
+        if not isinstance(row, Mapping):
+            continue
+        uid = str(row.get("target_uid") or row.get("target_person_uid") or "").strip()
+        if uid:
+            grouped[uid].append(dict(row))
+    return grouped
 
 
 def build_site_display_digest(
@@ -187,12 +203,14 @@ def compute_person_dirty_hash(
         "bio": bio_profile or {},
         "master": prebuckets.get("master_by_uid", {}).get(person_uid, []),
         "games": prebuckets.get("games_by_uid", {}).get(person_uid, []),
-        "stats": prebuckets.get("stats_by_uid", {}).get(person_uid, []),
+        "stats": prebuckets.get("stats_by_uid", {}).get(person_uid)
+        or prebuckets.get("stats_by_name", {}).get(_norm_key((person_record or {}).get("canonical_name")), []),
         "stories": prebuckets.get("stories_by_uid", {}).get(person_uid, []),
         "social": prebuckets.get("social_by_uid", {}).get(person_uid, []),
         "anomalies": prebuckets.get("anomalies_by_uid", {}).get(person_uid, []),
         "external_entity_ids": prebuckets.get("ext_ids_by_uid", {}).get(person_uid, {}),
         "roster_change_events": prebuckets.get("rce_by_uid", {}).get(person_uid, []),
+        "resolver_decisions": prebuckets.get("decisions_by_uid", {}).get(person_uid, []),
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
@@ -247,6 +265,8 @@ def resolve_public_birth_date(
     person_record: Optional[Mapping[str, Any]],
     raw_bio: Optional[Mapping[str, Any]],
     prebuckets: Mapping[str, Any],
+    *,
+    observed_until: Optional[str] = None,
 ) -> Optional[str]:
     """Resolve validated public YYYY-MM-DD birth_date (youth <18 kept; PERS-GRASS & restricted bio blocked)."""
     uid = str(person_uid or "").strip()
@@ -264,10 +284,10 @@ def resolve_public_birth_date(
         None,
     )
     reg_bday = (person_record or {}).get("birth_date") if isinstance(person_record, Mapping) else None
+    from ..game_analytics import validate_calendar_birth_date
+
     eff = reg_bday or master_bday or bio_bday
-    if isinstance(eff, str) and len(eff.strip()) == 10 and eff.strip()[:4].isdigit() and 1940 <= int(eff.strip()[:4]) <= 2025:
-        return eff.strip()
-    return None
+    return validate_calendar_birth_date(eff, reference_date=observed_until) if isinstance(eff, str) else None
 
 
 def try_reuse_person_html(
@@ -380,6 +400,8 @@ def finalize_runtime_sqlite_and_manifest(
     evidence_docs: Sequence[Mapping[str, Any]],
     game_logs: Sequence[Mapping[str, Any]],
     roster_events: Sequence[Mapping[str, Any]],
+    season_stats: Sequence[Mapping[str, Any]] = (),
+    external_entity_ids: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Build immutable runtime_index.sqlite3 in out_dir and record its SHA-256 in shard_manifest.json."""
     from ..club_sharding import _attestation
@@ -391,6 +413,8 @@ def finalize_runtime_sqlite_and_manifest(
         evidence_docs=evidence_docs,
         game_logs=game_logs,
         roster_events=roster_events,
+        season_stats=season_stats,
+        external_entity_ids=external_entity_ids,
     )
     manifest_path = shards_dir / "shard_manifest.json"
     if manifest_path.is_file():

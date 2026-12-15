@@ -248,7 +248,7 @@ def portal_inventory(club_entries, person_cards, roster, notices, pages):
         path = f"persons/{uid.lower()}.html"
         add(path, "person", uid, orgs, phrases=[card["person_name"]])
         career = card.get("career_season_stats") or {}
-        for lane in ("regular_season_rows", "playoffs_rows"):
+        for lane in ("regular_season_rows", "playoffs_rows", "unclassified_phase_rows"):
             for row in career.get(lane, []):
                 season = row.get("season")
                 if season:

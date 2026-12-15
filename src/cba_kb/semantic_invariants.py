@@ -500,7 +500,7 @@ def run_semantic_invariants(
                 if lead_n != len(reg_seasons_in_html):
                     _add_violation("INV-06", f"{html_path.name}:lead={lead_n}:table={len(reg_seasons_in_html)}")
 
-            m_stats_tbl = re.search(r"<h3>(?:常规赛|季后赛)</h3>\s*<table[^>]*>(.*?)</table>", raw_html, re.S)
+            m_stats_tbl = re.search(r"<h3>(?:常规赛|季后赛|未标注阶段)</h3>\s*<table[^>]*>(.*?)</table>", raw_html, re.S)
             has_stats_table = bool(m_stats_tbl and re.search(r"20\d{2}[-–]\d{4}", m_stats_tbl.group(1)))
             if has_stats_table:
                 html_career_stats_persons += 1

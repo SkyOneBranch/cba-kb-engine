@@ -110,6 +110,10 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "可选俱乐部提示，配合 name 消歧。",
                 },
+                "season": {
+                    "type": "string",
+                    "description": "可选目标赛季（如 2025-2026），用于显式限定 shot_zone_profile 所属赛季；该赛季无记录时绝不跨季回退。",
+                },
                 "sections": {
                     "type": "array",
                     "items": {

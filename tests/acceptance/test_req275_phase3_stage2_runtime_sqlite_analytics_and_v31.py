@@ -813,7 +813,7 @@ def test_req275_e1_runtime_sqlite_dirty_cache_and_zero_tarball_leak(tmp_path: Pa
     assert getattr(mem_ds, "_runtime_sqlite_path", None) is None
     mem_server = TieredKnowledgeMCPServer(mem_ds)
     mem_status = _call_jsonrpc(mem_server, "kb_status", {})
-    assert mem_status["engine_version"] == "2.7.5"
+    assert mem_status["engine_version"] == "2.8.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1101,7 +1101,7 @@ def test_req275_e5_youth_equality_contract_v31_domain_slo_and_hardlocks(tmp_path
     approved_dir.mkdir(parents=True, exist_ok=True)
     (approved_dir / "source_health.json").write_bytes((batch_dir / "source_health.json").read_bytes())
     status_res = _call_jsonrpc(server, "kb_status", {}, auth_context=PUBLIC_AUTH)
-    assert status_res["engine_version"] == "2.7.5"
+    assert status_res["engine_version"] == "2.8.0"
     assert status_res["collector_version"] == "1.0.4"
     assert status_res["domain_slo"]["media_orthogonal_net_7d"] == 14
     assert status_res["domain_slo"]["distinct_media_sources_7d"] == 6
@@ -1149,5 +1149,5 @@ def test_req275_e5_youth_equality_contract_v31_domain_slo_and_hardlocks(tmp_path
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"].get("dependencies", []) == []
-    assert pyproject["project"]["version"] == "2.7.5"
-    assert cba_kb.__version__ == "2.7.5"
+    assert pyproject["project"]["version"] == "2.8.0"
+    assert cba_kb.__version__ == "2.8.0"

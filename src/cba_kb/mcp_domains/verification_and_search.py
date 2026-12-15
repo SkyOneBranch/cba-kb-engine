@@ -463,7 +463,7 @@ class _VerificationAndSearchMixin:
                 "club", "organization_id", "club_id", "short_name", "canonical_name",
             )):
                 return False
-            if season and row.get("season") != season and source not in ("organizations", "club_contexts"):
+            if season and row.get("season") != season and source not in ("organizations", "club_contexts", "persons", "bio_profiles"):
                 return False
             return (
                 source == "club_season_standings"

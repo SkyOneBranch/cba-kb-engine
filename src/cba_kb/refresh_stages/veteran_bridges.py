@@ -514,7 +514,7 @@ def apply_ten_year_veteran_bridges(
         mrow["anchoring_tier"] = "SIGNED_RESOLVER_DECISION"
         bound_count += 1
 
-        pname = str(mrow.get("player_name") or dec.get("player_name") or "").strip()
+        pname = str(mrow.get("player_name") or mrow.get("player") or dec.get("player_name") or dec.get("source_player_name") or "").strip()
         org_id = str(mrow.get("organization_id") or dec.get("organization_id") or "").strip()
         season = str(mrow.get("season") or dec.get("season") or "").strip()
         if pname:
@@ -787,8 +787,31 @@ def wire_ten_year_veteran_bridges(
     from ..identity_links import jsonl_bytes
     from ..mcp_tools import _parse_json_or_jsonl_bytes
 
+    def _decision_identity_sig(row: Mapping[str, Any]) -> Tuple[str, str, Tuple[str, ...]]:
+        dst_s = str(row.get("target_uid") or row.get("target_person_uid") or "").strip()
+        src_s = str(row.get("source_uid") or "").strip()
+        mrks = row.get("member_record_keys")
+        if isinstance(mrks, (list, tuple)) and not row.get("record_key"):
+            rks = tuple(sorted(str(x).strip() for x in mrks if isinstance(x, str) and str(x).strip()))
+        else:
+            rk_one = str(row.get("record_key") or row.get("source_row_key") or "").strip()
+            rks = (rk_one,) if rk_one else ()
+        return (dst_s, src_s, rks)
+
+    def _ingest_decision_row(row: Mapping[str, Any], acc: List[Dict[str, Any]], seen: Dict[str, Tuple[str, str, Tuple[str, ...]]]) -> None:
+        did = str(row.get("decision_id") or row.get("candidate_id") or "").strip()
+        if not did:
+            acc.append(dict(row))
+            return
+        sig = _decision_identity_sig(row)
+        if did not in seen:
+            seen[did] = sig
+            acc.append(dict(row))
+        elif seen[did] != sig:
+            raise ValueError(f"CONFLICTING_RESOLVER_DECISION_ID:{did}")
+
     decisions: List[Dict[str, Any]] = []
-    seen_dids: Set[str] = set()
+    seen_dids: Dict[str, Tuple[str, str, Tuple[str, ...]]] = {}
     for item in [*history, source]:
         files = getattr(item, "files", None)
         if isinstance(files, Mapping):
@@ -796,21 +819,13 @@ def wire_ten_year_veteran_bridges(
                 if k in files:
                     for row in _parse_json_or_jsonl_bytes(files[k]):
                         if isinstance(row, Mapping):
-                            did = str(row.get("decision_id") or "").strip()
-                            if not did or did not in seen_dids:
-                                if did:
-                                    seen_dids.add(did)
-                                decisions.append(dict(row))
+                            _ingest_decision_row(row, decisions, seen_dids)
     for k in ("resolver_decisions.jsonl", "resolver_decisions.json"):
         p = staging / k
         if p.is_file():
             for row in _parse_json_or_jsonl_bytes(p.read_bytes()):
                 if isinstance(row, Mapping):
-                    did = str(row.get("decision_id") or "").strip()
-                    if not did or did not in seen_dids:
-                        if did:
-                            seen_dids.add(did)
-                        decisions.append(dict(row))
+                    _ingest_decision_row(row, decisions, seen_dids)
 
     team_staff_path = staging / "team_staff_snapshots.jsonl"
     team_staff_rows: List[Dict[str, Any]] = (

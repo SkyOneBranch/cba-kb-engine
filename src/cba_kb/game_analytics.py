@@ -1294,3 +1294,516 @@ def compute_team_profile(
             "last_10": last_10_net,
         },
     }
+
+
+def validate_calendar_birth_date(raw_val: Any, *, reference_date: Any = None) -> Optional[str]:
+    """Validate strict YYYY-MM-DD real calendar date within [1940-01-01, reference_year - 5]."""
+    from datetime import date as _dt_date
+
+    if not isinstance(raw_val, str):
+        return None
+    s = raw_val.strip()
+    if len(s) < 10 or s[4:5] != "-" or s[7:8] != "-":
+        return None
+    ymd = s[:10]
+    if not (ymd[:4].isdigit() and ymd[5:7].isdigit() and ymd[8:10].isdigit()):
+        return None
+    try:
+        bdate = _dt_date.fromisoformat(ymd)
+    except ValueError:
+        return None
+
+    ref_d = _dt_date(2026, 12, 31)
+    ref_ymd = _parse_iso_ymd(reference_date)
+    if ref_ymd:
+        try:
+            ref_d = _dt_date.fromisoformat(ref_ymd)
+        except ValueError:
+            pass
+    if bdate < _dt_date(1940, 1, 1) or bdate > ref_d or bdate.year > (ref_d.year - 5):
+        return None
+    return ymd
+
+
+def normalize_competition_phase(row_or_val: Any) -> str:
+    """Normalize competition_phase / match_type / phase into 'REGULAR', 'PLAYOFFS', or 'UNKNOWN'."""
+    if isinstance(row_or_val, Mapping):
+        raw = None
+        for k in ("competition_phase", "match_type", "phase"):
+            v = row_or_val.get(k)
+            if v is not None and str(v).strip() != "":
+                raw = v
+                break
+    else:
+        raw = row_or_val
+    if raw is None:
+        return "UNKNOWN"
+    s = str(raw).strip().upper()
+    if s in ("PLAYOFFS", "PLAYOFF", "2", "季后赛"):
+        return "PLAYOFFS"
+    if s in ("REGULAR", "REGULAR_SEASON", "1", "常规赛"):
+        return "REGULAR"
+    return "UNKNOWN"
+
+
+def _opt_stat_number(row: Mapping[str, Any], metrics: Mapping[str, Any], *keys: str) -> Optional[int | float]:
+    """Read numeric stat preserving integer 0 and Unknown -> None (never using `or`)."""
+    for k in keys:
+        val = None
+        if k in row and row[k] is not None:
+            val = row[k]
+        elif k in metrics and metrics[k] is not None:
+            val = metrics[k]
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, int):
+            return val
+        if isinstance(val, float):
+            return int(val) if val.is_integer() else val
+        if isinstance(val, str):
+            sv = val.strip()
+            if not sv:
+                continue
+            try:
+                fv = float(sv)
+                return int(fv) if fv.is_integer() else fv
+            except ValueError:
+                continue
+    return None
+
+
+def _filter_season_stats_by_as_of(
+    stat_rows: Sequence[Mapping[str, Any]],
+    *,
+    as_of: Any = None,
+    snapshot_horizon: Any = None,
+) -> List[Dict[str, Any]]:
+    """Filter season_stats within causal as_of horizon, or block future seasons/timestamps past snapshot_horizon."""
+    import re as _re
+    from .known_time import HistoricalCutoff, known_instant, parse_as_of
+
+    rows = [dict(r) for r in (stat_rows or ()) if isinstance(r, Mapping)]
+    if as_of is None or not str(as_of).strip():
+        snap_ymd = _parse_iso_ymd(snapshot_horizon)
+        if not snap_ymd:
+            return rows
+        snap_cutoff: Optional[HistoricalCutoff] = None
+        try:
+            snap_cutoff = parse_as_of(str(snapshot_horizon).strip())
+        except ValueError:
+            snap_cutoff = None
+        obs_yr, obs_mo = int(snap_ymd[:4]), int(snap_ymd[5:7])
+        max_season_start_yr = obs_yr if obs_mo >= 7 else (obs_yr - 1)
+        _ALL_TS_KEYS = (
+            "occurred_at", "effective_at", "game_date",
+            "as_of_date", "observed_until", "stat_as_of",
+            "known_time", "captured_at", "ingested_at", "published_at",
+        )
+        bounded: List[Dict[str, Any]] = []
+        for r in rows:
+            m_s = _re.match(r"^(\d{4})[-–](\d{4})$", str(r.get("season") or "").strip())
+            if m_s and int(m_s.group(1)) > max_season_start_yr:
+                continue
+            prov = r.get("provenance") if isinstance(r.get("provenance"), Mapping) else {}
+            future_ts = False
+            for dk in _ALL_TS_KEYS:
+                for src_map in (r, prov):
+                    v_ts = src_map.get(dk)
+                    if v_ts is None or not str(v_ts).strip():
+                        continue
+                    s_ts = str(v_ts).strip()
+                    inst = known_instant(s_ts)
+                    if inst is not None:
+                        ok = snap_cutoff.includes(s_ts) if snap_cutoff is not None else (inst.date().isoformat() <= snap_ymd)
+                    else:
+                        d_ymd = _parse_iso_ymd(s_ts)
+                        ok = True if not d_ymd else (snap_cutoff.includes(f"{d_ymd}T00:00:00Z") if snap_cutoff is not None else (d_ymd <= snap_ymd))
+                    if not ok:
+                        future_ts = True
+                        break
+                if future_ts:
+                    break
+            if not future_ts:
+                bounded.append(r)
+        return bounded
+    as_of_s = str(as_of).strip()
+    cutoff: Optional[HistoricalCutoff] = None
+    try:
+        cutoff = parse_as_of(as_of_s)
+    except ValueError:
+        cutoff = None
+    cutoff_ymd = _parse_iso_ymd(as_of_s)
+    if cutoff is None and not cutoff_ymd:
+        return rows
+    if not cutoff_ymd and cutoff is not None:
+        cutoff_ymd = cutoff.instant.date().isoformat()
+
+    def _ts_status(raw_ts: Any) -> Optional[bool]:
+        """Return True if raw_ts <= as_of cutoff, False if raw_ts > cutoff, None if absent/unparseable."""
+        if raw_ts is None:
+            return None
+        s_ts = str(raw_ts).strip()
+        if not s_ts:
+            return None
+        inst = known_instant(s_ts)
+        if inst is not None:
+            if cutoff is not None:
+                return cutoff.includes(s_ts)
+            return inst.date().isoformat() <= str(cutoff_ymd)
+        ymd = _parse_iso_ymd(s_ts)
+        if not ymd:
+            return None
+        if cutoff is not None:
+            return cutoff.includes(f"{ymd}T00:00:00Z")
+        return ymd <= str(cutoff_ymd)
+
+    _EVENT_KEYS = ("occurred_at", "effective_at", "game_date")
+    _STAT_HORIZON_KEYS = ("as_of_date", "observed_until", "stat_as_of")
+    _KNOWN_KEYS = ("known_time", "captured_at", "ingested_at", "published_at")
+
+    causal: List[Dict[str, Any]] = []
+    for r in rows:
+        prov = r.get("provenance") if isinstance(r.get("provenance"), Mapping) else {}
+        violated_cutoff = False
+        has_valid_event_ts = False
+        has_valid_stat_horizon_ts = False
+        has_valid_known_ts = False
+
+        for grp_name, keys in (
+            ("event", _EVENT_KEYS),
+            ("horizon", _STAT_HORIZON_KEYS),
+            ("known", _KNOWN_KEYS),
+        ):
+            for dk in keys:
+                for src_map in (r, prov):
+                    cand = src_map.get(dk)
+                    st = _ts_status(cand)
+                    if st is False:
+                        violated_cutoff = True
+                        break
+                    if st is True:
+                        if grp_name == "event":
+                            has_valid_event_ts = True
+                        elif grp_name == "horizon":
+                            has_valid_stat_horizon_ts = True
+                        else:
+                            has_valid_known_ts = True
+                if violated_cutoff:
+                    break
+            if violated_cutoff:
+                break
+
+        if violated_cutoff:
+            continue
+
+        s_str = str(r.get("season") or "").strip()
+        m_sea = _re.match(r"^(\d{4})[-–](\d{4})$", s_str)
+        if m_sea:
+            y1, y2 = int(m_sea.group(1)), int(m_sea.group(2))
+            season_start_floor = f"{y1:04d}-10-01"
+            season_end_floor = f"{y2:04d}-06-01"
+            if str(cutoff_ymd) < season_start_floor:
+                continue
+            # Mid-season queries require an explicit statistical horizon or knowledge/capture timestamp <= cutoff;
+            # an early event occurrence timestamp alone cannot establish a whole-season aggregate mid-season.
+            if str(cutoff_ymd) < season_end_floor and not (has_valid_stat_horizon_ts or has_valid_known_ts):
+                continue
+        elif not (has_valid_stat_horizon_ts or has_valid_known_ts or has_valid_event_ts):
+            continue
+        causal.append(r)
+    return causal
+
+
+_WHOLE_SCOPE_TOKENS = frozenset({"WHOLE_SEASON", "SEASON_TOTAL", "TOTAL", "FULL_SEASON", "ALL_TEAMS"})
+_SPLIT_SCOPE_TOKENS = frozenset({"TEAM_SPLIT", "CLUB_SPLIT", "STINT", "PARTIAL", "SPLIT"})
+
+
+def _select_summable_phase_rows(phase_rows: Sequence[Mapping[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Select non-overlapping summable rows for a single (season, phase), preferring WHOLE_SEASON over TEAM_SPLIT."""
+    whole_rows: List[Dict[str, Any]] = []
+    split_rows: List[Dict[str, Any]] = []
+    unscoped_rows: List[Dict[str, Any]] = []
+
+    for raw in phase_rows:
+        if not isinstance(raw, Mapping):
+            continue
+        r = dict(raw)
+        sc = str(r.get("scope") or "").strip().upper()
+        if sc in _WHOLE_SCOPE_TOKENS:
+            whole_rows.append(r)
+        elif sc in _SPLIT_SCOPE_TOKENS:
+            split_rows.append(r)
+        else:
+            unscoped_rows.append(r)
+
+    if whole_rows:
+        # Pick the authoritative whole-season row (highest GP if multiple duplicate whole-season records exist)
+        def _whole_rank(item: Mapping[str, Any]) -> Tuple[int, float]:
+            m_it = item.get("metrics") if isinstance(item.get("metrics"), Mapping) else {}
+            gp_v = _opt_stat_number(item, m_it, "games_played")
+            tid = str(item.get("team_id") or item.get("organization_id") or "").strip().upper()
+            is_tot_team = 1 if tid in ("", "ALL", "TOTAL", "TOT") else 0
+            return (is_tot_team, float(gp_v) if gp_v is not None else -1.0)
+
+        chosen = sorted(whole_rows, key=_whole_rank, reverse=True)[0]
+        superseded = [s for s in [*split_rows, *unscoped_rows]]
+        return [chosen], superseded
+
+    pool = split_rows if split_rows else unscoped_rows
+    dedup_splits: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for idx_s, s_row in enumerate(pool):
+        t_key = str(s_row.get("organization_id") or s_row.get("team_id") or s_row.get("club") or s_row.get("team_name") or "").strip()
+        rk_key = str(s_row.get("record_id") or s_row.get("record_key") or "").strip()
+        dedup_k = (t_key, rk_key) if (t_key or rk_key) else ("__idx__", str(idx_s))
+        dedup_splits[dedup_k] = s_row
+    return list(dedup_splits.values()), []
+
+
+def compute_shot_zone_profile(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """Compute rim / mid_range / three_point shot-zone efficiency and FGA share (Unknown != 0)."""
+    r = row if isinstance(row, Mapping) else {}
+    metrics = r.get("metrics") if isinstance(r.get("metrics"), Mapping) else {}
+
+    rim_fgm = _opt_stat_number(r, metrics, "rim_fgm")
+    rim_fga = _opt_stat_number(r, metrics, "rim_fga")
+    mid_fgm = _opt_stat_number(r, metrics, "mid_fgm")
+    mid_fga = _opt_stat_number(r, metrics, "mid_fga")
+    fg3m = _opt_stat_number(r, metrics, "three_point_made", "fg3m")
+    fg3a = _opt_stat_number(r, metrics, "three_point_attempted", "fg3a")
+    tot_fgm = _opt_stat_number(r, metrics, "field_goals_made", "fgm")
+    tot_fga = _opt_stat_number(r, metrics, "field_goals_attempted", "fga")
+
+    if tot_fga is None and rim_fga is not None and mid_fga is not None and fg3a is not None:
+        tot_fga = rim_fga + mid_fga + fg3a
+    if tot_fgm is None and rim_fgm is not None and mid_fgm is not None and fg3m is not None:
+        tot_fgm = rim_fgm + mid_fgm + fg3m
+
+    zone_available = (rim_fga is not None) or (mid_fga is not None)
+
+    def _zone(z_m: Optional[int | float], z_a: Optional[int | float], *, enabled: bool) -> Dict[str, Any]:
+        if not enabled:
+            return {"fgm": None, "fga": None, "fg_pct": None, "fga_share": None}
+        pct = (
+            round(float(z_m) / float(z_a), 4)
+            if (z_m is not None and z_a is not None and float(z_a) > 0.0)
+            else None
+        )
+        share = (
+            round(float(z_a) / float(tot_fga), 4)
+            if (z_a is not None and tot_fga is not None and float(tot_fga) > 0.0)
+            else None
+        )
+        return {"fgm": z_m, "fga": z_a, "fg_pct": pct, "fga_share": share}
+
+    rim_block = _zone(rim_fgm, rim_fga, enabled=zone_available)
+    mid_block = _zone(mid_fgm, mid_fga, enabled=zone_available)
+    fg3_block = _zone(fg3m, fg3a, enabled=True)
+    return {
+        "zone_breakdown_available": zone_available,
+        "total_fgm": tot_fgm,
+        "total_fga": tot_fga,
+        "rim": rim_block,
+        "mid_range": mid_block,
+        "three_point": fg3_block,
+        "rim_fgm": rim_block["fgm"],
+        "rim_fga": rim_block["fga"],
+        "rim_fg_pct": rim_block["fg_pct"],
+        "rim_share": rim_block["fga_share"],
+        "mid_fgm": mid_block["fgm"],
+        "mid_fga": mid_block["fga"],
+        "mid_fg_pct": mid_block["fg_pct"],
+        "mid_share": mid_block["fga_share"],
+        "fg3_pct": fg3_block["fg_pct"],
+        "fg3_share": fg3_block["fga_share"],
+    }
+
+
+def select_primary_shot_zone_profile(
+    stat_rows: Sequence[Mapping[str, Any]],
+    *,
+    season: Optional[str] = None,
+    explicit_season: bool = False,
+    as_of: Any = None,
+    snapshot_horizon: Any = None,
+) -> Dict[str, Any]:
+    """Select primary shot_zone_profile without cross-season fallback on explicit missing season or double-counting splits."""
+    causal_rows = _filter_season_stats_by_as_of(stat_rows, as_of=as_of, snapshot_horizon=snapshot_horizon)
+    rows = [r for r in causal_rows if normalize_competition_phase(r) in ("REGULAR", "PLAYOFFS")]
+    if not rows:
+        return compute_shot_zone_profile({})
+
+    has_explicit_season = explicit_season or (season is not None and str(season).strip() != "")
+    if has_explicit_season:
+        season_s = str(season or "").strip()
+        scoped = [r for r in rows if str(r.get("season") or "").strip() == season_s]
+        if not scoped:
+            return compute_shot_zone_profile({})
+    else:
+        latest_season = max(str(r.get("season") or "").strip() for r in rows)
+        scoped = [r for r in rows if str(r.get("season") or "").strip() == latest_season]
+
+    reg_scoped = [r for r in scoped if normalize_competition_phase(r) == "REGULAR"]
+    phase_pool = reg_scoped if reg_scoped else [r for r in scoped if normalize_competition_phase(r) == "PLAYOFFS"]
+    chosen_pool, _ = _select_summable_phase_rows(phase_pool)
+    if not chosen_pool:
+        return compute_shot_zone_profile({})
+    if len(chosen_pool) == 1:
+        return compute_shot_zone_profile(chosen_pool[0])
+
+    profs = [compute_shot_zone_profile(r) for r in chosen_pool]
+    if not all(pr.get("zone_breakdown_available") for pr in profs):
+        return compute_shot_zone_profile({})
+
+    def _sum_opt(items: Sequence[Dict[str, Any]], zkey: str, fkey: str) -> Optional[int | float]:
+        vals = [it[zkey][fkey] for it in items if it.get(zkey, {}).get(fkey) is not None]
+        if len(vals) != len(items):
+            return None
+        s = sum(vals)
+        return int(s) if all(isinstance(v, int) for v in vals) else round(float(s), 1)
+
+    agg_row = {
+        "rim_fgm": _sum_opt(profs, "rim", "fgm"),
+        "rim_fga": _sum_opt(profs, "rim", "fga"),
+        "mid_fgm": _sum_opt(profs, "mid_range", "fgm"),
+        "mid_fga": _sum_opt(profs, "mid_range", "fga"),
+        "three_point_made": _sum_opt(profs, "three_point", "fgm"),
+        "three_point_attempted": _sum_opt(profs, "three_point", "fga"),
+        "field_goals_made": sum(it["total_fgm"] for it in profs if it.get("total_fgm") is not None) if all(it.get("total_fgm") is not None for it in profs) else None,
+        "field_goals_attempted": sum(it["total_fga"] for it in profs if it.get("total_fga") is not None) if all(it.get("total_fga") is not None for it in profs) else None,
+    }
+    return compute_shot_zone_profile(agg_row)
+
+
+def compute_career_seasons_summary(
+    stat_rows: Sequence[Mapping[str, Any]],
+    *,
+    as_of: Any = None,
+    snapshot_horizon: Any = None,
+) -> Dict[str, Any]:
+    """Build full career summary across confirmed REGULAR & PLAYOFFS without double-counting splits or fabricating 0 for Unknown."""
+    causal_rows = _filter_season_stats_by_as_of(stat_rows, as_of=as_of, snapshot_horizon=snapshot_horizon)
+    by_season_phase: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    unclassified_count = 0
+
+    for raw in causal_rows:
+        phase = normalize_competition_phase(raw)
+        if phase not in ("REGULAR", "PLAYOFFS"):
+            unclassified_count += 1
+            continue
+        season_s = str(raw.get("season") or "").strip()
+        if not season_s:
+            unclassified_count += 1
+            continue
+        by_season_phase.setdefault((season_s, phase), []).append(raw)
+
+    ordered_keys = sorted(
+        by_season_phase.keys(),
+        key=lambda sp: (sp[0], 0 if sp[1] == "REGULAR" else 1),
+    )
+
+    entries: List[Dict[str, Any]] = []
+    for season_s, phase in ordered_keys:
+        summable_rows, superseded_splits = _select_summable_phase_rows(by_season_phase[(season_s, phase)])
+        for r in sorted(
+            summable_rows,
+            key=lambda item: str(item.get("organization_id") or item.get("team_id") or item.get("club") or ""),
+        ):
+            metrics = r.get("metrics") if isinstance(r.get("metrics"), Mapping) else {}
+            gp = _opt_stat_number(r, metrics, "games_played")
+            gs = _opt_stat_number(r, metrics, "games_started")
+            pts_tot = _opt_stat_number(r, metrics, "points_total")
+            ppg = _opt_stat_number(r, metrics, "points_per_game")
+            if pts_tot is None and gp is not None and ppg is not None:
+                pts_tot = int(round(float(gp) * float(ppg)))
+            sz = compute_shot_zone_profile(r)
+            entry = dict(r)
+            entry["season"] = season_s
+            entry["competition_phase"] = phase
+            entry["games_played"] = gp
+            entry["games_started"] = gs
+            entry["points_total"] = pts_tot
+            entry["points_per_game"] = ppg
+            entry["rebounds_per_game"] = _opt_stat_number(r, metrics, "rebounds_per_game")
+            entry["assists_per_game"] = _opt_stat_number(r, metrics, "assists_per_game")
+            entry["field_goals_made"] = _opt_stat_number(r, metrics, "field_goals_made", "fgm")
+            entry["field_goals_attempted"] = _opt_stat_number(r, metrics, "field_goals_attempted", "fga")
+            entry["three_point_made"] = _opt_stat_number(r, metrics, "three_point_made", "fg3m")
+            entry["three_point_attempted"] = _opt_stat_number(r, metrics, "three_point_attempted", "fg3a")
+            entry["rim_fgm"] = _opt_stat_number(r, metrics, "rim_fgm")
+            entry["rim_fga"] = _opt_stat_number(r, metrics, "rim_fga")
+            entry["mid_fgm"] = _opt_stat_number(r, metrics, "mid_fgm")
+            entry["mid_fga"] = _opt_stat_number(r, metrics, "mid_fga")
+            entry["shot_zone_profile"] = sz
+            if superseded_splits:
+                entry["superseded_team_splits_count"] = len(superseded_splits)
+            entries.append(entry)
+
+    distinct_seasons = sorted({e["season"] for e in entries if e.get("season")})
+    reg_entries = [e for e in entries if e["competition_phase"] == "REGULAR"]
+    po_entries = [e for e in entries if e["competition_phase"] == "PLAYOFFS"]
+    reg_seasons = sorted({e["season"] for e in reg_entries if e.get("season")})
+    po_seasons = sorted({e["season"] for e in po_entries if e.get("season")})
+
+    modes = {
+        str(e.get("career_coverage_mode") or "").strip().upper()
+        for e in entries
+        if str(e.get("career_coverage_mode") or "").strip()
+    }
+    coverage_mode = (
+        "FULL_CBA_CAREER"
+        if (entries and modes == {"FULL_CBA_CAREER"})
+        else ("PARTIAL_SEASONS_OBSERVED" if entries else "NO_STATS_OBSERVED")
+    )
+
+    if not entries:
+        reg_gp: Optional[int] = 0
+        po_gp: Optional[int] = 0
+        career_gp: Optional[int] = 0
+        career_pts: Optional[int | float] = 0
+        gp_complete = True
+        pts_complete = True
+        known_gp_sum: Optional[int] = 0
+        known_pts_sum: Optional[int | float] = 0
+    else:
+        reg_gp_complete = all(e.get("games_played") is not None for e in reg_entries)
+        po_gp_complete = all(e.get("games_played") is not None for e in po_entries)
+        gp_complete = reg_gp_complete and po_gp_complete
+
+        known_reg = sum(int(e["games_played"]) for e in reg_entries if e.get("games_played") is not None)
+        known_po = sum(int(e["games_played"]) for e in po_entries if e.get("games_played") is not None)
+        has_any_gp = any(e.get("games_played") is not None for e in entries)
+        known_gp_sum = (known_reg + known_po) if has_any_gp else None
+
+        reg_gp = 0 if not reg_entries else (known_reg if reg_gp_complete else None)
+        po_gp = 0 if not po_entries else (known_po if po_gp_complete else None)
+        career_gp = (known_reg + known_po) if gp_complete else None
+
+        pts_rows_present = all(e.get("points_total") is not None for e in entries)
+        pts_complete = gp_complete and pts_rows_present
+        pts_vals = [e["points_total"] for e in entries if e.get("points_total") is not None]
+        if pts_vals:
+            raw_sum = sum(pts_vals)
+            known_pts_sum = int(raw_sum) if all(float(v).is_integer() for v in pts_vals) else round(float(raw_sum), 1)
+        else:
+            known_pts_sum = None
+        career_pts = known_pts_sum if (pts_complete and pts_vals) else None
+
+    return {
+        "seasons_count": len(distinct_seasons),
+        "regular_seasons_count": len(reg_seasons),
+        "playoff_seasons_count": len(po_seasons),
+        "career_games_played": career_gp,
+        "regular_games_played": reg_gp,
+        "playoff_games_played": po_gp,
+        "career_points_total": career_pts,
+        "games_played_complete": gp_complete,
+        "points_total_complete": pts_complete,
+        "known_games_played_sum": known_gp_sum,
+        "known_points_total_sum": known_pts_sum,
+        "career_coverage_mode": coverage_mode,
+        "unclassified_phase_rows_count": unclassified_count,
+        "seasons": entries,
+        "total_seasons": len(distinct_seasons),
+        "regular_games": reg_gp,
+        "playoff_games": po_gp,
+    }
