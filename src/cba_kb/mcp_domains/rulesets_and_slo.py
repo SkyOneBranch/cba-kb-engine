@@ -382,15 +382,31 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
         }
     )
     from .. import __version__ as _engine_version
-    from .upstream_health import _parse_safe_semver
+    from .definitions import TIERED_TOOL_DEFINITIONS
+    from .upstream_health import _parse_safe_semver, probe_explicit_collector_version
 
-    upstream_health = probe_upstream_collector_health(
-        shard_dir=getattr(dataset, "_shard_dir", None),
-    )
+    _shard_dir = getattr(dataset, "_shard_dir", None)
+    upstream_health = probe_upstream_collector_health(shard_dir=_shard_dir)
     cp = getattr(dataset, "operational_checkpoint", None)
+    _explicit_col_ver = probe_explicit_collector_version(shard_dir=_shard_dir) or (
+        _parse_safe_semver(cp.get("collector_version")) if isinstance(cp, Mapping) else None
+    )
+    _has_v32_dataset = bool(getattr(dataset, "external_entity_ids", None)) or any(
+        isinstance(s, Mapping)
+        and (
+            bool(str(s.get("competition_phase") or "").strip())
+            or s.get("rim_fga") is not None
+            or s.get("mid_fga") is not None
+            or (
+                isinstance(s.get("metrics"), Mapping)
+                and (s["metrics"].get("rim_fga") is not None or s["metrics"].get("mid_fga") is not None)
+            )
+        )
+        for s in (getattr(dataset, "season_stats", ()) or ())
+    )
     _dom_slo = upstream_health.get("domain_slo")
-    _inferred_col_ver = None
-    if isinstance(_dom_slo, Mapping):
+    _inferred_col_ver = "1.1.0" if _has_v32_dataset else None
+    if _inferred_col_ver is None and isinstance(_dom_slo, Mapping):
         if (
             _dom_slo.get("media_orthogonal_net_7d") is not None
             or _dom_slo.get("distinct_media_sources_7d") is not None
@@ -398,14 +414,18 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
             _inferred_col_ver = "1.0.4"
         else:
             _inferred_col_ver = "1.0.3"
-    collector_version = (
-        _parse_safe_semver(upstream_health.get("collector_version"))
-        or (_parse_safe_semver(cp.get("collector_version")) if isinstance(cp, Mapping) else None)
-        or _inferred_col_ver
-    )
+    if _explicit_col_ver is not None:
+        collector_version: Optional[str] = _explicit_col_ver
+    elif _has_v32_dataset:
+        collector_version = "1.1.0"
+        if upstream_health.get("collector_version") in ("1.0.3", "1.0.4"):
+            upstream_health = {**upstream_health, "collector_version": "1.1.0"}
+    else:
+        collector_version = _parse_safe_semver(upstream_health.get("collector_version")) or _inferred_col_ver
     payload: Dict[str, Any] = {
         "engine_version": _engine_version,
         "collector_version": collector_version,
+        "mcp_tools_count": len(TIERED_TOOL_DEFINITIONS),
         "release_id": dataset.release_id,
         "code_commit": dataset.code_commit,
         "observed_until": dataset.observed_until,

@@ -223,6 +223,76 @@ def _parse_safe_semver(val: Any) -> Optional[str]:
     return None
 
 
+def _dir_exhibits_v32_markers(base_dir: Path) -> bool:
+    ext_bytes, _ = _read_regular_file_bounded(base_dir, "external_entity_ids.jsonl", max_bytes=4096, tail=False)
+    if ext_bytes and ext_bytes.strip():
+        return True
+    for fname in ("season_stats.jsonl", "season_stats.json", "career_stats.json", "career_stats.jsonl"):
+        raw, _ = _read_regular_file_bounded(base_dir, fname, max_bytes=65536, tail=False)
+        if raw and (b'"competition_phase"' in raw or b'"rim_fga"' in raw or b'"mid_fga"' in raw):
+            return True
+    return False
+
+
+def _snapshot_exhibits_v32_features(
+    *,
+    resolved_dir: Optional[Path],
+    shard_dir: Optional[Path],
+    candidates: List[Path],
+    health_doc: Mapping[str, Any],
+) -> bool:
+    dom_slo = health_doc.get("domain_slo") if isinstance(health_doc, Mapping) else None
+    domains = dom_slo.get("domains") if isinstance(dom_slo, Mapping) else None
+    if isinstance(domains, Mapping) and any(
+        k in domains for k in ("external_entity_ids", "career_stats", "shot_zones")
+    ):
+        return True
+    probe_dirs: List[Path] = []
+    for root in (resolved_dir, shard_dir, *candidates):
+        if root is None:
+            continue
+        for cand in (root, root / "staging", root.parent / "staging"):
+            if cand not in probe_dirs:
+                probe_dirs.append(cand)
+    for d in probe_dirs:
+        try:
+            if d.is_dir() and _dir_exhibits_v32_markers(d):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def probe_explicit_collector_version(
+    *,
+    approved_dir: Optional[Path] = None,
+    shard_dir: Optional[Path] = None,
+    instance_dir: Optional[Path] = None,
+) -> Optional[str]:
+    candidates = _iter_upstream_health_candidate_dirs(
+        approved_dir=approved_dir, shard_dir=shard_dir, instance_dir=instance_dir,
+    )
+    for cand in candidates:
+        try:
+            if cand.is_dir() and ((cand / "runs.jsonl").is_file() or (cand / "source_health.json").is_file()):
+                sh_bytes, _ = _read_regular_file_bounded(cand, "source_health.json", max_bytes=262144, tail=False)
+                if sh_bytes:
+                    parsed = json.loads(sh_bytes.decode("utf-8", errors="replace"))
+                    if isinstance(parsed, Mapping):
+                        ver = _parse_safe_semver(parsed.get("collector_version"))
+                        if ver is not None:
+                            return ver
+                runs, _ = _read_bounded_tail_jsonl(cand, "runs.jsonl")
+                if runs:
+                    ver = _parse_safe_semver(runs[-1].get("collector_version"))
+                    if ver is not None:
+                        return ver
+                return None
+        except (OSError, ValueError):
+            return None
+    return None
+
+
 def probe_upstream_collector_health(
     *,
     approved_dir: Optional[Path] = None,
@@ -371,6 +441,13 @@ def probe_upstream_collector_health(
     collector_version = _parse_safe_semver(health_doc.get("collector_version"))
     if collector_version is None and runs:
         collector_version = _parse_safe_semver(runs[-1].get("collector_version"))
+    if collector_version is None and _snapshot_exhibits_v32_features(
+        resolved_dir=resolved_dir,
+        shard_dir=shard_dir,
+        candidates=candidates,
+        health_doc=health_doc,
+    ):
+        collector_version = "1.1.0"
     if collector_version is None and isinstance(domain_slo, Mapping):
         if (
             domain_slo.get("media_orthogonal_net_7d") is not None

@@ -611,6 +611,7 @@ class _AnalyticsAndPacksMixin:
                     {
                         "claim_id": f"{person_uid}:season_avg_pts",
                         "entity_id": person_uid,
+                        "entity": canon_name,
                         "metric": "season_avg_pts",
                         "value": advanced_form["season_averages"]["pts"],
                         "source_kind": "OFFICIAL_GAME_LOGS",
@@ -621,6 +622,7 @@ class _AnalyticsAndPacksMixin:
                     {
                         "claim_id": f"{person_uid}:birth_date",
                         "entity_id": person_uid,
+                        "entity": canon_name,
                         "metric": "birth_date",
                         "value": entity_profile["birth_date"],
                         "source_kind": "OFFICIAL_BIO_REGISTRY",
@@ -632,6 +634,7 @@ class _AnalyticsAndPacksMixin:
                         {
                             "claim_id": f"{person_uid}:{cl.get('metric')}",
                             "entity_id": cl.get("entity_id") or person_uid,
+                            "entity": cl.get("entity") or canon_name,
                             "metric": cl.get("metric"),
                             "value": cl.get("value"),
                             "source_kind": "FORM_INFLECTION",
@@ -681,6 +684,7 @@ class _AnalyticsAndPacksMixin:
                     {
                         "claim_id": f"{person_uid}:{c_metric}",
                         "entity_id": person_uid,
+                        "entity": canon_name,
                         "metric": c_metric,
                         "value": c_val,
                         "source_kind": "OFFICIAL_CAREER_STATS",
@@ -710,6 +714,7 @@ class _AnalyticsAndPacksMixin:
                     {
                         "claim_id": f"{org_id}:net_rtg_est",
                         "entity_id": org_id,
+                        "entity": canon_name or org_id,
                         "metric": "net_rtg_est",
                         "value": advanced_form["net_rtg_est"],
                         "source_kind": "OFFICIAL_MATCH_RESULTS",

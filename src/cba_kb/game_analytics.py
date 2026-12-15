@@ -1595,13 +1595,26 @@ def compute_shot_zone_profile(row: Mapping[str, Any]) -> Dict[str, Any]:
         )
         return {"fgm": z_m, "fga": z_a, "fg_pct": pct, "fga_share": share}
 
+    rim_block = _zone(rim_fgm, rim_fga, enabled=zone_available)
+    mid_block = _zone(mid_fgm, mid_fga, enabled=zone_available)
+    fg3_block = _zone(fg3m, fg3a, enabled=True)
     return {
         "zone_breakdown_available": zone_available,
         "total_fgm": tot_fgm,
         "total_fga": tot_fga,
-        "rim": _zone(rim_fgm, rim_fga, enabled=zone_available),
-        "mid_range": _zone(mid_fgm, mid_fga, enabled=zone_available),
-        "three_point": _zone(fg3m, fg3a, enabled=True),
+        "rim": rim_block,
+        "mid_range": mid_block,
+        "three_point": fg3_block,
+        "rim_fgm": rim_block["fgm"],
+        "rim_fga": rim_block["fga"],
+        "rim_fg_pct": rim_block["fg_pct"],
+        "rim_share": rim_block["fga_share"],
+        "mid_fgm": mid_block["fgm"],
+        "mid_fga": mid_block["fga"],
+        "mid_fg_pct": mid_block["fg_pct"],
+        "mid_share": mid_block["fga_share"],
+        "fg3_pct": fg3_block["fg_pct"],
+        "fg3_share": fg3_block["fga_share"],
     }
 
 
@@ -1790,4 +1803,7 @@ def compute_career_seasons_summary(
         "career_coverage_mode": coverage_mode,
         "unclassified_phase_rows_count": unclassified_count,
         "seasons": entries,
+        "total_seasons": len(distinct_seasons),
+        "regular_games": reg_gp,
+        "playoff_games": po_gp,
     }
