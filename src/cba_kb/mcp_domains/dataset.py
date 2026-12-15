@@ -134,6 +134,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         norm_season, norm_games = _normalize_and_bridge_stats_records(
             season_stats, game_logs, dedup_persons, organizations, identity_links
         )
+        from .stats_bridge import deduplicate_game_log_rows
+
+        norm_games = deduplicate_game_log_rows(norm_games)
         from ..game_stats import compute_match_key_players
         from ..phase2_guardrails import (
             filter_sourced_relationships,
@@ -395,6 +398,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         foreign_rows: List[Dict[str, Any]] = []
         season_stats: List[Dict[str, Any]] = []
         game_logs: List[Dict[str, Any]] = []
+        cross_season_game_logs: List[Dict[str, Any]] = []
         stories: List[Dict[str, Any]] = []
         roster_ledger: List[Dict[str, Any]] = []
         registration_time_slices: List[Dict[str, Any]] = []
@@ -553,7 +557,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             elif fname_low == "roster_change_events.jsonl":
                 rce_rows.extend(dict(_rr) for _rr in _parse_json_or_jsonl_bytes(data) if isinstance(_rr, Mapping))
             elif "game_logs_by_season" in parent_names and fname_low.endswith(".jsonl"):
-                game_logs.extend(_parse_json_or_jsonl_bytes(data))
+                cross_season_game_logs.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("person_relationships.jsonl", "person_relationships.json"):
                 person_relationships.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("resolver_decisions.jsonl", "resolver_decisions.json"):
@@ -660,6 +664,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 chunks_manifest_attested=chunks_attested,
             )
 
+        from .stats_bridge import deduplicate_game_log_rows
+
+        game_logs = deduplicate_game_log_rows(game_logs, cross_season_game_logs)
         dataset = cls(
             persons=persons,
             bio_profiles=bio_profiles,

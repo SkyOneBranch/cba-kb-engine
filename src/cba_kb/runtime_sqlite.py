@@ -230,11 +230,19 @@ def build_runtime_sqlite_index(
             )
             ev_count += 1
 
+        from .mcp_domains.stats_bridge import _game_log_dedup_key
+
         gl_count = 0
+        seen_gl_keys: set[tuple[str, str, str]] = set()
         for raw_gl in game_logs or ():
             if not isinstance(raw_gl, Mapping):
                 continue
             gl = dict(raw_gl)
+            gl_key = _game_log_dedup_key(gl)
+            if gl_key[0] and gl_key[1]:
+                if gl_key in seen_gl_keys:
+                    continue
+                seen_gl_keys.add(gl_key)
             metrics = gl.get("metrics") if isinstance(gl.get("metrics"), Mapping) else {}
             pts = metrics.get("points") if "points" in metrics else gl.get("points")
             reb = metrics.get("rebounds") if "rebounds" in metrics else gl.get("rebounds")
