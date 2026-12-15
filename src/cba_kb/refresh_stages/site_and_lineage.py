@@ -160,7 +160,19 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     )
     _ext_id_rows, _rce_rows, _cross_season_gl, _has_cross_gl_backfill = stage_v31_optional_inputs(files, staging)
     if _cross_season_gl:
-        norm_games = [*norm_games, *_cross_season_gl]
+        from ..mcp_domains.stats_bridge import _normalize_and_bridge_stats_records, deduplicate_game_log_rows
+
+        _, _bridged_cross_gl = _normalize_and_bridge_stats_records(
+            (),
+            _cross_season_gl,
+            persons,
+            organizations,
+        )
+        norm_games = deduplicate_game_log_rows(norm_games, _bridged_cross_gl)
+    else:
+        from ..mcp_domains.stats_bridge import deduplicate_game_log_rows
+
+        norm_games = deduplicate_game_log_rows(norm_games)
     # Collect union of all person queries across person_registry, master_rows, foreign_rows, roster_ledger, staff_snapshots
     person_queries: List[str] = []
     seen_queries: set[str] = set()

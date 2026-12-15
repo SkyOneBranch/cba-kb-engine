@@ -105,6 +105,50 @@ def _is_pre_flattened_game(raw: Mapping[str, Any]) -> bool:
     return True
 
 
+def _game_log_dedup_key(row: Mapping[str, Any]) -> Tuple[str, str, str]:
+    person_tok = str(
+        row.get("person_uid") or row.get("player_uid") or row.get("provider_player_id") or row.get("player_name") or ""
+    ).strip()
+    game_tok = str(row.get("game_id") or "").strip()
+    team_tok = str(row.get("team_id") or row.get("organization_id") or row.get("club") or "").strip()
+    return (person_tok, game_tok, team_tok)
+
+
+def deduplicate_game_log_rows(
+    primary_rows: Sequence[Mapping[str, Any]],
+    secondary_rows: Sequence[Mapping[str, Any]] = (),
+) -> List[Dict[str, Any]]:
+    """Deterministically deduplicate game_log rows, preferring primary_rows and backfilling missing provenance."""
+    by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    passthrough: List[Dict[str, Any]] = []
+    for raw in primary_rows or ():
+        if not isinstance(raw, Mapping):
+            continue
+        rec = dict(raw)
+        key = _game_log_dedup_key(rec)
+        if not key[0] or not key[1]:
+            passthrough.append(rec)
+            continue
+        if key not in by_key:
+            by_key[key] = rec
+    for raw in secondary_rows or ():
+        if not isinstance(raw, Mapping):
+            continue
+        rec = dict(raw)
+        key = _game_log_dedup_key(rec)
+        if not key[0] or not key[1]:
+            passthrough.append(rec)
+            continue
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = rec
+        else:
+            for fld in ("raw_sha256", "provenance", "record_id", "visibility"):
+                if not existing.get(fld) and rec.get(fld):
+                    existing[fld] = rec[fld]
+    return [*by_key.values(), *passthrough]
+
+
 def _normalize_and_bridge_stats_records(
     season_stats: Sequence[Mapping[str, Any]],
     game_logs: Sequence[Mapping[str, Any]],
