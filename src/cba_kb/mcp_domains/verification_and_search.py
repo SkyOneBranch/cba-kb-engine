@@ -407,7 +407,7 @@ class _VerificationAndSearchMixin:
         mode = args.get("mode", "season_stats")
         sections = args.get("sections", _ALL_DOSSIER_SECTIONS)
         relevant = {
-            "get_person_dossier": ({"persons", "season_stats"} if args.get("season") else {"persons"}),
+            "get_person_dossier": {"persons"},
             "get_club_roster": {"organizations", "roster_ledger", "registration_time_slices", "master_rows", "club_contexts"},
             "query_stats_and_games": (
                 {"season_stats"}

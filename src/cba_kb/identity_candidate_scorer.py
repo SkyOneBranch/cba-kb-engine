@@ -357,7 +357,7 @@ def score_unresolved_identity_candidates(
             total = round(max(0.0, min(1.0, name_score + bday_score + height_score + club_score)), 4)
             if total >= min_score:
                 cand_seq += 1
-                cid = f"CAND-280-B1-{cand_seq:05d}"
+                cid = f"CAND-280-B1-{hashlib.sha256(f'B1|{r_key}|{uid}'.encode('utf-8')).hexdigest()[:10]}"
                 src_pname = str(row.get("player") or row.get("player_name") or "")
                 scored_for_row.append(
                     {
@@ -443,7 +443,8 @@ def build_retired_identity_clusters(
         has_bday_conflict = len(bdays) > 1
         has_height_conflict = (max(heights) - min(heights) > 5.0) if len(heights) >= 2 else False
         seq += 1
-        cid = f"CAND-280-B2-{seq:05d}"
+        cid_seed = f"B2|{r_name}|{'|'.join(orgs)}|{'|'.join(member_keys)}"
+        cid = f"CAND-280-B2-{hashlib.sha256(cid_seed.encode('utf-8')).hexdigest()[:10]}"
 
         if len(orgs) == 1 and not has_bday_conflict and not has_height_conflict:
             org_id = orgs[0]

@@ -53,9 +53,11 @@ def _parse_json_or_jsonl_bytes(data: bytes) -> List[Dict[str, Any]]:
         if isinstance(parsed, list):
             return [item for item in parsed if isinstance(item, dict)]
         if isinstance(parsed, dict):
-            for key in ("records", "items", "rows", "entries", "stories", "persons", "organizations"):
-                if isinstance(parsed.get(key), list):
-                    return [item for item in parsed[key] if isinstance(item, dict)]
+            if not any(k in parsed for k in ("decision_id", "candidate_id", "record_key", "member_record_keys")):
+                for key in ("records", "items", "rows", "entries", "stories", "persons", "organizations"):
+                    val = parsed.get(key)
+                    if isinstance(val, list) and (not val or any(isinstance(item, dict) for item in val)):
+                        return [item for item in val if isinstance(item, dict)]
             return [parsed]
         return []
     except json.JSONDecodeError:

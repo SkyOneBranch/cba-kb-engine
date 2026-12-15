@@ -1376,14 +1376,56 @@ def _filter_season_stats_by_as_of(
     stat_rows: Sequence[Mapping[str, Any]],
     *,
     as_of: Any = None,
+    snapshot_horizon: Any = None,
 ) -> List[Dict[str, Any]]:
-    """Filter season_stats strictly within four-time causal as_of horizon (full UTC instant + role separation)."""
+    """Filter season_stats within causal as_of horizon, or block future seasons/timestamps past snapshot_horizon."""
     import re as _re
     from .known_time import HistoricalCutoff, known_instant, parse_as_of
 
     rows = [dict(r) for r in (stat_rows or ()) if isinstance(r, Mapping)]
     if as_of is None or not str(as_of).strip():
-        return rows
+        snap_ymd = _parse_iso_ymd(snapshot_horizon)
+        if not snap_ymd:
+            return rows
+        snap_cutoff: Optional[HistoricalCutoff] = None
+        try:
+            snap_cutoff = parse_as_of(str(snapshot_horizon).strip())
+        except ValueError:
+            snap_cutoff = None
+        obs_yr, obs_mo = int(snap_ymd[:4]), int(snap_ymd[5:7])
+        max_season_start_yr = obs_yr if obs_mo >= 7 else (obs_yr - 1)
+        _ALL_TS_KEYS = (
+            "occurred_at", "effective_at", "game_date",
+            "as_of_date", "observed_until", "stat_as_of",
+            "known_time", "captured_at", "ingested_at", "published_at",
+        )
+        bounded: List[Dict[str, Any]] = []
+        for r in rows:
+            m_s = _re.match(r"^(\d{4})[-–](\d{4})$", str(r.get("season") or "").strip())
+            if m_s and int(m_s.group(1)) > max_season_start_yr:
+                continue
+            prov = r.get("provenance") if isinstance(r.get("provenance"), Mapping) else {}
+            future_ts = False
+            for dk in _ALL_TS_KEYS:
+                for src_map in (r, prov):
+                    v_ts = src_map.get(dk)
+                    if v_ts is None or not str(v_ts).strip():
+                        continue
+                    s_ts = str(v_ts).strip()
+                    inst = known_instant(s_ts)
+                    if inst is not None:
+                        ok = snap_cutoff.includes(s_ts) if snap_cutoff is not None else (inst.date().isoformat() <= snap_ymd)
+                    else:
+                        d_ymd = _parse_iso_ymd(s_ts)
+                        ok = True if not d_ymd else (snap_cutoff.includes(f"{d_ymd}T00:00:00Z") if snap_cutoff is not None else (d_ymd <= snap_ymd))
+                    if not ok:
+                        future_ts = True
+                        break
+                if future_ts:
+                    break
+            if not future_ts:
+                bounded.append(r)
+        return bounded
     as_of_s = str(as_of).strip()
     cutoff: Optional[HistoricalCutoff] = None
     try:
@@ -1569,9 +1611,10 @@ def select_primary_shot_zone_profile(
     season: Optional[str] = None,
     explicit_season: bool = False,
     as_of: Any = None,
+    snapshot_horizon: Any = None,
 ) -> Dict[str, Any]:
     """Select primary shot_zone_profile without cross-season fallback on explicit missing season or double-counting splits."""
-    causal_rows = _filter_season_stats_by_as_of(stat_rows, as_of=as_of)
+    causal_rows = _filter_season_stats_by_as_of(stat_rows, as_of=as_of, snapshot_horizon=snapshot_horizon)
     rows = [r for r in causal_rows if normalize_competition_phase(r) in ("REGULAR", "PLAYOFFS")]
     if not rows:
         return compute_shot_zone_profile({})
@@ -1622,9 +1665,10 @@ def compute_career_seasons_summary(
     stat_rows: Sequence[Mapping[str, Any]],
     *,
     as_of: Any = None,
+    snapshot_horizon: Any = None,
 ) -> Dict[str, Any]:
     """Build full career summary across confirmed REGULAR & PLAYOFFS without double-counting splits or fabricating 0 for Unknown."""
-    causal_rows = _filter_season_stats_by_as_of(stat_rows, as_of=as_of)
+    causal_rows = _filter_season_stats_by_as_of(stat_rows, as_of=as_of, snapshot_horizon=snapshot_horizon)
     by_season_phase: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     unclassified_count = 0
 

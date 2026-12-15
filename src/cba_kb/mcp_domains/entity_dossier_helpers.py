@@ -86,8 +86,14 @@ def build_person_dossier_payload(
     bio = self.bio_profiles.get(uid, {})
     if not tier_allows_internal(tier):
         bio = project_public_bio(bio)
-    stats_rows = [s for s in self.season_stats
-                  if str(s.get("person_uid") or "") == uid and stat_visible_to_tier(s, tier)]
+    from ..game_analytics import _filter_season_stats_by_as_of
+
+    _dossier_as_of = arguments.get("as_of") or (getattr(self._cutoff, "label", None) if self._cutoff is not None else None)
+    stats_rows = _filter_season_stats_by_as_of(
+        [s for s in self.season_stats if str(s.get("person_uid") or "") == uid and stat_visible_to_tier(s, tier)],
+        as_of=_dossier_as_of,
+        snapshot_horizon=obs_until,
+    )
     game_rows = sorted(
         [g for g in self.game_logs
          if str(g.get("person_uid") or "") == uid and stat_visible_to_tier(g, tier)],
@@ -458,17 +464,18 @@ def build_person_dossier_payload(
         if tier_allows_internal(tier)
         else [project_public_stat_row(s) for s in stats_rows]
     )
-    _dossier_as_of = arguments.get("as_of") or (getattr(self._cutoff, "label", None) if self._cutoff is not None else None)
     _req_season = arguments.get("season")
     result["career_seasons_summary"] = compute_career_seasons_summary(
         projected_stats_for_summary,
         as_of=_dossier_as_of,
+        snapshot_horizon=obs_until,
     )
     result["shot_zone_profile"] = select_primary_shot_zone_profile(
         projected_stats_for_summary,
         season=_req_season,
         explicit_season=(_req_season is not None and str(_req_season).strip() != ""),
         as_of=_dossier_as_of,
+        snapshot_horizon=obs_until,
     )
     ext_raw = dict((getattr(self, "external_entity_ids", {}) or {}).get(uid) or {})
     result["external_ids"] = {

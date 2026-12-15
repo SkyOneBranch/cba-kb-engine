@@ -443,6 +443,7 @@ def resolve_ten_year_master_row_bridges(
     })
 
     expanded_rows: List[Dict[str, Any]] = []
+    seen_raw_dids: Dict[str, Tuple[str, Tuple[str, ...]]] = {}
     for raw_r in resolver_decisions or ():
         if not isinstance(raw_r, Mapping):
             continue
@@ -453,6 +454,20 @@ def resolve_ten_year_master_row_bridges(
             r_copy["decision_id"] = r_copy["candidate_id"]
         if not r_copy.get("target_uid") and r_copy.get("target_person_uid"):
             r_copy["target_uid"] = r_copy["target_person_uid"]
+        _chk_did = str(r_copy.get("decision_id") or "").strip()
+        if _chk_did:
+            _chk_dst = str(r_copy.get("target_uid") or "").strip()
+            _chk_mrks = r_copy.get("member_record_keys")
+            _chk_rks = (
+                tuple(sorted(str(x).strip() for x in _chk_mrks if isinstance(x, str) and str(x).strip()))
+                if (not r_copy.get("record_key") and isinstance(_chk_mrks, (list, tuple)))
+                else ((str(r_copy.get("record_key") or "").strip(),) if str(r_copy.get("record_key") or "").strip() else ())
+            )
+            if _chk_rks:
+                _chk_sig = (_chk_dst, _chk_rks)
+                if _chk_did in seen_raw_dids and seen_raw_dids[_chk_did] != _chk_sig:
+                    raise ValueError(f"CONFLICTING_RESOLVER_DECISION_ID:{_chk_did}")
+                seen_raw_dids[_chk_did] = _chk_sig
         if not r_copy.get("record_key") and isinstance(r_copy.get("member_record_keys"), (list, tuple)):
             base_did = str(r_copy.get("decision_id") or "").strip()
             for idx_m, mrk in enumerate(r_copy["member_record_keys"]):

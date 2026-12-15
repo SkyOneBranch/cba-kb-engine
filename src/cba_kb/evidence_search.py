@@ -2022,15 +2022,16 @@ def build_changes_ledger(
                 prior_event_revs.setdefault(eid_p, {})[rev_p] = _record_digest(ev)
         for sr in _read_prev_jsonl("season_stats.jsonl"):
             sk_p = _stat_item_key(sr)
-            if sk_p:
+            raw_rk_p = str(sr.get("record_id") or sr.get("record_key") or "").strip()
+            if sk_p and f"season_stats:{sk_p}" not in current_deleted_keys and not (raw_rk_p and f"season_stats:{raw_rk_p}" in current_deleted_keys):
                 prior_stat_hashes[sk_p] = _stat_semantic_digest(sr)
         for sp in _read_prev_jsonl("social_posts.jsonl"):
             sp_id = str(sp.get("post_id") or sp.get("record_id") or "").strip()
-            if sp_id:
+            if sp_id and f"social_posts:{sp_id}" not in current_deleted_keys:
                 prior_social_hashes[sp_id] = _record_digest(sp)
         for rce_p in _read_prev_jsonl("roster_change_events.jsonl"):
             rce_id = str(rce_p.get("event_id") or "").strip()
-            if rce_id:
+            if rce_id and f"roster_change_events:{rce_id}" not in current_deleted_keys:
                 prior_rce_hashes[rce_id] = _record_digest(rce_p)
         if not prior_social_hashes:
             prev_sp_json = previous_dir / "staging" / "social_posts.json"
@@ -2053,7 +2054,8 @@ def build_changes_ledger(
                     for sr in (cs_obj.get("season_stats") or ()) if isinstance(cs_obj, Mapping) else ():
                         if isinstance(sr, Mapping):
                             sk_p = _stat_item_key(sr)
-                            if sk_p:
+                            raw_rk_p = str(sr.get("record_id") or sr.get("record_key") or "").strip()
+                            if sk_p and f"season_stats:{sk_p}" not in current_deleted_keys and not (raw_rk_p and f"season_stats:{raw_rk_p}" in current_deleted_keys):
                                 prior_stat_hashes[sk_p] = _stat_semantic_digest(sr)
                 except (OSError, ValueError):
                     pass
@@ -2127,15 +2129,29 @@ def build_changes_ledger(
         for r in current_foreign_rows
         if isinstance(r, Mapping) and str(r.get("record_key") or "").strip()
     }
+    for rk_m in cur_master_keys:
+        current_deleted_keys.discard(f"domestic_registrations:{rk_m}")
+    for rk_f in cur_foreign_keys:
+        current_deleted_keys.discard(f"foreign_registrations:{rk_f}")
     cur_stat_keys: Set[str] = set()
     for sr in current_season_stats or ():
         if not isinstance(sr, Mapping):
             continue
+        raw_rk_cur = str(sr.get("record_id") or sr.get("record_key") or "").strip()
+        if raw_rk_cur:
+            current_deleted_keys.discard(f"season_stats:{raw_rk_cur}")
         sk_cur = _stat_item_key(sr)
         if sk_cur:
             cur_stat_keys.add(sk_cur)
             current_deleted_keys.discard(f"season_stats:{sk_cur}")
             current_item_visibility[f"season_stats:{sk_cur}"] = _stat_visibility(sr)
+    cur_rce_ids: Set[str] = set()
+    for rce_cur in current_roster_change_events or ():
+        if isinstance(rce_cur, Mapping):
+            eid_cur = str(rce_cur.get("event_id") or "").strip()
+            if eid_cur:
+                cur_rce_ids.add(eid_cur)
+                current_deleted_keys.discard(f"roster_change_events:{eid_cur}")
 
     if prior_generation_id is not None:
         for gone in prior_story_hashes.keys() - cur_story_ids:
@@ -2148,11 +2164,6 @@ def build_changes_ledger(
             current_deleted_keys.add(f"foreign_registrations:{gone}")
         for gone in prior_stat_hashes.keys() - cur_stat_keys:
             current_deleted_keys.add(f"season_stats:{gone}")
-        cur_rce_ids = {
-            str(rce.get("event_id") or "").strip()
-            for rce in (current_roster_change_events or ())
-            if isinstance(rce, Mapping) and str(rce.get("event_id") or "").strip()
-        }
         for gone in prior_rce_hashes.keys() - cur_rce_ids:
             current_deleted_keys.add(f"roster_change_events:{gone}")
 
@@ -2184,8 +2195,11 @@ def build_changes_ledger(
     revoked_since_prior = bool(
         revocations
         or deletions
-        or current_deleted_keys != prior_deleted_snapshot
-        or current_revoked_channels != prior_revoked_snapshot
+        or bool(current_deleted_keys - prior_deleted_snapshot)
+        or any(
+            current_revoked_channels.get(k, set()) - prior_revoked_snapshot.get(k, set())
+            for k in current_revoked_channels
+        )
         or (prior_generation_id and prior_rights_gen != current_public_rights_generation)
     )
     if prior_generation_id and revoked_since_prior and prior_generation_id not in revoked_generations:
@@ -2742,6 +2756,7 @@ def build_changes_ledger(
         and prior_observed_until == current_observed_until
         and prior_rights_gen == current_public_rights_generation
         and not current_deleted_keys
+        and current_deleted_keys == prior_deleted_snapshot
         and not current_revoked_channels
         and not uid_redirect_map
         and new_chunks_count == 0

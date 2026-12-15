@@ -200,6 +200,7 @@ class _AnalyticsAndPacksMixin:
             season=explicit_season if has_exp_s else out.get("season"),
             explicit_season=has_exp_s,
             as_of=as_of if as_of is not None else out.get("as_of"),
+            snapshot_horizon=getattr(self, "observed_until", None),
         )
         return out
 
@@ -640,12 +641,16 @@ class _AnalyticsAndPacksMixin:
                 s for s in (getattr(self, "season_stats", ()) or ())
                 if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() == person_uid and stat_visible_to_tier(s, tier)
             ]
-            career_seasons_summary = compute_career_seasons_summary(person_sstats, as_of=eff_as_of)
+            _snap_obs = getattr(self, "observed_until", None)
+            career_seasons_summary = compute_career_seasons_summary(
+                person_sstats, as_of=eff_as_of, snapshot_horizon=_snap_obs,
+            )
             shot_zone_profile = select_primary_shot_zone_profile(
                 person_sstats,
                 season=season,
                 explicit_season=has_exp_season,
                 as_of=eff_as_of,
+                snapshot_horizon=_snap_obs,
             )
             external_ids_block = {fk: ext.get(fk) for fk in _EXTERNAL_ID_FIELDS}
             if ext.get("source_url"):
