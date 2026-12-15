@@ -654,7 +654,11 @@ class _AnalyticsAndPacksMixin:
             has_confirmed_career = int(career_seasons_summary.get("seasons_count") or 0) > 0
             career_claim_candidates = []
             if has_confirmed_career:
-                if career_seasons_summary.get("points_total_complete") and career_seasons_summary.get("career_points_total") is not None:
+                if (
+                    career_seasons_summary.get("games_played_complete")
+                    and career_seasons_summary.get("points_total_complete")
+                    and career_seasons_summary.get("career_points_total") is not None
+                ):
                     career_claim_candidates.append(("career_points_total", career_seasons_summary["career_points_total"]))
                 if career_seasons_summary.get("games_played_complete") and career_seasons_summary.get("career_games_played") is not None:
                     career_claim_candidates.append(("career_games_played", career_seasons_summary["career_games_played"]))

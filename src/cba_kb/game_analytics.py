@@ -1377,25 +1377,81 @@ def _filter_season_stats_by_as_of(
     *,
     as_of: Any = None,
 ) -> List[Dict[str, Any]]:
-    """Filter season_stats strictly within causal as_of horizon so future/incomplete whole-season totals never leak."""
+    """Filter season_stats strictly within four-time causal as_of horizon (full UTC instant + role separation)."""
     import re as _re
+    from .known_time import HistoricalCutoff, known_instant, parse_as_of
 
     rows = [dict(r) for r in (stat_rows or ()) if isinstance(r, Mapping)]
-    cutoff_ymd = _parse_iso_ymd(as_of)
-    if not cutoff_ymd:
+    if as_of is None or not str(as_of).strip():
         return rows
+    as_of_s = str(as_of).strip()
+    cutoff: Optional[HistoricalCutoff] = None
+    try:
+        cutoff = parse_as_of(as_of_s)
+    except ValueError:
+        cutoff = None
+    cutoff_ymd = _parse_iso_ymd(as_of_s)
+    if cutoff is None and not cutoff_ymd:
+        return rows
+    if not cutoff_ymd and cutoff is not None:
+        cutoff_ymd = cutoff.instant.date().isoformat()
+
+    def _ts_status(raw_ts: Any) -> Optional[bool]:
+        """Return True if raw_ts <= as_of cutoff, False if raw_ts > cutoff, None if absent/unparseable."""
+        if raw_ts is None:
+            return None
+        s_ts = str(raw_ts).strip()
+        if not s_ts:
+            return None
+        inst = known_instant(s_ts)
+        if inst is not None:
+            if cutoff is not None:
+                return cutoff.includes(s_ts)
+            return inst.date().isoformat() <= str(cutoff_ymd)
+        ymd = _parse_iso_ymd(s_ts)
+        if not ymd:
+            return None
+        if cutoff is not None:
+            return cutoff.includes(f"{ymd}T00:00:00Z")
+        return ymd <= str(cutoff_ymd)
+
+    _EVENT_KEYS = ("occurred_at", "effective_at", "game_date")
+    _STAT_HORIZON_KEYS = ("as_of_date", "observed_until", "stat_as_of")
+    _KNOWN_KEYS = ("known_time", "captured_at", "ingested_at", "published_at")
 
     causal: List[Dict[str, Any]] = []
     for r in rows:
         prov = r.get("provenance") if isinstance(r.get("provenance"), Mapping) else {}
-        row_dt_ymd = None
-        for dk in ("as_of_date", "observed_until", "effective_at", "occurred_at", "captured_at"):
-            cand = r.get(dk) if r.get(dk) is not None else prov.get(dk)
-            parsed = _parse_iso_ymd(cand)
-            if parsed:
-                row_dt_ymd = parsed
+        violated_cutoff = False
+        has_valid_event_ts = False
+        has_valid_stat_horizon_ts = False
+        has_valid_known_ts = False
+
+        for grp_name, keys in (
+            ("event", _EVENT_KEYS),
+            ("horizon", _STAT_HORIZON_KEYS),
+            ("known", _KNOWN_KEYS),
+        ):
+            for dk in keys:
+                for src_map in (r, prov):
+                    cand = src_map.get(dk)
+                    st = _ts_status(cand)
+                    if st is False:
+                        violated_cutoff = True
+                        break
+                    if st is True:
+                        if grp_name == "event":
+                            has_valid_event_ts = True
+                        elif grp_name == "horizon":
+                            has_valid_stat_horizon_ts = True
+                        else:
+                            has_valid_known_ts = True
+                if violated_cutoff:
+                    break
+            if violated_cutoff:
                 break
-        if row_dt_ymd and row_dt_ymd > cutoff_ymd:
+
+        if violated_cutoff:
             continue
 
         s_str = str(r.get("season") or "").strip()
@@ -1404,12 +1460,13 @@ def _filter_season_stats_by_as_of(
             y1, y2 = int(m_sea.group(1)), int(m_sea.group(2))
             season_start_floor = f"{y1:04d}-10-01"
             season_end_floor = f"{y2:04d}-06-01"
-            if cutoff_ymd < season_start_floor:
+            if str(cutoff_ymd) < season_start_floor:
                 continue
-            # Without an explicit row timestamp <= cutoff_ymd, a full-season aggregate is not causally established until season end
-            if not row_dt_ymd and cutoff_ymd < season_end_floor:
+            # Mid-season queries require an explicit statistical horizon or knowledge/capture timestamp <= cutoff;
+            # an early event occurrence timestamp alone cannot establish a whole-season aggregate mid-season.
+            if str(cutoff_ymd) < season_end_floor and not (has_valid_stat_horizon_ts or has_valid_known_ts):
                 continue
-        elif not row_dt_ymd:
+        elif not (has_valid_stat_horizon_ts or has_valid_known_ts or has_valid_event_ts):
             continue
         causal.append(r)
     return causal
@@ -1664,7 +1721,8 @@ def compute_career_seasons_summary(
         po_gp = 0 if not po_entries else (known_po if po_gp_complete else None)
         career_gp = (known_reg + known_po) if gp_complete else None
 
-        pts_complete = all(e.get("points_total") is not None for e in entries)
+        pts_rows_present = all(e.get("points_total") is not None for e in entries)
+        pts_complete = gp_complete and pts_rows_present
         pts_vals = [e["points_total"] for e in entries if e.get("points_total") is not None]
         if pts_vals:
             raw_sum = sum(pts_vals)

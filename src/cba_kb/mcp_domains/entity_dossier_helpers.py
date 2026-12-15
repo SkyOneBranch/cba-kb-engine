@@ -276,12 +276,13 @@ def build_person_dossier_payload(
         _prim_club, _eng_name, _bilingual_aliases = resolve_person_primary_club_and_names(self, person, bio)
         from ..game_analytics import validate_calendar_birth_date
 
+        _bday_ref_horizon = arguments.get("as_of") or (getattr(self._cutoff, "label", None) if self._cutoff is not None else None) or obs_until
         _raw_bday_sum = (
             (person.get("birth_date") or (bio.get("birth_date") if isinstance(bio, Mapping) else None))
             if not uid.upper().startswith("PERS-GRASS-")
             else None
         )
-        _bday_sum = validate_calendar_birth_date(_raw_bday_sum, reference_date=obs_until)
+        _bday_sum = validate_calendar_birth_date(_raw_bday_sum, reference_date=_bday_ref_horizon)
         result["summary"] = {
             "person_uid": uid,
             "canonical_name": person.get("canonical_name"),
@@ -320,8 +321,21 @@ def build_person_dossier_payload(
         )
 
     if "bio" in sections:
+        from ..game_analytics import validate_calendar_birth_date
+
+        _bio_bday_ref = arguments.get("as_of") or (getattr(self._cutoff, "label", None) if self._cutoff is not None else None) or obs_until
         bio_out = copy.deepcopy(bio)
         if isinstance(bio_out, dict):
+            if "birth_date" in bio_out:
+                _valid_bio_bday = (
+                    None
+                    if uid.upper().startswith("PERS-GRASS-")
+                    else validate_calendar_birth_date(bio_out.get("birth_date"), reference_date=_bio_bday_ref)
+                )
+                if _valid_bio_bday:
+                    bio_out["birth_date"] = _valid_bio_bday
+                else:
+                    bio_out.pop("birth_date", None)
             _bio_origins = format_person_origins(person, bio, tier=tier, cutoff=self._cutoff)
             _has_any_origin = any(
                 _bio_origins.get(k) for k in ("native_place", "birth_place", "supplying_unit", "origin_claims")
@@ -444,7 +458,7 @@ def build_person_dossier_payload(
         if tier_allows_internal(tier)
         else [project_public_stat_row(s) for s in stats_rows]
     )
-    _dossier_as_of = arguments.get("as_of") or (getattr(self._cutoff, "raw", None) if self._cutoff is not None else None)
+    _dossier_as_of = arguments.get("as_of") or (getattr(self._cutoff, "label", None) if self._cutoff is not None else None)
     _req_season = arguments.get("season")
     result["career_seasons_summary"] = compute_career_seasons_summary(
         projected_stats_for_summary,

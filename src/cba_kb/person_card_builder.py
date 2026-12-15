@@ -1549,6 +1549,7 @@ def build_career_season_stats_tables(
 
     regular_rows: List[Dict[str, Any]] = []
     playoffs_rows: List[Dict[str, Any]] = []
+    unclassified_rows: List[Dict[str, Any]] = []
     seasons_seen: set[str] = set()
     captured_dates: List[str] = []
 
@@ -1561,13 +1562,15 @@ def build_career_season_stats_tables(
             for col in CORE_SEASON_STATS_COLUMNS
         }
         raw_tname = str(rec.get("team_name") or rec.get("club") or "").strip()
-        raw_tid = rec.get("team_id")
-        if raw_tname and not raw_tname.isdigit():
+        raw_tid = rec.get("team_id") if rec.get("team_id") is not None else rec.get("organization_id")
+        if raw_tname and not raw_tname.isdigit() and not raw_tname.upper().startswith("ORG-"):
             resolved_team_name = raw_tname
         elif raw_tid is not None and str(raw_tid).strip():
-            resolved_team_name = _resolve_team_name_zh(raw_tid, fallback_name=raw_tname or None)
+            fb_t = None if raw_tname.upper().startswith("ORG-") else (raw_tname or None)
+            resolved_team_name = _resolve_team_name_zh(raw_tid, fallback_name=fb_t)
         elif raw_tname:
-            resolved_team_name = _resolve_team_name_zh(raw_tname, fallback_name=raw_tname)
+            fb_t = None if raw_tname.upper().startswith("ORG-") else raw_tname
+            resolved_team_name = _resolve_team_name_zh(raw_tname, fallback_name=fb_t)
         else:
             resolved_team_name = "-"
 
@@ -1587,7 +1590,8 @@ def build_career_season_stats_tables(
             bucket = regular_rows
             comp_phase = "REGULAR"
         else:
-            continue
+            bucket = unclassified_rows
+            comp_phase = "UNKNOWN"
 
         for m_col, a_col, p_col in (
             ("field_goals_made", "field_goals_attempted", "fg_pct"),
@@ -1650,6 +1654,7 @@ def build_career_season_stats_tables(
     return {
         "regular_season_rows": regular_rows,
         "playoffs_rows": playoffs_rows,
+        "unclassified_phase_rows": unclassified_rows,
         "regular_career_summary": _compute_career_summary(regular_rows),
         "playoffs_career_summary": _compute_career_summary(playoffs_rows),
         "seasons_count": len(reg_seasons_seen),
@@ -2578,6 +2583,17 @@ def build_person_card(
             ]
             if vis == "public_safe":
                 resolved_bio = project_public_bio(resolved_bio)
+            from .game_analytics import validate_calendar_birth_date
+
+            _bio_obs_ref = stats_obs_until or (
+                obs_horizon.get("observed_until") if isinstance(obs_horizon, Mapping) else None
+            )
+            if "birth_date" in resolved_bio:
+                _valid_pcb_bday = validate_calendar_birth_date(resolved_bio.get("birth_date"), reference_date=_bio_obs_ref)
+                if _valid_pcb_bday:
+                    resolved_bio["birth_date"] = _valid_pcb_bday
+                else:
+                    resolved_bio.pop("birth_date", None)
             resolved_bio["current_club"] = effective_club
             payload["bio_profile"] = resolved_bio
 
@@ -2683,6 +2699,7 @@ def build_person_card(
             has_career_stats=bool(
                 career_season_stats.get("regular_season_rows")
                 or career_season_stats.get("playoffs_rows")
+                or career_season_stats.get("unclassified_phase_rows")
             ),
             has_coach_facets=coach_role_facets is not None,
             has_bio=resolved_bio is not None,

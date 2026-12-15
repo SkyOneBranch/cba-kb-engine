@@ -13,24 +13,53 @@ Read-only CLI helper:
   attributes to manual review.
 Emits `.draft.jsonl` with `signed_by: ""` and `resolve_ten_year_master_row_bridges`-compatible
 fields for manual human signing; NEVER auto-merges or mutates `person_registry.json`.
+
+Human Signing & Revocation Protocol (B1 & B2):
+1. Sign: populate `signed_by` (matching `[A-Za-z0-9_.@-]{2,64}`) and `signed_at` (UTC/offset ISO-8601 instant).
+2. Attest evidence: populate `evidence_raw_sha256` with a 64-hex SHA-256 present in the batch's verified evidence manifest
+   (B2 drafts default `evidence_raw_sha256` to `""` unless unambiguously present on member rows; evidence verification is never bypassed).
+3. Apply: feed signed rows in `resolver_decisions.jsonl`; B2 `member_record_keys` expand while keeping stable parent `decision_id`.
+4. Revoke: submit an unmerge entry with `decision_id` (`CAND-280-B2-xxxxx`) to revoke the entire cluster, or pass `record_key`
+   (optionally paired with `decision_id`) to revoke an individual member row without order sensitivity.
 """
 from __future__ import annotations
 
-from datetime import date as _dt_date
 import hashlib
 import json
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
-_ISO_DATE_RE = re.compile(r"\b((?:19[4-9]\d|20[0-2]\d)-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))\b")
-_CN_DATE_RE = re.compile(r"((?:19[4-9]\d|20[0-2]\d))年(0?[1-9]|1[0-2])月(0?[1-9]|[12]\d|3[01])日")
+from .game_analytics import validate_calendar_birth_date
+
+_ISO_DATE_RE = re.compile(r"\b((?:19[4-9]\d|20\d{2})-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))\b")
+_CN_DATE_RE = re.compile(r"((?:19[4-9]\d|20\d{2}))年(0?[1-9]|1[0-2])月(0?[1-9]|[12]\d|3[01])日")
 _CLAUSE_SPLIT_RE = re.compile(r"[;；。\r\n]+")
-_NEXT_PERSON_BIRTH_RE = re.compile(
-    r"[，,、/|]\s*(?!(?:出生|生日|生于|身高|体重|司职|位置|号码|籍贯|民族|国籍|球衣|注册|合同|birth|dob))"
-    r"[^\s，,、：:（(0-9]{2,12}\s*(?:[（(，,\s]{0,3})(?:出生|生日|生于|(?:19|20)\d{2}[-年])",
+_NON_PERSON_TOKEN_PREFIX_RE = (
+    r"(?:出生|生日|生于|身高|体重|司职|位置|号码|籍贯|民族|国籍|球衣|注册|合同|现效力|曾效力|选秀|年龄|赛季|"
+    r"场均|出战|加盟|签约|转会|租借|体测|臂展|摸高|另载|又载|或载|一说|其中|备注|注|前锋|后卫|中锋|大前锋|"
+    r"小前锋|控球后卫|得分后卫|组织后卫|内线|外线|球员|队长|主帅|主教练|助理教练|教练|外援|内援|新秀|青年队|"
+    r"一队|男篮|中国|birth|dob|born|height|weight)"
+)
+_NEXT_PERSON_ENTRY_RE = re.compile(
+    r"[，,、/|]\s*(?!" + _NON_PERSON_TOKEN_PREFIX_RE + r")"
+    r"[^\s，,、：:（()）0-9]{2,12}"
+    r"(?:[：:\s（(，,]{1,6})"
+    r"(?:出生|生日|生于|身高|体重|司职|位置|号码|球衣|籍贯|dob|birth|born|(?:19|20)\d{2}[-年])",
     re.IGNORECASE,
 )
+_BIRTH_PRE_CUE_RE = re.compile(
+    r"(?:出生日期|出生年月|出生|生日|生于|dob|born|birth(?:\s*date)?)\s*[：:为是于（(\s]{0,4}$",
+    re.IGNORECASE,
+)
+_BIRTH_POST_CUE_RE = re.compile(r"^\s*[）)]?\s*(?:出生|生人|生(?![涯效活]))", re.IGNORECASE)
+_NON_BIRTH_PRE_RE = re.compile(
+    r"(?:加盟|签约|注册|转会|续约|租借|离队|退役|首秀|入选|受伤|手术|复出|公示|官宣|合同|到期|生效|解约|选秀|夺冠|开赛|完赛|比赛)\s*[：:于在为是]?\s*$"
+)
+_NON_BIRTH_POST_RE = re.compile(
+    r"^\s*[）)]?\s*(?:正式|官宣|宣布|完成|起|开始)?\s*(?:加盟|签约|注册|转会|续约|租借|离队|退役|首秀|入选|受伤|手术|复出|公示|官宣|到期|生效|解约|选秀|夺冠|开赛|完赛)"
+)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _AUTHORITATIVE_NAMES = frozenset({
     "person_registry.json",
@@ -52,17 +81,8 @@ def _norm(val: Any) -> str:
     return str(val or "").strip().casefold()
 
 
-def _valid_iso_bday(ymd: str) -> Optional[str]:
-    s = str(ymd or "").strip()
-    if len(s) != 10:
-        return None
-    try:
-        d = _dt_date.fromisoformat(s)
-    except ValueError:
-        return None
-    if d < _dt_date(1940, 1, 1) or d.year > 2025:
-        return None
-    return s
+def _valid_iso_bday(ymd: str, *, reference_date: Any = None) -> Optional[str]:
+    return validate_calendar_birth_date(ymd, reference_date=reference_date)
 
 
 def _parse_height(val: Any) -> Optional[float]:
@@ -90,22 +110,32 @@ def _person_orgs(person: Mapping[str, Any]) -> set[str]:
     return orgs
 
 
-def _extract_dates_with_spans(snippet: str) -> List[tuple[int, int, str]]:
-    found: List[tuple[int, int, str]] = []
+def _extract_birth_dates_with_spans(snippet: str, *, reference_date: Any = None) -> List[tuple[int, int, str]]:
+    """Extract only dates explicitly anchored by birth-date cues and free of transaction/event verbs."""
+    raw_candidates: List[tuple[int, int, str]] = []
     seen: set[tuple[int, str]] = set()
     for m in _ISO_DATE_RE.finditer(snippet):
-        v = _valid_iso_bday(m.group(1))
+        v = _valid_iso_bday(m.group(1), reference_date=reference_date)
         if v and (m.start(), v) not in seen:
             seen.add((m.start(), v))
-            found.append((m.start(), m.end(), v))
+            raw_candidates.append((m.start(), m.end(), v))
     for m in _CN_DATE_RE.finditer(snippet):
         cand = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-        v = _valid_iso_bday(cand)
+        v = _valid_iso_bday(cand, reference_date=reference_date)
         if v and (m.start(), v) not in seen:
             seen.add((m.start(), v))
-            found.append((m.start(), m.end(), v))
-    found.sort(key=lambda item: item[0])
-    return found
+            raw_candidates.append((m.start(), m.end(), v))
+    raw_candidates.sort(key=lambda item: item[0])
+
+    verified: List[tuple[int, int, str]] = []
+    for start, end, v in raw_candidates:
+        pre = snippet[max(0, start - 18) : start]
+        post = snippet[end : min(len(snippet), end + 14)]
+        if _NON_BIRTH_PRE_RE.search(pre) or _NON_BIRTH_POST_RE.search(post):
+            continue
+        if _BIRTH_PRE_CUE_RE.search(pre) or _BIRTH_POST_CUE_RE.search(post):
+            verified.append((start, end, v))
+    return verified
 
 
 def _truncate_at_next_entity_boundary(
@@ -114,7 +144,7 @@ def _truncate_at_next_entity_boundary(
     current_name: str,
     known_entity_names: Sequence[str],
 ) -> str:
-    """Truncate post-name snippet right before any subsequent player entity or comma-separated person entry."""
+    """Truncate post-name snippet right before any subsequent player entity while keeping same-person conflict clauses."""
     cut = len(tail)
     tail_cf = tail.casefold()
 
@@ -126,21 +156,12 @@ def _truncate_at_next_entity_boundary(
         if idx_o >= 0 and idx_o < cut:
             cut = idx_o
 
-    # 2. Cut at syntactic `<comma> <NextPersonName> 出生/生日/YYYY` boundary even for unknown names
-    m_next = _NEXT_PERSON_BIRTH_RE.search(tail)
+    # 2. Cut at syntactic `<comma> <UnknownPersonName> <colon/space/paren> <bio-attribute/date>` boundary
+    m_next = _NEXT_PERSON_ENTRY_RE.search(tail)
     if m_next and m_next.start() < cut:
         cut = m_next.start()
 
-    bounded = tail[:cut]
-
-    # 3. Once the first date is captured, stop at the next comma/delimiter so subsequent list items never bleed in
-    spans = _extract_dates_with_spans(bounded)
-    if spans:
-        first_end = spans[0][1]
-        m_delim = re.search(r"[，,、/|]", bounded[first_end:])
-        if m_delim:
-            bounded = bounded[: first_end + m_delim.start()]
-    return bounded
+    return tail[:cut]
 
 
 def extract_corroborated_birth_dates_by_name(
@@ -150,6 +171,7 @@ def extract_corroborated_birth_dates_by_name(
     evidence_chunks: Sequence[Mapping[str, Any]] = (),
     grassroots_rows: Sequence[Mapping[str, Any]] = (),
     external_id_rows: Sequence[Mapping[str, Any]] = (),
+    reference_date: Any = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Extract traceable YYYY-MM-DD birth dates per normalized player name with strict entity-boundary isolation."""
     norm_targets = {_norm(n) for n in target_names if _norm(n)}
@@ -187,33 +209,34 @@ def extract_corroborated_birth_dates_by_name(
                         break
                     name_end = pos + len(t_name)
                     search_from = name_end
-                    raw_tail = clause_stripped[name_end : name_end + 80]
+                    raw_tail = clause_stripped[name_end : name_end + 96]
                     window = _truncate_at_next_entity_boundary(
                         raw_tail,
                         current_name=t_name,
                         known_entity_names=known_names,
                     )
-                    dates_in_window = [d for _, _, d in _extract_dates_with_spans(window)]
-                    # Ambiguity guard: if a single bounded window still contains >1 distinct dates, skip attribution
-                    if len(set(dates_in_window)) != 1:
+                    dates_in_window = [d for _, _, d in _extract_birth_dates_with_spans(window, reference_date=reference_date)]
+                    if not dates_in_window:
                         continue
-                    bday = dates_in_window[0]
-                    rec = {
-                        "birth_date": bday,
-                        "source_kind": "EVIDENCE_CHUNK",
-                        "chunk_id": chunk_id,
-                        "evidence_raw_sha256": raw_sha,
-                        "source_page": source_page,
-                        "source_url": source_url,
-                    }
-                    if rec not in by_name[t_name]:
-                        by_name[t_name].append(rec)
+                    # Record every distinct birth-date claim in this person's bounded window so multi-date
+                    # conflicts (e.g. '出生日期 X，另载出生日期 Y') trigger corroboration_ambiguous=True & 0 boost.
+                    for bday in dict.fromkeys(dates_in_window):
+                        rec = {
+                            "birth_date": bday,
+                            "source_kind": "EVIDENCE_CHUNK",
+                            "chunk_id": chunk_id,
+                            "evidence_raw_sha256": raw_sha,
+                            "source_page": source_page,
+                            "source_url": source_url,
+                        }
+                        if rec not in by_name[t_name]:
+                            by_name[t_name].append(rec)
 
     for gr in grassroots_rows or ():
         if not isinstance(gr, Mapping):
             continue
         g_name = _norm(gr.get("canonical_name") or gr.get("player") or gr.get("player_name"))
-        g_bday = _valid_iso_bday(str(gr.get("birth_date") or "").strip())
+        g_bday = _valid_iso_bday(str(gr.get("birth_date") or "").strip(), reference_date=reference_date)
         if g_name in by_name and g_bday:
             rec = {
                 "birth_date": g_bday,
@@ -230,7 +253,7 @@ def extract_corroborated_birth_dates_by_name(
         if not isinstance(ex, Mapping):
             continue
         e_name = _norm(ex.get("canonical_name") or ex.get("player") or ex.get("player_name"))
-        e_bday = _valid_iso_bday(str(ex.get("birth_date") or "").strip())
+        e_bday = _valid_iso_bday(str(ex.get("birth_date") or "").strip(), reference_date=reference_date)
         if e_name in by_name and e_bday:
             rec = {
                 "birth_date": e_bday,
@@ -254,6 +277,7 @@ def score_unresolved_identity_candidates(
     external_entity_ids: Mapping[str, Mapping[str, Any]] = (),  # type: ignore[assignment]
     corroborated_birth_dates_by_name: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
     min_score: float = 0.25,
+    reference_date: Any = None,
 ) -> List[Dict[str, Any]]:
     """Score unresolved rows against known persons (Track B1) with explainable feature breakdown."""
     ext_map: Mapping[str, Mapping[str, Any]] = external_entity_ids if isinstance(external_entity_ids, Mapping) else {}
@@ -267,7 +291,7 @@ def score_unresolved_identity_candidates(
         r_name = _norm(row.get("player") or row.get("player_name") or row.get("canonical_name"))
         if not r_name:
             continue
-        r_bday = _valid_iso_bday(str(row.get("birth_date") or "").strip()) or ""
+        r_bday = _valid_iso_bday(str(row.get("birth_date") or "").strip(), reference_date=reference_date) or ""
         r_height = _parse_height(row.get("height_cm"))
         r_org = str(row.get("organization_id") or "").strip()
         r_key = str(row.get("record_key") or f"UNDECIDED-{idx:04d}").strip()
@@ -275,7 +299,7 @@ def score_unresolved_identity_candidates(
         corroborated_dates = {
             str(c.get("birth_date") or "").strip()
             for c in corroborated_list
-            if _valid_iso_bday(str(c.get("birth_date") or "").strip())
+            if _valid_iso_bday(str(c.get("birth_date") or "").strip(), reference_date=reference_date)
         }
         ambiguous_corroboration = len(corroborated_dates) > 1
 
@@ -293,7 +317,7 @@ def score_unresolved_identity_candidates(
 
             bio = bio_profiles.get(uid) or {}
             ext = ext_map.get(uid) or {}
-            p_bday = _valid_iso_bday(str(bio.get("birth_date") or ext.get("birth_date") or p.get("birth_date") or "").strip()) or ""
+            p_bday = _valid_iso_bday(str(bio.get("birth_date") or ext.get("birth_date") or p.get("birth_date") or "").strip(), reference_date=reference_date) or ""
             effective_bday = r_bday
             matched_ev_sha = ""
             if r_bday and p_bday:
@@ -426,6 +450,11 @@ def build_retired_identity_clusters(
             first_season = seasons[0] if seasons else ""
             seed_hex = hashlib.sha256(f"{r_name}|{org_id}|{first_season}".encode("utf-8")).hexdigest()[:16]
             hist_uid = f"PERS-HIST-{seed_hex}"
+            member_shas = sorted({
+                str(r.get("evidence_raw_sha256") or r.get("raw_sha256") or r.get("evidence_sha256") or "").strip().lower()
+                for _, r in entries
+                if _SHA256_HEX_RE.fullmatch(str(r.get("evidence_raw_sha256") or r.get("raw_sha256") or r.get("evidence_sha256") or "").strip().lower())
+            })
             clusters.append(
                 {
                     "candidate_id": cid,
@@ -444,7 +473,13 @@ def build_retired_identity_clusters(
                     "target_person_uid": hist_uid,
                     "target_uid": hist_uid,
                     "target_canonical_name": display_name,
-                    "evidence_raw_sha256": "",
+                    "evidence_raw_sha256": member_shas[0] if len(member_shas) == 1 else "",
+                    "requires_verified_evidence_sha256": True,
+                    "signing_requirements": ["signed_by", "signed_at", "evidence_raw_sha256"],
+                    "revocation_semantics": {
+                        "cluster_revoke_by": "decision_id",
+                        "member_revoke_by": "record_key",
+                    },
                     "score": 0.85 if len(member_keys) >= 2 else 0.75,
                     "signed_by": "",
                     "signed_at": "",
@@ -592,12 +627,25 @@ def export_scored_identity_candidates_file(
         _norm(r.get("player") or r.get("player_name") or r.get("canonical_name"))
         for r in undecided
     }
+    ref_horizon: Any = None
+    for root in search_roots:
+        cp_path = root / "operational_checkpoint.json"
+        if cp_path.is_file():
+            try:
+                cp_doc = json.loads(cp_path.read_text(encoding="utf-8"))
+                if isinstance(cp_doc, Mapping) and cp_doc.get("observed_until"):
+                    ref_horizon = cp_doc.get("observed_until")
+                    break
+            except ValueError:
+                pass
+
     corroborated_by_name = extract_corroborated_birth_dates_by_name(
         target_names=undecided_names,
         all_entity_names=all_known_names,
         evidence_chunks=evidence_chunks_all,
         grassroots_rows=grassroots_all,
         external_id_rows=ext_rows_all,
+        reference_date=ref_horizon,
     )
 
     b1_candidates = score_unresolved_identity_candidates(
@@ -607,6 +655,7 @@ def export_scored_identity_candidates_file(
         external_entity_ids=ext_ids,
         corroborated_birth_dates_by_name=corroborated_by_name,
         min_score=min_score,
+        reference_date=ref_horizon,
     )
 
     b2_clusters: List[Dict[str, Any]] = []

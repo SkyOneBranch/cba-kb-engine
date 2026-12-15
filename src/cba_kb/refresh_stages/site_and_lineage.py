@@ -225,8 +225,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
 
     public_stats = [project_public_stat_row(row) for row in norm_season if stat_visible_to_tier(row, "public")]
     public_games = [project_public_stat_row(row) for row in norm_games if stat_visible_to_tier(row, "public")]
-    _staged_rdec = load_optional_jsonl_rows(staging, "resolver_decisions.jsonl") if "load_optional_jsonl_rows" in dir() else []
-    if not _staged_rdec and (staging / "resolver_decisions.jsonl").is_file():
+    _staged_rdec = []
+    if (staging / "resolver_decisions.jsonl").is_file():
         for _rln in (staging / "resolver_decisions.jsonl").read_text(encoding="utf-8").splitlines():
             if _rln.strip():
                 _staged_rdec.append(json.loads(_rln))
@@ -325,8 +325,12 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             _eff_bday = resolve_public_birth_date(_built_uid, registry_by_uid.get(_built_uid), _bio_rec, _prebuckets, observed_until=observed_until)
             if _eff_bday:
                 pcard["birth_date"] = _eff_bday
-                if isinstance(pcard.get("bio_profile"), dict) and not pcard["bio_profile"].get("birth_date"):
+                if isinstance(pcard.get("bio_profile"), dict):
                     pcard["bio_profile"]["birth_date"] = _eff_bday
+            else:
+                pcard.pop("birth_date", None)
+                if isinstance(pcard.get("bio_profile"), dict):
+                    pcard["bio_profile"].pop("birth_date", None)
             if _built_uid in _prebuckets["ext_ids_by_uid"]:
                 pcard["external_entity_ids"] = dict(_prebuckets["ext_ids_by_uid"][_built_uid])
             if _built_uid in _prebuckets["rce_by_uid"]:
@@ -792,7 +796,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         return {
             "person_uid": uid,
             "display_name": str(p.get("canonical_name") or ""),
-            "birth_date": None if is_grass else resolve_public_birth_date(uid, p, _raw_ppv_bio, _prebuckets),
+            "birth_date": None if is_grass else resolve_public_birth_date(uid, p, _raw_ppv_bio, _prebuckets, observed_until=observed_until),
             "current_club": p.get("current_club"),
             **_ppv_origins,
             "display_role": display_role_zh(

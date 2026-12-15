@@ -1039,7 +1039,16 @@ def _render_wiki_infobox(
         rows.append(("身份", "媒体记录者"))
     else:
         _add("英文名", bio_map.get("english_name") or reg_map.get("player_name_en"))
-        _add("出生日期", bio_map.get("birth_date") or person.get("birth_date"))
+        from .game_analytics import validate_calendar_birth_date
+
+        _infobox_bday_ref = person.get("observed_until") or bio_map.get("observed_until")
+        _add(
+            "出生日期",
+            validate_calendar_birth_date(
+                bio_map.get("birth_date") or person.get("birth_date"),
+                reference_date=_infobox_bday_ref,
+            ),
+        )
         from .mcp_domains.roster_and_origins import format_person_origins
 
         _html_origins = format_person_origins(p_sub, bio_map, tier="public")

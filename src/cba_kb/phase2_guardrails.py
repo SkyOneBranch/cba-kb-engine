@@ -457,10 +457,14 @@ def resolve_ten_year_master_row_bridges(
             base_did = str(r_copy.get("decision_id") or "").strip()
             for idx_m, mrk in enumerate(r_copy["member_record_keys"]):
                 if isinstance(mrk, str) and mrk.strip():
+                    mrk_s = mrk.strip()
                     sub = dict(r_copy)
-                    sub["record_key"] = mrk.strip()
+                    sub["record_key"] = mrk_s
                     if base_did:
-                        sub["decision_id"] = base_did if len(r_copy["member_record_keys"]) == 1 else f"{base_did}:{idx_m}"
+                        sub["decision_id"] = base_did
+                        sub["parent_decision_id"] = base_did
+                        sub["member_decision_id"] = f"{base_did}#{mrk_s}"
+                        sub["_legacy_member_decision_id"] = f"{base_did}:{idx_m}"
                     expanded_rows.append(sub)
         else:
             expanded_rows.append(r_copy)
@@ -507,13 +511,19 @@ def resolve_ten_year_master_row_bridges(
             continue
         if not _SHA256_RE.fullmatch(ev_sha) or ev_sha not in normalized_verified:
             continue
+        parent_did = str(row.get("parent_decision_id") or did).strip()
+        member_did = str(row.get("member_decision_id") or "").strip()
+        legacy_idx_did = str(row.get("_legacy_member_decision_id") or "").strip()
+        row_did_tokens = {tok for tok in (did, parent_did, member_did, legacy_idx_did) if tok}
         matched_rev: Optional[Dict[str, Any]] = None
         for rev in revoked_entries:
-            if rev["did"]:
-                if rev["did"] == did:
+            if rev["dst"] and rev["dst"] != dst:
+                continue
+            if rev["rk"]:
+                if rev["rk"] == rk and (not rev["did"] or rev["did"] in row_did_tokens):
                     matched_rev = rev["raw"]
                     break
-            elif rev["rk"] and rev["rk"] == rk and (not rev["dst"] or rev["dst"] == dst):
+            elif rev["did"] and rev["did"] in row_did_tokens:
                 matched_rev = rev["raw"]
                 break
         if matched_rev is not None:
@@ -527,7 +537,8 @@ def resolve_ten_year_master_row_bridges(
                     enriched.setdefault("organization_id", row["organization_id"].strip())
                 matched_revocations.append(enriched)
             continue
-        active[rk] = dict(row)
+        clean_row = {k: v for k, v in row.items() if k != "_legacy_member_decision_id"}
+        active[rk] = clean_row
     return active, verified_revoked_rks
 
 

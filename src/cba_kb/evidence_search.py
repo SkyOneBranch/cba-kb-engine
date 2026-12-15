@@ -1854,6 +1854,8 @@ def build_changes_ledger(
         "season_stats": "season_stats",
         "social_post": "social_posts",
         "social_posts": "social_posts",
+        "roster_change_event": "roster_change_events",
+        "roster_change_events": "roster_change_events",
     }
     current_revoked_channels: Dict[str, Set[str]] = {}
     current_deleted_keys: Set[str] = set()
@@ -1869,6 +1871,7 @@ def build_changes_ledger(
     prior_matches_by_gid: Dict[str, Mapping[str, Any]] = {}
     prior_game_log_ids: Set[str] = set()
     prior_social_hashes: Dict[str, str] = {}
+    prior_rce_hashes: Dict[str, str] = {}
 
     def _norm_stat_phase_key(row: Mapping[str, Any]) -> str:
         raw_p = None
@@ -2025,6 +2028,10 @@ def build_changes_ledger(
             sp_id = str(sp.get("post_id") or sp.get("record_id") or "").strip()
             if sp_id:
                 prior_social_hashes[sp_id] = _record_digest(sp)
+        for rce_p in _read_prev_jsonl("roster_change_events.jsonl"):
+            rce_id = str(rce_p.get("event_id") or "").strip()
+            if rce_id:
+                prior_rce_hashes[rce_id] = _record_digest(rce_p)
         if not prior_social_hashes:
             prev_sp_json = previous_dir / "staging" / "social_posts.json"
             if prev_sp_json.is_file():
@@ -2141,6 +2148,13 @@ def build_changes_ledger(
             current_deleted_keys.add(f"foreign_registrations:{gone}")
         for gone in prior_stat_hashes.keys() - cur_stat_keys:
             current_deleted_keys.add(f"season_stats:{gone}")
+        cur_rce_ids = {
+            str(rce.get("event_id") or "").strip()
+            for rce in (current_roster_change_events or ())
+            if isinstance(rce, Mapping) and str(rce.get("event_id") or "").strip()
+        }
+        for gone in prior_rce_hashes.keys() - cur_rce_ids:
+            current_deleted_keys.add(f"roster_change_events:{gone}")
 
     for op in revocations or ():
         if not isinstance(op, Mapping):
@@ -2665,23 +2679,36 @@ def build_changes_ledger(
         eid = str(rce.get("event_id") or "").strip()
         if not eid:
             continue
+        rce_key = f"roster_change_events:{eid}"
+        rce_orgs = [str(rce["organization_id"]).strip()] if rce.get("organization_id") else []
+        if rce_key in current_deleted_keys or any(f"org:roster_change_events:{o}" in current_deleted_keys for o in rce_orgs):
+            continue
         is_hist_bf = bool(rce.get("is_historical_backfill") is True)
+        if prior_generation_id is None:
+            if is_hist_bf:
+                has_rce_backfill = True
+            continue
+        cur_rce_digest = _record_digest(rce)
+        prev_rce_digest = prior_rce_hashes.get(eid)
+        if prev_rce_digest == cur_rce_digest:
+            continue
+        is_rce_corr = prev_rce_digest is not None
         if is_hist_bf:
             has_rce_backfill = True
-        rce_ck = "HISTORICAL_BACKFILL" if is_hist_bf else "NEWLY_OCCURRED"
+        rce_ck = "HISTORICAL_BACKFILL" if (is_hist_bf or is_rce_corr) else "NEWLY_OCCURRED"
         _append_change(
             {
-                "change_id": f"roster_change_events:{eid}",
+                "change_id": f"roster_change_events:{eid}" + (f":correction:{cur_rce_digest[:8]}" if is_rce_corr else ""),
                 "domain": "roster_change_events",
                 "item_id": eid,
                 "record_id": eid,
                 "person_uid": rce.get("person_uid"),
-                "organization_ids": [rce["organization_id"]] if rce.get("organization_id") else [],
+                "organization_ids": rce_orgs,
                 "occurred_at": rce.get("event_date"),
                 "ingested_at": current_observed_until,
                 "visibility": "public_safe",
                 "epistemic_status": "OFFICIAL_FACT",
-                "change_type": "ADDED",
+                "change_type": "CORRECTION" if is_rce_corr else "ADDED",
                 "change_kind": rce_ck,
                 "classification": rce_ck,
                 "since_generation_id": prior_generation_id,
@@ -2718,6 +2745,8 @@ def build_changes_ledger(
         and not current_revoked_channels
         and not uid_redirect_map
         and new_chunks_count == 0
+        and not prev_ledger.get("newly_occurred_changes")
+        and not prev_ledger.get("historical_backfills_and_corrections")
     ):
         return dict(prev_ledger)
 
