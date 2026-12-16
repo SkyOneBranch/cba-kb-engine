@@ -52,8 +52,11 @@ def _grant(file_id: str, principal: str = "alice") -> dict:
 
 
 def test_ac214_p01_pyproject_and_makefile_pythonpath_parity():
+    import cba_kb
+
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.8.0"
+    assert pyproject["project"]["version"] == cba_kb.__version__
+    assert tuple(int(x) for x in cba_kb.__version__.split(".")[:3]) >= (2, 8, 1)
     py_paths = pyproject["tool"]["pytest"]["ini_options"]["pythonpath"]
     assert "." in py_paths
     assert "src" in py_paths

@@ -74,8 +74,11 @@ def test_license_consistency():
     license_text = license_file.read_text(encoding="utf-8")
     assert "Apache License" in license_text and "Version 2.0" in license_text
 
+    import cba_kb
+
     pyproject_data = tomllib.loads(pyproject_file.read_text(encoding="utf-8"))
-    assert pyproject_data["project"]["version"] == "2.8.0"
+    assert pyproject_data["project"]["version"] == cba_kb.__version__
+    assert tuple(int(x) for x in cba_kb.__version__.split(".")[:3]) >= (2, 8, 1)
     assert pyproject_data["project"]["license"]["text"] == "Apache-2.0"
 
     readme_text = readme_file.read_text(encoding="utf-8")
