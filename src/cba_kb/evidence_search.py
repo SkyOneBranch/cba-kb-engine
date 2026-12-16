@@ -621,6 +621,8 @@ def build_evidence_corpus_records(
     for ev_row in official_events_rows or ():
         if not isinstance(ev_row, Mapping):
             continue
+        if str(ev_row.get("status") or "ACTIVE").strip().upper() in ("WITHDRAWN", "DELETED", "RETRACTED") or ev_row.get("deleted") is True:
+            continue
         if _is_generated_briefing_record(ev_row):
             raw_b_sha = str(ev_row.get("raw_sha256") or "").strip().lower()
             if raw_b_sha:
@@ -672,9 +674,16 @@ def build_evidence_corpus_records(
         if not paras:
             paras = [str(x).strip() for x in (ev_row.get("title"), ev_row.get("summary"), ev_row.get("details")) if x and str(x).strip()]
 
+        ev_rights_obj = ev_row.get("rights") if isinstance(ev_row.get("rights"), Mapping) else {}
+        ev_pre_rev_chs = {str(c).strip() for c in (ev_row.get("revoked_channels") or ()) if str(c).strip()}
         pub_allowed = bool(
             vis == "public_safe"
             and not mcp_revoked
+            and "public_site" not in ev_revoked_chs
+            and "mcp_public" not in ev_pre_rev_chs
+            and "public_site" not in ev_pre_rev_chs
+            and ev_row.get("public_export_allowed") is not False
+            and ev_rights_obj.get("public_export_allowed") is not False
             and orig_verified
             and ep_status not in _BLOCKED_PUBLIC_EPISTEMIC
         )

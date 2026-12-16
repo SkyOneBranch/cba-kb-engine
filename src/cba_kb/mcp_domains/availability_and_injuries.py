@@ -239,24 +239,22 @@ def _normalize_single_injury_row(
     if raw_basis and raw_basis not in WIRE_V33_EPISTEMIC_BASES:
         return None
 
-    if raw_tier in WIRE_V33_AUTHORITY_TIERS:
-        auth_tier = raw_tier
-    elif is_official_tbl and _is_official_host(src_url):
-        auth_tier = "A"
+    if raw_tier == "A" and raw_basis in ("OFFICIAL_MEDICAL_NOTICE", "CLUB_OFFICIAL_ANNOUNCEMENT"):
+        if raw_basis == "OFFICIAL_MEDICAL_NOTICE" and not _is_official_host(src_url):
+            auth_tier = "B"
+            basis = "TIER_AB_MEDIA_REPORT"
+        elif not src_url or not src_url.lower().startswith("https://"):
+            auth_tier = "B"
+            basis = "TIER_AB_MEDIA_REPORT"
+        else:
+            auth_tier = "A"
+            basis = raw_basis
+    elif raw_basis in ("COACH_OR_PRESS_STATEMENT", "TIER_AB_MEDIA_REPORT"):
+        basis = raw_basis
+        auth_tier = "A" if (raw_tier == "A" and _is_official_host(src_url)) else "B"
     else:
         auth_tier = "B"
-
-    if raw_basis in WIRE_V33_EPISTEMIC_BASES:
-        # Prevent Tier B or unattributed sources from claiming OFFICIAL_MEDICAL_NOTICE / CLUB_OFFICIAL_ANNOUNCEMENT
-        if auth_tier != "A" and raw_basis in ("OFFICIAL_MEDICAL_NOTICE", "CLUB_OFFICIAL_ANNOUNCEMENT"):
-            basis = "TIER_AB_MEDIA_REPORT"
-        else:
-            basis = raw_basis
-    else:
-        if is_official_tbl and auth_tier == "A":
-            basis = "CLUB_OFFICIAL_ANNOUNCEMENT" if dom == "DISCIPLINARY_SUSPENSION" else "OFFICIAL_MEDICAL_NOTICE"
-        else:
-            basis = "TIER_AB_MEDIA_REPORT"
+        basis = "TIER_AB_MEDIA_REPORT"
 
     vis, urs, pub_allowed, rev_chs, pub_revoked = _normalize_injury_visibility_and_rights(raw)
     summary_zh = txt_raw[:160]
@@ -594,16 +592,12 @@ def annotate_injury_events_with_appearances(
     if not causal_events:
         return ([], None, None)
 
-    has_match_table = False
     final_match_dates: Dict[str, str] = {}
     for mr in match_results or ():
         if not isinstance(mr, Mapping):
             continue
         mgid = str(mr.get("game_id") or "").strip()
-        if not mgid:
-            continue
-        has_match_table = True
-        if str(mr.get("status") or "").strip().upper() == "FINAL":
+        if mgid and str(mr.get("status") or "").strip().upper() == "FINAL":
             final_match_dates[mgid] = parse_iso_ymd_strict(mr.get("game_date")) or ""
 
     pos_game_dates: List[str] = []
@@ -616,14 +610,9 @@ def annotate_injury_events_with_appearances(
         if row_st and row_st != "FINAL":
             continue
         gid = str(gl.get("game_id") or "").strip()
-        if has_match_table:
-            if not gid or gid not in final_match_dates:
-                continue
-            gd = final_match_dates[gid] or parse_iso_ymd_strict(gl.get("_eff_date") or gl.get("game_date"))
-        else:
-            if row_st != "FINAL" and "_eff_date" not in gl and ("status" in gl or "game_status" in gl):
-                continue
-            gd = parse_iso_ymd_strict(gl.get("_eff_date") or gl.get("game_date"))
+        if not gid or gid not in final_match_dates:
+            continue
+        gd = final_match_dates[gid] or parse_iso_ymd_strict(gl.get("_eff_date") or gl.get("game_date"))
         if not gd:
             continue
         if eff_ymd and gd > eff_ymd:

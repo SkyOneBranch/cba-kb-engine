@@ -179,6 +179,7 @@ _SPLIT_OVERLAY_JSONL_FILES = frozenset({
     "content_envelopes.jsonl",
     "evidence_corpus.jsonl",
     "injury_availability_events.jsonl",
+    "official_events.jsonl",
 })
 _BLOCKED_PUBLIC_CORE_EPISTEMIC = frozenset({
     "INTERNAL_RECORD",
@@ -241,12 +242,23 @@ def _row_is_public_core_allowed(obj: Any, rel_name: str) -> bool:
             isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
         )
     if base == "injury_availability_events.jsonl":
+        if str(obj.get("status") or "ACTIVE").strip().upper() in ("WITHDRAWN", "DELETED", "RETRACTED") or obj.get("deleted") is True:
+            return False
         if obj.get("public_rights_revoked") is True or obj.get("public_site_revoked") is True:
             return False
         rev_chs = obj.get("revoked_channels") or ()
         if isinstance(rev_chs, list) and ("mcp_public" in rev_chs or "public_site" in rev_chs):
             return False
         return obj.get("public_export_allowed") is not False
+    if base == "official_events.jsonl":
+        if str(obj.get("status") or "ACTIVE").strip().upper() != "ACTIVE" or obj.get("deleted") is True:
+            return False
+        if obj.get("public_rights_revoked") is True or obj.get("public_site_revoked") is True:
+            return False
+        rev_chs = obj.get("revoked_channels") or ()
+        if isinstance(rev_chs, list) and ("mcp_public" in rev_chs or "public_site" in rev_chs):
+            return False
+        return isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
     return False
 
 
@@ -456,11 +468,45 @@ def build_sharded_bundle(
             overlay_row_counts[rel] = _count_jsonl_rows(blob)
         elif rel.lower() in _SPLIT_OVERLAY_JSONL_FILES:
             pub_blob, ov_blob, ov_cnt = _split_public_and_overlay_jsonl(blob, rel)
-            if pub_blob:
+            if pub_blob or rel.lower() == "official_events.jsonl":
                 shared_members.append((rel, pub_blob))
             if ov_blob:
                 overlay_members.append((rel, ov_blob))
                 overlay_row_counts[rel] = ov_cnt
+        elif rel.lower() == "changes_ledger.json":
+            try:
+                cl_doc = json.loads(blob.decode("utf-8"))
+            except Exception:
+                cl_doc = None
+            if isinstance(cl_doc, dict):
+                rev_map = cl_doc.get("revoked_channels") if isinstance(cl_doc.get("revoked_channels"), Mapping) else {}
+                pub_cl = dict(cl_doc)
+                had_priv = False
+                for lk in ("newly_occurred", "historical_backfills"):
+                    items = cl_doc.get(lk)
+                    if isinstance(items, list):
+                        kept = []
+                        for it in items:
+                            if not isinstance(it, Mapping):
+                                continue
+                            it_vis = str(it.get("visibility") or "public_safe").strip().lower()
+                            it_dom = str(it.get("domain") or "").strip()
+                            it_id = str(it.get("item_id") or "").strip()
+                            it_rev = rev_map.get(f"{it_dom}:{it_id}") or ()
+                            if it_vis == "public_safe" and "mcp_public" not in it_rev and "public_site" not in it_rev:
+                                kept.append(it)
+                            else:
+                                had_priv = True
+                        pub_cl[lk] = kept
+                if had_priv:
+                    pub_cl_bytes = (json.dumps(pub_cl, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                    shared_members.append((rel, pub_cl_bytes))
+                    overlay_members.append((rel, blob))
+                    overlay_row_counts[rel] = 1
+                else:
+                    shared_members.append((rel, blob))
+            else:
+                shared_members.append((rel, blob))
         else:
             shared_members.append((rel, blob))
 

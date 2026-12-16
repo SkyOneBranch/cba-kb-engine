@@ -896,6 +896,14 @@ def _compute_availability_and_absence_flag(
                 if not str(mr.get("season") or "").strip() or str(mr.get("season") or "").strip() == eff_avail_season
             ]
 
+    verified_final_gids: set[str] = {
+        str(mr.get("game_id") or "").strip()
+        for mr in (match_results or ())
+        if isinstance(mr, Mapping)
+        and str(mr.get("status") or "").strip().upper() == "FINAL"
+        and str(mr.get("game_id") or "").strip()
+        and _within_horizon(mr.get("game_date"), str(mr.get("game_id") or "").strip(), as_of=as_of, as_of_game=as_of_game)
+    }
     avail_player_rows: List[Mapping[str, Any]] = []
     seen_player_gids: set[str] = set()
     for r in player_rows:
@@ -903,17 +911,18 @@ def _compute_availability_and_absence_flag(
             continue
         if not _row_positive_minutes(r):
             continue
+        rgid = str(r.get("game_id") or "").strip()
+        if not rgid or rgid not in verified_final_gids:
+            continue
         if eff_club_id:
             r_club = resolve_team_org_id(
                 r.get("organization_id"), r.get("team_id"), r.get("club"), r.get("team_name"), resolver=lookup
             )
             if r_club and r_club != eff_club_id:
                 continue
-        rgid = str(r.get("game_id") or "").strip()
-        if rgid:
-            if rgid in seen_player_gids:
-                continue
-            seen_player_gids.add(rgid)
+        if rgid in seen_player_gids:
+            continue
+        seen_player_gids.add(rgid)
         avail_player_rows.append(r)
 
     eff_intervals: List[Tuple[Optional[str], Optional[str]]] = []
