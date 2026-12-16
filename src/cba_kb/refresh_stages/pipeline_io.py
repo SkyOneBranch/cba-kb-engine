@@ -652,26 +652,6 @@ def _run_refresh_instance_shards(
             )
             previous = transaction.previous()
             ledger_previous = _resolve_ledger_previous_dir(out, previous, previous_output_dir)
-            if previous_output_dir is not None and ledger_previous is not None:
-                try:
-                    parent_res = out.parent.resolve()
-                    lp_res = ledger_previous.resolve()
-                    if lp_res.parent == parent_res:
-                        pin_path = out.parent / ".gc_pinned_predecessors.json"
-                        if not pin_path.is_symlink():
-                            existing_pins: List[str] = []
-                            if pin_path.is_file():
-                                try:
-                                    loaded_pins = json.loads(pin_path.read_text(encoding="utf-8"))
-                                    if isinstance(loaded_pins, list):
-                                        existing_pins = [str(x) for x in loaded_pins if isinstance(x, str)]
-                                except (OSError, ValueError):
-                                    existing_pins = []
-                            if lp_res.name not in existing_pins:
-                                existing_pins.append(lp_res.name)
-                                atomic(pin_path, json.dumps(existing_pins, ensure_ascii=False, indent=2).encode("utf-8") + b"\n")
-                except OSError:
-                    pass
             with TemporaryDirectory(prefix=f".{out.name}.candidate-", dir=out.parent) as scratch:
                 candidate = Path(scratch)
                 files = assemble_business_files(source, [item.files for item in history], [_old_business(previous)])
@@ -695,7 +675,34 @@ def _run_refresh_instance_shards(
                     item.assert_unchanged()
                 receipt = receipt_fields(transaction, source, history, candidate, result, rows, tier_checks)
                 publish_fn = getattr(sys.modules.get("cba_kb.instance_refresh"), "publish_directory", publish_directory)
-                return transaction.publish(candidate, receipt, publish_fn, attestation_key=key)
+                published_receipt = transaction.publish(candidate, receipt, publish_fn, attestation_key=key)
+                if previous_output_dir is not None and ledger_previous is not None:
+                    try:
+                        parent_res = out.parent.resolve()
+                        lp_res = ledger_previous.resolve()
+                        if lp_res.parent == parent_res and lp_res.name != out.name:
+                            pin_path = out.parent / ".gc_pinned_predecessors.json"
+                            if not pin_path.is_symlink():
+                                edges: Dict[str, str] = {}
+                                if pin_path.is_file():
+                                    try:
+                                        loaded_pins = json.loads(pin_path.read_text(encoding="utf-8"))
+                                        if isinstance(loaded_pins, Mapping) and isinstance(loaded_pins.get("edges"), Mapping):
+                                            for ck, pv in loaded_pins["edges"].items():
+                                                if isinstance(ck, str) and isinstance(pv, str) and (out.parent / ck).is_dir():
+                                                    edges[ck] = pv
+                                    except (OSError, ValueError):
+                                        edges = {}
+                                edges[out.name] = lp_res.name
+                                pin_doc = {
+                                    "edges": edges,
+                                    "latest_child": out.name,
+                                    "latest_predecessor": lp_res.name,
+                                }
+                                atomic(pin_path, json.dumps(pin_doc, ensure_ascii=False, indent=2).encode("utf-8") + b"\n")
+                    except OSError:
+                        pass
+                return published_receipt
         except Exception as exc:
             if blocked_scope and not out.exists():
                 raise ValueError("PUBLIC_SCOPE_BLOCKED") from None

@@ -1,16 +1,16 @@
 """Deterministic availability status, injury timeline fusion, orthogonal pack & assertion grading (REQ-281).
 
 Pre-split from ``analytics_and_packs.py`` to enforce ``mcp_domains/*.py <= 1,200`` lines while
-implementing ``ENG-281-E1`` & ``ENG-281-E2`` homologously across refresh, SQLite, and pure-memory MCP.
+implementing ``ENG-281-E1`` & ``ENG-281-E2`` homologously across HTML, PPV, SQLite, and pure-memory MCP.
 """
 from __future__ import annotations
 
-from datetime import date as _dt_date
+from datetime import date as _dt_date, timedelta as _dt_timedelta
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from ..evidence_search import classify_evidence_grade_and_badge, tier_can_access_doc
+from ..evidence_search import _is_official_host, classify_evidence_grade_and_badge, tier_can_access_doc
 from ..game_stats import build_team_org_resolver, resolve_team_org_id
 from ..mcp_auth import AuthContext, tier_allows_internal
 from ..runtime_sqlite import _doc_allowed_for_low_tier
@@ -36,16 +36,73 @@ AVAILABILITY_CLAIM_METRICS: Tuple[str, ...] = (
     "consecutive_team_games_missed",
 )
 
+WIRE_V33_AVAILABILITY_CODES: frozenset[str] = frozenset({
+    "SEASON_ENDING_OUT",
+    "OUT_INDEFINITE",
+    "OUT_WEEKS",
+    "DAY_TO_DAY",
+    "RETURNED_TO_PLAY",
+})
+
+WIRE_V33_EPISTEMIC_BASES: frozenset[str] = frozenset({
+    "OFFICIAL_MEDICAL_NOTICE",
+    "CLUB_OFFICIAL_ANNOUNCEMENT",
+    "COACH_OR_PRESS_STATEMENT",
+    "TIER_AB_MEDIA_REPORT",
+})
+
+WIRE_V33_AUTHORITY_TIERS: frozenset[str] = frozenset({"A", "B"})
+
 _FUSIBLE_OFFICIAL_DOMAINS = frozenset({"OFFICIAL_INJURY_REPORT", "DISCIPLINARY_SUSPENSION"})
+_BLOCKED_PUBLIC_EPISTEMIC = frozenset({
+    "INTERNAL_RECORD",
+    "INTERNAL_CLUE",
+    "REVOKED",
+    "DISPUTED_CONFLICT",
+    "RETRACTED",
+})
+_PUBLIC_ALLOWED_URS = frozenset({"PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED"})
+_INJURY_CONTROL_DOMAINS = frozenset({
+    "injury_availability_events",
+    "injury_availability_event",
+    "injury_events",
+    "injury_event",
+    "official_events",
+    "official_event",
+    "notice",
+    "notices",
+    "*",
+})
 _JOIN_EVENT_TOKENS = frozenset({
     "MID_SEASON_SIGNING",
     "SIGNING",
+    "RE_SIGNING",
+    "RESIGNING",
     "TRANSFER_IN",
     "JOIN",
     "NEW_REGISTRATION",
     "MID_SEASON_ROSTER_CHANGE",
     "REGISTRATION",
+    "ACTIVATED",
+    "LOAN_IN",
+    "RETURN_TO_ROSTER",
 })
+_LEAVE_EVENT_SUBSTRINGS: Tuple[str, ...] = (
+    "WAIV",
+    "RELEAS",
+    "DEREGISTER",
+    "UNREGISTER",
+    "CANCEL",
+    "TERMINAT",
+    "TRANSFER_OUT",
+    "LEAVE",
+    "DEPART",
+    "LOAN_OUT",
+    "BUYOUT",
+    "CUT",
+    "EXPIRE",
+)
+_LEAVE_ZH_TOKENS: Tuple[str, ...] = ("取消注册", "期满离队", "买断", "解约", "裁掉", "转出", "离队")
 _PCT_METRICS = frozenset({"ts_pct", "efg_pct"})
 
 
@@ -65,9 +122,23 @@ def parse_iso_ymd_strict(val: Any) -> Optional[str]:
     return ymd
 
 
+def _prev_day_ymd(ymd: str) -> str:
+    try:
+        return (_dt_date.fromisoformat(ymd) - _dt_timedelta(days=1)).isoformat()
+    except ValueError:
+        return ymd
+
+
 def _infer_code_from_official_text(domain: str, text: str) -> str:
+    """Map official injury/disciplinary text strictly into Wire v3.3.0 5-value availability_codes."""
     if domain == "DISCIPLINARY_SUSPENSION":
-        return "DISCIPLINARY_SUSPENSION"
+        if any(k in text for k in ("取消本赛季", "赛季停赛", "赛季报销")):
+            return "SEASON_ENDING_OUT"
+        if any(k in text for k in ("无限期", "停赛待定")):
+            return "OUT_INDEFINITE"
+        if any(k in text for k in ("停赛1场", "停赛2场", "停赛一场", "停赛两场", "每日观察")):
+            return "DAY_TO_DAY"
+        return "OUT_WEEKS"
     if "赛季报销" in text:
         return "SEASON_ENDING_OUT"
     if any(k in text for k in ("无限期", "归期未定", "手术")):
@@ -79,10 +150,67 @@ def _infer_code_from_official_text(domain: str, text: str) -> str:
     return "OUT_WEEKS"
 
 
-def _normalize_single_injury_row(raw: Mapping[str, Any], *, default_source_table: str = "injury_availability_events") -> Optional[Dict[str, Any]]:
+def _normalize_injury_visibility_and_rights(raw: Mapping[str, Any]) -> Tuple[str, Optional[str], bool, List[str], bool]:
+    """Fail-closed visibility, usage_rights_stage, and revocation metadata normalization."""
+    raw_vis = str(raw.get("visibility") or "").strip().lower()
+    rights = raw.get("rights") if isinstance(raw.get("rights"), Mapping) else {}
+    vpol = raw.get("visibility_policy") if isinstance(raw.get("visibility_policy"), Mapping) else {}
+    urs = str(raw.get("usage_rights_stage") or "").strip().upper() or None
+    ep_st = str(raw.get("epistemic_status") or "").strip().upper()
+    sens = str(raw.get("sensitivity_domain") or "").strip().lower()
+    rev_chs = sorted({
+        str(ch).strip()
+        for ch in (raw.get("revoked_channels") or ())
+        if isinstance(ch, str) and str(ch).strip()
+    })
+    pub_revoked = bool(raw.get("public_rights_revoked") is True or "mcp_public" in rev_chs)
+    site_revoked = bool(raw.get("public_site_revoked") is True or "public_site" in rev_chs)
+
+    explicit_denied = (
+        raw.get("public_export_allowed") is False
+        or rights.get("public_export_allowed") is False
+        or vpol.get("public_export_allowed") is False
+        or str(rights.get("classification") or "").strip().upper() in ("RESTRICTED", "REVOKED")
+        or pub_revoked
+        or site_revoked
+        or (sens != "" and sens != "public")
+        or (ep_st in _BLOCKED_PUBLIC_EPISTEMIC)
+    )
+    urs_denied_public = bool(urs and urs not in _PUBLIC_ALLOWED_URS)
+
+    if raw_vis in ("", "public_safe") and not explicit_denied and not urs_denied_public:
+        return ("public_safe", urs, True, rev_chs, False)
+    if raw_vis == "club_media" and urs not in ("INTERNAL_MODEL_ALLOWED", "INTERNAL_ONLY"):
+        return ("club_media", urs, False, rev_chs, pub_revoked)
+    if raw_vis in ("", "public_safe") and (pub_revoked or site_revoked) and not urs_denied_public:
+        # Preserve authorized club_media/scout access when only public channel was revoked
+        return ("club_media", urs, False, rev_chs, pub_revoked)
+    if raw_vis in ("", "public_safe") and urs == "METADATA_LINK_ONLY":
+        return ("club_media", urs, False, rev_chs, pub_revoked)
+    return ("internal_full", urs, False, rev_chs, pub_revoked)
+
+
+def _normalize_single_injury_row(
+    raw: Mapping[str, Any],
+    *,
+    default_source_table: str = "injury_availability_events",
+) -> Optional[Dict[str, Any]]:
+    if bool(raw.get("cba_kb_generated_briefing")) is True:
+        return None
+    if str(raw.get("source_kind") or "").strip().lower() == "generated_briefing":
+        return None
+    if str(raw.get("status") or "ACTIVE").strip().upper() in ("WITHDRAWN", "DELETED", "RETRACTED"):
+        return None
+    if raw.get("deleted") is True:
+        return None
+
     eid = str(raw.get("event_id") or "").strip()
     if not eid:
         return None
+    txt_raw = str(raw.get("summary_zh") or raw.get("summary") or raw.get("title") or "").strip()
+    if "DERIVED_BRIEFING_DO_NOT_INGEST" in txt_raw:
+        return None
+
     puid_raw = raw.get("person_uid")
     puid = str(puid_raw).strip() if puid_raw is not None and str(puid_raw).strip() else None
     oid_raw = raw.get("organization_id")
@@ -92,18 +220,47 @@ def _normalize_single_injury_row(raw: Mapping[str, Any], *, default_source_table
             oid_raw = oids[0]
     oid = str(oid_raw).strip() if oid_raw is not None and str(oid_raw).strip() else None
     edate = parse_iso_ymd_strict(raw.get("event_date") or raw.get("occurred_date")) or ""
+    dom = str(raw.get("event_domain") or "").strip().upper()
+
     code = str(raw.get("availability_code") or "").strip().upper()
-    if not code:
-        dom = str(raw.get("event_domain") or "").strip().upper()
-        txt = str(raw.get("summary_zh") or raw.get("summary") or raw.get("title") or "")
-        code = _infer_code_from_official_text(dom, txt)
-    basis = str(raw.get("epistemic_basis") or "").strip().upper()
-    if not basis:
-        basis = "OFFICIAL_MEDICAL_NOTICE"
-    auth_tier = str(raw.get("authority_tier") or "A").strip().upper() or "A"
-    summary_zh = str(raw.get("summary_zh") or raw.get("summary") or raw.get("title") or "").strip()[:160]
+    if not code or code == "DISCIPLINARY_SUSPENSION":
+        code = _infer_code_from_official_text(dom or code, txt_raw)
+    if code not in WIRE_V33_AVAILABILITY_CODES:
+        return None
+
     src_tbl = str(raw.get("source_table") or default_source_table).strip()
-    return {
+    src_url = str(raw.get("source_url") or "").strip() or None
+    is_official_tbl = (src_tbl == "official_events")
+
+    raw_tier = str(raw.get("authority_tier") or "").strip().upper()
+    if raw_tier and raw_tier not in WIRE_V33_AUTHORITY_TIERS:
+        return None
+    raw_basis = str(raw.get("epistemic_basis") or "").strip().upper()
+    if raw_basis and raw_basis not in WIRE_V33_EPISTEMIC_BASES:
+        return None
+
+    if raw_tier in WIRE_V33_AUTHORITY_TIERS:
+        auth_tier = raw_tier
+    elif is_official_tbl and _is_official_host(src_url):
+        auth_tier = "A"
+    else:
+        auth_tier = "B"
+
+    if raw_basis in WIRE_V33_EPISTEMIC_BASES:
+        # Prevent Tier B or unattributed sources from claiming OFFICIAL_MEDICAL_NOTICE / CLUB_OFFICIAL_ANNOUNCEMENT
+        if auth_tier != "A" and raw_basis in ("OFFICIAL_MEDICAL_NOTICE", "CLUB_OFFICIAL_ANNOUNCEMENT"):
+            basis = "TIER_AB_MEDIA_REPORT"
+        else:
+            basis = raw_basis
+    else:
+        if is_official_tbl and auth_tier == "A":
+            basis = "CLUB_OFFICIAL_ANNOUNCEMENT" if dom == "DISCIPLINARY_SUSPENSION" else "OFFICIAL_MEDICAL_NOTICE"
+        else:
+            basis = "TIER_AB_MEDIA_REPORT"
+
+    vis, urs, pub_allowed, rev_chs, pub_revoked = _normalize_injury_visibility_and_rights(raw)
+    summary_zh = txt_raw[:160]
+    out: Dict[str, Any] = {
         "event_id": eid,
         "person_uid": puid,
         "player_name": str(raw.get("player_name") or "").strip() or None,
@@ -113,22 +270,199 @@ def _normalize_single_injury_row(raw: Mapping[str, Any], *, default_source_table
         "availability_code": code,
         "epistemic_basis": basis,
         "authority_tier": auth_tier,
-        "source_url": str(raw.get("source_url") or "").strip() or None,
+        "source_url": src_url,
         "raw_sha256": str(raw.get("raw_sha256") or "").strip().lower() or None,
         "summary_zh": summary_zh,
         "mutates_registration_status": False,
         "source_table": src_tbl,
+        "visibility": vis,
+        "public_export_allowed": pub_allowed,
     }
+    if urs:
+        out["usage_rights_stage"] = urs
+    if rev_chs:
+        out["revoked_channels"] = rev_chs
+    if pub_revoked:
+        out["public_rights_revoked"] = True
+    if raw.get("public_site_revoked") is True or "public_site" in rev_chs:
+        out["public_site_revoked"] = True
+    return out
+
+
+def _injury_op_matches(
+    op: Mapping[str, Any],
+    row: Mapping[str, Any],
+    person_orgs_by_uid: Optional[Mapping[str, Set[str]]] = None,
+) -> bool:
+    op_dom = str(op.get("domain") or "").strip().lower()
+    is_person_dom = op_dom in ("person", "persons")
+    if not is_person_dom and op_dom not in _INJURY_CONTROL_DOMAINS:
+        return False
+
+    puid = str(row.get("person_uid") or "").strip()
+    orgs: Set[str] = set()
+    if row.get("organization_id"):
+        orgs.add(str(row["organization_id"]).strip())
+    for o in (row.get("organization_ids") or ()):
+        if o and str(o).strip():
+            orgs.add(str(o).strip())
+    if person_orgs_by_uid and puid and puid in person_orgs_by_uid:
+        orgs.update(person_orgs_by_uid[puid])
+    orgs.discard("")
+
+    op_oid = str(op.get("organization_id") or "").strip()
+    op_rec = str(op.get("record_id") or "").strip()
+
+    if is_person_dom:
+        if not puid:
+            return False
+        rec_ok = (op_rec == puid) or (op_rec == "*" and bool(op_oid and op_oid in orgs))
+        org_ok = (not op_oid) or (not orgs) or (op_oid in orgs)
+        return rec_ok and org_ok
+
+    eid = str(row.get("event_id") or "").strip()
+    base_eid = eid.split(":", 1)[0] if ":" in eid else eid
+    raw_sha = str(row.get("raw_sha256") or "").strip().lower()
+    cand_ids = {
+        x
+        for x in (
+            eid,
+            base_eid,
+            str(row.get("record_id") or "").strip(),
+            str(row.get("source_id") or "").strip(),
+        )
+        if x
+    }
+    if op_rec in ("", "*"):
+        return bool(op_oid and op_oid in orgs)
+    id_hit = (op_rec in cand_ids) or (bool(raw_sha) and op_rec.lower() == raw_sha)
+    if not id_hit:
+        return False
+    return (not op_oid) or (not orgs) or (op_oid in orgs)
+
+
+def apply_controls_to_injury_events(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    revocations: Sequence[Mapping[str, Any]] = (),
+    deletions: Sequence[Mapping[str, Any]] = (),
+    person_orgs_by_uid: Optional[Mapping[str, Set[str]]] = None,
+) -> List[Dict[str, Any]]:
+    """Purge deleted events across ALL tiers and bind channel-scoped revocations fail-closed."""
+    out: List[Dict[str, Any]] = []
+    for raw in events or ():
+        if not isinstance(raw, Mapping):
+            continue
+        if any(_injury_op_matches(op, raw, person_orgs_by_uid) for op in (deletions or ()) if isinstance(op, Mapping)):
+            continue
+        row = dict(raw)
+        matched_chs = {
+            str(ch).strip()
+            for ch in (row.get("revoked_channels") or ())
+            if isinstance(ch, str) and str(ch).strip()
+        }
+        hit_rev = False
+        for op in revocations or ():
+            if isinstance(op, Mapping) and _injury_op_matches(op, row, person_orgs_by_uid):
+                hit_rev = True
+                chs = op.get("channels")
+                if isinstance(chs, (list, tuple)) and chs:
+                    for ch in chs:
+                        if isinstance(ch, str) and ch.strip():
+                            matched_chs.add(ch.strip())
+                else:
+                    matched_chs.update(("public_site", "mcp_public"))
+        if hit_rev or matched_chs:
+            rev_sorted = sorted(matched_chs)
+            row["revoked_channels"] = rev_sorted
+            if "mcp_public" in matched_chs:
+                row["public_rights_revoked"] = True
+                row["public_export_allowed"] = False
+            if "public_site" in matched_chs:
+                row["public_site_revoked"] = True
+                row["public_export_allowed"] = False
+            if row.get("visibility") == "public_safe" and not row.get("public_export_allowed", True):
+                row["visibility"] = "club_media"
+        out.append(row)
+    return out
+
+
+def injury_event_visible_to_tier(
+    row: Mapping[str, Any],
+    tier: str = "public",
+    *,
+    surface: str = "mcp",
+) -> bool:
+    """Strict tier & surface gate for injury_availability_events (HTML, PPV, SQLite, MCP)."""
+    if not isinstance(row, Mapping):
+        return False
+    if row.get("deleted") is True or str(row.get("status") or "").strip().upper() in ("WITHDRAWN", "DELETED", "RETRACTED"):
+        return False
+    code = str(row.get("availability_code") or "").strip().upper()
+    if code and code not in WIRE_V33_AVAILABILITY_CODES:
+        return False
+
+    vis = str(row.get("visibility") or "public_safe").strip().lower()
+    urs = str(row.get("usage_rights_stage") or "").strip().upper()
+    rev_chs = {str(c).strip() for c in (row.get("revoked_channels") or ()) if str(c).strip()}
+    pub_allowed = row.get("public_export_allowed") is not False
+    pub_revoked = bool(row.get("public_rights_revoked") is True or "mcp_public" in rev_chs)
+    site_revoked = bool(row.get("public_site_revoked") is True or "public_site" in rev_chs)
+
+    if surface == "public_site":
+        return bool(
+            vis == "public_safe"
+            and pub_allowed
+            and not pub_revoked
+            and not site_revoked
+            and (not urs or urs in _PUBLIC_ALLOWED_URS)
+        )
+
+    eff_tier = str(tier or "public").strip().lower()
+    if eff_tier == "public":
+        return bool(
+            vis == "public_safe"
+            and pub_allowed
+            and not pub_revoked
+            and not site_revoked
+            and (not urs or urs in _PUBLIC_ALLOWED_URS)
+        )
+    if eff_tier == "club_media":
+        if "club_media" in rev_chs:
+            return False
+        if vis not in ("public_safe", "club_media"):
+            return False
+        if urs in ("INTERNAL_MODEL_ALLOWED", "INTERNAL_ONLY"):
+            return False
+        return True
+    if eff_tier in ("club_scout", "owner"):
+        return vis in ("public_safe", "club_media", "internal_full")
+    return False
+
+
+def project_injury_event_for_tier(row: Mapping[str, Any], tier: str = "public") -> Dict[str, Any]:
+    """Return clean Wire v3.3.0 injury event dict, redacting summary on METADATA_LINK_ONLY for low tiers."""
+    item = dict(row)
+    item["mutates_registration_status"] = False
+    eff_tier = str(tier or "public").strip().lower()
+    urs = str(item.get("usage_rights_stage") or "").strip().upper()
+    if eff_tier in ("public", "club_media") and urs == "METADATA_LINK_ONLY":
+        item["summary_zh"] = ""
+    return item
 
 
 def fuse_injury_and_official_events(
     injury_rows: Sequence[Mapping[str, Any]] = (),
     official_event_rows: Sequence[Mapping[str, Any]] = (),
+    *,
+    revocations: Sequence[Mapping[str, Any]] = (),
+    deletions: Sequence[Mapping[str, Any]] = (),
+    person_orgs_by_uid: Optional[Mapping[str, Set[str]]] = None,
 ) -> List[Dict[str, Any]]:
     """Deterministically fuse injury_availability_events.jsonl & official_events.jsonl by event_id.
 
     Always reads ``row.get("person_uid")`` (never ``row["person_uid"]``) so unbound/orphan rows
-    never raise ``KeyError``.
+    never raise ``KeyError``, and applies deletions & revocations fail-closed.
     """
     by_id: Dict[str, Dict[str, Any]] = {}
 
@@ -142,7 +476,7 @@ def fuse_injury_and_official_events(
     for raw_off in official_event_rows or ():
         if not isinstance(raw_off, Mapping):
             continue
-        if str(raw_off.get("status") or "ACTIVE").strip().upper() == "WITHDRAWN":
+        if str(raw_off.get("status") or "ACTIVE").strip().upper() in ("WITHDRAWN", "DELETED", "RETRACTED"):
             continue
         dom = str(raw_off.get("event_domain") or "").strip().upper()
         if dom not in _FUSIBLE_OFFICIAL_DOMAINS:
@@ -179,10 +513,20 @@ def fuse_injury_and_official_events(
                 for fill_k in ("person_uid", "organization_id", "source_url", "raw_sha256", "season", "event_date"):
                     if not existing.get(fill_k) and norm_off.get(fill_k):
                         existing[fill_k] = norm_off[fill_k]
+                # Propagate stricter visibility if either copy was restricted
+                if norm_off.get("public_export_allowed") is False:
+                    existing["public_export_allowed"] = False
+                    if existing.get("visibility") == "public_safe":
+                        existing["visibility"] = norm_off.get("visibility", "internal_full")
             else:
                 by_id[cand_eid] = norm_off
 
-    fused = list(by_id.values())
+    fused = apply_controls_to_injury_events(
+        list(by_id.values()),
+        revocations=revocations,
+        deletions=deletions,
+        person_orgs_by_uid=person_orgs_by_uid,
+    )
     fused.sort(key=lambda r: str(r.get("event_id") or ""))
     fused.sort(key=lambda r: str(r.get("event_date") or ""), reverse=True)
     return fused
@@ -195,7 +539,7 @@ def _row_positive_minutes(row: Mapping[str, Any]) -> bool:
         if raw is None or isinstance(raw, bool):
             continue
         if isinstance(raw, (int, float)):
-            return float(raw) > 0.0
+            return math.isfinite(float(raw)) and float(raw) > 0.0
         if isinstance(raw, str):
             s = raw.strip()
             if not s:
@@ -207,7 +551,8 @@ def _row_positive_minutes(row: Mapping[str, Any]) -> bool:
                 except ValueError:
                     continue
             try:
-                return float(s) > 0.0
+                val = float(s)
+                return math.isfinite(val) and val > 0.0
             except ValueError:
                 continue
     return False
@@ -218,21 +563,48 @@ def annotate_injury_events_with_appearances(
     played_game_rows: Sequence[Mapping[str, Any]] = (),
     *,
     as_of_ymd: Optional[str] = None,
+    as_of_game: Optional[Tuple[str, str]] = None,
+    match_results: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str], Optional[str]]:
-    """Apply SUPERSEDED_BY_APPEARANCE clearance and derive (active_injury_status, active_injury_epistemic_basis)."""
+    """Apply SUPERSEDED_BY_APPEARANCE clearance strictly over FINAL games within as_of / as_of_game."""
+    eff_ymd = parse_iso_ymd_strict(as_of_ymd) or (
+        parse_iso_ymd_strict(as_of_game[0]) if as_of_game is not None else None
+    )
+    ref_game_tuple: Optional[Tuple[str, str]] = None
+    if as_of_game is not None:
+        rd = parse_iso_ymd_strict(as_of_game[0])
+        rg = str(as_of_game[1] or "").strip()
+        if rd and rg:
+            ref_game_tuple = (rd, rg)
+
     causal_events: List[Dict[str, Any]] = []
     for raw in events or ():
         if not isinstance(raw, Mapping):
             continue
         ev = dict(raw)
         ev["mutates_registration_status"] = False
+        code_chk = str(ev.get("availability_code") or "").strip().upper()
+        if code_chk not in WIRE_V33_AVAILABILITY_CODES:
+            continue
         edate = parse_iso_ymd_strict(ev.get("event_date")) or ""
-        if as_of_ymd and edate and edate > as_of_ymd:
+        if eff_ymd and edate and edate > eff_ymd:
             continue
         causal_events.append(ev)
 
     if not causal_events:
         return ([], None, None)
+
+    has_match_table = False
+    final_match_dates: Dict[str, str] = {}
+    for mr in match_results or ():
+        if not isinstance(mr, Mapping):
+            continue
+        mgid = str(mr.get("game_id") or "").strip()
+        if not mgid:
+            continue
+        has_match_table = True
+        if str(mr.get("status") or "").strip().upper() == "FINAL":
+            final_match_dates[mgid] = parse_iso_ymd_strict(mr.get("game_date")) or ""
 
     pos_game_dates: List[str] = []
     for gl in played_game_rows or ():
@@ -240,13 +612,23 @@ def annotate_injury_events_with_appearances(
             continue
         if gl.get("did_not_play") is True or str(gl.get("dnp_reason") or "").strip():
             continue
-        st = str(gl.get("status") or gl.get("game_status") or "FINAL").strip().upper()
-        if st and st != "FINAL":
+        row_st = str(gl.get("status") or gl.get("game_status") or "").strip().upper()
+        if row_st and row_st != "FINAL":
             continue
-        gd = parse_iso_ymd_strict(gl.get("_eff_date") or gl.get("game_date"))
+        gid = str(gl.get("game_id") or "").strip()
+        if has_match_table:
+            if not gid or gid not in final_match_dates:
+                continue
+            gd = final_match_dates[gid] or parse_iso_ymd_strict(gl.get("_eff_date") or gl.get("game_date"))
+        else:
+            if row_st != "FINAL" and "_eff_date" not in gl and ("status" in gl or "game_status" in gl):
+                continue
+            gd = parse_iso_ymd_strict(gl.get("_eff_date") or gl.get("game_date"))
         if not gd:
             continue
-        if as_of_ymd and gd > as_of_ymd:
+        if eff_ymd and gd > eff_ymd:
+            continue
+        if ref_game_tuple is not None and (gd, gid) > ref_game_tuple:
             continue
         if _row_positive_minutes(gl):
             pos_game_dates.append(gd)
@@ -276,7 +658,6 @@ def annotate_injury_events_with_appearances(
     annotated.sort(key=lambda r: str(r.get("event_id") or ""))
     annotated.sort(key=lambda r: str(r.get("event_date") or ""), reverse=True)
 
-    # Latest chronological event determines current active injury status
     chron = sorted(
         annotated,
         key=lambda r: (
@@ -295,54 +676,172 @@ def annotate_injury_events_with_appearances(
     )
 
 
-def resolve_player_club_and_join_date(
+def _merge_tenure_intervals(
+    raw_intervals: Sequence[Tuple[Optional[str], Optional[str]]],
+) -> List[Tuple[Optional[str], Optional[str]]]:
+    valid: List[Tuple[Optional[str], Optional[str]]] = []
+    for s, e in raw_intervals:
+        if s and e and e < s:
+            continue
+        valid.append((s, e))
+    if not valid:
+        return []
+    valid.sort(key=lambda iv: (iv[0] or "0000-00-00", iv[1] or "9999-99-99"))
+    merged: List[Tuple[Optional[str], Optional[str]]] = [valid[0]]
+    for cur_s, cur_e in valid[1:]:
+        prev_s, prev_e = merged[-1]
+        if prev_e is None:
+            continue
+        if cur_s is None or cur_s <= prev_e:
+            new_e = None if cur_e is None else max(prev_e, cur_e)
+            merged[-1] = (prev_s, new_e)
+        else:
+            merged.append((cur_s, cur_e))
+    return merged
+
+
+def _is_leave_rce(etype: str, summary_zh: str) -> bool:
+    if any(tok in etype for tok in _LEAVE_EVENT_SUBSTRINGS):
+        return True
+    if etype in ("", "MID_SEASON_ROSTER_CHANGE", "ROSTER_CHANGE") and any(z in summary_zh for z in _LEAVE_ZH_TOKENS):
+        return True
+    return False
+
+
+def _is_join_rce(etype: str, summary_zh: str) -> bool:
+    if _is_leave_rce(etype, summary_zh):
+        return False
+    if not etype or etype in _JOIN_EVENT_TOKENS:
+        return True
+    return any(tok in etype for tok in ("SIGN", "JOIN", "TRANSFER", "REGISTER", "ACTIVATE", "LOAN_IN", "RETURN"))
+
+
+def resolve_player_club_and_tenure_intervals(
     dataset: Any,
     person_uid: str,
     *,
     season: Optional[str] = None,
     explicit_club_id: Optional[str] = None,
-) -> Tuple[Optional[str], Optional[str]]:
-    """Determine (club_id, join_date_ymd) for a player in target season, respecting mid-season signings."""
+    as_of_ymd: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], List[Tuple[Optional[str], Optional[str]]]]:
+    """Determine (club_id, first_join_date, active_tenure_intervals) respecting multi-stint tenures."""
     uid = str(person_uid or "").strip()
     season_s = str(season or "").strip()
+    cutoff_d = parse_iso_ymd_strict(as_of_ymd)
     p = (getattr(dataset, "by_person_uid", {}) or {}).get(uid) or {}
     club_id = str(explicit_club_id or "").strip() or None
+
+    person_tenures = list(p.get("role_tenures") or ()) if isinstance(p, Mapping) else []
     if not club_id and isinstance(p, Mapping):
         if season_s:
-            for t in reversed(list(p.get("role_tenures") or ())):
-                if isinstance(t, Mapping) and str(t.get("season") or "").strip() == season_s and t.get("organization_id"):
+            for t in reversed(person_tenures):
+                if not isinstance(t, Mapping) or not t.get("organization_id"):
+                    continue
+                t_sea = str(t.get("season") or "").strip()
+                t_s0 = str(t.get("season_start") or t_sea).strip()
+                t_s1 = str(t.get("season_end") or t_sea or t_s0).strip()
+                if t_sea == season_s or (t_s0 and t_s1 and t_s0 <= season_s <= t_s1):
+                    ts_ymd = parse_iso_ymd_strict(t.get("start_date") or t.get("effective_from") or t.get("effective_at"))
+                    if cutoff_d and ts_ymd and ts_ymd > cutoff_d:
+                        continue
                     club_id = str(t.get("organization_id")).strip()
                     break
         if not club_id:
             club_id = str(p.get("primary_organization_id") or p.get("organization_id") or "").strip() or None
 
-    join_candidates: List[str] = []
-    for rce in (getattr(dataset, "roster_change_events", ()) or ()):
+    # 1) Replay roster_change_events chronologically for multi-stint join/leave transitions
+    rce_for_uid: List[Tuple[str, int, Mapping[str, Any]]] = []
+    for idx_r, rce in enumerate(getattr(dataset, "roster_change_events", ()) or ()):
         if not isinstance(rce, Mapping) or str(rce.get("person_uid") or "").strip() != uid:
-            continue
-        if club_id and rce.get("organization_id") and str(rce.get("organization_id")).strip() != club_id:
             continue
         if season_s and rce.get("season") and str(rce.get("season")).strip() != season_s:
             continue
+        ev_d = parse_iso_ymd_strict(rce.get("effective_date") or rce.get("event_date"))
+        if not ev_d:
+            continue
+        if cutoff_d and ev_d > cutoff_d:
+            continue
+        rce_for_uid.append((ev_d, idx_r, rce))
+    rce_for_uid.sort(key=lambda item: (item[0], str(item[2].get("event_id") or ""), item[1]))
+
+    rce_intervals: List[Tuple[Optional[str], Optional[str]]] = []
+    has_open = False
+    open_start: Optional[str] = None
+    saw_leave_for_club = False
+    for ev_d, _, rce in rce_for_uid:
+        r_oid = str(rce.get("organization_id") or "").strip()
         etype = str(rce.get("event_type") or "").strip().upper()
-        if not etype or etype in _JOIN_EVENT_TOKENS or "SIGN" in etype or "JOIN" in etype or "TRANSFER" in etype:
-            jd = parse_iso_ymd_strict(rce.get("effective_date") or rce.get("event_date"))
-            if jd:
-                join_candidates.append(jd)
+        summ = str(rce.get("summary_zh") or rce.get("summary") or "").strip()
+        is_target_org = (not club_id) or (not r_oid) or (r_oid == club_id)
+        if is_target_org and _is_join_rce(etype, summ):
+            if not has_open:
+                has_open = True
+                open_start = ev_d
+        elif (is_target_org and _is_leave_rce(etype, summ)) or (
+            club_id and r_oid and r_oid != club_id and _is_join_rce(etype, summ)
+        ):
+            saw_leave_for_club = True
+            end_d = _prev_day_ymd(ev_d)
+            if has_open:
+                if open_start is None or end_d >= open_start:
+                    rce_intervals.append((open_start, end_d))
+                has_open = False
+                open_start = None
+            elif not rce_intervals:
+                rce_intervals.append((None, end_d))
+    if has_open:
+        rce_intervals.append((open_start, None))
 
-    if isinstance(p, Mapping):
-        for t in p.get("role_tenures") or ():
-            if not isinstance(t, Mapping):
-                continue
-            if club_id and t.get("organization_id") and str(t.get("organization_id")).strip() != club_id:
-                continue
-            if season_s and t.get("season") and str(t.get("season")).strip() != season_s:
-                continue
-            td = parse_iso_ymd_strict(t.get("start_date") or t.get("effective_from") or t.get("effective_at"))
-            if td:
-                join_candidates.append(td)
+    # 2) Explicit [start_date, end_date] intervals on person.role_tenures (including coalesced tenure_stints)
+    tenure_explicit: List[Tuple[Optional[str], Optional[str]]] = []
+    has_bounded_tenure = False
+    for t in person_tenures:
+        if not isinstance(t, Mapping):
+            continue
+        if club_id and t.get("organization_id") and str(t.get("organization_id")).strip() != club_id:
+            continue
+        t_sea = str(t.get("season") or "").strip()
+        t_s0 = str(t.get("season_start") or t_sea).strip()
+        t_s1 = str(t.get("season_end") or t_sea or t_s0).strip()
+        if season_s and t_sea and t_sea != season_s and not (t_s0 and t_s1 and t_s0 <= season_s <= t_s1):
+            continue
+        stints_raw = t.get("tenure_stints")
+        if isinstance(stints_raw, (list, tuple)) and stints_raw:
+            for st in stints_raw:
+                if not isinstance(st, Mapping):
+                    continue
+                if season_s and st.get("season") and str(st.get("season")).strip() != season_s:
+                    continue
+                sts = parse_iso_ymd_strict(st.get("start_date"))
+                ste = parse_iso_ymd_strict(st.get("end_date"))
+                if cutoff_d and sts and sts > cutoff_d:
+                    continue
+                if sts or ste:
+                    if ste is not None:
+                        has_bounded_tenure = True
+                    tenure_explicit.append((sts, ste))
+            continue
+        ts = parse_iso_ymd_strict(t.get("start_date") or t.get("effective_from") or t.get("effective_at") or t.get("join_date"))
+        te = parse_iso_ymd_strict(t.get("end_date") or t.get("effective_to") or t.get("leave_date") or t.get("terminated_at"))
+        if cutoff_d and ts and ts > cutoff_d:
+            continue
+        if ts or te:
+            if te is not None:
+                has_bounded_tenure = True
+            tenure_explicit.append((ts, te))
 
-    if not join_candidates:
+    if len(tenure_explicit) >= 2:
+        intervals = _merge_tenure_intervals(tenure_explicit)
+    elif rce_intervals and (len(rce_intervals) >= 2 or saw_leave_for_club):
+        intervals = _merge_tenure_intervals(rce_intervals)
+    elif has_bounded_tenure:
+        intervals = _merge_tenure_intervals(tenure_explicit)
+    elif rce_intervals or tenure_explicit:
+        all_starts = [s for s, _ in [*rce_intervals, *tenure_explicit] if s]
+        first_s = min(all_starts) if all_starts else None
+        intervals = [(first_s, None)] if first_s else []
+    else:
+        fallback_joins: List[str] = []
         for coll in (getattr(dataset, "master_rows", ()) or (), getattr(dataset, "roster_ledger", ()) or ()):
             for row in coll:
                 if not isinstance(row, Mapping) or str(row.get("person_uid") or "").strip() != uid:
@@ -352,10 +851,30 @@ def resolve_player_club_and_join_date(
                 if season_s and row.get("season") and str(row.get("season")).strip() != season_s:
                     continue
                 rd = parse_iso_ymd_strict(row.get("join_date") or row.get("effective_at"))
-                if rd:
-                    join_candidates.append(rd)
+                if rd and (not cutoff_d or rd <= cutoff_d):
+                    fallback_joins.append(rd)
+        first_fb = min(fallback_joins) if fallback_joins else None
+        intervals = [(first_fb, None)] if first_fb else []
 
-    join_date = min(join_candidates) if join_candidates else None
+    starts_only = [s for s, _ in intervals if s is not None]
+    first_join_date = min(starts_only) if (intervals and len(starts_only) == len(intervals)) else None
+    return (club_id, first_join_date, intervals)
+
+
+def resolve_player_club_and_join_date(
+    dataset: Any,
+    person_uid: str,
+    *,
+    season: Optional[str] = None,
+    explicit_club_id: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Backward-compatible wrapper returning (club_id, first_join_date)."""
+    club_id, join_date, _ = resolve_player_club_and_tenure_intervals(
+        dataset,
+        person_uid,
+        season=season,
+        explicit_club_id=explicit_club_id,
+    )
     return (club_id, join_date)
 
 
@@ -542,248 +1061,3 @@ def build_orthogonal_pack_for_dataset(
                 len(entry["repost_urls"]),
             )
     return [grouped[k] for k in order]
-
-
-def _compare_op(observed: float, operator: str, target: float) -> Optional[bool]:
-    op = str(operator or "").strip()
-    if op == ">=":
-        return observed >= target
-    if op == ">":
-        return observed > target
-    if op == "<=":
-        return observed <= target
-    if op == "<":
-        return observed < target
-    if op in ("==", "="):
-        return abs(observed - target) < 1e-6
-    if op == "!=":
-        return abs(observed - target) >= 1e-6
-    return None
-
-
-def _parse_target_number(raw: Any) -> Optional[float]:
-    if raw is None or isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        val = float(raw)
-        return val if math.isfinite(val) else None
-    if isinstance(raw, str) and raw.strip():
-        try:
-            val = float(raw.strip())
-            return val if math.isfinite(val) else None
-        except ValueError:
-            return None
-    return None
-
-
-def resolve_assertions_for_dataset(dataset: Any, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
-    """Deterministic post-baseline FINAL assertion grading (CONFIRMED / REFUTED / PENDING_GAMES / INCONCLUSIVE)."""
-    from ..game_analytics import _metric_of, _parse_iso_ymd
-
-    assertions = args.get("assertions")
-    if not isinstance(assertions, list):
-        raise ValueError("ASSERTIONS_MUST_BE_LIST")
-    tier = auth_context.effective_tier
-    vis_logs = dataset._visible_game_logs(tier)
-    lookup = build_team_org_resolver(dataset.organizations)
-
-    final_matches: Dict[str, Mapping[str, Any]] = {}
-    team_wl_all: Dict[str, List[int]] = {}
-    team_wl_by_season: Dict[Tuple[str, str], List[int]] = {}
-    for mr in dataset.match_results or ():
-        if not isinstance(mr, Mapping):
-            continue
-        gid = str(mr.get("game_id") or "").strip()
-        if not gid or str(mr.get("status") or "").strip().upper() != "FINAL":
-            continue
-        final_matches[gid] = mr
-        h_o = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), resolver=lookup)
-        a_o = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), resolver=lookup)
-        hs, aws = mr.get("home_score"), mr.get("away_score")
-        ms = str(mr.get("season") or "").strip()
-        if h_o and a_o and isinstance(hs, (int, float)) and isinstance(aws, (int, float)) and hs != aws:
-            for oid, won in ((h_o, hs > aws), (a_o, aws > hs)):
-                team_wl_all.setdefault(oid, [0, 0])[0 if won else 1] += 1
-                if ms:
-                    team_wl_by_season.setdefault((ms, oid), [0, 0])[0 if won else 1] += 1
-
-    def _team_win_pct(oid: Optional[str], season_val: Optional[str]) -> Optional[float]:
-        if not oid:
-            return None
-        rec = team_wl_by_season.get((str(season_val).strip(), oid)) if season_val else None
-        if not rec:
-            rec = team_wl_all.get(oid)
-        if not rec or (rec[0] + rec[1]) <= 0:
-            return None
-        return rec[0] / float(rec[0] + rec[1])
-
-    def _opp_matches(opp_oid: Optional[str], opp_filter: str, season_val: Optional[str]) -> bool:
-        fl = opp_filter.strip().lower()
-        if not fl or fl == "all":
-            return True
-        if fl == "win_pct_gt_050":
-            wp = _team_win_pct(opp_oid, season_val)
-            return wp is not None and wp > 0.5
-        if fl == "win_pct_lte_050":
-            wp = _team_win_pct(opp_oid, season_val)
-            return wp is not None and wp <= 0.5
-        target_opp = resolve_team_org_id(opp_filter, resolver=lookup) or opp_filter.strip()
-        return bool(opp_oid and opp_oid == target_opp)
-
-    results: List[Dict[str, Any]] = []
-    for idx, item in enumerate(assertions):
-        if not isinstance(item, Mapping):
-            continue
-        aid = str(item.get("assertion_id") or f"assertion-{idx}").strip()
-        entity_id = dataset._resolve_assertion_entity_id(item, lookup)
-        metric = str(item.get("metric") or "").strip().lower()
-        operator = str(item.get("operator") or ">=").strip()
-        raw_target = item.get("target_value") if "target_value" in item else item.get("threshold")
-        target_num = _parse_target_number(raw_target)
-        season = item.get("season")
-        opp_filter = str(item.get("opponent_filter") or "all").strip()
-        baseline_gids = {str(g).strip() for g in (item.get("baseline_game_ids") or ()) if str(g).strip()}
-
-        raw_wg = item.get("window_games")
-        window_games: Optional[int] = None
-        if raw_wg is not None and not isinstance(raw_wg, bool):
-            try:
-                wg_i = int(raw_wg)
-                if wg_i > 0:
-                    window_games = wg_i
-            except (TypeError, ValueError):
-                window_games = None
-        min_games = max(1, int(item.get("min_games") or 1)) if window_games is None else window_games
-
-        baseline_date = _parse_iso_ymd(item.get("baseline_date") or item.get("baseline_observed_until"))
-        if not baseline_date and item.get("baseline_generation_id"):
-            cl = getattr(dataset, "changes_ledger", {}) or {}
-            if str(cl.get("prior_generation_id") or "") == str(item["baseline_generation_id"]):
-                baseline_date = _parse_iso_ymd(cl.get("prior_observed_until"))
-
-        if entity_id.startswith("ORG-"):
-            post_matches: List[Tuple[Mapping[str, Any], bool]] = []
-            for gid, mr in sorted(final_matches.items(), key=lambda kv: (str(kv[1].get("game_date") or ""), kv[0])):
-                if gid in baseline_gids or (season and str(mr.get("season") or "").strip() != season):
-                    continue
-                gd = _parse_iso_ymd(mr.get("game_date"))
-                if baseline_date and (not gd or gd <= baseline_date):
-                    continue
-                h_o = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), resolver=lookup)
-                a_o = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), resolver=lookup)
-                if h_o == entity_id and _opp_matches(a_o, opp_filter, season):
-                    post_matches.append((mr, True))
-                elif a_o == entity_id and _opp_matches(h_o, opp_filter, season):
-                    post_matches.append((mr, False))
-            eval_gids = [str(m.get("game_id") or "") for m, _ in post_matches]
-            if len(eval_gids) < min_games:
-                results.append({"assertion_id": aid, "status": "PENDING_GAMES", "observed_value": None, "evaluated_game_ids": eval_gids})
-                continue
-            if window_games is not None:
-                post_matches = post_matches[:window_games]
-                eval_gids = eval_gids[:window_games]
-
-            obs: Optional[float] = None
-            if metric == "wins":
-                obs = float(sum(1 for m, ih in post_matches if isinstance(m.get("home_score"), (int, float)) and isinstance(m.get("away_score"), (int, float)) and ((m["home_score"] > m["away_score"]) if ih else (m["away_score"] > m["home_score"]))))
-            elif metric == "losses":
-                obs = float(sum(1 for m, ih in post_matches if isinstance(m.get("home_score"), (int, float)) and isinstance(m.get("away_score"), (int, float)) and ((m["home_score"] < m["away_score"]) if ih else (m["away_score"] < m["home_score"]))))
-            elif metric == "points_for_avg":
-                vals = [float(m["home_score"] if ih else m["away_score"]) for m, ih in post_matches if isinstance(m.get("home_score"), (int, float)) and isinstance(m.get("away_score"), (int, float))]
-                obs = round(sum(vals) / len(vals), 2) if vals else None
-            elif metric in _PCT_METRICS:
-                eval_set = set(eval_gids)
-                t_logs = [
-                    gl for gl in vis_logs
-                    if str(gl.get("game_id") or "").strip() in eval_set
-                    and not (gl.get("did_not_play") is True or str(gl.get("dnp_reason") or "").strip())
-                    and resolve_team_org_id(gl.get("organization_id"), gl.get("team_name"), gl.get("club_name"), resolver=lookup) == entity_id
-                ]
-                if t_logs:
-                    n_t = len(t_logs)
-                    fga_v = [v for r in t_logs if (v := _metric_of(r, "field_goals_attempted")) is not None]
-                    if metric == "ts_pct":
-                        pts_v = [v for r in t_logs if (v := _metric_of(r, "points")) is not None]
-                        fta_v = [v for r in t_logs if (v := _metric_of(r, "free_throws_attempted")) is not None]
-                        if len(pts_v) == n_t and len(fga_v) == n_t and len(fta_v) == n_t:
-                            denom = 2.0 * (sum(fga_v) + 0.44 * sum(fta_v))
-                            obs = round(sum(pts_v) / denom, 4) if denom > 0 else None
-                    elif metric == "efg_pct":
-                        fgm_v = [v for r in t_logs if (v := _metric_of(r, "field_goals_made")) is not None]
-                        fg3_v = [v for r in t_logs if (v := _metric_of(r, "three_point_made")) is not None]
-                        if len(fgm_v) == n_t and len(fg3_v) == n_t and len(fga_v) == n_t and sum(fga_v) > 0:
-                            obs = round((sum(fgm_v) + 0.5 * sum(fg3_v)) / sum(fga_v), 4)
-        else:
-            post_logs: List[Mapping[str, Any]] = []
-            for gl in vis_logs:
-                if str(gl.get("person_uid") or gl.get("player_uid") or "").strip() != entity_id:
-                    continue
-                if gl.get("did_not_play") is True or str(gl.get("dnp_reason") or "").strip():
-                    continue
-                row_status = str(gl.get("status") or gl.get("game_status") or "").strip().upper()
-                if row_status and row_status != "FINAL":
-                    continue
-                if season and str(gl.get("season") or "").strip() != season:
-                    continue
-                gid = str(gl.get("game_id") or "").strip()
-                if not gid or gid in baseline_gids or gid not in final_matches:
-                    continue
-                mr = final_matches[gid]
-                gd = _parse_iso_ymd(mr.get("game_date")) or _parse_iso_ymd(gl.get("game_date"))
-                if baseline_date and (not gd or gd <= baseline_date):
-                    continue
-                if opp_filter and opp_filter.lower() != "all":
-                    h_o = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), resolver=lookup)
-                    a_o = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), resolver=lookup)
-                    p_org = resolve_team_org_id(gl.get("organization_id"), gl.get("team_name"), gl.get("club_name"), resolver=lookup)
-                    opp_o = a_o if p_org == h_o else (h_o if p_org == a_o else resolve_team_org_id(gl.get("opponent_org_id"), gl.get("opponent"), resolver=lookup))
-                    if not _opp_matches(opp_o, opp_filter, season):
-                        continue
-                post_logs.append(gl)
-            post_logs.sort(key=lambda r: (str(_parse_iso_ymd(final_matches[str(r.get("game_id") or "").strip()].get("game_date")) or r.get("game_date") or ""), str(r.get("game_id") or "")))
-            eval_gids = [str(r.get("game_id") or "") for r in post_logs if r.get("game_id")]
-            if len(eval_gids) < min_games:
-                results.append({"assertion_id": aid, "status": "PENDING_GAMES", "observed_value": None, "evaluated_game_ids": eval_gids})
-                continue
-            if window_games is not None:
-                post_logs = post_logs[:window_games]
-                eval_gids = eval_gids[:window_games]
-
-            avg_map = {
-                "points_avg": "points", "pts_avg": "points", "pts": "points",
-                "rebounds_avg": "rebounds", "reb_avg": "rebounds", "reb": "rebounds",
-                "assists_avg": "assists", "ast_avg": "assists", "ast": "assists",
-                "minutes_avg": "minutes_played", "min_avg": "minutes_played",
-            }
-            tot_map = {"total_pts": "points", "total_reb": "rebounds", "total_ast": "assists"}
-            obs = None
-            n_pl = len(post_logs)
-            if metric in avg_map:
-                vals = [v for r in post_logs if (v := _metric_of(r, avg_map[metric])) is not None]
-                obs = round(sum(vals) / len(vals), 2) if vals else None
-            elif metric in tot_map:
-                vals = [v for r in post_logs if (v := _metric_of(r, tot_map[metric])) is not None]
-                obs = round(sum(vals), 2) if len(vals) == n_pl and vals else None
-            elif metric == "ts_pct":
-                pts_v = [v for r in post_logs if (v := _metric_of(r, "points")) is not None]
-                fga_v = [v for r in post_logs if (v := _metric_of(r, "field_goals_attempted")) is not None]
-                fta_v = [v for r in post_logs if (v := _metric_of(r, "free_throws_attempted")) is not None]
-                if len(pts_v) == n_pl and len(fga_v) == n_pl and len(fta_v) == n_pl:
-                    denom = 2.0 * (sum(fga_v) + 0.44 * sum(fta_v))
-                    obs = round(sum(pts_v) / denom, 4) if denom > 0 else None
-            elif metric == "efg_pct":
-                fgm_v = [v for r in post_logs if (v := _metric_of(r, "field_goals_made")) is not None]
-                fg3_v = [v for r in post_logs if (v := _metric_of(r, "three_point_made")) is not None]
-                fga_v = [v for r in post_logs if (v := _metric_of(r, "field_goals_attempted")) is not None]
-                if len(fgm_v) == n_pl and len(fg3_v) == n_pl and len(fga_v) == n_pl and sum(fga_v) > 0:
-                    obs = round((sum(fgm_v) + 0.5 * sum(fg3_v)) / sum(fga_v), 4)
-
-        if obs is None or target_num is None:
-            results.append({"assertion_id": aid, "status": "INCONCLUSIVE", "observed_value": obs, "evaluated_game_ids": eval_gids})
-            continue
-        target_cmp = (target_num / 100.0) if (metric in _PCT_METRICS and 0.0 <= obs <= 1.0 and 1.0 < target_num <= 100.0) else target_num
-        passed = _compare_op(obs, operator, target_cmp)
-        status = "INCONCLUSIVE" if passed is None else ("CONFIRMED" if passed else "REFUTED")
-        results.append({"assertion_id": aid, "status": status, "observed_value": obs, "evaluated_game_ids": eval_gids})
-
-    return {"results": results}

@@ -503,6 +503,7 @@ def build_person_dossier_payload(
         vis_logs=_vis_logs_dossier,
         season=_req_season,
         as_of=_dossier_as_of,
+        tier=tier,
     )
     result["availability_status"] = dict(_raw_form_dossier.get("availability_status") or {})
     result["injury_events"] = list(_inj_events_dossier)

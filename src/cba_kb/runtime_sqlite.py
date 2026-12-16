@@ -413,14 +413,21 @@ def build_runtime_sqlite_index(
             "CREATE INDEX idx_injury_events_org_season ON injury_availability_events(organization_id, season, event_date DESC);"
         )
 
+        from .mcp_domains.availability_and_injuries import (
+            injury_event_visible_to_tier,
+            project_injury_event_for_tier,
+        )
+
         inj_count = 0
         for raw_inj in injury_events or ():
             if not isinstance(raw_inj, Mapping):
                 continue
+            if not injury_event_visible_to_tier(raw_inj, "public", surface="public_site"):
+                continue
             eid_i = str(raw_inj.get("event_id") or "").strip()
             if not eid_i:
                 continue
-            inj_row = dict(raw_inj)
+            inj_row = project_injury_event_for_tier(raw_inj, "public")
             inj_row["mutates_registration_status"] = False
             puid_raw = inj_row.get("person_uid")
             puid_i = str(puid_raw).strip() if puid_raw is not None and str(puid_raw).strip() else None

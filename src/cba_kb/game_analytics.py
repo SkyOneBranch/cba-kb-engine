@@ -808,11 +808,25 @@ def _compute_team_win_pcts_as_of(
     return {oid: w / (w + l) for oid, (w, l) in wl.items() if (w + l) > 0}
 
 
+def _date_in_tenure_intervals(
+    gd: Optional[str],
+    intervals: Sequence[Tuple[Optional[str], Optional[str]]],
+) -> bool:
+    if not intervals:
+        return True
+    if not gd:
+        return False
+    for s_d, e_d in intervals:
+        if (s_d is None or gd >= s_d) and (e_d is None or gd <= e_d):
+            return True
+    return False
+
+
 def _compute_availability_and_absence_flag(
     uid: str,
     *,
     player_rows: Sequence[Mapping[str, Any]],
-    recent_5_rows: Sequence[Mapping[str, Any]],
+    window_games: int,
     match_results: Sequence[Mapping[str, Any]],
     lookup: Mapping[str, str],
     season: Optional[str],
@@ -820,11 +834,15 @@ def _compute_availability_and_absence_flag(
     as_of_game: Optional[Tuple[str, str]],
     club_id: Optional[str],
     join_date: Optional[str],
+    tenure_intervals: Optional[Sequence[Tuple[Optional[str], Optional[str]]]],
     injury_events: Sequence[Mapping[str, Any]],
     reference_date: Optional[str],
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """Compute deterministic 11-key Wire v3.3.0 availability_status & optional LONG_ABSENCE_WARNING flag."""
-    from .mcp_domains.availability_and_injuries import annotate_injury_events_with_appearances
+    from .mcp_domains.availability_and_injuries import (
+        _row_positive_minutes,
+        annotate_injury_events_with_appearances,
+    )
 
     eff_club_id = resolve_team_org_id(club_id, resolver=lookup) or (
         str(club_id).strip() if club_id and str(club_id).strip() else None
@@ -845,6 +863,7 @@ def _compute_availability_and_absence_flag(
 
     explicit_season = str(season or "").strip()
     club_horizon_matches: List[Mapping[str, Any]] = []
+    seen_match_gids: set[str] = set()
     if eff_club_id:
         for mr in match_results or ():
             if not isinstance(mr, Mapping):
@@ -852,13 +871,14 @@ def _compute_availability_and_absence_flag(
             if str(mr.get("status") or "").strip().upper() != "FINAL":
                 continue
             gid = str(mr.get("game_id") or "").strip()
-            if not gid or not _within_horizon(mr.get("game_date"), gid, as_of=as_of, as_of_game=as_of_game):
+            if not gid or gid in seen_match_gids or not _within_horizon(mr.get("game_date"), gid, as_of=as_of, as_of_game=as_of_game):
                 continue
             if explicit_season and str(mr.get("season") or "").strip() != explicit_season:
                 continue
             h_oid = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), mr.get("home_team_name"), resolver=lookup)
             a_oid = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), mr.get("away_team_name"), resolver=lookup)
             if eff_club_id in (h_oid, a_oid):
+                seen_match_gids.add(gid)
                 club_horizon_matches.append(mr)
 
     if explicit_season:
@@ -877,11 +897,11 @@ def _compute_availability_and_absence_flag(
             ]
 
     avail_player_rows: List[Mapping[str, Any]] = []
+    seen_player_gids: set[str] = set()
     for r in player_rows:
         if eff_avail_season and str(r.get("season") or "").strip() and str(r.get("season") or "").strip() != eff_avail_season:
             continue
-        mp_val = _metric_of(r, "minutes_played")
-        if mp_val is not None and mp_val <= 0.0:
+        if not _row_positive_minutes(r):
             continue
         if eff_club_id:
             r_club = resolve_team_org_id(
@@ -889,17 +909,31 @@ def _compute_availability_and_absence_flag(
             )
             if r_club and r_club != eff_club_id:
                 continue
+        rgid = str(r.get("game_id") or "").strip()
+        if rgid:
+            if rgid in seen_player_gids:
+                continue
+            seen_player_gids.add(rgid)
         avail_player_rows.append(r)
 
-    eff_join_ymd = _parse_iso_ymd(join_date)
-    if eff_join_ymd and avail_player_rows:
-        p_dates = [d for r in avail_player_rows if (d := _parse_iso_ymd(r.get("_eff_date") or r.get("game_date")))]
-        if p_dates:
-            eff_join_ymd = min(eff_join_ymd, min(p_dates))
+    eff_intervals: List[Tuple[Optional[str], Optional[str]]] = []
+    if tenure_intervals:
+        for s_iv, e_iv in tenure_intervals:
+            eff_intervals.append((_parse_iso_ymd(s_iv), _parse_iso_ymd(e_iv)))
+    else:
+        eff_join_ymd = _parse_iso_ymd(join_date)
+        if eff_join_ymd and avail_player_rows:
+            p_dates = [d for r in avail_player_rows if (d := _parse_iso_ymd(r.get("_eff_date") or r.get("game_date")))]
+            if p_dates:
+                eff_join_ymd = min(eff_join_ymd, min(p_dates))
+        if eff_join_ymd:
+            eff_intervals = [(eff_join_ymd, None)]
 
+    played_gids = {str(r.get("game_id") or "").strip() for r in avail_player_rows if r.get("game_id")}
     club_completed_matches = [
         mr for mr in club_horizon_matches
-        if not eff_join_ymd or ((gd := _parse_iso_ymd(mr.get("game_date"))) is not None and gd >= eff_join_ymd)
+        if (str(mr.get("game_id") or "").strip() in played_gids)
+        or _date_in_tenure_intervals(_parse_iso_ymd(mr.get("game_date")), eff_intervals)
     ]
     club_completed_matches.sort(key=lambda mr: (str(mr.get("game_date") or ""), str(mr.get("game_id") or "")))
 
@@ -918,7 +952,6 @@ def _compute_availability_and_absence_flag(
         last_played_game_date: Optional[str] = _parse_iso_ymd(last_r.get("_eff_date") or last_r.get("game_date"))
         raw_days = _days_between(last_played_game_date, horizon_ymd) if (last_played_game_date and horizon_ymd) else None
         days_since_last_game: Optional[int] = int(max(0, raw_days)) if raw_days is not None else None
-        played_gids = {str(r.get("game_id") or "").strip() for r in avail_player_rows if r.get("game_id")}
         missed_rev: List[str] = []
         for mr in reversed(club_completed_matches):
             mgid = str(mr.get("game_id") or "").strip()
@@ -937,14 +970,16 @@ def _compute_availability_and_absence_flag(
         missed_gids = [str(mr.get("game_id") or "").strip() for mr in club_completed_matches if mr.get("game_id")]
         consecutive_missed = team_completed_games
 
+    w5 = max(1, int(window_games or 5))
+    avail_recent = avail_player_rows[-w5:]
     rolling_window_start_date = (
-        _parse_iso_ymd(recent_5_rows[0].get("_eff_date") or recent_5_rows[0].get("game_date"))
-        if recent_5_rows
+        _parse_iso_ymd(avail_recent[0].get("_eff_date") or avail_recent[0].get("game_date"))
+        if avail_recent
         else None
     )
     rolling_window_end_date = (
-        _parse_iso_ymd(recent_5_rows[-1].get("_eff_date") or recent_5_rows[-1].get("game_date"))
-        if recent_5_rows
+        _parse_iso_ymd(avail_recent[-1].get("_eff_date") or avail_recent[-1].get("game_date"))
+        if avail_recent
         else None
     )
     absence_flag = (
@@ -957,6 +992,8 @@ def _compute_availability_and_absence_flag(
         injury_events,
         avail_player_rows,
         as_of_ymd=horizon_ymd,
+        as_of_game=as_of_game,
+        match_results=match_results,
     )
 
     availability_status: Dict[str, Any] = {
@@ -1013,10 +1050,13 @@ def compute_player_form(
     window_games: int = 5,
     club_id: Optional[str] = None,
     join_date: Optional[str] = None,
+    tenure_intervals: Optional[Sequence[Tuple[Optional[str], Optional[str]]]] = None,
     injury_events: Sequence[Mapping[str, Any]] = (),
     reference_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Deterministic causal player advanced form, inflection & availability detector (REQ-275 / REQ-281)."""
+    from .mcp_domains.availability_and_injuries import _row_positive_minutes
+
     uid = str(person_uid or "").strip()
     lookup = build_team_org_resolver(organizations)
 
@@ -1033,13 +1073,16 @@ def compute_player_form(
             final_match_by_id[gid] = mr
     has_match_table = bool(all_match_ids)
 
-    player_rows: List[Dict[str, Any]] = []
+    dedup_by_gid: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+    ungid_rows: List[Dict[str, Any]] = []
     for row in game_logs or ():
         if not isinstance(row, Mapping):
             continue
         if str(row.get("person_uid") or row.get("player_uid") or "").strip() != uid:
             continue
         if row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip():
+            continue
+        if not _row_positive_minutes(row):
             continue
         row_status = str(row.get("status") or row.get("game_status") or "").strip().upper()
         if row_status and row_status != "FINAL":
@@ -1059,15 +1102,26 @@ def compute_player_form(
             continue
         enriched = dict(row)
         enriched["_eff_date"] = gdate or ""
-        player_rows.append(enriched)
+        score = sum(
+            1
+            for mk in ("minutes_played", "points", "rebounds", "assists", "field_goals_attempted", "free_throws_attempted", "turnovers")
+            if _metric_of(enriched, mk) is not None
+        )
+        if gid:
+            prev = dedup_by_gid.get(gid)
+            if prev is None or score > prev[0]:
+                dedup_by_gid[gid] = (score, enriched)
+        else:
+            ungid_rows.append(enriched)
 
+    player_rows: List[Dict[str, Any]] = [item[1] for item in dedup_by_gid.values()] + ungid_rows
     player_rows.sort(key=lambda r: (str(r.get("_eff_date") or ""), str(r.get("game_id") or "")))
 
     if not player_rows:
         empty_avail, empty_abs_flag = _compute_availability_and_absence_flag(
             uid,
             player_rows=(),
-            recent_5_rows=(),
+            window_games=window_games,
             match_results=match_results,
             lookup=lookup,
             season=season,
@@ -1075,6 +1129,7 @@ def compute_player_form(
             as_of_game=as_of_game,
             club_id=club_id,
             join_date=join_date,
+            tenure_intervals=tenure_intervals,
             injury_events=injury_events,
             reference_date=reference_date,
         )
@@ -1257,7 +1312,7 @@ def compute_player_form(
     availability_status, long_abs_flag = _compute_availability_and_absence_flag(
         uid,
         player_rows=player_rows,
-        recent_5_rows=recent_5_rows,
+        window_games=window_games,
         match_results=match_results,
         lookup=lookup,
         season=season,
@@ -1265,6 +1320,7 @@ def compute_player_form(
         as_of_game=as_of_game,
         club_id=club_id,
         join_date=join_date,
+        tenure_intervals=tenure_intervals,
         injury_events=injury_events,
         reference_date=reference_date,
     )

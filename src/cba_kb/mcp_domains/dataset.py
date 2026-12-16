@@ -770,15 +770,16 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         clubs: Optional[Sequence[str]] = None,
         demand_ledger_path: Optional[Path | str] = None,
         load_internal_overlay: bool = True,
+        include_internal_overlay: Optional[bool] = None,
         attestation_key: Optional[bytes] = None,
     ) -> "KnowledgeDataset":
         from ..club_sharding import _load_manifest_members, _local_manifest, _parse_manifest
-
+        eff_overlay = load_internal_overlay if include_internal_overlay is None else bool(include_internal_overlay)
         root = Path(shard_dir)
         blob = _local_manifest(root)
         manifest = _parse_manifest(blob)
         files = _load_manifest_members(
-            root, manifest, clubs, attestation_key=attestation_key, load_internal_overlay=load_internal_overlay
+            root, manifest, clubs, attestation_key=attestation_key, load_internal_overlay=eff_overlay
         )
         if _local_manifest(root) != blob:
             raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")

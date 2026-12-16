@@ -1,14 +1,8 @@
-"""Read-only MCP tools for REQ-275..REQ-281:
-- get_player_form
-- get_team_profile
-- get_research_pack
-- resolve_assertions
-
-Pre-split in REQ-281 with ``availability_and_injuries.py`` (preserving full symbol re-exports).
-"""
+"""Read-only MCP tools for REQ-275..REQ-281 (pre-split with availability_and_injuries.py)."""
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from ..game_analytics import (
@@ -27,30 +21,266 @@ from .availability_and_injuries import (
     AVAILABILITY_CLAIM_METRICS,
     AVAILABILITY_STATUS_REQUIRED_KEYS,
     _PCT_METRICS,
-    _compare_op,
     _extract_doc_text,
-    _parse_target_number,
     _safe_nonneg_int,
     annotate_injury_events_with_appearances,
     build_availability_claims_whitelist_entries,
     build_orthogonal_pack_for_dataset,
     fuse_injury_and_official_events,
-    resolve_assertions_for_dataset,
     resolve_player_club_and_join_date,
+    resolve_player_club_and_tenure_intervals,
 )
 from .dataset_optional_domains import query_dataset_injury_events
 from .rulesets_and_slo import build_active_rulesets_summary
 from .tier_guardrails import _sanitize_value_for_tier, stat_visible_to_tier
 
-_EXTERNAL_ID_FIELDS = (
-    "wikidata_qid",
-    "nationality",
-    "birth_place",
-    "fiba_id",
-    "realgm_id",
-    "proballers_id",
-    "basketball_reference_id",
-)
+_EXTERNAL_ID_FIELDS = ("wikidata_qid", "nationality", "birth_place", "fiba_id", "realgm_id", "proballers_id", "basketball_reference_id")
+
+
+
+def _compare_op(observed: float, operator: str, target: float) -> Optional[bool]:
+    op = str(operator or "").strip()
+    if op == ">=":
+        return observed >= target
+    if op == ">":
+        return observed > target
+    if op == "<=":
+        return observed <= target
+    if op == "<":
+        return observed < target
+    if op in ("==", "="):
+        return abs(observed - target) < 1e-6
+    if op == "!=":
+        return abs(observed - target) >= 1e-6
+    return None
+
+
+def _parse_target_number(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    if isinstance(raw, str) and raw.strip():
+        try:
+            val = float(raw.strip())
+            return val if math.isfinite(val) else None
+        except ValueError:
+            return None
+    return None
+
+
+def resolve_assertions_for_dataset(dataset: Any, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
+    """Deterministic post-baseline FINAL assertion grading (CONFIRMED / REFUTED / PENDING_GAMES / INCONCLUSIVE)."""
+    from ..game_analytics import _metric_of, _parse_iso_ymd
+
+    assertions = args.get("assertions")
+    if not isinstance(assertions, list):
+        raise ValueError("ASSERTIONS_MUST_BE_LIST")
+    tier = auth_context.effective_tier
+    vis_logs = dataset._visible_game_logs(tier)
+    lookup = build_team_org_resolver(dataset.organizations)
+
+    final_matches: Dict[str, Mapping[str, Any]] = {}
+    team_wl_all: Dict[str, List[int]] = {}
+    team_wl_by_season: Dict[Tuple[str, str], List[int]] = {}
+    for mr in dataset.match_results or ():
+        if not isinstance(mr, Mapping):
+            continue
+        gid = str(mr.get("game_id") or "").strip()
+        if not gid or str(mr.get("status") or "").strip().upper() != "FINAL":
+            continue
+        final_matches[gid] = mr
+        h_o = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), resolver=lookup)
+        a_o = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), resolver=lookup)
+        hs, aws = mr.get("home_score"), mr.get("away_score")
+        ms = str(mr.get("season") or "").strip()
+        if h_o and a_o and isinstance(hs, (int, float)) and isinstance(aws, (int, float)) and hs != aws:
+            for oid, won in ((h_o, hs > aws), (a_o, aws > hs)):
+                team_wl_all.setdefault(oid, [0, 0])[0 if won else 1] += 1
+                if ms:
+                    team_wl_by_season.setdefault((ms, oid), [0, 0])[0 if won else 1] += 1
+
+    def _team_win_pct(oid: Optional[str], season_val: Optional[str]) -> Optional[float]:
+        if not oid:
+            return None
+        rec = team_wl_by_season.get((str(season_val).strip(), oid)) if season_val else None
+        if not rec:
+            rec = team_wl_all.get(oid)
+        if not rec or (rec[0] + rec[1]) <= 0:
+            return None
+        return rec[0] / float(rec[0] + rec[1])
+
+    def _opp_matches(opp_oid: Optional[str], opp_filter: str, season_val: Optional[str]) -> bool:
+        fl = opp_filter.strip().lower()
+        if not fl or fl == "all":
+            return True
+        if fl == "win_pct_gt_050":
+            wp = _team_win_pct(opp_oid, season_val)
+            return wp is not None and wp > 0.5
+        if fl == "win_pct_lte_050":
+            wp = _team_win_pct(opp_oid, season_val)
+            return wp is not None and wp <= 0.5
+        target_opp = resolve_team_org_id(opp_filter, resolver=lookup) or opp_filter.strip()
+        return bool(opp_oid and opp_oid == target_opp)
+
+    results: List[Dict[str, Any]] = []
+    for idx, item in enumerate(assertions):
+        if not isinstance(item, Mapping):
+            continue
+        aid = str(item.get("assertion_id") or f"assertion-{idx}").strip()
+        entity_id = dataset._resolve_assertion_entity_id(item, lookup)
+        metric = str(item.get("metric") or "").strip().lower()
+        operator = str(item.get("operator") or ">=").strip()
+        raw_target = item.get("target_value") if "target_value" in item else item.get("threshold")
+        target_num = _parse_target_number(raw_target)
+        season = item.get("season")
+        opp_filter = str(item.get("opponent_filter") or "all").strip()
+        baseline_gids = {str(g).strip() for g in (item.get("baseline_game_ids") or ()) if str(g).strip()}
+
+        raw_wg = item.get("window_games")
+        window_games: Optional[int] = None
+        if raw_wg is not None and not isinstance(raw_wg, bool):
+            try:
+                wg_i = int(raw_wg)
+                if wg_i > 0:
+                    window_games = wg_i
+            except (TypeError, ValueError):
+                window_games = None
+        min_games = max(1, int(item.get("min_games") or 1)) if window_games is None else window_games
+
+        baseline_date = _parse_iso_ymd(item.get("baseline_date") or item.get("baseline_observed_until"))
+        if not baseline_date and item.get("baseline_generation_id"):
+            cl = getattr(dataset, "changes_ledger", {}) or {}
+            if str(cl.get("prior_generation_id") or "") == str(item["baseline_generation_id"]):
+                baseline_date = _parse_iso_ymd(cl.get("prior_observed_until"))
+
+        if entity_id.startswith("ORG-"):
+            post_matches: List[Tuple[Mapping[str, Any], bool]] = []
+            for gid, mr in sorted(final_matches.items(), key=lambda kv: (str(kv[1].get("game_date") or ""), kv[0])):
+                if gid in baseline_gids or (season and str(mr.get("season") or "").strip() != season):
+                    continue
+                gd = _parse_iso_ymd(mr.get("game_date"))
+                if baseline_date and (not gd or gd <= baseline_date):
+                    continue
+                h_o = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), resolver=lookup)
+                a_o = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), resolver=lookup)
+                if h_o == entity_id and _opp_matches(a_o, opp_filter, season):
+                    post_matches.append((mr, True))
+                elif a_o == entity_id and _opp_matches(h_o, opp_filter, season):
+                    post_matches.append((mr, False))
+            eval_gids = [str(m.get("game_id") or "") for m, _ in post_matches]
+            if len(eval_gids) < min_games:
+                results.append({"assertion_id": aid, "status": "PENDING_GAMES", "observed_value": None, "evaluated_game_ids": eval_gids})
+                continue
+            if window_games is not None:
+                post_matches = post_matches[:window_games]
+                eval_gids = eval_gids[:window_games]
+
+            obs: Optional[float] = None
+            if metric == "wins":
+                obs = float(sum(1 for m, ih in post_matches if isinstance(m.get("home_score"), (int, float)) and isinstance(m.get("away_score"), (int, float)) and ((m["home_score"] > m["away_score"]) if ih else (m["away_score"] > m["home_score"]))))
+            elif metric == "losses":
+                obs = float(sum(1 for m, ih in post_matches if isinstance(m.get("home_score"), (int, float)) and isinstance(m.get("away_score"), (int, float)) and ((m["home_score"] < m["away_score"]) if ih else (m["away_score"] < m["home_score"]))))
+            elif metric == "points_for_avg":
+                vals = [float(m["home_score"] if ih else m["away_score"]) for m, ih in post_matches if isinstance(m.get("home_score"), (int, float)) and isinstance(m.get("away_score"), (int, float))]
+                obs = round(sum(vals) / len(vals), 2) if vals else None
+            elif metric in _PCT_METRICS:
+                eval_set = set(eval_gids)
+                t_logs = [
+                    gl for gl in vis_logs
+                    if str(gl.get("game_id") or "").strip() in eval_set
+                    and not (gl.get("did_not_play") is True or str(gl.get("dnp_reason") or "").strip())
+                    and resolve_team_org_id(gl.get("organization_id"), gl.get("team_name"), gl.get("club_name"), resolver=lookup) == entity_id
+                ]
+                if t_logs:
+                    n_t = len(t_logs)
+                    fga_v = [v for r in t_logs if (v := _metric_of(r, "field_goals_attempted")) is not None]
+                    if metric == "ts_pct":
+                        pts_v = [v for r in t_logs if (v := _metric_of(r, "points")) is not None]
+                        fta_v = [v for r in t_logs if (v := _metric_of(r, "free_throws_attempted")) is not None]
+                        if len(pts_v) == n_t and len(fga_v) == n_t and len(fta_v) == n_t:
+                            denom = 2.0 * (sum(fga_v) + 0.44 * sum(fta_v))
+                            obs = round(sum(pts_v) / denom, 4) if denom > 0 else None
+                    elif metric == "efg_pct":
+                        fgm_v = [v for r in t_logs if (v := _metric_of(r, "field_goals_made")) is not None]
+                        fg3_v = [v for r in t_logs if (v := _metric_of(r, "three_point_made")) is not None]
+                        if len(fgm_v) == n_t and len(fg3_v) == n_t and len(fga_v) == n_t and sum(fga_v) > 0:
+                            obs = round((sum(fgm_v) + 0.5 * sum(fg3_v)) / sum(fga_v), 4)
+        else:
+            post_logs: List[Mapping[str, Any]] = []
+            for gl in vis_logs:
+                if str(gl.get("person_uid") or gl.get("player_uid") or "").strip() != entity_id:
+                    continue
+                if gl.get("did_not_play") is True or str(gl.get("dnp_reason") or "").strip():
+                    continue
+                row_status = str(gl.get("status") or gl.get("game_status") or "").strip().upper()
+                if row_status and row_status != "FINAL":
+                    continue
+                if season and str(gl.get("season") or "").strip() != season:
+                    continue
+                gid = str(gl.get("game_id") or "").strip()
+                if not gid or gid in baseline_gids or gid not in final_matches:
+                    continue
+                mr = final_matches[gid]
+                gd = _parse_iso_ymd(mr.get("game_date")) or _parse_iso_ymd(gl.get("game_date"))
+                if baseline_date and (not gd or gd <= baseline_date):
+                    continue
+                if opp_filter and opp_filter.lower() != "all":
+                    h_o = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), resolver=lookup)
+                    a_o = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), resolver=lookup)
+                    p_org = resolve_team_org_id(gl.get("organization_id"), gl.get("team_name"), gl.get("club_name"), resolver=lookup)
+                    opp_o = a_o if p_org == h_o else (h_o if p_org == a_o else resolve_team_org_id(gl.get("opponent_org_id"), gl.get("opponent"), resolver=lookup))
+                    if not _opp_matches(opp_o, opp_filter, season):
+                        continue
+                post_logs.append(gl)
+            post_logs.sort(key=lambda r: (str(_parse_iso_ymd(final_matches[str(r.get("game_id") or "").strip()].get("game_date")) or r.get("game_date") or ""), str(r.get("game_id") or "")))
+            eval_gids = [str(r.get("game_id") or "") for r in post_logs if r.get("game_id")]
+            if len(eval_gids) < min_games:
+                results.append({"assertion_id": aid, "status": "PENDING_GAMES", "observed_value": None, "evaluated_game_ids": eval_gids})
+                continue
+            if window_games is not None:
+                post_logs = post_logs[:window_games]
+                eval_gids = eval_gids[:window_games]
+
+            avg_map = {
+                "points_avg": "points", "pts_avg": "points", "pts": "points",
+                "rebounds_avg": "rebounds", "reb_avg": "rebounds", "reb": "rebounds",
+                "assists_avg": "assists", "ast_avg": "assists", "ast": "assists",
+                "minutes_avg": "minutes_played", "min_avg": "minutes_played",
+            }
+            tot_map = {"total_pts": "points", "total_reb": "rebounds", "total_ast": "assists"}
+            obs = None
+            n_pl = len(post_logs)
+            if metric in avg_map:
+                vals = [v for r in post_logs if (v := _metric_of(r, avg_map[metric])) is not None]
+                obs = round(sum(vals) / len(vals), 2) if vals else None
+            elif metric in tot_map:
+                vals = [v for r in post_logs if (v := _metric_of(r, tot_map[metric])) is not None]
+                obs = round(sum(vals), 2) if len(vals) == n_pl and vals else None
+            elif metric == "ts_pct":
+                pts_v = [v for r in post_logs if (v := _metric_of(r, "points")) is not None]
+                fga_v = [v for r in post_logs if (v := _metric_of(r, "field_goals_attempted")) is not None]
+                fta_v = [v for r in post_logs if (v := _metric_of(r, "free_throws_attempted")) is not None]
+                if len(pts_v) == n_pl and len(fga_v) == n_pl and len(fta_v) == n_pl:
+                    denom = 2.0 * (sum(fga_v) + 0.44 * sum(fta_v))
+                    obs = round(sum(pts_v) / denom, 4) if denom > 0 else None
+            elif metric == "efg_pct":
+                fgm_v = [v for r in post_logs if (v := _metric_of(r, "field_goals_made")) is not None]
+                fg3_v = [v for r in post_logs if (v := _metric_of(r, "three_point_made")) is not None]
+                fga_v = [v for r in post_logs if (v := _metric_of(r, "field_goals_attempted")) is not None]
+                if len(fgm_v) == n_pl and len(fg3_v) == n_pl and len(fga_v) == n_pl and sum(fga_v) > 0:
+                    obs = round((sum(fgm_v) + 0.5 * sum(fg3_v)) / sum(fga_v), 4)
+
+        if obs is None or target_num is None:
+            results.append({"assertion_id": aid, "status": "INCONCLUSIVE", "observed_value": obs, "evaluated_game_ids": eval_gids})
+            continue
+        target_cmp = (target_num / 100.0) if (metric in _PCT_METRICS and 0.0 <= obs <= 1.0 and 1.0 < target_num <= 100.0) else target_num
+        passed = _compare_op(obs, operator, target_cmp)
+        status = "INCONCLUSIVE" if passed is None else ("CONFIRMED" if passed else "REFUTED")
+        results.append({"assertion_id": aid, "status": status, "observed_value": obs, "evaluated_game_ids": eval_gids})
+
+    return {"results": results}
 
 
 class _AnalyticsAndPacksMixin:
@@ -116,15 +346,22 @@ class _AnalyticsAndPacksMixin:
         as_of_game: Optional[Tuple[str, str]] = None,
         window_games: int = 5,
         explicit_club_id: Optional[str] = None,
+        tier: str = "public",
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """Compute player form + availability_status + annotated injury_events from homologous dataset."""
-        club_id, join_date = resolve_player_club_and_join_date(
+        cp_doc = getattr(self, "operational_checkpoint", None)
+        default_season = cp_doc.get("target_season") if isinstance(cp_doc, Mapping) else None
+        eff_season = season if (season is not None and str(season).strip() != "") else default_season
+        eff_horizon = as_of or (as_of_game[0] if as_of_game else None) or getattr(self, "observed_until", None)
+        eff_as_of = as_of if as_of is not None else (None if as_of_game is not None else getattr(self, "observed_until", None))
+
+        club_id, join_date, tenure_intervals = resolve_player_club_and_tenure_intervals(
             self,
             uid,
-            season=season,
+            season=eff_season,
             explicit_club_id=explicit_club_id,
+            as_of_ymd=_parse_iso_ymd(eff_horizon),
         )
-        eff_horizon = as_of or (as_of_game[0] if as_of_game else None) or getattr(self, "observed_until", None)
         p_logs = [
             gl for gl in vis_logs
             if isinstance(gl, Mapping) and str(gl.get("person_uid") or gl.get("player_uid") or "").strip() == uid
@@ -132,24 +369,33 @@ class _AnalyticsAndPacksMixin:
         inj_events = query_dataset_injury_events(
             self,
             person_uid=uid,
-            season=season,
+            season=eff_season,
             as_of_ymd=_parse_iso_ymd(eff_horizon),
+            as_of_game=as_of_game,
             played_game_rows=p_logs,
+            match_results=self.match_results,
+            tier=tier,
         )
         raw_form = compute_player_form(
             uid,
             game_logs=vis_logs,
             match_results=self.match_results,
             organizations=self.organizations,
-            season=season,
-            as_of=as_of,
+            season=eff_season,
+            as_of=eff_as_of,
             as_of_game=as_of_game,
             window_games=window_games,
             club_id=club_id,
             join_date=join_date,
+            tenure_intervals=tenure_intervals,
             injury_events=inj_events,
             reference_date=getattr(self, "observed_until", None),
         )
+        if season is None:
+            raw_form["season"] = None
+        if as_of is None:
+            raw_form["as_of"] = None
+        raw_form["injury_events"] = list(inj_events)
         return raw_form, inj_events
 
     def _decorate_player_form(
@@ -253,6 +499,7 @@ class _AnalyticsAndPacksMixin:
                     as_of_game=as_of_game,
                     window_games=window_games,
                     explicit_club_id=oid,
+                    tier=tier,
                 )
                 pf = self._decorate_player_form(
                     uid,
@@ -280,6 +527,7 @@ class _AnalyticsAndPacksMixin:
             as_of=as_of,
             as_of_game=as_of_game,
             window_games=window_games,
+            tier=tier,
         )
         return self._decorate_player_form(
             uid,
@@ -470,6 +718,7 @@ class _AnalyticsAndPacksMixin:
                 as_of=as_of,
                 as_of_game=as_of_game_pack,
                 window_games=window_games,
+                tier=tier,
             )
             advanced_form = self._decorate_player_form(
                 person_uid,
@@ -595,6 +844,7 @@ class _AnalyticsAndPacksMixin:
                 organization_id=org_id,
                 season=season,
                 as_of_ymd=_parse_iso_ymd(as_of or getattr(self, "observed_until", None)),
+                tier=tier,
             )
             if advanced_form.get("net_rtg_est") is not None:
                 claims_whitelist.append(

@@ -50,8 +50,18 @@ def local_public_rights_generation(output: Path) -> str | None:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _resolve_readable_attestation_key_target(path: Path) -> Path:
+    if path.is_symlink():
+        l_st = os.lstat(path)
+        if l_st.st_uid != os.geteuid():
+            raise ValueError("UNSAFE_SHARD_ATTESTATION_KEY")
+        return path.resolve(strict=True)
+    return path
+
+
 def _read_attestation_key_file(path: Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    target = _resolve_readable_attestation_key_target(path)
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         current = os.fstat(stream.fileno())
         if not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid() or current.st_mode & 0o077:
@@ -121,7 +131,10 @@ def refresh_attestation_key(
     if output is not None and (path.resolve() == output.resolve() or output.resolve() in path.resolve().parents):
         raise ValueError("ATTESTATION_KEY_INSIDE_OUTPUT")
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        read_target = _resolve_readable_attestation_key_target(path)
+        if output is not None and (read_target.resolve() == output.resolve() or output.resolve() in read_target.resolve().parents):
+            raise ValueError("ATTESTATION_KEY_INSIDE_OUTPUT")
+        fd = os.open(read_target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         if not create or setting:
             if setting:
@@ -165,6 +178,7 @@ _SPLIT_OVERLAY_JSONL_FILES = frozenset({
     "evidence_chunks.jsonl",
     "content_envelopes.jsonl",
     "evidence_corpus.jsonl",
+    "injury_availability_events.jsonl",
 })
 _BLOCKED_PUBLIC_CORE_EPISTEMIC = frozenset({
     "INTERNAL_RECORD",
@@ -226,6 +240,13 @@ def _row_is_public_core_allowed(obj: Any, rel_name: str) -> bool:
         return (obj.get("public_export_allowed") is True) or (
             isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
         )
+    if base == "injury_availability_events.jsonl":
+        if obj.get("public_rights_revoked") is True or obj.get("public_site_revoked") is True:
+            return False
+        rev_chs = obj.get("revoked_channels") or ()
+        if isinstance(rev_chs, list) and ("mcp_public" in rev_chs or "public_site" in rev_chs):
+            return False
+        return obj.get("public_export_allowed") is not False
     return False
 
 

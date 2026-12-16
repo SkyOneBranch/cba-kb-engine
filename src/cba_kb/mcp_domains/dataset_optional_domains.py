@@ -8,12 +8,14 @@ from __future__ import annotations
 import io
 from pathlib import Path, PurePosixPath
 import tarfile
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .availability_and_injuries import (
     annotate_injury_events_with_appearances,
     fuse_injury_and_official_events,
+    injury_event_visible_to_tier,
     parse_iso_ymd_strict,
+    project_injury_event_for_tier,
 )
 from .definitions import (
     DEFAULT_MAX_COMPRESSED_BYTES,
@@ -42,6 +44,8 @@ def extract_optional_domain_rows(
     resolver_decisions: List[Dict[str, Any]] = []
     unmerge_rows: List[Dict[str, Any]] = []
     withheld_anomalies: List[Dict[str, Any]] = []
+    rev_rows: List[Dict[str, Any]] = []
+    del_rows: List[Dict[str, Any]] = []
     active_status_reconcile_signals: Dict[str, Any] = {}
     has_v33_injury_extension = False
 
@@ -68,6 +72,10 @@ def extract_optional_domain_rows(
                     if str(row_copy.get("source_table") or "injury_availability_events") != "official_events":
                         has_v33_injury_extension = True
                     raw_injury_rows.append(row_copy)
+        elif fname_low in ("public_rights_revocations.jsonl", "revocations.jsonl"):
+            rev_rows.extend(dict(_rv) for _rv in _parse_json_or_jsonl_bytes(data) if isinstance(_rv, Mapping))
+        elif fname_low in ("source_deletions.jsonl", "deletions.jsonl"):
+            del_rows.extend(dict(_dl) for _dl in _parse_json_or_jsonl_bytes(data) if isinstance(_dl, Mapping))
         elif "game_logs_by_season" in parent_names and fname_low.endswith(".jsonl"):
             cross_season_game_logs.extend(_parse_json_or_jsonl_bytes(data))
         elif fname_low in ("person_relationships.jsonl", "person_relationships.json"):
@@ -89,12 +97,29 @@ def extract_optional_domain_rows(
     official_rows_for_fusion: List[Dict[str, Any]] = []
     if official_events is not None and hasattr(official_events, "select"):
         try:
-            sel_rows, _ = official_events.select({}, "public", None)
-            official_rows_for_fusion = [dict(r) for r in sel_rows if isinstance(r, Mapping)]
+            sel_pub, _ = official_events.select({}, "public", None)
+            pub_ids = {str(r.get("event_id") or "") for r in sel_pub if isinstance(r, Mapping)}
+            sel_all, _ = official_events.select({}, "owner", None)
+            for r in sel_all:
+                if not isinstance(r, Mapping):
+                    continue
+                rc = dict(r)
+                if str(rc.get("event_id") or "") in pub_ids:
+                    rc.setdefault("visibility", "public_safe")
+                    rc.setdefault("public_export_allowed", True)
+                else:
+                    rc.setdefault("visibility", "internal_full")
+                    rc["public_export_allowed"] = False
+                official_rows_for_fusion.append(rc)
         except Exception:
             official_rows_for_fusion = []
 
-    fused_injury_events = fuse_injury_and_official_events(raw_injury_rows, official_rows_for_fusion)
+    fused_injury_events = fuse_injury_and_official_events(
+        raw_injury_rows,
+        official_rows_for_fusion,
+        revocations=rev_rows,
+        deletions=del_rows,
+    )
     return {
         "grassroots_registrations_2025": grassroots_registrations_2025,
         "external_entity_ids": ext_ids_map,
@@ -118,30 +143,44 @@ def query_dataset_injury_events(
     organization_id: Optional[str] = None,
     season: Optional[str] = None,
     as_of_ymd: Optional[str] = None,
+    as_of_game: Optional[Tuple[str, str]] = None,
     played_game_rows: Sequence[Mapping[str, Any]] = (),
+    match_results: Optional[Sequence[Mapping[str, Any]]] = None,
+    tier: str = "public",
 ) -> List[Dict[str, Any]]:
     """Query injury events via runtime_index.sqlite3 (mode=ro) or pure-memory fallback identically."""
     uid_s = str(person_uid or "").strip() or None
     oid_s = str(organization_id or "").strip() or None
     sea_s = str(season or "").strip() or None
-    eff_ymd = parse_iso_ymd_strict(as_of_ymd)
+    eff_ymd = parse_iso_ymd_strict(as_of_ymd) or (
+        parse_iso_ymd_strict(as_of_game[0]) if as_of_game is not None else None
+    )
+    eff_tier = str(tier or "public").strip().lower()
+    eff_matches = match_results if match_results is not None else getattr(dataset, "match_results", None)
 
     sq_path = getattr(dataset, "_runtime_sqlite_path", None)
-    if sq_path is not None and Path(sq_path).is_file():
+    # runtime_index.sqlite3 stores strictly PUBLIC_SAFE non-revoked/non-deleted injury events;
+    # higher tiers merge authorized overlay rows from in-memory dataset.injury_availability_events.
+    if eff_tier == "public" and sq_path is not None and Path(sq_path).is_file():
         from ..runtime_sqlite import query_injury_events_ro
 
-        base_rows = query_injury_events_ro(
+        raw_candidates = query_injury_events_ro(
             Path(sq_path),
             person_uid=uid_s,
             organization_id=oid_s,
             season=sea_s,
             expected_sha256=getattr(dataset, "_runtime_sqlite_sha256", None),
         )
+        base_rows = [
+            project_injury_event_for_tier(r, eff_tier)
+            for r in raw_candidates
+            if injury_event_visible_to_tier(r, eff_tier)
+        ]
     else:
         mem_rows = getattr(dataset, "injury_availability_events", ()) or ()
         base_rows = []
         for raw in mem_rows:
-            if not isinstance(raw, Mapping):
+            if not isinstance(raw, Mapping) or not injury_event_visible_to_tier(raw, eff_tier):
                 continue
             r_uid = str(raw.get("person_uid") or "").strip()
             r_oid = str(raw.get("organization_id") or "").strip()
@@ -152,7 +191,7 @@ def query_dataset_injury_events(
                 continue
             if sea_s and r_sea and r_sea != sea_s:
                 continue
-            base_rows.append(dict(raw))
+            base_rows.append(project_injury_event_for_tier(raw, eff_tier))
         base_rows.sort(key=lambda r: str(r.get("event_id") or ""))
         base_rows.sort(key=lambda r: str(r.get("event_date") or ""), reverse=True)
 
@@ -161,6 +200,8 @@ def query_dataset_injury_events(
             base_rows,
             played_game_rows,
             as_of_ymd=eff_ymd,
+            as_of_game=as_of_game,
+            match_results=eff_matches,
         )
         return annotated
 
@@ -171,7 +212,10 @@ def query_dataset_injury_events(
             continue
         item = dict(ev)
         item["mutates_registration_status"] = False
-        item.setdefault("resolution_status", "SUPERSEDED_BY_APPEARANCE" if str(item.get("availability_code") or "").upper() == "RETURNED_TO_PLAY" else "ACTIVE")
+        item.setdefault(
+            "resolution_status",
+            "SUPERSEDED_BY_APPEARANCE" if str(item.get("availability_code") or "").upper() == "RETURNED_TO_PLAY" else "ACTIVE",
+        )
         filtered.append(item)
     return filtered
 
@@ -224,6 +268,7 @@ def extract_verified_bundle_tarball_files(
             files[clean_name] = buf.getvalue()
     return files
 
+
 def populate_person_pinyin_indexes(
     persons: Sequence[Mapping[str, Any]],
     pinyin_lookup: Any,
@@ -264,4 +309,3 @@ def populate_person_pinyin_indexes(
                 lst = person_by_initials.setdefault(ini, [])
                 if uid not in lst:
                     lst.append(uid)
-

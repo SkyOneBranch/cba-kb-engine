@@ -744,6 +744,8 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "unresolved_person_queries": unresolved_person_queries,
         "reference_year": reference_year,
         "local_archive_viewer": local_archive_viewer,
+        "enforce_production_floors": bool(enforce_production_floors),
+        "reject_synthetic_stubs": bool(reject_synthetic_stubs),
         "noop_business_short_circuit": False,
         "business_content_digest": business_digest,
         "control_operations_digest": control_digest,

@@ -177,6 +177,7 @@ def _build_refresh_output(
         local_archive_viewer,
         counter_baselines,
         enforce_production_floors,
+        reject_synthetic_stubs=reject_synthetic_stubs,
     ):
         return _apply_noop_heartbeat_short_circuit(
             source,
@@ -251,7 +252,57 @@ def _build_refresh_output(
         unique = {evidence_row_fingerprint(row): row for row in audits}
         atomic(audit_path, jsonl_bytes(list(unique.values())))
 
-    identity_links, notices = _verified_notices(staging, source=source, history=history)
+    identity_links, _raw_public_notices = _verified_notices(staging, source=source, history=history)
+    from ..mcp_domains.availability_and_injuries import _injury_op_matches
+    if (staging / "official_events.jsonl").is_file() and (deletions or revocations):
+        _orig_off_rows = _parse_json_or_jsonl_bytes((staging / "official_events.jsonl").read_bytes())
+        _clean_off_rows: List[Dict[str, Any]] = []
+        _added_fps: List[str] = []
+        _orig_fps = set()
+        _rcpt_p = staging / EVIDENCE_RECEIPT
+        if _rcpt_p.is_file():
+            try:
+                _orig_fps = set(json.loads(_rcpt_p.read_bytes()))
+            except Exception:
+                _orig_fps = set()
+        for _orow in _orig_off_rows:
+            if not isinstance(_orow, Mapping):
+                continue
+            if any(_injury_op_matches(_op, _orow) for _op in (deletions or ()) if isinstance(_op, Mapping)):
+                continue
+            _rev_chs_off = {
+                str(_ch).strip()
+                for _op in (revocations or ())
+                if isinstance(_op, Mapping) and _injury_op_matches(_op, _orow)
+                for _ch in (_op.get("channels") or ("public_site", "mcp_public"))
+                if str(_ch).strip()
+            }
+            if _rev_chs_off:
+                _mut_off = dict(_orow)
+                _mut_rights = dict(_mut_off.get("rights") or {}) if isinstance(_mut_off.get("rights"), Mapping) else {}
+                _mut_rights["public_export_allowed"] = False
+                _mut_off["rights"] = _mut_rights
+                _mut_off["revoked_channels"] = sorted(_rev_chs_off)
+                if _mut_off.get("visibility") == "public_safe":
+                    _mut_off["visibility"] = "club_media"
+                if evidence_row_fingerprint(_orow) in _orig_fps:
+                    _added_fps.append(evidence_row_fingerprint(_mut_off))
+                _clean_off_rows.append(_mut_off)
+            else:
+                _clean_off_rows.append(dict(_orow))
+        if _added_fps and _rcpt_p.is_file():
+            atomic(_rcpt_p, json.dumps(sorted(_orig_fps | set(_added_fps))).encode("utf-8"))
+        atomic(staging / "official_events.jsonl", jsonl_bytes(_clean_off_rows))
+    notices = [
+        _n
+        for _n in _raw_public_notices
+        if not any(_injury_op_matches(_op, _n) for _op in (deletions or ()) if isinstance(_op, Mapping))
+        and not any(
+            ("public_site" in (_op.get("channels") or ("public_site",))) and _injury_op_matches(_op, _n)
+            for _op in (revocations or ())
+            if isinstance(_op, Mapping)
+        )
+    ]
 
     # Story rights are applied independently to the two public surfaces.
     clustered, merges = _promote_and_cluster_stories(staging)
@@ -408,10 +459,19 @@ def _build_refresh_output(
                         if orig_ev != new_ev and evidence_row_fingerprint(orig_ev) in receipt_fps:
                             receipt_fps.add(evidence_row_fingerprint(new_ev))
                     atomic(receipt_path, json.dumps(sorted(receipt_fps)).encode())
-                    notices = OfficialEvents({
-                        "official_events.jsonl": events_bytes,
-                        EVIDENCE_RECEIPT: receipt_path.read_bytes(),
-                    }).select({}, "public")[0]
+                    notices = [
+                        _n
+                        for _n in OfficialEvents({
+                            "official_events.jsonl": events_bytes,
+                            EVIDENCE_RECEIPT: receipt_path.read_bytes(),
+                        }).select({}, "public")[0]
+                        if not any(_injury_op_matches(_op, _n) for _op in (deletions or ()) if isinstance(_op, Mapping))
+                        and not any(
+                            ("public_site" in (_op.get("channels") or ("public_site",))) and _injury_op_matches(_op, _n)
+                            for _op in (revocations or ())
+                            if isinstance(_op, Mapping)
+                        )
+                    ]
     write_json(out / "refresh_identity_merges.json", {"merges": identity_merges, "uid_remap": uid_remap})
     if unresolved_registrations:
         write_json(out / "unresolved_registrations.json", {"registrations": unresolved_registrations})

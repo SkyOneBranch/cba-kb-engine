@@ -154,13 +154,15 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     norm_season, norm_games = _u['norm_season'], _u['norm_games']
     del _u
     from .dirty_cache import (
-        annotate_person_injury_events_for_projection, build_person_prebuckets, build_site_display_digest,
-        collect_reusable_person_html, compute_person_dirty_hash, finalize_runtime_sqlite_and_manifest,
-        load_previous_dirty_hashes, resolve_public_birth_date, save_dirty_hashes,
-        stage_v31_optional_inputs, stage_v33_injury_events,
+        build_person_prebuckets, build_site_display_digest, collect_reusable_person_html,
+        compute_person_dirty_hash, compute_public_person_availability_and_injuries,
+        finalize_runtime_sqlite_and_manifest, load_previous_dirty_hashes, resolve_public_birth_date,
+        save_dirty_hashes, stage_v31_optional_inputs, stage_v33_injury_events,
     )
     _ext_id_rows, _rce_rows, _cross_season_gl, _has_cross_gl_backfill = stage_v31_optional_inputs(files, staging)
-    _inj_rows, _has_v33_inj_ext = stage_v33_injury_events(files, notices, staging)
+    _inj_rows, _pub_site_inj_rows, _has_v33_inj_ext = stage_v33_injury_events(
+        files, notices, staging, revocations=revocations, deletions=deletions, person_orgs_by_uid=pre_revocation_person_orgs,
+    )
     if _cross_season_gl:
         from ..mcp_domains.stats_bridge import _normalize_and_bridge_stats_records, deduplicate_game_log_rows
 
@@ -248,7 +250,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         master_rows=master_rows, public_games=public_games, public_stats=public_stats,
         stories=stories, social_posts=social_posts, withheld_anomalies=withheld_anomalies_all,
         external_entity_ids=_ext_id_rows, roster_change_events=_rce_rows,
-        injury_events=_inj_rows, resolver_decisions=_staged_rdec,
+        injury_events=_pub_site_inj_rows, resolver_decisions=_staged_rdec,
     )
     _prev_dir_for_cache = ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else (previous if previous.is_dir() else None)
     _prev_dirty_hashes = load_previous_dirty_hashes(_prev_dir_for_cache)
@@ -349,15 +351,19 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 pcard["external_entity_ids"] = dict(_prebuckets["ext_ids_by_uid"][_built_uid])
             if _built_uid in _prebuckets["rce_by_uid"]:
                 pcard["roster_change_events"] = list(_prebuckets["rce_by_uid"][_built_uid])
-            if _built_uid in _prebuckets["inj_by_uid"]:
-                pcard["injury_events"] = annotate_person_injury_events_for_projection(
-                    _prebuckets["inj_by_uid"][_built_uid], _b_games or (), observed_until
-                )
+            _p_avail, _p_inj = compute_public_person_availability_and_injuries(
+                _built_uid, person_record=registry_by_uid.get(_built_uid), prebuckets=_prebuckets,
+                public_match_results=public_match_results, organizations=organizations,
+                roster_ledger=_effective_roster_ledger, checkpoint_target_season=checkpoint.get("target_season"),
+                observed_until=observed_until,
+            )
+            pcard["availability_status"] = _p_avail
+            pcard["injury_events"] = _p_inj
             _cur_dirty_hashes[_built_uid] = compute_person_dirty_hash(
                 _built_uid, person_record=registry_by_uid.get(_built_uid), bio_profile=_bio_rec,
                 prebuckets=_prebuckets, observed_until=observed_until, target_season=target_season,
                 site_display_digest=_site_display_digest, card_markdown=str(pcard.get("markdown") or ""),
-                card_citations=pcard.get("citations"),
+                card_citations=pcard.get("citations"), availability_status=_p_avail, annotated_injury_events=_p_inj,
             )
         all_person_cards.append(pcard)
 
@@ -835,8 +841,20 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "combine_metrics": [],
             "external_entity_ids": {} if is_grass else dict(_prebuckets["ext_ids_by_uid"].get(uid) or {}),
             "roster_change_events": [] if is_grass else list(_prebuckets["rce_by_uid"].get(uid) or ()),
-            "injury_events": [] if is_grass else annotate_person_injury_events_for_projection(
-                _prebuckets["inj_by_uid"].get(uid, ()), public_games_by_uid.get(uid, ()), observed_until
+            **(
+                {"availability_status": None, "injury_events": []}
+                if is_grass
+                else dict(
+                    zip(
+                        ("availability_status", "injury_events"),
+                        compute_public_person_availability_and_injuries(
+                            uid, person_record=p, prebuckets=_prebuckets,
+                            public_match_results=public_match_results, organizations=organizations,
+                            roster_ledger=_effective_roster_ledger, checkpoint_target_season=checkpoint.get("target_season"),
+                            observed_until=observed_until,
+                        ),
+                    )
+                )
             ),
         }
 
