@@ -2369,3 +2369,388 @@ def test_req281_r2_p1_06_six_consecutive_blue_green_refreshes_gc_prunes_stale_ge
         assert not old_g.exists(), f"Stale generation {old_g.name} should have been pruned"
     for recent_g in gen_dirs[3:]:
         assert recent_g.is_dir(), f"Recent generation {recent_g.name} must be retained"
+# ===========================================================================
+# Round 3 Stage A Frozen Adversarial Counterexample Suite (R2-P0-01..02, R2-P1-01)
+# ===========================================================================
+def test_req281_r3_p0_01_shared_core_and_public_shards_strip_restricted_and_revoked_official_events(
+    tmp_path: Path,
+) -> None:
+    """R2-P0-01: Decompressed shared_core.tar.gz & all public club shard tarballs MUST contain 0 bytes of restricted/revoked/withdrawn/deleted official_events or injury_events."""
+    seed_dir = _init_seed(tmp_path / "seed")
+    key_file = tmp_path / "r3_p001_attest.key"
+    key_bytes = b"r" * 32
+    key_file.write_bytes(key_bytes)
+    os.chmod(key_file, 0o600)
+
+    batch_dir = _build_req281_batch(tmp_path / "batch")
+    ev_files = sorted((batch_dir / "evidence").glob("*.txt"))
+    ev_sha_1 = ev_files[0].stem
+
+    c_int_off = "CANARY_R3_INTERNAL_OFFICIAL_EVENT_281"
+    c_med_off = "CANARY_R3_CLUB_MEDIA_OFFICIAL_EVENT_281"
+    c_wdr_off = "CANARY_R3_WITHDRAWN_OFFICIAL_EVENT_281"
+    c_rev_off = "CANARY_R3_REVOKED_OFFICIAL_EVENT_281"
+    c_del_off = "CANARY_R3_DELETED_OFFICIAL_EVENT_281"
+    c_pub_off = "CANARY_R3_PUBLIC_SAFE_OFFICIAL_EVENT_281"
+    forbidden_in_public_tars = (c_int_off, c_med_off, c_wdr_off, c_rev_off, c_del_off)
+
+    existing_off = [
+        json.loads(ln)
+        for ln in (batch_dir / "official_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    existing_off.extend(
+        [
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R3-INTERNAL",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T09:00:00Z",
+                "title": c_int_off,
+                "summary": c_int_off,
+                "source_url": "https://www.cbaleague.com/injury/off-r3-int",
+                "raw_sha256": ev_sha_1,
+                "person_uids": ["PERS-281000000004"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "internal_full",
+                "rights": {"public_export_allowed": False},
+            },
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R3-MEDIA",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T09:30:00Z",
+                "title": c_med_off,
+                "summary": c_med_off,
+                "source_url": "https://www.cbaleague.com/injury/off-r3-med",
+                "raw_sha256": ev_sha_1,
+                "person_uids": ["PERS-281000000004"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "club_media",
+                "rights": {"public_export_allowed": True},
+            },
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R3-WITHDRAWN",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T10:00:00Z",
+                "title": c_wdr_off,
+                "summary": c_wdr_off,
+                "source_url": "https://www.cbaleague.com/injury/off-r3-wdr",
+                "raw_sha256": ev_sha_1,
+                "person_uids": ["PERS-281000000004"],
+                "organization_ids": [SZ_ORG],
+                "status": "WITHDRAWN",
+                "visibility": "public_safe",
+                "rights": {"public_export_allowed": True},
+            },
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R3-REVOKED",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T10:30:00Z",
+                "title": c_rev_off,
+                "summary": c_rev_off,
+                "source_url": "https://www.cbaleague.com/injury/off-r3-rev",
+                "raw_sha256": ev_sha_1,
+                "person_uids": ["PERS-281000000004"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "rights": {"public_export_allowed": True},
+            },
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R3-DELETED",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T11:00:00Z",
+                "title": c_del_off,
+                "summary": c_del_off,
+                "source_url": "https://www.cbaleague.com/injury/off-r3-del",
+                "raw_sha256": ev_sha_1,
+                "person_uids": ["PERS-281000000004"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "rights": {"public_export_allowed": True},
+            },
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R3-PUBSAFE",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T11:30:00Z",
+                "title": c_pub_off,
+                "summary": c_pub_off,
+                "source_url": "https://www.cbaleague.com/injury/off-r3-pub",
+                "raw_sha256": ev_sha_1,
+                "person_uids": ["PERS-281000000002"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "rights": {"public_export_allowed": True},
+            },
+        ]
+    )
+    _write_jsonl(batch_dir / "official_events.jsonl", existing_off)
+
+    ctrl_bytes = b"REQ-281 R3 control proof\n"
+    ctrl_sha = hashlib.sha256(ctrl_bytes).hexdigest()
+    (batch_dir / "evidence" / f"{ctrl_sha}.txt").write_bytes(ctrl_bytes)
+    _write_jsonl(
+        batch_dir / "public_rights_revocations.jsonl",
+        [
+            {
+                "schema": "cba-kb.public-rights-revocation.v1",
+                "operation_id": "OP-R3-REV-OFF-01",
+                "domain": "official_event",
+                "record_id": "OFF-281-R3-REVOKED",
+                "organization_id": SZ_ORG,
+                "channels": ["public_site", "mcp_public"],
+                "operated_at": "2026-12-14T12:00:00Z",
+                "source_url": "https://records.req281.test/controls/r3-rev-off",
+                "raw_sha256": ctrl_sha,
+            }
+        ],
+    )
+    _write_jsonl(
+        batch_dir / "source_deletions.jsonl",
+        [
+            {
+                "schema": "cba-kb.source-deletion.v1",
+                "operation_id": "OP-R3-DEL-OFF-01",
+                "domain": "official_event",
+                "record_id": "OFF-281-R3-DELETED",
+                "organization_id": SZ_ORG,
+                "operated_at": "2026-12-14T12:05:00Z",
+                "source_url": "https://records.req281.test/controls/r3-del-off",
+                "raw_sha256": ctrl_sha,
+            }
+        ],
+    )
+    _write_manifest(batch_dir)
+
+    out_dir = tmp_path / "out_r3_p001"
+    instance_refresh.refresh_instance_shards(
+        batch_dir,
+        out_dir,
+        history_dirs=[seed_dir],
+        reject_synthetic_stubs=False,
+        build_single_bundle=False,
+        attestation_key_file=key_file,
+    )
+
+    # Decompress EVERY non-overlay tar.gz archive under shards/ and scan EVERY member byte-for-byte
+    public_tars = [
+        p for p in sorted((out_dir / "shards").rglob("*.tar.gz"))
+        if p.name != "internal_overlay.tar.gz"
+    ]
+    assert any(p.name == "shared_core.tar.gz" for p in public_tars)
+    saw_pub_canary_in_shared_core = False
+    for tgz in public_tars:
+        with gzip.GzipFile(fileobj=io.BytesIO(tgz.read_bytes()), mode="rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r|") as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    fobj = tf.extractfile(member)
+                    assert fobj is not None
+                    m_txt = fobj.read().decode("utf-8", errors="ignore")
+                    if tgz.name == "shared_core.tar.gz" and c_pub_off in m_txt:
+                        saw_pub_canary_in_shared_core = True
+                    for bad in forbidden_in_public_tars:
+                        assert bad not in m_txt, f"{bad} leaked into public shard archive {tgz.name}:{member.name}"
+    assert saw_pub_canary_in_shared_core, "Legitimate public_safe official_event must remain in shared_core.tar.gz"
+
+    # Public-only load (load_internal_overlay=False) works cleanly & sees zero restricted rows,
+    # while SCOUT_AUTH with internal_overlay=True sees internal/revoked rows and NEVER deleted rows
+    ds_no_ov = KnowledgeDataset.from_sharded_dir(out_dir / "shards", load_internal_overlay=False)
+    srv_no_ov = TieredKnowledgeMCPServer(ds_no_ov)
+    pack_pub = _call_jsonrpc(srv_no_ov, "get_research_pack", {"subject": "PERS-281000000004", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    for bad in forbidden_in_public_tars:
+        assert bad not in json.dumps(pack_pub, ensure_ascii=False)
+
+    ds_ov = KnowledgeDataset.from_sharded_dir(out_dir / "shards", load_internal_overlay=True, attestation_key=key_bytes)
+    scout_notices, _ = ds_ov.official_events.select({}, "club_scout")
+    scout_ids = {n["event_id"] for n in scout_notices}
+    assert "OFF-281-R3-INTERNAL" in scout_ids
+    assert "OFF-281-R3-REVOKED" in scout_ids
+    assert "OFF-281-R3-DELETED" not in scout_ids
+
+
+def test_req281_r3_p0_02_official_events_missing_basis_or_forged_tier_never_elevated_to_official_medical_a(
+    tmp_path: Path,
+) -> None:
+    """R2-P0-02: official_events missing epistemic_basis (whether unofficial self-reported A or official domain missing basis/tier) MUST NEVER elevate to OFFICIAL_MEDICAL_NOTICE or A."""
+    seed_dir = _init_seed(tmp_path / "seed")
+    batch_dir = _build_req281_batch(tmp_path / "batch")
+    ev_files = sorted((batch_dir / "evidence").glob("*.txt"))
+    ev_sha_1 = ev_files[0].stem
+    ev_sha_2 = ev_files[-1].stem
+
+    existing_off = [
+        json.loads(ln)
+        for ln in (batch_dir / "official_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    existing_off.extend(
+        [
+            # Variant A: Non-official domain + self-reported authority_tier="A" + missing epistemic_basis
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R3-UNOFFICIAL-SELF-A",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-14",
+                "known_time": "2026-12-14T10:00:00Z",
+                "title": "非官方测试域缺依据伤情",
+                "summary": "合成中途加盟丁膝部不适每日观察",
+                "authority_tier": "A",
+                "source_url": "https://unofficial.req281.test/injury/self-a-no-basis",
+                "raw_sha256": ev_sha_2,
+                "person_uids": ["PERS-281000000004"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "rights": {"public_export_allowed": True},
+            },
+            # Variant B: Official domain + missing BOTH epistemic_basis and authority_tier
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R3-OFFICIAL-NO-BASIS-NO-TIER",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-14",
+                "known_time": "2026-12-14T11:00:00Z",
+                "title": "官方域但未标注认识论依据与等级的融合样本",
+                "summary": "合成鹏城青年戊踝部不适每日观察",
+                "source_url": "https://www.cbaleague.com/injury/no-basis-no-tier",
+                "raw_sha256": ev_sha_1,
+                "person_uids": ["PERS-281000000005"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "rights": {"public_export_allowed": True},
+            },
+        ]
+    )
+    _write_jsonl(batch_dir / "official_events.jsonl", existing_off)
+
+    # Variant C: injury_availability_events claiming OFFICIAL_MEDICAL_NOTICE + A on non-official domain
+    existing_inj = [
+        json.loads(ln)
+        for ln in (batch_dir / "injury_availability_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    existing_inj.append(
+        {
+            "event_id": "INJ-281-R3-FORGED-LEAGUE-MEDICAL",
+            "person_uid": "PERS-281000000004",
+            "player_name": "合成中途加盟丁",
+            "organization_id": SZ_ORG,
+            "season": SEASON_2627,
+            "event_date": "2026-12-13",
+            "availability_code": "DAY_TO_DAY",
+            "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+            "authority_tier": "A",
+            "source_url": "https://unofficial.req281.test/forged-medical",
+            "raw_sha256": ev_sha_2,
+            "summary_zh": "非官方域名伪造联赛官方医疗通报。",
+        }
+    )
+    _write_jsonl(batch_dir / "injury_availability_events.jsonl", existing_inj)
+    _write_manifest(batch_dir)
+
+    out_dir = tmp_path / "out_r3_p002"
+    instance_refresh.refresh_instance_shards(
+        batch_dir, out_dir, history_dirs=[seed_dir], reject_synthetic_stubs=False, build_single_bundle=False
+    )
+
+    ds = KnowledgeDataset.from_sharded_dir(out_dir / "shards")
+    srv = TieredKnowledgeMCPServer(ds)
+
+    pack_p4 = _call_jsonrpc(srv, "get_research_pack", {"subject": "PERS-281000000004", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    by_eid_p4 = {e["event_id"]: e for e in pack_p4["injury_events"]}
+    assert by_eid_p4["OFF-281-R3-UNOFFICIAL-SELF-A"]["epistemic_basis"] == "TIER_AB_MEDIA_REPORT"
+    assert by_eid_p4["OFF-281-R3-UNOFFICIAL-SELF-A"]["authority_tier"] == "B"
+    assert by_eid_p4["INJ-281-R3-FORGED-LEAGUE-MEDICAL"]["epistemic_basis"] == "TIER_AB_MEDIA_REPORT"
+    assert by_eid_p4["INJ-281-R3-FORGED-LEAGUE-MEDICAL"]["authority_tier"] == "B"
+    assert pack_p4["availability_status"]["active_injury_epistemic_basis"] == "TIER_AB_MEDIA_REPORT"
+
+    pack_p5 = _call_jsonrpc(srv, "get_research_pack", {"subject": "PERS-281000000005", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    by_eid_p5 = {e["event_id"]: e for e in pack_p5["injury_events"]}
+    assert by_eid_p5["OFF-281-R3-OFFICIAL-NO-BASIS-NO-TIER"]["epistemic_basis"] == "TIER_AB_MEDIA_REPORT"
+    assert by_eid_p5["OFF-281-R3-OFFICIAL-NO-BASIS-NO-TIER"]["authority_tier"] == "B"
+    assert pack_p5["availability_status"]["active_injury_epistemic_basis"] == "TIER_AB_MEDIA_REPORT"
+
+
+def test_req281_r3_p1_01_empty_match_results_orphan_final_game_log_never_clears_active_injury(
+    tmp_path: Path,
+) -> None:
+    """R2-P1-01: When match_results.jsonl is empty, an orphan row-level FINAL game_log MUST NEVER clear active injury or inflate completed games."""
+    seed_dir = _init_seed(tmp_path / "seed")
+    batch_dir = _build_req281_batch(tmp_path / "batch")
+
+    # Empty match_results.jsonl completely + single 2026-12-12 orphan FINAL game_log (32 mins) after 2026-12-07 SEASON_ENDING_OUT
+    _write_jsonl(batch_dir / "match_results.jsonl", [])
+    orphan_log = _make_game_log("G281-ORPHAN-1212", "2026-12-12", "PERS-281000000001", "合成鹏城锋线甲", minutes=32, points=20)
+    orphan_log["status"] = "FINAL"
+    _write_jsonl(batch_dir / "game_logs" / "game_logs.jsonl", [orphan_log])
+    if (batch_dir / "game_logs_by_season").is_dir():
+        _r2_shutil.rmtree(batch_dir / "game_logs_by_season")
+    _write_manifest(batch_dir)
+
+    out_dir = tmp_path / "out_r3_p101"
+    instance_refresh.refresh_instance_shards(
+        batch_dir, out_dir, history_dirs=[seed_dir], reject_synthetic_stubs=False, build_single_bundle=False
+    )
+
+    # 1) PPV retains SEASON_ENDING_OUT & 0 completed/played official games
+    ppv = json.loads((out_dir / "published_projection_view.json").read_text(encoding="utf-8"))
+    ppv_p1 = {p["person_uid"]: p for p in ppv["persons"]}["PERS-281000000001"]
+    assert ppv_p1["availability_status"]["active_injury_status"] == "SEASON_ENDING_OUT"
+    assert ppv_p1["availability_status"]["team_completed_games"] == 0
+    assert ppv_p1["availability_status"]["player_games_played"] == 0
+    assert ppv_p1["injury_events"][0]["resolution_status"] == "ACTIVE"
+
+    # 2) HTML retains SEASON_ENDING_OUT
+    html_p1 = _parse_html_availability_status(
+        (out_dir / "public_site" / "persons" / "pers-281000000001.html").read_text(encoding="utf-8")
+    )
+    assert html_p1 == ppv_p1["availability_status"]
+
+    # 3) SQLite MCP & Pure-Memory MCP across all 3 tools retain ACTIVE & SEASON_ENDING_OUT
+    ds_sql = KnowledgeDataset.from_sharded_dir(out_dir / "shards")
+    ds_mem = KnowledgeDataset.from_sharded_dir(out_dir / "shards")
+    ds_mem._runtime_sqlite_path = None
+    for srv in (TieredKnowledgeMCPServer(ds_sql), TieredKnowledgeMCPServer(ds_mem)):
+        f_res = _call_jsonrpc(srv, "get_player_form", {"person_uid": "PERS-281000000001", "season": SEASON_2627})
+        p_res = _call_jsonrpc(srv, "get_research_pack", {"subject": "PERS-281000000001", "season": SEASON_2627})
+        d_res = _call_jsonrpc(srv, "get_person_dossier", {"person_uid": "PERS-281000000001", "season": SEASON_2627})
+        for payload in (f_res, p_res, d_res):
+            assert payload["availability_status"]["active_injury_status"] == "SEASON_ENDING_OUT"
+            assert payload["availability_status"]["team_completed_games"] == 0
+            assert payload["availability_status"]["player_games_played"] == 0
+        assert p_res["injury_events"][0]["resolution_status"] == "ACTIVE"
+        assert d_res["injury_events"][0]["resolution_status"] == "ACTIVE"
