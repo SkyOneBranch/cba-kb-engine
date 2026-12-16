@@ -1,5 +1,5 @@
 [Unit]
-Description=CBA-KB Engine Incremental Refresh & Zero-Downtime Hot Reload
+Description=CBA-KB Engine Out-of-Place Blue-Green Refresh, Atomic Cutover & Safe Runtime GC
 After=network-online.target cba-kb-mcp.service
 OnSuccess=cba-kb-research-agent.service
 
@@ -10,18 +10,35 @@ Group=cbakb
 WorkingDirectory=/opt/cba-kb/cba-kb-engine
 EnvironmentFile=/etc/cba-kb/mcp.env
 ExecStart=/bin/bash -euo pipefail -c '\
-  SOURCE_DIR="$(readlink -f /opt/cba-kb/instance/runtime/approved/current)"; \
-  OUTPUT_DIR=/opt/cba-kb/instance/runtime/engine_current; \
-  ATTEST_LINK=/opt/cba-kb/instance/runtime/.engine_current.shard-attestation-key; \
-  if [ -n "${CBA_KB_SHARD_ATTESTATION_KEY_FILE:-}" ] && [ -f "${CBA_KB_SHARD_ATTESTATION_KEY_FILE}" ] && [ ! -e "$ATTEST_LINK" ]; then \
-    ln -sf "${CBA_KB_SHARD_ATTESTATION_KEY_FILE}" "$ATTEST_LINK"; \
+  RUNTIME_DIR=/opt/cba-kb/instance/runtime; \
+  SOURCE_DIR="$(readlink -f "${RUNTIME_DIR}/approved/current")"; \
+  CURRENT_LINK=/opt/cba-kb/instance/runtime/engine_current; \
+  ATTEST_KEY="${CBA_KB_SHARD_ATTESTATION_KEY_FILE:-/etc/cba-kb/shard_attestation.key}"; \
+  ATTEST_LINK="${RUNTIME_DIR}/.engine_current.shard-attestation-key"; \
+  if [ -f "$ATTEST_KEY" ] && [ ! -e "$ATTEST_LINK" ]; then \
+    ln -sf "$ATTEST_KEY" "$ATTEST_LINK"; \
+  fi; \
+  NEXT_NAME="engine_gen_$(date -u +%Y%m%dT%H%M%SZ)"; \
+  NEXT_DIR="${RUNTIME_DIR}/${NEXT_NAME}"; \
+  PREV_ARGS=(); \
+  if [ -d "$CURRENT_LINK" ]; then \
+    PREV_DIR="$(readlink -f "$CURRENT_LINK")"; \
+    if [ -n "$PREV_DIR" ] && [ -d "$PREV_DIR" ]; then \
+      PREV_ARGS=(--previous-output-dir "$PREV_DIR"); \
+    fi; \
   fi; \
   /opt/cba-kb/cba-kb-engine/.venv/bin/python -m cba_kb.cli refresh-instance-shards \
     --instance-dir "$SOURCE_DIR" \
     --history-dir /opt/cba-kb/instance/seed_v260_history \
-    --previous-output-dir "$OUTPUT_DIR" \
-    --output-dir "$OUTPUT_DIR" \
+    "${PREV_ARGS[@]}" \
+    --output-dir "$NEXT_DIR" \
+    --attestation-key-file /etc/cba-kb/shard_attestation.key \
     --production-floors; \
+  ln -sfn "$NEXT_NAME" /opt/cba-kb/instance/runtime/engine_current; \
   curl -fsS -X POST http://127.0.0.1:8787/internal/reload-shards \
     -H "Authorization: Bearer ${CBA_KB_MCP_ADMIN_CREDENTIAL}"; \
-  curl -fsS http://127.0.0.1:8787/healthz >/dev/null'
+  curl -fsS http://127.0.0.1:8787/healthz >/dev/null; \
+  /opt/cba-kb/cba-kb-engine/.venv/bin/python -m cba_kb.cli prune-instance-runtime \
+    --runtime-dir /opt/cba-kb/instance/runtime \
+    --keep-generations 3 \
+    --apply'

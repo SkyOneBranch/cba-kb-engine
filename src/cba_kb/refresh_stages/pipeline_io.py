@@ -619,6 +619,7 @@ def _run_refresh_instance_shards(
     counter_baselines: Optional[Mapping[str, int]] = None,
     enforce_production_floors: bool = False,
     profile_config: Optional[Path | str | Mapping[str, Any]] = None,
+    attestation_key_file: Optional[Path | str] = None,
     _build_output_fn: Any = None,
 ) -> Dict[str, Any]:
     """Build, audit, and read back a complete local publication."""
@@ -674,7 +675,7 @@ def _run_refresh_instance_shards(
             with TemporaryDirectory(prefix=f".{out.name}.candidate-", dir=out.parent) as scratch:
                 candidate = Path(scratch)
                 files = assemble_business_files(source, [item.files for item in history], [_old_business(previous)])
-                key = refresh_attestation_key(out, create=True)
+                key = refresh_attestation_key(out, create=True, key_file=attestation_key_file)
                 from .pipeline import _build_refresh_output as _default_build_fn
                 build_fn = _build_output_fn or _default_build_fn
                 build_out = build_fn(
@@ -694,7 +695,7 @@ def _run_refresh_instance_shards(
                     item.assert_unchanged()
                 receipt = receipt_fields(transaction, source, history, candidate, result, rows, tier_checks)
                 publish_fn = getattr(sys.modules.get("cba_kb.instance_refresh"), "publish_directory", publish_directory)
-                return transaction.publish(candidate, receipt, publish_fn)
+                return transaction.publish(candidate, receipt, publish_fn, attestation_key=key)
         except Exception as exc:
             if blocked_scope and not out.exists():
                 raise ValueError("PUBLIC_SCOPE_BLOCKED") from None

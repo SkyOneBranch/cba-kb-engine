@@ -604,6 +604,7 @@ def main(argv=None):
     q.add_argument('--production-floors',action='store_true',default=False)
     q.add_argument('--previous-output-dir',type=Path,default=None)
     q.add_argument('--profile-config',type=Path,default=None)
+    q.add_argument('--attestation-key-file',type=Path,default=None)
     q=sub.add_parser('export-scored-identity-candidates')
     q.add_argument('--input-dir', type=Path, required=True)
     q.add_argument('--output', type=Path, required=True)
@@ -2670,6 +2671,7 @@ def main(argv=None):
                 enforce_production_floors=bool(getattr(a, 'production_floors', False)),
                 previous_output_dir=getattr(a, 'previous_output_dir', None),
                 profile_config=getattr(a, 'profile_config', None),
+                **({"attestation_key_file": a.attestation_key_file} if getattr(a, "attestation_key_file", None) is not None else {}),
             )
         elif a.command == 'prune-instance-runtime':
             from .runtime_gc import prune_instance_runtime

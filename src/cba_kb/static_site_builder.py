@@ -1010,6 +1010,59 @@ def _render_roster_events_html(events: Sequence[Mapping[str, Any]]) -> str:
     return f'<section class="roster-events"><h2>注册及人员事件时间线</h2>{body}</section>'
 
 
+_INJURY_CODE_LABELS_ZH: Dict[str, str] = {
+    "SEASON_ENDING_OUT": "赛季报销",
+    "OUT_INDEFINITE": "无限期伤停",
+    "OUT_WEEKS": "阶段伤停",
+    "DAY_TO_DAY": "每日观察",
+    "RETURNED_TO_PLAY": "伤愈复出",
+    "DISCIPLINARY_SUSPENSION": "纪律停赛",
+}
+
+_INJURY_BASIS_LABELS_ZH: Dict[str, str] = {
+    "OFFICIAL_MEDICAL_NOTICE": "联赛官方伤情通报",
+    "CLUB_OFFICIAL_ANNOUNCEMENT": "俱乐部官方通报",
+    "COACH_OR_PRESS_STATEMENT": "主帅/发布会声明",
+    "TIER_AB_MEDIA_REPORT": "权威媒体报道",
+}
+
+_INJURY_RESOLUTION_LABELS_ZH: Dict[str, str] = {
+    "SUPERSEDED_BY_APPEARANCE": "已复出出场（自动销假）",
+    "ACTIVE": "当前有效",
+}
+
+
+def _render_injury_events_html(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    entity_links: Sequence[Tuple[str, str]] = (),
+) -> str:
+    items: List[str] = []
+    for ev in events or ():
+        if not isinstance(ev, Mapping):
+            continue
+        edate = html.escape(str(ev.get("event_date") or "待核实"))
+        raw_code = str(ev.get("availability_code") or "").strip().upper()
+        code_zh = _INJURY_CODE_LABELS_ZH.get(raw_code, "出勤动态")
+        raw_basis = str(ev.get("epistemic_basis") or "").strip().upper()
+        basis_zh = _INJURY_BASIS_LABELS_ZH.get(raw_basis, "已归档来源")
+        raw_res = str(ev.get("resolution_status") or "").strip().upper()
+        res_zh = _INJURY_RESOLUTION_LABELS_ZH.get(raw_res, "")
+        raw_sum = str(ev.get("summary_zh") or ev.get("summary") or code_zh).strip()
+        esc_sum = html.escape(raw_sum)
+        if entity_links:
+            esc_sum = _apply_entity_links(esc_sum, entity_links)
+        res_tag = f"（{html.escape(res_zh)}）" if res_zh else ""
+        items.append(
+            f"<li><span>{edate}</span> · <strong>{html.escape(code_zh)}</strong>"
+            f"［{html.escape(basis_zh)}］{res_tag}：{esc_sum}</li>"
+        )
+    if not items:
+        return ""
+    return '<section class="injury-events"><h2>伤停与出勤动态时间线</h2><ul>' + "".join(items) + "</ul></section>"
+
+
+
 def _render_wiki_infobox(
     person: Mapping[str, Any],
     *,
@@ -1542,6 +1595,7 @@ def build_public_site(
                 "birth_date": pcard.get("birth_date"),
                 "external_entity_ids": dict(pcard.get("external_entity_ids") or {}) if isinstance(pcard.get("external_entity_ids"), Mapping) else {},
                 "roster_change_events": list(pcard.get("roster_change_events") or ()),
+                "injury_events": list(pcard.get("injury_events") or ()),
             }
         )
 
@@ -1674,13 +1728,15 @@ def build_public_site(
         )
         p_ext_html = _render_external_ids_html(person)
         p_rce_html = _render_roster_events_html(person.get("roster_change_events") or ())
+        p_inj_html = _render_injury_events_html(person.get("injury_events") or (), entity_links=co_entity_links)
         p_article_html = (
             '<article class="card-body">\n'
             f"{p_masthead}\n"
             f"{p_body_html}\n"
             f"{p_ext_html}\n"
             f"{p_rce_html}\n"
-            f"{p_ref_bar}\n"
+            + (f"{p_inj_html}\n" if p_inj_html else "")
+            + f"{p_ref_bar}\n"
             "</article>"
         )
 
@@ -2084,6 +2140,7 @@ def build_multi_club_public_site(
                 "birth_date": pcard.get("birth_date"),
                 "external_entity_ids": dict(pcard.get("external_entity_ids") or {}) if isinstance(pcard.get("external_entity_ids"), Mapping) else {},
                 "roster_change_events": list(pcard.get("roster_change_events") or ()),
+                "injury_events": list(pcard.get("injury_events") or ()),
             }
         )
 
@@ -2484,12 +2541,14 @@ def build_multi_club_public_site(
         )
         p_ext_html = _render_external_ids_html(person)
         p_rce_html = _render_roster_events_html(person.get("roster_change_events") or ())
+        p_inj_html = _render_injury_events_html(person.get("injury_events") or (), entity_links=co_entity_links)
         p_article_html = (
             '<article class="card-body">\n'
             f"{p_masthead}\n"
             f"{p_ext_html}\n"
             f"{p_rce_html}\n"
-            f"{p_body_html}\n"
+            + (f"{p_inj_html}\n" if p_inj_html else "")
+            + f"{p_body_html}\n"
             f"{p_ref_bar}\n"
             "</article>"
         )

@@ -209,7 +209,7 @@ def _resolve_ledger_previous_dir(
         return None
     candidates: List[tuple[tuple[float, float, str], Path]] = []
     for entry in out.parent.iterdir():
-        if not (entry.name.startswith("v2") and entry.name.endswith("_refresh_out")):
+        if not ((entry.name.startswith("v2") and entry.name.endswith("_refresh_out")) or entry.name.startswith("engine_gen_")):
             continue
         valid = _is_valid_ledger_dir(entry, out_resolved)
         if valid is None:
@@ -778,8 +778,12 @@ def _apply_noop_heartbeat_short_circuit(
             "passed": False,
         },
     }
+    from .. import __version__ as _pkg_ver_noop
+
+    _raw_noop_rel = str(cp_doc.get("release_id") or prior_receipt.get("release_id") or "").strip()
+    _eff_noop_rel = _raw_noop_rel if (_raw_noop_rel and _raw_noop_rel.lower() != "unknown") else f"v{_pkg_ver_noop}"
     receipt = {
-        "release_id": str(cp_doc.get("release_id") or prior_receipt.get("release_id") or "unknown"),
+        "release_id": _eff_noop_rel,
         "observed_until": effective_as_of,
         "copied_files": int(prior_receipt.get("copied_files") or 0),
         "story_count": int(prior_receipt.get("story_count") or 0),

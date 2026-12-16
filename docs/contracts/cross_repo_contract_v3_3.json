@@ -1,0 +1,74 @@
+{
+  "schema": "cba-kb.cross-repo-contract.v3.3",
+  "contract_version": "3.3.0",
+  "backward_compatible_with": ["3.2.0", "3.1.0", "3.0.0"],
+  "transport": "immutable_snapshot_and_one_way_jsonl",
+  "min_versions": {
+    "cba-kb-collector": "1.1.5",
+    "cba-kb-engine": "2.8.1",
+    "cba-kb-research-agent": "0.5.0"
+  },
+  "official_pbp_status": "UNAVAILABLE_404_SEALED",
+  "activated_snapshot_extensions_v3_3": [
+    "injury_availability_events.jsonl",
+    "external_entity_ids.jsonl",
+    "game_logs_by_season/<season>.jsonl",
+    "roster_change_events.jsonl"
+  ],
+  "injury_availability_event_v3_3_schema": {
+    "primary_key": ["event_id"],
+    "availability_codes": [
+      "SEASON_ENDING_OUT",
+      "OUT_INDEFINITE",
+      "OUT_WEEKS",
+      "DAY_TO_DAY",
+      "RETURNED_TO_PLAY"
+    ],
+    "epistemic_bases": [
+      "OFFICIAL_MEDICAL_NOTICE",
+      "CLUB_OFFICIAL_ANNOUNCEMENT",
+      "COACH_OR_PRESS_STATEMENT",
+      "TIER_AB_MEDIA_REPORT"
+    ],
+    "authority_tiers": ["A", "B"],
+    "mutates_registration_status": false
+  },
+  "engine_mcp_contract_v3_3": {
+    "mcp_tools_count": 15,
+    "server_info_matches_package_version": true,
+    "runtime_sqlite_filename": "runtime_index.sqlite3",
+    "runtime_sqlite_zero_wal_shm": true,
+    "runtime_sqlite_forbidden_in_tarballs": ["*.sqlite3", "*-wal", "*-shm"],
+    "research_pack_v3_3_additions": [
+      "availability_status",
+      "injury_events",
+      "career_seasons_summary",
+      "shot_zone_profile",
+      "external_ids"
+    ],
+    "availability_status_required_keys": [
+      "team_completed_games",
+      "player_games_played",
+      "last_played_game_id",
+      "last_played_game_date",
+      "days_since_last_game",
+      "consecutive_team_games_missed",
+      "rolling_window_start_date",
+      "rolling_window_end_date",
+      "absence_flag",
+      "active_injury_status",
+      "active_injury_epistemic_basis"
+    ]
+  },
+  "agent_mcp_contract_v1_1": {
+    "agent_mcp_tools_count": 5,
+    "supported_audiences": ["club_scout", "club_media"],
+    "entrypoints": ["cli", "agent_mcp", "dingtalk_stream"],
+    "sre_alert_tiers": ["P0", "P1", "P2", "P3"],
+    "injury_top_banner_and_assertion_circuit_breaker": true,
+    "anti_self_ingestion_markers": [
+      "DERIVED_BRIEFING_DO_NOT_INGEST",
+      "cba_kb_generated_briefing"
+    ]
+  }
+}

@@ -25,6 +25,7 @@ def build_person_prebuckets(
     withheld_anomalies: Sequence[Mapping[str, Any]] = (),
     external_entity_ids: Sequence[Mapping[str, Any]] = (),
     roster_change_events: Sequence[Mapping[str, Any]] = (),
+    injury_events: Sequence[Mapping[str, Any]] = (),
     resolver_decisions: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Build O(M) one-pass by_person_uid and by_name memory dictionaries before the person loop."""
@@ -129,11 +130,25 @@ def build_person_prebuckets(
         "ext_ids_by_uid": ext_ids_by_uid,
         "rce_by_uid": rce_by_uid,
         "rce_by_org": rce_by_org,
+        "inj_by_uid": _group_injury_by_key(injury_events, "person_uid"),
+        "inj_by_org": _group_injury_by_key(injury_events, "organization_id"),
         "decisions_by_uid": {
             uid_d: rows_d
             for uid_d, rows_d in _group_decisions_by_uid(resolver_decisions).items()
         },
     }
+
+
+def _group_injury_by_key(injury_events: Sequence[Mapping[str, Any]], key: str) -> Dict[str, List[Dict[str, Any]]]:
+    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in injury_events or ():
+        if not isinstance(row, Mapping):
+            continue
+        val = row.get(key)
+        sval = str(val).strip() if val is not None and str(val).strip() else ""
+        if sval:
+            grouped[sval].append(dict(row))
+    return grouped
 
 
 def _group_decisions_by_uid(resolver_decisions: Sequence[Mapping[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
@@ -210,6 +225,7 @@ def compute_person_dirty_hash(
         "anomalies": prebuckets.get("anomalies_by_uid", {}).get(person_uid, []),
         "external_entity_ids": prebuckets.get("ext_ids_by_uid", {}).get(person_uid, {}),
         "roster_change_events": prebuckets.get("rce_by_uid", {}).get(person_uid, []),
+        "injury_events": prebuckets.get("inj_by_uid", {}).get(person_uid, []),
         "resolver_decisions": prebuckets.get("decisions_by_uid", {}).get(person_uid, []),
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
@@ -392,6 +408,44 @@ def stage_v31_optional_inputs(
     return (ext_rows, rce_rows, cross_gl, len(cross_gl) > 0)
 
 
+def stage_v33_injury_events(
+    files: Mapping[str, bytes],
+    notices: Sequence[Mapping[str, Any]],
+    staging_dir: Path,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Fuse injury_availability_events.jsonl + official_events notices and stage into staging_dir."""
+    from ..mcp_domains.availability_and_injuries import fuse_injury_and_official_events
+
+    raw_inj: List[Dict[str, Any]] = []
+    has_v33_ext = False
+    if "injury_availability_events.jsonl" in files:
+        raw_inj = _parse_jsonl_bytes(files["injury_availability_events.jsonl"])
+        has_v33_ext = True
+    fused = fuse_injury_and_official_events(raw_inj, notices)
+    if fused:
+        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in fused).encode("utf-8")
+        (staging_dir / "injury_availability_events.jsonl").write_bytes(payload)
+    elif has_v33_ext:
+        (staging_dir / "injury_availability_events.jsonl").write_bytes(b"")
+    return (fused, has_v33_ext)
+
+
+def annotate_person_injury_events_for_projection(
+    events: Sequence[Mapping[str, Any]],
+    played_games: Sequence[Mapping[str, Any]],
+    observed_until: Optional[str],
+) -> List[Dict[str, Any]]:
+    from ..mcp_domains.availability_and_injuries import (
+        annotate_injury_events_with_appearances,
+        parse_iso_ymd_strict,
+    )
+
+    annotated, _, _ = annotate_injury_events_with_appearances(
+        events, played_games, as_of_ymd=parse_iso_ymd_strict(observed_until)
+    )
+    return annotated
+
+
 def finalize_runtime_sqlite_and_manifest(
     out_dir: Path,
     shards_dir: Path,
@@ -402,6 +456,7 @@ def finalize_runtime_sqlite_and_manifest(
     roster_events: Sequence[Mapping[str, Any]],
     season_stats: Sequence[Mapping[str, Any]] = (),
     external_entity_ids: Sequence[Mapping[str, Any]] = (),
+    injury_events: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Build immutable runtime_index.sqlite3 in out_dir and record its SHA-256 in shard_manifest.json."""
     from ..club_sharding import _attestation
@@ -415,6 +470,7 @@ def finalize_runtime_sqlite_and_manifest(
         roster_events=roster_events,
         season_stats=season_stats,
         external_entity_ids=external_entity_ids,
+        injury_events=injury_events,
     )
     manifest_path = shards_dir / "shard_manifest.json"
     if manifest_path.is_file():

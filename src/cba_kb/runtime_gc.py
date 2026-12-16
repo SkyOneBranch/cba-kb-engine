@@ -31,8 +31,8 @@ _CORE_PROTECTED_NAMES = frozenset({
     "briefing_state",
     "engine_current",
 })
-_REFRESH_OUT_RE = re.compile(r"^v[0-9A-Za-z._-]+_refresh_out$")
-_BACKUP_DIR_RE = re.compile(r"^(?:v[0-9A-Za-z._-]+_refresh_out|v260_shards)\.bak_.*$")
+_REFRESH_OUT_RE = re.compile(r"^(?!.*\.bak_)(?:v[0-9A-Za-z._-]+_refresh_out|engine_gen_[0-9A-Za-z._-]+)$")
+_BACKUP_DIR_RE = re.compile(r"^(?:v[0-9A-Za-z._-]+_refresh_out|engine_gen_[0-9A-Za-z._-]+|v260_shards)\.bak_.*$")
 _LEGACY_COLLECTOR_RE = re.compile(r"^v0\d+(?:[._-].*)?$")
 _COLLECTOR_MARKERS = (
     "collector_state.json",
@@ -248,7 +248,7 @@ def prune_instance_runtime(
             mtime = entry.stat().st_mtime
             valid_info = (
                 _is_valid_ledger_dir(entry, probe_sentinel.resolve(strict=False))
-                if name.startswith("v2")
+                if (name.startswith("v2") or name.startswith("engine_gen_"))
                 else None
             )
             if valid_info is not None:
@@ -409,6 +409,7 @@ def prune_instance_runtime(
                     shutil.rmtree(tombstone)
                 elif tombstone.exists():
                     tombstone.unlink()
+                entries_by_name[name]["action"] = "DELETED"
                 entries_by_name[name]["deleted"] = True
                 deleted.append(name)
 
@@ -417,7 +418,7 @@ def prune_instance_runtime(
         "total": len(ordered_entries),
         "protected": sum(1 for e in ordered_entries if e["action"] == "PROTECTED"),
         "keep_recent": sum(1 for e in ordered_entries if e["action"] == "KEEP_RECENT"),
-        "candidate_delete": sum(1 for e in ordered_entries if e["action"] == "CANDIDATE_DELETE"),
+        "candidate_delete": sum(1 for e in ordered_entries if e["action"] in ("CANDIDATE_DELETE", "DELETED")),
         "skipped_foreign": sum(1 for e in ordered_entries if e["action"].startswith("SKIPPED_FOREIGN")),
         "deleted": len(deleted),
     }

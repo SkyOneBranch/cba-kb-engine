@@ -106,9 +106,15 @@ def find_shard_attestation_key(
     return None
 
 
-def refresh_attestation_key(output: Path | None, *, create: bool = False) -> bytes | None:
+def refresh_attestation_key(
+    output: Path | None,
+    *,
+    create: bool = False,
+    key_file: Optional[Path | str] = None,
+) -> bytes | None:
     """Read the operator-owned signing key outside the published artifact."""
-    setting = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
+    explicit_setting = str(key_file).strip() if key_file is not None and str(key_file).strip() else ""
+    setting = explicit_setting or os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
     if not setting and output is None:
         return None
     path = Path(setting) if setting else output.parent / f".{output.name}.shard-attestation-key"

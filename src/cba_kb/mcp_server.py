@@ -268,8 +268,9 @@ class TieredKnowledgeMCPServer:
         audit_logger: Optional[Any] = None,
         reload_manager: Optional[Any] = None,
         server_name: str = "cba-kb-tiered-mcp",
-        server_version: str = "2.5.0",
+        server_version: Optional[str] = None,
     ) -> None:
+        from . import __version__ as _pkg_version
         from .mcp_tools import TIERED_TOOL_DEFINITIONS
 
         self.dataset = dataset
@@ -277,7 +278,7 @@ class TieredKnowledgeMCPServer:
         self.audit_logger = audit_logger
         self.reload_manager = reload_manager
         self.server_name = server_name
-        self.server_version = server_version
+        self.server_version = _pkg_version if server_version is None else str(server_version)
         self.tools = [copy.deepcopy(t) for t in TIERED_TOOL_DEFINITIONS]
 
     def negotiate_protocol_version(self, requested: Optional[str]) -> str:

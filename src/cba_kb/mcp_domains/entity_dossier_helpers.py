@@ -497,4 +497,27 @@ def build_person_dossier_payload(
         "recent5_vs_season_delta": compute_recent5_vs_season_delta(game_rows),
     }
 
+    _vis_logs_dossier = self._visible_game_logs(tier)
+    _raw_form_dossier, _inj_events_dossier = self._compute_person_form_and_injuries(
+        uid,
+        vis_logs=_vis_logs_dossier,
+        season=_req_season,
+        as_of=_dossier_as_of,
+    )
+    result["availability_status"] = dict(_raw_form_dossier.get("availability_status") or {})
+    result["injury_events"] = list(_inj_events_dossier)
+    _matched_rce_dossier = sorted(
+        [
+            dict(ev)
+            for ev in (getattr(self, "roster_change_events", ()) or ())
+            if isinstance(ev, Mapping) and str(ev.get("person_uid") or "").strip() == uid
+        ],
+        key=lambda e: str(e.get("event_date") or ""),
+        reverse=True,
+    )
+    result["event_timeline"] = {
+        "roster_change_events": _matched_rce_dossier,
+        "injury_events": list(_inj_events_dossier),
+    }
+
     return _sanitize_value_for_tier(result, tier)

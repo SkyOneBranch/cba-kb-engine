@@ -725,6 +725,8 @@ class _EntityAndRosterMixin:
                 "domestic": active_domestic,
                 "foreign": active_foreign,
             },
+            "active_domestic": active_domestic,
+            "active_foreign": active_foreign,
             "contract_distribution": contract_dist,
             "coaching_staff": coaching_staff,
             "standings": club_standings,
