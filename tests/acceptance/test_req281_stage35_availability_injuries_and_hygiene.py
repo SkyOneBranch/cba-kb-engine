@@ -3301,3 +3301,346 @@ def test_req281_r4_p0_01_pass2_dirty_cache_and_reload_shards_purge_newly_revoked
         assert bad not in after_blob, f"{bad} leaked on hot-reloaded PUBLIC_AUTH MCP"
         se_after = _call_jsonrpc(live_srv, "search_evidence", {"query": bad}, auth_context=PUBLIC_AUTH)
         assert se_after.get("total_matches") == 0 and bad not in json.dumps([se_after.get("matches"), se_after.get("results")], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("reverse_revisions", [False, True], ids=["forward_rev1_rev2", "reverse_rev2_rev1"])
+def test_req281_r5_p0_01_dual_revision_and_supersedes_pass2_hot_reload_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reverse_revisions: bool,
+) -> None:
+    """R2-P0-01 (Round 5 multi-revision & supersedes closure): Retaining rev-1 when rev-2 revokes/withdraws (forward or reverse input order) MUST yield 10000 across all 22 non-overlay shard archives, PUBLIC_AUTH MCP, and overlay-disabled loads after Pass 2 hot-reload."""
+    from cba_kb.club_sharding import ShardedHotReloadManager
+    from cba_kb.mcp_http import handle_mcp_http_request
+
+    seed_dir = _init_seed(tmp_path / "seed")
+    key_file = tmp_path / "r5_attest.key"
+    key_file.write_bytes(b"r" * 32)
+    os.chmod(key_file, 0o600)
+    monkeypatch.setenv("CBA_KB_SHARD_ATTESTATION_KEY_FILE", str(key_file))
+    rt_dir = tmp_path / "runtime"
+    rt_dir.mkdir(parents=True)
+
+    c1 = "CANARY_R5_COL1_PUBLIC_CONTROL_281"
+    c2 = "CANARY_R5_COL2_DUAL_REV_SITE_REVOKED_281"
+    c3 = "CANARY_R5_COL3_DUAL_REV_RIGHTS_REVOKED_281"
+    c4 = "CANARY_R5_COL4_DUAL_REV_CTRL_SITE_281"
+    c5 = "CANARY_R5_COL5_DUAL_REV_CTRL_MCP_281"
+    c6_sup = "CANARY_R5_COL6_SUPERSEDED_BY_WITHDRAWN_281"
+    cols5 = (c1, c2, c3, c4, c5)
+
+    def _prepare_batch(dest: Path, *, pass_no: int) -> Path:
+        b_dir = _build_req281_batch(dest, release_id=f"rel-r5-ord{int(reverse_revisions)}-p{pass_no}")
+        cp_p = b_dir / "operational_checkpoint.json"
+        cp_d = json.loads(cp_p.read_text(encoding="utf-8"))
+        cp_d["refreshed_at"] = f"2026-12-16T1{pass_no}:30:00Z"
+        _write_json(cp_p, cp_d)
+
+        def _ev(lbl: str) -> str:
+            raw_b = f"REQ-281 Round 5 dual-revision proof: {lbl}\n".encode("utf-8")
+            sha = hashlib.sha256(raw_b).hexdigest()
+            (b_dir / "evidence" / f"{sha}.txt").write_bytes(raw_b)
+            return sha
+
+        s1, s2, s3, s4, s5, s6 = _ev(c1), _ev(c2), _ev(c3), _ev(c4), _ev(c5), _ev(c6_sup)
+        s6_new = _ev("REQ-281 Round 5 superseding withdrawal notice")
+        s_ctrl = _ev("REQ-281 Round 5 signed revocation control")
+
+        base_off = [
+            json.loads(ln)
+            for ln in (b_dir / "official_events.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+
+        def _base_row(eid: str, marker: str, sha: str, uid: str, kt: str = "2026-12-13T10:00:00Z") -> Dict[str, Any]:
+            return {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": eid,
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": kt,
+                "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+                "authority_tier": "A",
+                "title": f"双修订伤情通告 {marker}",
+                "summary": f"双修订伤情摘要 每日观察 {marker}",
+                "source_url": f"https://www.cbaleague.com/injury/{eid.lower()}",
+                "raw_sha256": sha,
+                "person_uids": [uid],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "rights": {"public_export_allowed": True},
+            }
+
+        r1_col1 = _base_row("OFF-281-R5-COL1", c1, s1, "PERS-281000000001", "2026-12-13T10:00:00Z")
+        r1_col2 = _base_row("OFF-281-R5-COL2", c2, s2, "PERS-281000000002", "2026-12-13T10:10:00Z")
+        r1_col3 = _base_row("OFF-281-R5-COL3", c3, s3, "PERS-281000000004", "2026-12-13T10:20:00Z")
+        r1_col4 = _base_row("OFF-281-R5-COL4", c4, s4, "PERS-281000000002", "2026-12-13T10:30:00Z")
+        r1_col5 = _base_row("OFF-281-R5-COL5", c5, s5, "PERS-281000000004", "2026-12-13T10:40:00Z")
+        r1_col6 = _base_row("OFF-281-R5-COL6-OLD", c6_sup, s6, "PERS-281000000002", "2026-12-13T10:50:00Z")
+
+        added: List[Dict[str, Any]] = [r1_col1, r1_col2, r1_col3, r1_col4, r1_col5, r1_col6]
+        if pass_no == 2:
+            r2_col2 = {**r1_col2, "revision_id": "rev-2", "known_time": "2026-12-14T16:10:00Z", "public_site_revoked": True, "rights": {"public_export_allowed": True}}
+            r2_col3 = {**r1_col3, "revision_id": "rev-2", "known_time": "2026-12-14T16:20:00Z", "public_rights_revoked": True, "rights": {"public_export_allowed": True}}
+            r2_col4 = {**r1_col4, "revision_id": "rev-2", "known_time": "2026-12-14T16:30:00Z", "rights": {"public_export_allowed": True}}
+            r2_col5 = {**r1_col5, "revision_id": "rev-2", "known_time": "2026-12-14T16:40:00Z", "rights": {"public_export_allowed": True}}
+            r_col6_sup = {
+                **r1_col6,
+                "event_id": "OFF-281-R5-COL6-NEW",
+                "supersedes_event_id": "OFF-281-R5-COL6-OLD",
+                "revision_id": "rev-1",
+                "known_time": "2026-12-14T16:50:00Z",
+                "title": "取代撤稿公告",
+                "summary": "原伤情通告经核实予以撤回",
+                "raw_sha256": s6_new,
+                "status": "WITHDRAWN",
+                "rights": {"public_export_allowed": True},
+            }
+            added.extend([r2_col2, r2_col3, r2_col4, r2_col5, r_col6_sup])
+            if reverse_revisions:
+                added = list(reversed(added))
+
+            _write_jsonl(
+                b_dir / "public_rights_revocations.jsonl",
+                [
+                    {
+                        "schema": "cba-kb.public-rights-revocation.v1",
+                        "operation_id": "OP-R5-COL4-SITE",
+                        "domain": "official_event",
+                        "record_id": "OFF-281-R5-COL4",
+                        "organization_id": SZ_ORG,
+                        "channels": ["public_site"],
+                        "operated_at": "2026-12-14T17:00:00Z",
+                        "source_url": "https://records.req281.test/controls/r5-col4",
+                        "raw_sha256": s_ctrl,
+                    },
+                    {
+                        "schema": "cba-kb.public-rights-revocation.v1",
+                        "operation_id": "OP-R5-COL5-MCP",
+                        "domain": "official_event",
+                        "record_id": "OFF-281-R5-COL5",
+                        "organization_id": SZ_ORG,
+                        "channels": ["mcp_public"],
+                        "operated_at": "2026-12-14T17:05:00Z",
+                        "source_url": "https://records.req281.test/controls/r5-col5",
+                        "raw_sha256": s_ctrl,
+                    },
+                ],
+            )
+
+        _write_jsonl(b_dir / "official_events.jsonl", [*base_off, *added])
+        _write_manifest(b_dir)
+        return b_dir
+
+    # Pass 1: all 5 columns + Col 6 are public (11111)
+    b1 = _prepare_batch(tmp_path / "b1", pass_no=1)
+    out1 = rt_dir / "engine_gen_r5_p1"
+    instance_refresh.refresh_instance_shards(
+        b1,
+        out1,
+        history_dirs=[seed_dir],
+        reject_synthetic_stubs=False,
+        build_single_bundle=False,
+        attestation_key_file=key_file,
+    )
+    cur_link = rt_dir / "engine_current"
+    os.symlink(out1.name, cur_link)
+
+    reload_mgr = ShardedHotReloadManager(
+        shard_dir=cur_link / "shards",
+        reload_ttl_seconds=3600.0,
+        reject_synthetic_stubs=False,
+    )
+    live_srv = TieredKnowledgeMCPServer(reload_mgr.initial_load(), reload_manager=reload_mgr)
+    p1_blob = json.dumps(
+        [
+            _call_jsonrpc(live_srv, "get_research_pack", {"subject": uid, "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+            for uid in ("PERS-281000000001", "PERS-281000000002", "PERS-281000000004")
+        ],
+        ensure_ascii=False,
+    )
+    assert [int(m in p1_blob) for m in cols5] == [1, 1, 1, 1, 1]
+    assert c6_sup in p1_blob
+
+    # Pass 2: retain rev-1 & append rev-2 revocations / superseding withdrawal -> hot-reload
+    b2 = _prepare_batch(tmp_path / "b2", pass_no=2)
+    out2 = rt_dir / "engine_gen_r5_p2"
+    rcpt2 = instance_refresh.refresh_instance_shards(
+        b2,
+        out2,
+        history_dirs=[seed_dir],
+        previous_output_dir=out1,
+        reject_synthetic_stubs=False,
+        build_single_bundle=False,
+        attestation_key_file=key_file,
+    )
+    assert rcpt2.get("semantic_invariant_violations", 0) == 0
+    assert rcpt2.get("dirty_cache_reused_persons", 0) >= 1
+
+    tmp_link = rt_dir / "engine_current.next"
+    os.symlink(out2.name, tmp_link)
+    os.replace(tmp_link, cur_link)
+
+    st_code, _, body_b = handle_mcp_http_request(
+        "POST",
+        "/internal/reload-shards",
+        {"Authorization": "Bearer <ADMIN_RELOAD_CREDENTIAL>"},
+        b"{}",
+        server=live_srv,
+        reload_manager=reload_mgr,
+        admin_credential="<ADMIN_RELOAD_CREDENTIAL>",
+    )
+    assert st_code == 200 and json.loads(body_b.decode("utf-8")).get("reloaded") is True
+
+    # 1) Unpack ALL 22 non-overlay .tar.gz archives & assert exact 10000 (and 0 for superseded c6_sup)
+    non_overlay_tgzs = [p for p in sorted((out2 / "shards").rglob("*.tar.gz")) if p.name != "internal_overlay.tar.gz"]
+    assert len(non_overlay_tgzs) == 22
+    core_members: Dict[str, str] = {}
+    all_pub_shard_chunks: List[str] = []
+    for tgz in non_overlay_tgzs:
+        with gzip.GzipFile(fileobj=io.BytesIO(tgz.read_bytes()), mode="rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r|") as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    fobj = tf.extractfile(member)
+                    assert fobj is not None
+                    mt = fobj.read().decode("utf-8", errors="ignore")
+                    all_pub_shard_chunks.append(mt)
+                    if tgz.name == "shared_core.tar.gz":
+                        core_members[member.name] = mt
+                    for bad in (c2, c3, c4, c5, c6_sup):
+                        assert bad not in mt, f"Stale old revision {bad} leaked in {tgz.name}:{member.name}"
+
+    assert [int(m in core_members.get("official_events.jsonl", "")) for m in cols5] == [1, 0, 0, 0, 0]
+    assert [int(m in core_members.get("evidence_corpus.jsonl", "")) for m in cols5] == [1, 0, 0, 0, 0]
+    pub_shards_joined = "\n".join(all_pub_shard_chunks)
+    assert [int(m in pub_shards_joined) for m in cols5] == [1, 0, 0, 0, 0]
+
+    # 2) Hot-reloaded PUBLIC_AUTH MCP: get_research_pack, search_evidence, dossier, query_official_events, list_changes -> 10000
+    p2_packs_blob = json.dumps(
+        [
+            _call_jsonrpc(live_srv, "get_research_pack", {"subject": uid, "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+            for uid in ("PERS-281000000001", "PERS-281000000002", "PERS-281000000004", SZ_ORG)
+        ],
+        ensure_ascii=False,
+    )
+    assert [int(m in p2_packs_blob) for m in cols5] == [1, 0, 0, 0, 0]
+    assert c6_sup not in p2_packs_blob
+
+    se_hits = [
+        int(_call_jsonrpc(live_srv, "search_evidence", {"query": m}, auth_context=PUBLIC_AUTH).get("total_matches") or 0)
+        for m in cols5
+    ]
+    assert [1 if h > 0 else 0 for h in se_hits] == [1, 0, 0, 0, 0]
+    assert (_call_jsonrpc(live_srv, "search_evidence", {"query": c6_sup}, auth_context=PUBLIC_AUTH).get("total_matches") or 0) == 0
+
+    p2_doss_off_blob = json.dumps(
+        [
+            _call_jsonrpc(live_srv, "get_person_dossier", {"person_uid": "PERS-281000000001", "season": SEASON_2627}, auth_context=PUBLIC_AUTH),
+            _call_jsonrpc(live_srv, "get_person_dossier", {"person_uid": "PERS-281000000002", "season": SEASON_2627}, auth_context=PUBLIC_AUTH),
+            _call_jsonrpc(live_srv, "get_person_dossier", {"person_uid": "PERS-281000000004", "season": SEASON_2627}, auth_context=PUBLIC_AUTH),
+            _call_jsonrpc(live_srv, "query_official_events", {"organization_id": SZ_ORG}, auth_context=PUBLIC_AUTH),
+            _call_jsonrpc(live_srv, "list_changes", {"limit": 100}, auth_context=PUBLIC_AUTH),
+        ],
+        ensure_ascii=False,
+    )
+    assert [int(m in p2_doss_off_blob) for m in cols5] == [1, 0, 0, 0, 0]
+    assert c6_sup not in p2_doss_off_blob
+
+    # 3) Overlay-disabled load (load_internal_overlay=False): dossier / query_official_events / pack / search MUST ALSO be 10000!
+    ds_no_ov = KnowledgeDataset.from_sharded_dir(out2 / "shards", load_internal_overlay=False, attestation_key=b"r" * 32)
+    srv_no_ov = TieredKnowledgeMCPServer(ds_no_ov)
+    no_ov_blob = json.dumps(
+        [
+            _call_jsonrpc(srv_no_ov, "get_person_dossier", {"person_uid": "PERS-281000000001", "season": SEASON_2627}, auth_context=PUBLIC_AUTH),
+            _call_jsonrpc(srv_no_ov, "get_person_dossier", {"person_uid": "PERS-281000000002", "season": SEASON_2627}, auth_context=PUBLIC_AUTH),
+            _call_jsonrpc(srv_no_ov, "get_person_dossier", {"person_uid": "PERS-281000000004", "season": SEASON_2627}, auth_context=PUBLIC_AUTH),
+            _call_jsonrpc(srv_no_ov, "query_official_events", {"organization_id": SZ_ORG}, auth_context=PUBLIC_AUTH),
+            _call_jsonrpc(srv_no_ov, "get_research_pack", {"subject": "PERS-281000000002", "season": SEASON_2627}, auth_context=PUBLIC_AUTH),
+            _call_jsonrpc(srv_no_ov, "get_research_pack", {"subject": "PERS-281000000004", "season": SEASON_2627}, auth_context=PUBLIC_AUTH),
+        ],
+        ensure_ascii=False,
+    )
+    assert [int(m in no_ov_blob) for m in cols5] == [1, 0, 0, 0, 0]
+    assert c6_sup not in no_ov_blob
+
+    # 4) Public site HTML: Col 1 present, Col 2/3/4 & Col 6 == 0 pages, Col 5 (mcp_public-only) retained
+    html_pages = [hp.read_text(encoding="utf-8") for hp in sorted((out2 / "public_site").rglob("*.html"))]
+    assert sum(c1 in h for h in html_pages) >= 2
+    assert sum(c5 in h for h in html_pages) >= 1
+    for bad_html in (c2, c3, c4, c6_sup):
+        assert sum(bad_html in h for h in html_pages) == 0, f"{bad_html} leaked in Pass 2 HTML"
+
+    # 5) Authorized internal tier (SCOUT_AUTH with overlay) retains rev-1 historical query at as_of before rev-2
+    scout_hist = _call_jsonrpc(
+        live_srv,
+        "query_official_events",
+        {"organization_id": SZ_ORG, "as_of": "2026-12-13T12:00:00Z"},
+        auth_context=SCOUT_AUTH,
+    )
+    scout_hist_eids = {e.get("event_id") for e in (scout_hist.get("events") or [])}
+    assert {"OFF-281-R5-COL1", "OFF-281-R5-COL2", "OFF-281-R5-COL3", "OFF-281-R5-COL4", "OFF-281-R5-COL5", "OFF-281-R5-COL6-OLD"}.issubset(scout_hist_eids)
+
+
+def test_req281_r5_p0_01_direct_build_evidence_corpus_propagates_latest_revocation() -> None:
+    """R2-P0-01 (Direct evidence_search unit-bypass guard): Calling build_evidence_corpus_records directly without pipeline.py MUST propagate rev-2 revocation/withdrawal onto rev-1 regardless of row order."""
+    from cba_kb.evidence_search import build_evidence_corpus_records, tier_can_access_doc
+
+    def _ev_pair(label: str) -> Tuple[str, bytes]:
+        b = f"Direct corpus proof {label}\n".encode("utf-8")
+        return hashlib.sha256(b).hexdigest(), b
+
+    s_ctrl, b_ctrl = _ev_pair("CTRL_PUBLIC_OK")
+    s_rev, b_rev = _ev_pair("REV2_SITE_REVOKED")
+    s_wdr, b_wdr = _ev_pair("REV2_WITHDRAWN")
+    ev_files = {f"evidence/{s_ctrl}.txt": b_ctrl, f"evidence/{s_rev}.txt": b_rev, f"evidence/{s_wdr}.txt": b_wdr}
+
+    ctrl_r1 = {
+        "schema": "cba-kb.official-event.v1",
+        "event_id": "OFF-DIR-CTRL",
+        "revision_id": "rev-1",
+        "event_domain": "OFFICIAL_INJURY_REPORT",
+        "occurred_date": "2026-12-13",
+        "known_time": "2026-12-13T10:00:00Z",
+        "title": "直调对照 CANARY_DIR_CTRL",
+        "summary": "直调对照摘要 CANARY_DIR_CTRL",
+        "source_url": "https://www.cbaleague.com/injury/dir-ctrl",
+        "raw_sha256": s_ctrl,
+        "organization_ids": [SZ_ORG],
+        "person_uids": ["PERS-281000000001"],
+        "status": "ACTIVE",
+        "visibility": "public_safe",
+        "rights": {"public_export_allowed": True},
+    }
+    rev_r1 = {
+        **ctrl_r1,
+        "event_id": "OFF-DIR-REV",
+        "raw_sha256": s_rev,
+        "title": "直调旧版 CANARY_DIR_REVOKED",
+        "summary": "直调旧版摘要 CANARY_DIR_REVOKED",
+    }
+    rev_r2 = {**rev_r1, "revision_id": "rev-2", "known_time": "2026-12-14T10:00:00Z", "public_site_revoked": True}
+    wdr_r1 = {
+        **ctrl_r1,
+        "event_id": "OFF-DIR-WDR",
+        "raw_sha256": s_wdr,
+        "title": "直调撤稿旧版 CANARY_DIR_WITHDRAWN",
+        "summary": "直调撤稿旧版摘要 CANARY_DIR_WITHDRAWN",
+    }
+    wdr_r2 = {**wdr_r1, "revision_id": "rev-2", "known_time": "2026-12-14T11:00:00Z", "status": "WITHDRAWN"}
+
+    for rows in (
+        [ctrl_r1, rev_r1, rev_r2, wdr_r1, wdr_r2],
+        [wdr_r2, wdr_r1, rev_r2, rev_r1, ctrl_r1],
+    ):
+        docs = build_evidence_corpus_records(official_events_rows=rows, evidence_files=ev_files)
+        pub_docs = [d for d in docs if d.get("public_export_allowed") is True or tier_can_access_doc(d, "public")]
+        pub_blob = json.dumps(pub_docs, ensure_ascii=False)
+        assert "CANARY_DIR_CTRL" in pub_blob
+        assert "CANARY_DIR_REVOKED" not in pub_blob
+        assert "CANARY_DIR_WITHDRAWN" not in pub_blob
+
