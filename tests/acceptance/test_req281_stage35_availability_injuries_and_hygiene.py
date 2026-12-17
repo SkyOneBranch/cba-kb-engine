@@ -2754,3 +2754,550 @@ def test_req281_r3_p1_01_empty_match_results_orphan_final_game_log_never_clears_
             assert payload["availability_status"]["player_games_played"] == 0
         assert p_res["injury_events"][0]["resolution_status"] == "ACTIVE"
         assert d_res["injury_events"][0]["resolution_status"] == "ACTIVE"
+def test_req281_r4_p0_01_five_column_row_and_channel_revocation_matrix(tmp_path: Path) -> None:
+    """R2-P0-01 (Round 4 5-column closure): Row-level public_site_revoked / public_rights_revoked and channel-scoped public_site / mcp_public revocations MUST purge all public derived artifacts & PUBLIC_AUTH MCP while preserving public control and non-public club tiers."""
+    seed_dir = _init_seed(tmp_path / "seed")
+    batch_dir = _build_req281_batch(tmp_path / "batch_r4_m5")
+
+    c_col1 = "CANARY_R4_COL1_PUBLIC_CONTROL_281"
+    c_col2 = "CANARY_R4_COL2_ROW_PUBLIC_SITE_REVOKED_281"
+    c_col3 = "CANARY_R4_COL3_ROW_PUBLIC_RIGHTS_REVOKED_281"
+    c_col4 = "CANARY_R4_COL4_CHANNEL_PUBLIC_SITE_ONLY_281"
+    c_col5 = "CANARY_R4_COL5_CHANNEL_MCP_PUBLIC_ONLY_281"
+
+    def _mk_ev(label: str) -> str:
+        raw_b = f"REQ-281 Round 4 5-column proof: {label}\n".encode("utf-8")
+        sha = hashlib.sha256(raw_b).hexdigest()
+        (batch_dir / "evidence" / f"{sha}.txt").write_bytes(raw_b)
+        return sha
+
+    s1, s2, s3, s4, s5 = _mk_ev(c_col1), _mk_ev(c_col2), _mk_ev(c_col3), _mk_ev(c_col4), _mk_ev(c_col5)
+    s_ctrl = _mk_ev("REQ-281 Round 4 signed channel control proof")
+
+    off_rows = [
+        json.loads(ln)
+        for ln in (batch_dir / "official_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    off_rows.extend(
+        [
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R4-COL1-CTRL",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T10:00:00Z",
+                "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+                "authority_tier": "A",
+                "title": f"公开对照伤情通告 {c_col1}",
+                "summary": f"公开对照伤情摘要 每日观察 {c_col1}",
+                "source_url": "https://www.cbaleague.com/injury/r4-col1",
+                "raw_sha256": s1,
+                "person_uids": ["PERS-281000000002"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "rights": {"public_export_allowed": True},
+            },
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R4-COL2-ROW-SITE",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T10:10:00Z",
+                "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+                "authority_tier": "A",
+                "title": f"行级站点撤权通告 {c_col2}",
+                "summary": f"行级站点撤权摘要 每日观察 {c_col2}",
+                "source_url": "https://www.cbaleague.com/injury/r4-col2",
+                "raw_sha256": s2,
+                "person_uids": ["PERS-281000000002"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "public_site_revoked": True,
+                "rights": {"public_export_allowed": True},
+            },
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R4-COL3-ROW-RIGHTS",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T10:20:00Z",
+                "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+                "authority_tier": "A",
+                "title": f"行级公开撤权通告 {c_col3}",
+                "summary": f"行级公开撤权摘要 每日观察 {c_col3}",
+                "source_url": "https://www.cbaleague.com/injury/r4-col3",
+                "raw_sha256": s3,
+                "person_uids": ["PERS-281000000004"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "public_rights_revoked": True,
+                "rights": {"public_export_allowed": True},
+            },
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R4-COL4-CH-SITE",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T10:30:00Z",
+                "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+                "authority_tier": "A",
+                "title": f"单渠道站点撤权通告 {c_col4}",
+                "summary": f"单渠道站点撤权摘要 每日观察 {c_col4}",
+                "source_url": "https://www.cbaleague.com/injury/r4-col4",
+                "raw_sha256": s4,
+                "person_uids": ["PERS-281000000002"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "rights": {"public_export_allowed": True},
+            },
+            {
+                "schema": "cba-kb.official-event.v1",
+                "event_id": "OFF-281-R4-COL5-CH-MCP",
+                "revision_id": "rev-1",
+                "event_domain": "OFFICIAL_INJURY_REPORT",
+                "season": SEASON_2627,
+                "occurred_date": "2026-12-13",
+                "known_time": "2026-12-13T10:40:00Z",
+                "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+                "authority_tier": "A",
+                "title": f"单渠道MCP撤权通告 {c_col5}",
+                "summary": f"单渠道MCP撤权摘要 每日观察 {c_col5}",
+                "source_url": "https://www.cbaleague.com/injury/r4-col5",
+                "raw_sha256": s5,
+                "person_uids": ["PERS-281000000004"],
+                "organization_ids": [SZ_ORG],
+                "status": "ACTIVE",
+                "visibility": "public_safe",
+                "rights": {"public_export_allowed": True},
+            },
+        ]
+    )
+    _write_jsonl(batch_dir / "official_events.jsonl", off_rows)
+    _write_jsonl(
+        batch_dir / "public_rights_revocations.jsonl",
+        [
+            {
+                "schema": "cba-kb.public-rights-revocation.v1",
+                "operation_id": "OP-R4-COL4-SITE-ONLY",
+                "domain": "official_event",
+                "record_id": "OFF-281-R4-COL4-CH-SITE",
+                "organization_id": SZ_ORG,
+                "channels": ["public_site"],
+                "operated_at": "2026-12-14T11:00:00Z",
+                "source_url": "https://records.req281.test/controls/r4-col4",
+                "raw_sha256": s_ctrl,
+            },
+            {
+                "schema": "cba-kb.public-rights-revocation.v1",
+                "operation_id": "OP-R4-COL5-MCP-ONLY",
+                "domain": "official_event",
+                "record_id": "OFF-281-R4-COL5-CH-MCP",
+                "organization_id": SZ_ORG,
+                "channels": ["mcp_public"],
+                "operated_at": "2026-12-14T11:05:00Z",
+                "source_url": "https://records.req281.test/controls/r4-col5",
+                "raw_sha256": s_ctrl,
+            },
+        ],
+    )
+    _write_manifest(batch_dir)
+
+    out_dir = tmp_path / "out_r4_m5"
+    key_file = tmp_path / "r4_m5_attest.key"
+    key_file.write_bytes(b"m" * 32)
+    os.chmod(key_file, 0o600)
+    rcpt = instance_refresh.refresh_instance_shards(
+        batch_dir,
+        out_dir,
+        history_dirs=[seed_dir],
+        reject_synthetic_stubs=False,
+        build_single_bundle=False,
+        attestation_key_file=key_file,
+    )
+    assert rcpt.get("semantic_invariant_violations", 0) == 0
+    staged_revs = [
+        json.loads(ln)
+        for ln in (out_dir / "staging" / "public_rights_revocations.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(staged_revs) == 2
+
+    forbidden_public_core = (c_col2, c_col3, c_col4, c_col5)
+    forbidden_eids_in_records = (
+        "OFF-281-R4-COL2-ROW-SITE",
+        "OFF-281-R4-COL3-ROW-RIGHTS",
+        "OFF-281-R4-COL4-CH-SITE",
+        "OFF-281-R4-COL5-CH-MCP",
+    )
+
+    # 1) Decompress ALL non-internal_overlay.tar.gz shard archives & inspect every member
+    core_members: dict[str, str] = {}
+    for tgz in sorted((out_dir / "shards").rglob("*.tar.gz")):
+        if tgz.name == "internal_overlay.tar.gz":
+            continue
+        with gzip.GzipFile(fileobj=io.BytesIO(tgz.read_bytes()), mode="rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r|") as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    fobj = tf.extractfile(member)
+                    assert fobj is not None
+                    m_text = fobj.read().decode("utf-8", errors="ignore")
+                    if tgz.name == "shared_core.tar.gz":
+                        core_members[member.name] = m_text
+                    for bad in forbidden_public_core:
+                        assert bad not in m_text, f"{bad} leaked in public shard {tgz.name}:{member.name}"
+                    if member.name != "public_rights_revocations.jsonl":
+                        for bad_eid in forbidden_eids_in_records:
+                            assert bad_eid not in m_text, f"{bad_eid} leaked in public shard {tgz.name}:{member.name}"
+
+    for req_member in (
+        "official_events.jsonl",
+        "injury_availability_events.jsonl",
+        "evidence_corpus.jsonl",
+        "published_projection_view.json",
+    ):
+        assert req_member in core_members, f"Missing {req_member} in shared_core.tar.gz"
+        assert c_col1 in core_members[req_member], f"Public control {c_col1} missing from {req_member}"
+
+    for ppv_path in (out_dir / "published_projection_view.json", out_dir / "shards" / "public_projection_view.json"):
+        if ppv_path.is_file():
+            ppv_txt = ppv_path.read_text(encoding="utf-8")
+            assert c_col1 in ppv_txt
+            for bad in (*forbidden_public_core, *forbidden_eids_in_records):
+                assert bad not in ppv_txt, f"{bad} leaked in {ppv_path.name}"
+
+    # 2) Public HTML pages: Col1 present, Col2/Col3/Col4 strictly 0 pages, Col5 (mcp_public-only) retained on site HTML
+    html_files = sorted((out_dir / "public_site").rglob("*.html"))
+    assert html_files
+    col1_pages = 0
+    col5_pages = 0
+    for hp in html_files:
+        ht = hp.read_text(encoding="utf-8")
+        if c_col1 in ht:
+            col1_pages += 1
+        if c_col5 in ht:
+            col5_pages += 1
+        for bad_site in (c_col2, c_col3, c_col4):
+            assert bad_site not in ht, f"{bad_site} leaked in HTML page {hp}"
+    assert col1_pages >= 2, f"Expected Col1 public control on >=2 HTML pages, got {col1_pages}"
+    assert col5_pages >= 1, f"Expected Col5 (mcp_public-only revocation) retained on public_site HTML, got {col5_pages}"
+
+    # 3) PUBLIC_AUTH MCP across SQLite+overlay, pure-memory+overlay, and public-only shard loads
+    ds_ov_sql = KnowledgeDataset.from_sharded_dir(out_dir / "shards", load_internal_overlay=True, attestation_key=b"m" * 32)
+    ds_ov_mem = KnowledgeDataset.from_sharded_dir(out_dir / "shards", load_internal_overlay=True, attestation_key=b"m" * 32)
+    ds_ov_mem._runtime_sqlite_path = None
+    ds_pub_only = KnowledgeDataset.from_sharded_dir(out_dir / "shards", load_internal_overlay=False, attestation_key=b"m" * 32)
+
+    for mode_name, ds in (("ov_sql", ds_ov_sql), ("ov_mem", ds_ov_mem), ("pub_only", ds_pub_only)):
+        srv = TieredKnowledgeMCPServer(ds)
+        p2_pack = _call_jsonrpc(srv, "get_research_pack", {"subject": "PERS-281000000002", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+        p2_doss = _call_jsonrpc(srv, "get_person_dossier", {"person_uid": "PERS-281000000002", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+        p4_pack = _call_jsonrpc(srv, "get_research_pack", {"subject": "PERS-281000000004", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+        p4_doss = _call_jsonrpc(srv, "get_person_dossier", {"person_uid": "PERS-281000000004", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+        sz_pack = _call_jsonrpc(srv, "get_research_pack", {"subject": SZ_ORG, "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+        ev_ctrl = _call_jsonrpc(srv, "search_evidence", {"query": c_col1}, auth_context=PUBLIC_AUTH)
+        off_res = _call_jsonrpc(srv, "query_official_events", {"organization_id": SZ_ORG}, auth_context=PUBLIC_AUTH)
+        rost_res = _call_jsonrpc(srv, "get_club_roster", {"club": SZ_ORG, "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+        chg_res = _call_jsonrpc(srv, "list_changes", {"limit": 100}, auth_context=PUBLIC_AUTH)
+
+        assert c_col1 in json.dumps(p2_pack, ensure_ascii=False), f"Col1 missing in {mode_name} get_research_pack"
+        assert c_col1 in json.dumps(p2_doss, ensure_ascii=False), f"Col1 missing in {mode_name} get_person_dossier"
+        assert c_col1 in json.dumps(ev_ctrl, ensure_ascii=False), f"Col1 missing in {mode_name} search_evidence"
+        assert c_col1 in json.dumps(off_res, ensure_ascii=False), f"Col1 missing in {mode_name} query_official_events"
+
+        combined_pub_mcp = json.dumps(
+            [p2_pack, p2_doss, p4_pack, p4_doss, sz_pack, ev_ctrl, off_res, rost_res, chg_res],
+            ensure_ascii=False,
+        )
+        for bad in (*forbidden_public_core, *forbidden_eids_in_records):
+            assert bad not in combined_pub_mcp, f"{bad} leaked in PUBLIC_AUTH MCP ({mode_name})"
+        for bad_q in forbidden_public_core:
+            se_bad = _call_jsonrpc(srv, "search_evidence", {"query": bad_q}, auth_context=PUBLIC_AUTH)
+            assert se_bad.get("total_matches") == 0 and bad_q not in json.dumps([se_bad.get("matches"), se_bad.get("results")], ensure_ascii=False), f"{bad_q} leaked in PUBLIC_AUTH search_evidence ({mode_name})"
+
+    # 4) Authorized non-public tiers (MEDIA_AUTH / SCOUT_AUTH) with internal_overlay retain public-only-revoked notices
+    srv_ov = TieredKnowledgeMCPServer(ds_ov_sql)
+    for non_pub_auth in (MEDIA_AUTH, SCOUT_AUTH):
+        np_off = _call_jsonrpc(srv_ov, "query_official_events", {"organization_id": SZ_ORG}, auth_context=non_pub_auth)
+        np_txt = json.dumps(np_off, ensure_ascii=False)
+        for expected_eid in ("OFF-281-R4-COL1-CTRL", *forbidden_eids_in_records):
+            assert expected_eid in np_txt, f"{expected_eid} should remain accessible to {non_pub_auth.effective_tier}"
+
+
+def test_req281_r4_p0_01_pass2_dirty_cache_and_reload_shards_purge_newly_revoked_notices(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-P0-01 (Pass 2 dirty_cache & /internal/reload-shards): Newly applied row-level and external revocations on Pass 2 MUST invalidate dirty person/club cards and purge hot-reloaded PUBLIC_AUTH MCP."""
+    from cba_kb.club_sharding import ShardedHotReloadManager
+    from cba_kb.mcp_http import handle_mcp_http_request
+
+    seed_dir = _init_seed(tmp_path / "seed")
+    key_file = tmp_path / "r4_pass_attest.key"
+    key_file.write_bytes(b"p" * 32)
+    os.chmod(key_file, 0o600)
+    monkeypatch.setenv("CBA_KB_SHARD_ATTESTATION_KEY_FILE", str(key_file))
+    rt_dir = tmp_path / "runtime"
+    rt_dir.mkdir(parents=True)
+
+    c_keep = "CANARY_R4_PASS1_KEEP_PUBLIC_281"
+    c_row_rev = "CANARY_R4_PASS1_TO_ROW_REVOKE_281"
+    c_ext_site = "CANARY_R4_PASS1_TO_EXT_SITE_REVOKE_281"
+    c_ext_mcp = "CANARY_R4_PASS1_TO_EXT_MCP_REVOKE_281"
+
+    def _prepare_batch(dest: Path, *, pass_no: int) -> Path:
+        b_dir = _build_req281_batch(dest, release_id=f"rel-r4-pass-{pass_no}")
+        cp_p = b_dir / "operational_checkpoint.json"
+        cp_d = json.loads(cp_p.read_text(encoding="utf-8"))
+        cp_d["refreshed_at"] = f"2026-12-16T1{pass_no}:00:00Z"
+        _write_json(cp_p, cp_d)
+
+        def _ev(lbl: str) -> str:
+            raw_b = f"REQ-281 R4 hot-reload proof: {lbl}\n".encode("utf-8")
+            sha = hashlib.sha256(raw_b).hexdigest()
+            (b_dir / "evidence" / f"{sha}.txt").write_bytes(raw_b)
+            return sha
+
+        s_keep = _ev(c_keep)
+        s_row = _ev(c_row_rev)
+        s_site = _ev(c_ext_site)
+        s_mcp = _ev(c_ext_mcp)
+        s_ctrl = _ev("REQ-281 R4 pass2 revocation order")
+
+        off_rows = [
+            json.loads(ln)
+            for ln in (b_dir / "official_events.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        off_rows.extend(
+            [
+                {
+                    "schema": "cba-kb.official-event.v1",
+                    "event_id": "OFF-281-R4-P2-KEEP",
+                    "revision_id": "rev-1",
+                    "event_domain": "OFFICIAL_INJURY_REPORT",
+                    "season": SEASON_2627,
+                    "occurred_date": "2026-12-13",
+                    "known_time": "2026-12-13T14:00:00Z",
+                    "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+                    "authority_tier": "A",
+                    "title": f"保留公开通告 {c_keep}",
+                    "summary": f"保留公开摘要 {c_keep}",
+                    "source_url": "https://www.cbaleague.com/injury/r4-p2-keep",
+                    "raw_sha256": s_keep,
+                    "person_uids": ["PERS-281000000001"],
+                    "organization_ids": [SZ_ORG],
+                    "status": "ACTIVE",
+                    "visibility": "public_safe",
+                    "rights": {"public_export_allowed": True},
+                },
+                {
+                    "schema": "cba-kb.official-event.v1",
+                    "event_id": "OFF-281-R4-P2-ROW",
+                    "revision_id": "rev-2" if pass_no == 2 else "rev-1",
+                    "event_domain": "OFFICIAL_INJURY_REPORT",
+                    "season": SEASON_2627,
+                    "occurred_date": "2026-12-13",
+                    "known_time": "2026-12-13T14:10:00Z",
+                    "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+                    "authority_tier": "A",
+                    "title": f"待行级撤权通告 {c_row_rev}",
+                    "summary": f"待行级撤权摘要 {c_row_rev}",
+                    "source_url": "https://www.cbaleague.com/injury/r4-p2-row",
+                    "raw_sha256": s_row,
+                    "person_uids": ["PERS-281000000004"],
+                    "organization_ids": [SZ_ORG],
+                    "status": "ACTIVE",
+                    "visibility": "public_safe",
+                    **({"public_site_revoked": True} if pass_no == 2 else {}),
+                    "rights": {"public_export_allowed": True},
+                },
+                {
+                    "schema": "cba-kb.official-event.v1",
+                    "event_id": "OFF-281-R4-P2-EXT-SITE",
+                    "revision_id": "rev-1",
+                    "event_domain": "OFFICIAL_INJURY_REPORT",
+                    "season": SEASON_2627,
+                    "occurred_date": "2026-12-13",
+                    "known_time": "2026-12-13T14:20:00Z",
+                    "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+                    "authority_tier": "A",
+                    "title": f"待外部站点撤权通告 {c_ext_site}",
+                    "summary": f"待外部站点撤权摘要 {c_ext_site}",
+                    "source_url": "https://www.cbaleague.com/injury/r4-p2-ext-site",
+                    "raw_sha256": s_site,
+                    "person_uids": ["PERS-281000000002"],
+                    "organization_ids": [SZ_ORG],
+                    "status": "ACTIVE",
+                    "visibility": "public_safe",
+                    "rights": {"public_export_allowed": True},
+                },
+                {
+                    "schema": "cba-kb.official-event.v1",
+                    "event_id": "OFF-281-R4-P2-EXT-MCP",
+                    "revision_id": "rev-1",
+                    "event_domain": "OFFICIAL_INJURY_REPORT",
+                    "season": SEASON_2627,
+                    "occurred_date": "2026-12-13",
+                    "known_time": "2026-12-13T14:30:00Z",
+                    "epistemic_basis": "OFFICIAL_MEDICAL_NOTICE",
+                    "authority_tier": "A",
+                    "title": f"待外部MCP撤权通告 {c_ext_mcp}",
+                    "summary": f"待外部MCP撤权摘要 {c_ext_mcp}",
+                    "source_url": "https://www.cbaleague.com/injury/r4-p2-ext-mcp",
+                    "raw_sha256": s_mcp,
+                    "person_uids": ["PERS-281000000002"],
+                    "organization_ids": [SZ_ORG],
+                    "status": "ACTIVE",
+                    "visibility": "public_safe",
+                    "rights": {"public_export_allowed": True},
+                },
+            ]
+        )
+        _write_jsonl(b_dir / "official_events.jsonl", off_rows)
+
+        if pass_no == 2:
+            _write_jsonl(
+                b_dir / "public_rights_revocations.jsonl",
+                [
+                    {
+                        "schema": "cba-kb.public-rights-revocation.v1",
+                        "operation_id": "OP-R4-PASS2-SITE",
+                        "domain": "official_event",
+                        "record_id": "OFF-281-R4-P2-EXT-SITE",
+                        "organization_id": SZ_ORG,
+                        "channels": ["public_site"],
+                        "operated_at": "2026-12-14T15:00:00Z",
+                        "source_url": "https://records.req281.test/controls/r4-p2-site",
+                        "raw_sha256": s_ctrl,
+                    },
+                    {
+                        "schema": "cba-kb.public-rights-revocation.v1",
+                        "operation_id": "OP-R4-PASS2-MCP",
+                        "domain": "official_event",
+                        "record_id": "OFF-281-R4-P2-EXT-MCP",
+                        "organization_id": SZ_ORG,
+                        "channels": ["mcp_public"],
+                        "operated_at": "2026-12-14T15:05:00Z",
+                        "source_url": "https://records.req281.test/controls/r4-p2-mcp",
+                        "raw_sha256": s_ctrl,
+                    },
+                ],
+            )
+        _write_manifest(b_dir)
+        return b_dir
+
+    # Pass 1: all 4 notices are active & public
+    b1 = _prepare_batch(tmp_path / "b_pass1", pass_no=1)
+    out1 = rt_dir / "engine_gen_pass1"
+    instance_refresh.refresh_instance_shards(
+        b1,
+        out1,
+        history_dirs=[seed_dir],
+        reject_synthetic_stubs=False,
+        build_single_bundle=False,
+        attestation_key_file=key_file,
+    )
+    cur_link = rt_dir / "engine_current"
+    os.symlink(out1.name, cur_link)
+
+    reload_mgr = ShardedHotReloadManager(
+        shard_dir=cur_link / "shards",
+        reload_ttl_seconds=3600.0,
+        reject_synthetic_stubs=False,
+    )
+    live_srv = TieredKnowledgeMCPServer(reload_mgr.initial_load(), reload_manager=reload_mgr)
+    p1_p4 = _call_jsonrpc(live_srv, "get_research_pack", {"subject": "PERS-281000000004", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    p1_p2 = _call_jsonrpc(live_srv, "get_research_pack", {"subject": "PERS-281000000002", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    assert c_row_rev in json.dumps(p1_p4, ensure_ascii=False)
+    assert c_ext_site in json.dumps(p1_p2, ensure_ascii=False)
+    assert c_ext_mcp in json.dumps(p1_p2, ensure_ascii=False)
+
+    # Pass 2: revoke OFF-281-R4-P2-ROW (row-level), OFF-281-R4-P2-EXT-SITE (public_site), OFF-281-R4-P2-EXT-MCP (mcp_public)
+    b2 = _prepare_batch(tmp_path / "b_pass2", pass_no=2)
+    out2 = rt_dir / "engine_gen_pass2"
+    rcpt2 = instance_refresh.refresh_instance_shards(
+        b2,
+        out2,
+        history_dirs=[seed_dir],
+        previous_output_dir=out1,
+        reject_synthetic_stubs=False,
+        build_single_bundle=False,
+        attestation_key_file=key_file,
+    )
+    assert rcpt2.get("dirty_cache_reused_persons", 0) >= 1
+
+    hashes_1 = json.loads((out1 / "person_dirty_hashes.json").read_text(encoding="utf-8"))["hashes"]
+    hashes_2 = json.loads((out2 / "person_dirty_hashes.json").read_text(encoding="utf-8"))["hashes"]
+    assert hashes_1["PERS-281000000004"] != hashes_2["PERS-281000000004"], "Row-level revocation MUST invalidate person dirty hash"
+    assert hashes_1["PERS-281000000002"] != hashes_2["PERS-281000000002"], "External revocation MUST invalidate person dirty hash"
+    assert hashes_1["PERS-281000000003"] == hashes_2["PERS-281000000003"], "Untouched player MUST retain dirty hash"
+
+    # Pass 2 HTML: 0 hits for row-level public_site_revoked & external channels=["public_site"]
+    for hp in sorted((out2 / "public_site").rglob("*.html")):
+        ht = hp.read_text(encoding="utf-8")
+        assert c_row_rev not in ht, f"Pass 2 stale row-revoked notice remained in HTML {hp.name}"
+        assert c_ext_site not in ht, f"Pass 2 stale site-revoked notice remained in HTML {hp.name}"
+
+    # Pass 2 public tarballs (including changes_ledger.json & PPV): 0 hits for ALL 3 revoked canaries
+    for tgz in sorted((out2 / "shards").rglob("*.tar.gz")):
+        if tgz.name == "internal_overlay.tar.gz":
+            continue
+        with gzip.GzipFile(fileobj=io.BytesIO(tgz.read_bytes()), mode="rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r|") as tf:
+                for member in tf:
+                    if not member.isfile():
+                        continue
+                    fobj = tf.extractfile(member)
+                    assert fobj is not None
+                    mt = fobj.read().decode("utf-8", errors="ignore")
+                    for bad in (c_row_rev, c_ext_site, c_ext_mcp):
+                        assert bad not in mt, f"Pass 2 {bad} leaked in public shard {tgz.name}:{member.name}"
+
+    # Flip engine_current symlink & trigger POST /internal/reload-shards
+    tmp_link = rt_dir / "engine_current.next"
+    os.symlink(out2.name, tmp_link)
+    os.replace(tmp_link, cur_link)
+
+    status_code, _, body_b = handle_mcp_http_request(
+        "POST",
+        "/internal/reload-shards",
+        {"Authorization": "Bearer <ADMIN_RELOAD_CREDENTIAL>"},
+        b"{}",
+        server=live_srv,
+        reload_manager=reload_mgr,
+        admin_credential="<ADMIN_RELOAD_CREDENTIAL>",
+    )
+    assert status_code == 200
+    reload_payload = json.loads(body_b.decode("utf-8"))
+    assert reload_payload.get("reloaded") is True
+
+    # Live server after reload-shards MUST return 0 hits for all 3 revoked notices & retain c_keep
+    p2_p1 = _call_jsonrpc(live_srv, "get_research_pack", {"subject": "PERS-281000000001", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    p2_p2 = _call_jsonrpc(live_srv, "get_research_pack", {"subject": "PERS-281000000002", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    p2_p4 = _call_jsonrpc(live_srv, "get_research_pack", {"subject": "PERS-281000000004", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    p2_d4 = _call_jsonrpc(live_srv, "get_person_dossier", {"person_uid": "PERS-281000000004", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    p2_d2 = _call_jsonrpc(live_srv, "get_person_dossier", {"person_uid": "PERS-281000000002", "season": SEASON_2627}, auth_context=PUBLIC_AUTH)
+    p2_off = _call_jsonrpc(live_srv, "query_official_events", {"organization_id": SZ_ORG}, auth_context=PUBLIC_AUTH)
+    p2_chg = _call_jsonrpc(live_srv, "list_changes", {"limit": 100}, auth_context=PUBLIC_AUTH)
+
+    assert c_keep in json.dumps(p2_p1, ensure_ascii=False)
+    after_blob = json.dumps([p2_p1, p2_p2, p2_p4, p2_d4, p2_d2, p2_off, p2_chg], ensure_ascii=False)
+    for bad in (c_row_rev, c_ext_site, c_ext_mcp):
+        assert bad not in after_blob, f"{bad} leaked on hot-reloaded PUBLIC_AUTH MCP"
+        se_after = _call_jsonrpc(live_srv, "search_evidence", {"query": bad}, auth_context=PUBLIC_AUTH)
+        assert se_after.get("total_matches") == 0 and bad not in json.dumps([se_after.get("matches"), se_after.get("results")], ensure_ascii=False)
