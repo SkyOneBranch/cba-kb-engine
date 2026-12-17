@@ -627,9 +627,29 @@ def build_evidence_corpus_records(
             "paragraphs": paragraphs,
         }
 
-    for ev_row in official_events_rows or ():
-        if not isinstance(ev_row, Mapping):
+    from .official_events import propagate_latest_event_revocations
+
+    _prep_official_events: List[Dict[str, Any]] = []
+    for _er in official_events_rows or ():
+        if not isinstance(_er, Mapping):
             continue
+        _ed = dict(_er)
+        _eid0 = str(_ed.get("event_id") or "").strip()
+        _orgs0 = [str(x).strip() for x in (_ed.get("organization_ids") or ()) if str(x).strip()]
+        if _eid0 and any(_op_applies(op, "official_event", _eid0, _orgs0) for op in (deletions or ())):
+            _ed["deleted"] = True
+        _xchs = {
+            str(ch).strip()
+            for op in (revocations or ())
+            if _eid0 and _op_applies(op, "official_event", _eid0, _orgs0)
+            for ch in (op.get("channels") or ("public_site", "mcp_public"))
+            if str(ch).strip()
+        }
+        if _xchs:
+            _ed["revoked_channels"] = sorted({str(c).strip() for c in (_ed.get("revoked_channels") or ()) if str(c).strip()} | _xchs)
+        _prep_official_events.append(_ed)
+
+    for ev_row in propagate_latest_event_revocations(_prep_official_events):
         raw_sha = str(ev_row.get("raw_sha256") or "").strip().lower()
         ev_status_up = str(ev_row.get("status") or "ACTIVE").strip().upper()
         if ev_status_up != "ACTIVE" or ev_row.get("deleted") is True:
@@ -2134,6 +2154,9 @@ def build_changes_ledger(
             st_vis = raw_st_vis
         current_item_visibility[s_key] = st_vis
 
+    from .official_events import propagate_latest_event_revocations as _prop_ev_rev
+
+    current_official_events = _prop_ev_rev(current_official_events)
     cur_event_ids: Set[str] = set()
     for ev in current_official_events:
         if not isinstance(ev, Mapping):

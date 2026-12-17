@@ -7,7 +7,7 @@ import json
 import re
 import secrets
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timezone
 from urllib.parse import urlsplit
 
@@ -80,6 +80,40 @@ def _visible(row: dict, tier: str) -> bool:
     if tier in ("public", "club_media") and str(row.get("status") or "ACTIVE").strip().upper() != "ACTIVE":
         return False
     return _rights_visible(row, tier)
+
+
+def propagate_latest_event_revocations(rows: Sequence[Mapping]) -> list[dict]:
+    minimum, items = datetime.min.replace(tzinfo=timezone.utc), [dict(r) for r in (rows or ()) if isinstance(r, Mapping)]
+    by_eid, sup_by = defaultdict(list), defaultdict(set)
+    for r in items:
+        eid, sup = str(r.get("event_id") or "").strip(), str(r.get("supersedes_event_id") or "").strip()
+        if eid:
+            by_eid[eid].append(r)
+            if sup and sup != eid:
+                sup_by[sup].add(eid)
+    heads = {e: [x for x in g if (known_instant(x.get("known_time")) or minimum) == m] for e, g in by_eid.items() for m in (max((known_instant(x.get("known_time")) or minimum) for x in g),)}
+    for eid, grp in by_eid.items():
+        eff, q, seen = list(heads[eid]), list(sup_by.get(eid, ())), {eid}
+        while q:
+            cur = q.pop()
+            if cur not in seen:
+                seen.add(cur)
+                eff.extend(heads.get(cur, ()))
+                q.extend(sup_by.get(cur, ()))
+        deny_pub, allow_cm, is_del = not all(_visible(x, "public") for x in eff), all(_visible(x, "club_media") for x in eff), any(x.get("deleted") is True for x in eff)
+        chs = {str(c).strip() for x in eff for c in (*(x.get("revoked_channels") or ()), *((x.get("rights") if isinstance(x.get("rights"), Mapping) else {}).get("revoked_channels") or ())) if isinstance(c, str) and str(c).strip()}
+        p_rev = any(x.get("public_rights_revoked") is True or (isinstance(x.get("rights"), Mapping) and x["rights"].get("public_rights_revoked") is True) for x in eff)
+        s_rev = any(x.get("public_site_revoked") is True or (isinstance(x.get("rights"), Mapping) and x["rights"].get("public_site_revoked") is True) for x in eff)
+        chs |= ({"public_site", "mcp_public"} if p_rev else set()) | ({"public_site"} if s_rev else set())
+        bad_urs = next((u for x in eff for u in (str(x.get("usage_rights_stage") or (x.get("rights") if isinstance(x.get("rights"), Mapping) else {}).get("usage_rights_stage") or "").strip().upper(),) if u and u not in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED")), "")
+        for r in (grp if (deny_pub or chs) else ()):
+            rt = {k: v for k, v in (r.get("rights") if isinstance(r.get("rights"), Mapping) else {}).items() if allow_cm or k != "club_media_allowed"}
+            r_chs = sorted({str(c).strip() for c in (r.get("revoked_channels") or ()) if isinstance(c, str) and str(c).strip()} | chs)
+            r.update({**({"revoked_channels": r_chs} if r_chs else {}), **({"public_rights_revoked": True} if p_rev else {}), **({"public_site_revoked": True} if s_rev else {}), **({"deleted": True} if is_del else {})})
+            if deny_pub:
+                rt.update({"public_export_allowed": False, **({"club_media_allowed": True} if allow_cm and (p_rev or s_rev or bool(chs & {"public_site", "mcp_public"})) else {})})
+                r.update({"rights": rt, **({"public_export_allowed": False} if "public_export_allowed" in r else {}), **({"usage_rights_stage": bad_urs} if bad_urs else {}), **({"visibility": "club_media" if allow_cm else "internal_full"} if r.get("visibility") in ("public_safe", "club_media", None, "") else {})})
+    return items
 
 
 def _valid(row: dict, files: Mapping[str, bytes], validated_rows: frozenset[str]) -> bool:
