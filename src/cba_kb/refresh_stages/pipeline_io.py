@@ -599,6 +599,11 @@ def _finalize_pipeline_inputs_and_dispatch(ctx: Mapping[str, Any]) -> tuple[dict
             notices_by_person[uid].append(notice)
         for oid in notice["organization_ids"]:
             notices_by_org[oid].append(notice)
+    shared_notices = _base_ctx.get("shared_notices", notices)
+    shared_notices_by_org = defaultdict(list)
+    for s_notice in shared_notices:
+        for oid in s_notice["organization_ids"]:
+            shared_notices_by_org[oid].append(s_notice)
 
 
     _merged = dict(_base_ctx)

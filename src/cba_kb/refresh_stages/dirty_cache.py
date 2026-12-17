@@ -205,8 +205,10 @@ def compute_person_dirty_hash(
     card_citations: Optional[Sequence[Any]] = None,
     availability_status: Optional[Mapping[str, Any]] = None,
     annotated_injury_events: Optional[Sequence[Mapping[str, Any]]] = None,
+    person_notices: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> str:
     """Compute deterministic SHA-256 fingerprint of a person's refresh & cross-link display inputs."""
+    from ..identity_links import jsonl_bytes
     payload = {
         "person_uid": person_uid,
         "observed_until": observed_until,
@@ -229,6 +231,7 @@ def compute_person_dirty_hash(
         "roster_change_events": prebuckets.get("rce_by_uid", {}).get(person_uid, []),
         "injury_events": list(annotated_injury_events) if annotated_injury_events is not None else prebuckets.get("inj_by_uid", {}).get(person_uid, []),
         "availability_status": dict(availability_status or {}),
+        "person_notices_sha256": hashlib.sha256(jsonl_bytes(list(person_notices or ()))).hexdigest(),
         "resolver_decisions": prebuckets.get("decisions_by_uid", {}).get(person_uid, []),
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")

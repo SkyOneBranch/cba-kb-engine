@@ -395,8 +395,17 @@ def tier_can_access_doc(doc: Mapping[str, Any], tier: str) -> bool:
     explicit_allowed = _explicit_public_export_flag(doc)
     ep = str(doc.get("epistemic_status") or "").strip().upper()
     sk = str(doc.get("source_kind") or "").strip().lower()
+    rights_sub = doc.get("rights") if isinstance(doc.get("rights"), Mapping) else {}
+    rev_channels.update(str(ch).strip() for ch in (rights_sub.get("revoked_channels") or ()) if str(ch).strip())
     if tier == "public":
-        if "mcp_public" in rev_channels:
+        if "mcp_public" in rev_channels or "public_site" in rev_channels:
+            return False
+        if (
+            doc.get("public_rights_revoked") is True
+            or doc.get("public_site_revoked") is True
+            or rights_sub.get("public_rights_revoked") is True
+            or rights_sub.get("public_site_revoked") is True
+        ):
             return False
         if explicit_allowed is False:
             return False
@@ -621,12 +630,15 @@ def build_evidence_corpus_records(
     for ev_row in official_events_rows or ():
         if not isinstance(ev_row, Mapping):
             continue
-        if str(ev_row.get("status") or "ACTIVE").strip().upper() in ("WITHDRAWN", "DELETED", "RETRACTED") or ev_row.get("deleted") is True:
+        raw_sha = str(ev_row.get("raw_sha256") or "").strip().lower()
+        ev_status_up = str(ev_row.get("status") or "ACTIVE").strip().upper()
+        if ev_status_up != "ACTIVE" or ev_row.get("deleted") is True:
+            if raw_sha:
+                seen_shas.add(raw_sha)
             continue
         if _is_generated_briefing_record(ev_row):
-            raw_b_sha = str(ev_row.get("raw_sha256") or "").strip().lower()
-            if raw_b_sha:
-                seen_shas.add(raw_b_sha)
+            if raw_sha:
+                seen_shas.add(raw_sha)
             continue
         eid = str(ev_row.get("event_id") or "").strip()
         rev = str(ev_row.get("revision_id") or "1").strip()
@@ -634,17 +646,31 @@ def build_evidence_corpus_records(
             continue
         org_targets = [str(x).strip() for x in (ev_row.get("organization_ids") or ()) if str(x).strip()]
         if any(_op_applies(op, "official_event", eid, org_targets) for op in (deletions or ())):
+            if raw_sha:
+                seen_shas.add(raw_sha)
             continue
-        ev_revoked_chs = sorted({
+        ev_rights_obj = ev_row.get("rights") if isinstance(ev_row.get("rights"), Mapping) else {}
+        row_pub_rev = bool(ev_row.get("public_rights_revoked") is True or ev_rights_obj.get("public_rights_revoked") is True)
+        row_site_rev = bool(ev_row.get("public_site_revoked") is True or ev_rights_obj.get("public_site_revoked") is True)
+        ev_pre_rev_chs = {
+            str(c).strip()
+            for c in (*(ev_row.get("revoked_channels") or ()), *(ev_rights_obj.get("revoked_channels") or ()))
+            if str(c).strip()
+        }
+        if row_site_rev:
+            ev_pre_rev_chs.add("public_site")
+        if row_pub_rev:
+            ev_pre_rev_chs.update(("public_site", "mcp_public"))
+        ext_rev_chs = {
             str(ch).strip()
             for op in (revocations or ())
             if _op_applies(op, "official_event", eid, org_targets)
-            for ch in (op.get("channels") or ())
+            for ch in (op.get("channels") or ("public_site", "mcp_public"))
             if str(ch).strip()
-        })
-        mcp_revoked = "mcp_public" in ev_revoked_chs
+        }
+        all_revoked_chs = sorted(ev_pre_rev_chs | ext_rev_chs)
+        has_pub_rev = bool(row_pub_rev or row_site_rev or "mcp_public" in all_revoked_chs or "public_site" in all_revoked_chs)
         src_id = f"event:{eid}:{rev}"
-        raw_sha = str(ev_row.get("raw_sha256") or "").strip().lower()
         src_url = str(ev_row.get("source_url") or "").strip()
         parsed_u = urlsplit(src_url) if src_url else None
         valid_https_url = bool(parsed_u and parsed_u.scheme == "https" and parsed_u.hostname)
@@ -656,16 +682,15 @@ def build_evidence_corpus_records(
             )
         )
         raw_ev_vis = str(ev_row.get("visibility") or "").strip().lower()
+        ev_urs = str(ev_row.get("usage_rights_stage") or ev_rights_obj.get("usage_rights_stage") or "").strip().upper()
         vis = _doc_visibility(ev_row)
-        if mcp_revoked and vis == "internal_full" and raw_ev_vis in ("public_safe", "club_media"):
-            vis = raw_ev_vis
+        if has_pub_rev and vis == "internal_full" and raw_ev_vis in ("public_safe", "club_media"):
+            vis = "club_media"
         input_ep = _extract_input_epistemic(ev_row)
         if input_ep in _BLOCKED_PUBLIC_EPISTEMIC:
             ep_status = input_ep
-        elif str(ev_row.get("status") or "ACTIVE").strip().upper() == "WITHDRAWN":
-            ep_status = "INTERNAL_CLUE" if vis == "internal_full" else (input_ep or "FACT")
         else:
-            ep_status = input_ep or ("FACT" if vis == "public_safe" else "INTERNAL_CLUE")
+            ep_status = input_ep or ("FACT" if raw_ev_vis in ("public_safe", "club_media") else "INTERNAL_CLUE")
 
         paras: List[str] = []
         if raw_sha and raw_sha in ev_by_sha:
@@ -674,19 +699,23 @@ def build_evidence_corpus_records(
         if not paras:
             paras = [str(x).strip() for x in (ev_row.get("title"), ev_row.get("summary"), ev_row.get("details")) if x and str(x).strip()]
 
-        ev_rights_obj = ev_row.get("rights") if isinstance(ev_row.get("rights"), Mapping) else {}
-        ev_pre_rev_chs = {str(c).strip() for c in (ev_row.get("revoked_channels") or ()) if str(c).strip()}
+        explicit_rights_true = (
+            ev_rights_obj.get("public_export_allowed") is True
+            or (not ev_rights_obj and ev_row.get("public_export_allowed") is True)
+        )
         pub_allowed = bool(
-            vis == "public_safe"
-            and not mcp_revoked
-            and "public_site" not in ev_revoked_chs
-            and "mcp_public" not in ev_pre_rev_chs
-            and "public_site" not in ev_pre_rev_chs
+            ev_status_up == "ACTIVE"
+            and vis == "public_safe"
+            and raw_ev_vis == "public_safe"
+            and not has_pub_rev
             and ev_row.get("public_export_allowed") is not False
-            and ev_rights_obj.get("public_export_allowed") is not False
+            and explicit_rights_true
+            and (not ev_urs or ev_urs == "PUBLIC_QUOTE_ALLOWED")
             and orig_verified
             and ep_status not in _BLOCKED_PUBLIC_EPISTEMIC
         )
+        if not pub_allowed and vis == "public_safe":
+            vis = "club_media" if (has_pub_rev and raw_ev_vis in ("public_safe", "club_media")) else "internal_full"
         docs_by_id[src_id] = {
             "schema": "cba-kb.evidence-doc.v1",
             "source_id": src_id,
@@ -704,7 +733,10 @@ def build_evidence_corpus_records(
             "raw_sha256": raw_sha or None,
             "original_verified": orig_verified,
             "public_export_allowed": pub_allowed,
-            "revoked_channels": ev_revoked_chs,
+            "revoked_channels": all_revoked_chs,
+            **({"public_rights_revoked": True} if (row_pub_rev or "mcp_public" in all_revoked_chs) else {}),
+            **({"public_site_revoked": True} if (row_site_rev or "public_site" in all_revoked_chs) else {}),
+            **({"usage_rights_stage": ev_urs} if ev_urs else {}),
             "visibility": vis,
             "epistemic_status": ep_status,
             "organization_ids": org_targets,
@@ -2109,23 +2141,41 @@ def build_changes_ledger(
         eid = str(ev.get("event_id") or "").strip()
         if not eid:
             continue
-        cur_event_ids.add(eid)
         e_key = f"official_events:{eid}"
+        if str(ev.get("status") or "ACTIVE").strip().upper() != "ACTIVE" or ev.get("deleted") is True:
+            current_deleted_keys.add(e_key)
+            continue
+        cur_event_ids.add(eid)
         current_deleted_keys.discard(e_key)
         ev_orgs = [str(x).strip() for x in (ev.get("organization_ids") or ()) if str(x).strip()]
+        ev_rights_l = ev.get("rights") if isinstance(ev.get("rights"), Mapping) else {}
+        row_pub_r = bool(ev.get("public_rights_revoked") is True or ev_rights_l.get("public_rights_revoked") is True)
+        row_site_r = bool(ev.get("public_site_revoked") is True or ev_rights_l.get("public_site_revoked") is True)
         ev_rev_chs = {
+            str(c).strip()
+            for c in (*(ev.get("revoked_channels") or ()), *(ev_rights_l.get("revoked_channels") or ()))
+            if str(c).strip()
+        }
+        if row_site_r:
+            ev_rev_chs.add("public_site")
+        if row_pub_r:
+            ev_rev_chs.update(("public_site", "mcp_public"))
+        ev_rev_chs.update(
             str(ch).strip()
             for op in (revocations or ())
             if _op_applies(op, "official_event", eid, ev_orgs)
             for ch in (op.get("channels") or ("mcp_public", "public_site"))
             if str(ch).strip()
-        }
+        )
         if ev_rev_chs:
             current_revoked_channels.setdefault(e_key, set()).update(ev_rev_chs)
         raw_ev_vis = str(ev.get("visibility") or "").strip().lower()
         ev_vis = _doc_visibility(ev)
-        if "mcp_public" in ev_rev_chs and ev_vis == "internal_full" and raw_ev_vis in ("public_safe", "club_media"):
-            ev_vis = raw_ev_vis
+        has_pub_ch_rev = bool(row_pub_r or row_site_r or "mcp_public" in ev_rev_chs or "public_site" in ev_rev_chs)
+        if has_pub_ch_rev:
+            ev_vis = "club_media" if (raw_ev_vis in ("public_safe", "club_media") and "club_media" not in ev_rev_chs) else "internal_full"
+        elif ev_vis == "public_safe" and ev_rights_l.get("public_export_allowed") is not True and ev.get("public_export_allowed") is not True:
+            ev_vis = "internal_full"
         current_item_visibility[e_key] = ev_vis
 
     cur_master_keys: Set[str] = {
@@ -2284,6 +2334,8 @@ def build_changes_ledger(
 
         for ev in current_official_events:
             if not isinstance(ev, Mapping):
+                continue
+            if str(ev.get("status") or "ACTIVE").strip().upper() != "ACTIVE" or ev.get("deleted") is True:
                 continue
             eid = str(ev.get("event_id") or "").strip()
             rev = str(ev.get("revision_id") or "").strip()
@@ -2859,7 +2911,7 @@ def query_changes_ledger(
         rev_chs: Set[str] = set(ledger_revoked.get(i_key, ()))
         for o in i_orgs:
             rev_chs.update(ledger_revoked.get(f"org:{i_dom}:{o}", ()))
-        if tier == "public" and "mcp_public" in rev_chs:
+        if tier == "public" and ("mcp_public" in rev_chs or "public_site" in rev_chs):
             return False
         if tier == "club_media" and "club_media" in rev_chs:
             return False

@@ -254,35 +254,47 @@ def _build_refresh_output(
 
     identity_links, _raw_public_notices = _verified_notices(staging, source=source, history=history)
     from ..mcp_domains.availability_and_injuries import _injury_op_matches
-    if (staging / "official_events.jsonl").is_file() and (deletions or revocations):
+    if (staging / "official_events.jsonl").is_file():
         _orig_off_rows = _parse_json_or_jsonl_bytes((staging / "official_events.jsonl").read_bytes())
         _clean_off_rows: List[Dict[str, Any]] = []
         _added_fps: List[str] = []
-        _orig_fps = set()
         _rcpt_p = staging / EVIDENCE_RECEIPT
-        if _rcpt_p.is_file():
-            try:
-                _orig_fps = set(json.loads(_rcpt_p.read_bytes()))
-            except Exception:
-                _orig_fps = set()
+        _orig_fps = set(json.loads(_rcpt_p.read_bytes())) if _rcpt_p.is_file() else set()
+        _mutated_any = False
         for _orow in _orig_off_rows:
             if not isinstance(_orow, Mapping):
                 continue
-            if any(_injury_op_matches(_op, _orow) for _op in (deletions or ()) if isinstance(_op, Mapping)):
+            if _orow.get("deleted") is True or any(_injury_op_matches(_op, _orow) for _op in (deletions or ()) if isinstance(_op, Mapping)):
+                _mutated_any = True
                 continue
-            _rev_chs_off = {
+            _or_rights = dict(_orow.get("rights") or {}) if isinstance(_orow.get("rights"), Mapping) else {}
+            _orig_pub_ok = (_orow.get("public_export_allowed") is not False) and (_or_rights.get("public_export_allowed") is True)
+            _r_pub_rev = bool(_orow.get("public_rights_revoked") is True or _or_rights.get("public_rights_revoked") is True)
+            _r_site_rev = bool(_orow.get("public_site_revoked") is True or _or_rights.get("public_site_revoked") is True)
+            _rev_chs_off = {str(c).strip() for c in (*(_orow.get("revoked_channels") or ()), *(_or_rights.get("revoked_channels") or ())) if str(c).strip()}
+            if _r_site_rev:
+                _rev_chs_off.add("public_site")
+            if _r_pub_rev:
+                _rev_chs_off.update(("public_site", "mcp_public"))
+            _rev_chs_off.update(
                 str(_ch).strip()
                 for _op in (revocations or ())
                 if isinstance(_op, Mapping) and _injury_op_matches(_op, _orow)
                 for _ch in (_op.get("channels") or ("public_site", "mcp_public"))
                 if str(_ch).strip()
-            }
-            if _rev_chs_off:
+            )
+            if _rev_chs_off and ("public_site" in _rev_chs_off or "mcp_public" in _rev_chs_off):
+                _mutated_any = True
                 _mut_off = dict(_orow)
-                _mut_rights = dict(_mut_off.get("rights") or {}) if isinstance(_mut_off.get("rights"), Mapping) else {}
-                _mut_rights["public_export_allowed"] = False
-                _mut_off["rights"] = _mut_rights
+                if _orig_pub_ok and "club_media" not in _rev_chs_off:
+                    _or_rights["club_media_allowed"] = True
+                _or_rights["public_export_allowed"] = False
+                _mut_off["rights"] = _or_rights
                 _mut_off["revoked_channels"] = sorted(_rev_chs_off)
+                if "public_site" in _rev_chs_off:
+                    _mut_off["public_site_revoked"] = True
+                if "mcp_public" in _rev_chs_off:
+                    _mut_off["public_rights_revoked"] = True
                 if _mut_off.get("visibility") == "public_safe":
                     _mut_off["visibility"] = "club_media"
                 if evidence_row_fingerprint(_orow) in _orig_fps:
@@ -292,16 +304,16 @@ def _build_refresh_output(
                 _clean_off_rows.append(dict(_orow))
         if _added_fps and _rcpt_p.is_file():
             atomic(_rcpt_p, json.dumps(sorted(_orig_fps | set(_added_fps))).encode("utf-8"))
-        atomic(staging / "official_events.jsonl", jsonl_bytes(_clean_off_rows))
+        if _mutated_any:
+            atomic(staging / "official_events.jsonl", jsonl_bytes(_clean_off_rows))
     notices = [
-        _n
-        for _n in _raw_public_notices
+        _n for _n in _raw_public_notices
         if not any(_injury_op_matches(_op, _n) for _op in (deletions or ()) if isinstance(_op, Mapping))
-        and not any(
-            ("public_site" in (_op.get("channels") or ("public_site",))) and _injury_op_matches(_op, _n)
-            for _op in (revocations or ())
-            if isinstance(_op, Mapping)
-        )
+        and not any(("public_site" in (_op.get("channels") or ("public_site",))) and _injury_op_matches(_op, _n) for _op in (revocations or ()) if isinstance(_op, Mapping))
+    ]
+    shared_notices = [
+        _n for _n in notices
+        if not any(("mcp_public" in (_op.get("channels") or ("mcp_public",))) and _injury_op_matches(_op, _n) for _op in (revocations or ()) if isinstance(_op, Mapping))
     ]
 
     # Story rights are applied independently to the two public surfaces.

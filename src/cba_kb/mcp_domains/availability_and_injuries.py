@@ -155,16 +155,23 @@ def _normalize_injury_visibility_and_rights(raw: Mapping[str, Any]) -> Tuple[str
     raw_vis = str(raw.get("visibility") or "").strip().lower()
     rights = raw.get("rights") if isinstance(raw.get("rights"), Mapping) else {}
     vpol = raw.get("visibility_policy") if isinstance(raw.get("visibility_policy"), Mapping) else {}
-    urs = str(raw.get("usage_rights_stage") or "").strip().upper() or None
+    urs = str(raw.get("usage_rights_stage") or rights.get("usage_rights_stage") or "").strip().upper() or None
     ep_st = str(raw.get("epistemic_status") or "").strip().upper()
     sens = str(raw.get("sensitivity_domain") or "").strip().lower()
-    rev_chs = sorted({
+    rev_set = {
         str(ch).strip()
-        for ch in (raw.get("revoked_channels") or ())
+        for ch in (*(raw.get("revoked_channels") or ()), *(rights.get("revoked_channels") or ()))
         if isinstance(ch, str) and str(ch).strip()
-    })
-    pub_revoked = bool(raw.get("public_rights_revoked") is True or "mcp_public" in rev_chs)
-    site_revoked = bool(raw.get("public_site_revoked") is True or "public_site" in rev_chs)
+    }
+    row_pub_rev = bool(raw.get("public_rights_revoked") is True or rights.get("public_rights_revoked") is True)
+    row_site_rev = bool(raw.get("public_site_revoked") is True or rights.get("public_site_revoked") is True)
+    if row_site_rev:
+        rev_set.add("public_site")
+    if row_pub_rev:
+        rev_set.update(("public_site", "mcp_public"))
+    rev_chs = sorted(rev_set)
+    pub_revoked = bool(row_pub_rev or "mcp_public" in rev_set)
+    site_revoked = bool(row_site_rev or "public_site" in rev_set)
 
     explicit_denied = (
         raw.get("public_export_allowed") is False
@@ -257,6 +264,11 @@ def _normalize_single_injury_row(
         basis = "TIER_AB_MEDIA_REPORT"
 
     vis, urs, pub_allowed, rev_chs, pub_revoked = _normalize_injury_visibility_and_rights(raw)
+    if is_official_tbl and pub_allowed:
+        _r_off = raw.get("rights") if isinstance(raw.get("rights"), Mapping) else {}
+        if _r_off.get("public_export_allowed") is not True and raw.get("public_export_allowed") is not True:
+            pub_allowed = False
+            vis = "club_media" if vis == "club_media" else "internal_full"
     summary_zh = txt_raw[:160]
     out: Dict[str, Any] = {
         "event_id": eid,
@@ -967,6 +979,22 @@ def build_orthogonal_pack_for_dataset(
         vis = str(doc.get("visibility") or "public_safe").strip().lower()
         urs = str(doc.get("usage_rights_stage") or "").strip().upper()
         if not allow_internal:
+            if tier == "public":
+                rev_chs_doc = {str(c).strip() for c in (doc.get("revoked_channels") or ()) if str(c).strip()}
+                rights_doc = doc.get("rights") if isinstance(doc.get("rights"), Mapping) else {}
+                rev_chs_doc.update(str(c).strip() for c in (rights_doc.get("revoked_channels") or ()) if str(c).strip())
+                if (
+                    doc.get("public_rights_revoked") is True
+                    or doc.get("public_site_revoked") is True
+                    or rights_doc.get("public_rights_revoked") is True
+                    or rights_doc.get("public_site_revoked") is True
+                    or "mcp_public" in rev_chs_doc
+                    or "public_site" in rev_chs_doc
+                    or urs in ("INTERNAL_MODEL_ALLOWED", "INTERNAL_ONLY")
+                    or ((doc.get("public_export_allowed") is False or rights_doc.get("public_export_allowed") is False) and urs not in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED", "METADATA_LINK_ONLY"))
+                    or (vis != "public_safe" and urs not in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED", "METADATA_LINK_ONLY"))
+                ):
+                    continue
             if not _doc_allowed_for_low_tier(doc):
                 continue
             if vis == "internal_full" and urs not in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED", "METADATA_LINK_ONLY"):
