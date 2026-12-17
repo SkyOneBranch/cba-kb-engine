@@ -25,6 +25,7 @@ def build_person_prebuckets(
     withheld_anomalies: Sequence[Mapping[str, Any]] = (),
     external_entity_ids: Sequence[Mapping[str, Any]] = (),
     roster_change_events: Sequence[Mapping[str, Any]] = (),
+    injury_events: Sequence[Mapping[str, Any]] = (),
     resolver_decisions: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Build O(M) one-pass by_person_uid and by_name memory dictionaries before the person loop."""
@@ -129,11 +130,25 @@ def build_person_prebuckets(
         "ext_ids_by_uid": ext_ids_by_uid,
         "rce_by_uid": rce_by_uid,
         "rce_by_org": rce_by_org,
+        "inj_by_uid": _group_injury_by_key(injury_events, "person_uid"),
+        "inj_by_org": _group_injury_by_key(injury_events, "organization_id"),
         "decisions_by_uid": {
             uid_d: rows_d
             for uid_d, rows_d in _group_decisions_by_uid(resolver_decisions).items()
         },
     }
+
+
+def _group_injury_by_key(injury_events: Sequence[Mapping[str, Any]], key: str) -> Dict[str, List[Dict[str, Any]]]:
+    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in injury_events or ():
+        if not isinstance(row, Mapping):
+            continue
+        val = row.get(key)
+        sval = str(val).strip() if val is not None and str(val).strip() else ""
+        if sval:
+            grouped[sval].append(dict(row))
+    return grouped
 
 
 def _group_decisions_by_uid(resolver_decisions: Sequence[Mapping[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
@@ -188,8 +203,12 @@ def compute_person_dirty_hash(
     site_display_digest: str = "",
     card_markdown: str = "",
     card_citations: Optional[Sequence[Any]] = None,
+    availability_status: Optional[Mapping[str, Any]] = None,
+    annotated_injury_events: Optional[Sequence[Mapping[str, Any]]] = None,
+    person_notices: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> str:
     """Compute deterministic SHA-256 fingerprint of a person's refresh & cross-link display inputs."""
+    from ..identity_links import jsonl_bytes
     payload = {
         "person_uid": person_uid,
         "observed_until": observed_until,
@@ -210,6 +229,9 @@ def compute_person_dirty_hash(
         "anomalies": prebuckets.get("anomalies_by_uid", {}).get(person_uid, []),
         "external_entity_ids": prebuckets.get("ext_ids_by_uid", {}).get(person_uid, {}),
         "roster_change_events": prebuckets.get("rce_by_uid", {}).get(person_uid, []),
+        "injury_events": list(annotated_injury_events) if annotated_injury_events is not None else prebuckets.get("inj_by_uid", {}).get(person_uid, []),
+        "availability_status": dict(availability_status or {}),
+        "person_notices_sha256": hashlib.sha256(jsonl_bytes(list(person_notices or ()))).hexdigest(),
         "resolver_decisions": prebuckets.get("decisions_by_uid", {}).get(person_uid, []),
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
@@ -392,6 +414,172 @@ def stage_v31_optional_inputs(
     return (ext_rows, rce_rows, cross_gl, len(cross_gl) > 0)
 
 
+def stage_v33_injury_events(
+    files: Mapping[str, bytes],
+    notices: Sequence[Mapping[str, Any]],
+    staging_dir: Path,
+    *,
+    revocations: Sequence[Mapping[str, Any]] = (),
+    deletions: Sequence[Mapping[str, Any]] = (),
+    person_orgs_by_uid: Optional[Mapping[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """Fuse injury_availability_events.jsonl + official_events notices, apply controls, and stage."""
+    from ..mcp_domains.availability_and_injuries import (
+        fuse_injury_and_official_events,
+        injury_event_visible_to_tier,
+        project_injury_event_for_tier,
+    )
+
+    raw_inj: List[Dict[str, Any]] = []
+    has_v33_ext = False
+    if "injury_availability_events.jsonl" in files:
+        raw_inj = _parse_jsonl_bytes(files["injury_availability_events.jsonl"])
+        has_v33_ext = True
+    off_rows: List[Mapping[str, Any]] = list(notices or ())
+    if (staging_dir / "official_events.jsonl").is_file():
+        staged_off = _parse_jsonl_bytes((staging_dir / "official_events.jsonl").read_bytes())
+        pub_ids = {str(n.get("event_id") or "") for n in (notices or ()) if isinstance(n, Mapping)}
+        merged_off: List[Dict[str, Any]] = []
+        for s_row in staged_off:
+            rc = dict(s_row)
+            if str(rc.get("event_id") or "") in pub_ids:
+                rc.setdefault("visibility", "public_safe")
+            else:
+                if rc.get("visibility") in (None, "", "public_safe"):
+                    rc["visibility"] = "internal_full"
+                rc["public_export_allowed"] = False
+            merged_off.append(rc)
+        off_rows = merged_off
+    org_map = {str(k): set(v) for k, v in (person_orgs_by_uid or {}).items()} if person_orgs_by_uid else None
+    fused = fuse_injury_and_official_events(
+        raw_inj,
+        off_rows,
+        revocations=revocations,
+        deletions=deletions,
+        person_orgs_by_uid=org_map,
+    )
+    if fused:
+        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in fused).encode("utf-8")
+        (staging_dir / "injury_availability_events.jsonl").write_bytes(payload)
+    elif has_v33_ext:
+        (staging_dir / "injury_availability_events.jsonl").write_bytes(b"")
+    public_site_rows = [
+        project_injury_event_for_tier(r, "public")
+        for r in fused
+        if injury_event_visible_to_tier(r, "public", surface="public_site")
+    ]
+    return (fused, public_site_rows, has_v33_ext)
+
+
+def annotate_person_injury_events_for_projection(
+    events: Sequence[Mapping[str, Any]],
+    played_games: Sequence[Mapping[str, Any]],
+    observed_until: Optional[str],
+    *,
+    match_results: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    from ..mcp_domains.availability_and_injuries import (
+        annotate_injury_events_with_appearances,
+        injury_event_visible_to_tier,
+        parse_iso_ymd_strict,
+        project_injury_event_for_tier,
+    )
+
+    pub_events = [
+        project_injury_event_for_tier(e, "public")
+        for e in (events or ())
+        if isinstance(e, Mapping) and injury_event_visible_to_tier(e, "public", surface="public_site")
+    ]
+    annotated, _, _ = annotate_injury_events_with_appearances(
+        pub_events,
+        played_games,
+        as_of_ymd=parse_iso_ymd_strict(observed_until),
+        match_results=match_results,
+    )
+    return annotated
+
+
+class _RefreshAvailabilityProxy:
+    def __init__(
+        self,
+        by_person_uid: Mapping[str, Any],
+        roster_change_events: Sequence[Mapping[str, Any]],
+        master_rows: Sequence[Mapping[str, Any]],
+        roster_ledger: Sequence[Mapping[str, Any]],
+    ) -> None:
+        self.by_person_uid = by_person_uid
+        self.roster_change_events = roster_change_events
+        self.master_rows = master_rows
+        self.roster_ledger = roster_ledger
+
+
+def compute_public_person_availability_and_injuries(
+    person_uid: str,
+    *,
+    person_record: Optional[Mapping[str, Any]],
+    prebuckets: Mapping[str, Any],
+    public_match_results: Sequence[Mapping[str, Any]],
+    organizations: Sequence[Mapping[str, Any]],
+    roster_ledger: Sequence[Mapping[str, Any]],
+    checkpoint_target_season: Optional[str],
+    observed_until: Optional[str],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Compute 11-key availability_status & annotated public injury_events homologously for HTML & PPV."""
+    from ..game_analytics import compute_player_form
+    from ..mcp_domains.availability_and_injuries import (
+        parse_iso_ymd_strict,
+        resolve_player_club_and_tenure_intervals,
+    )
+
+    uid = str(person_uid or "").strip()
+    eff_season = str(checkpoint_target_season or "").strip() or None
+    obs_ymd = parse_iso_ymd_strict(observed_until)
+    p_games = list(prebuckets.get("games_by_uid", {}).get(uid, ()))
+    p_rce = list(prebuckets.get("rce_by_uid", {}).get(uid, ()))
+    p_master = list(prebuckets.get("master_by_uid", {}).get(uid, ()))
+    p_roster = [r for r in (roster_ledger or ()) if isinstance(r, Mapping) and str(r.get("person_uid") or "").strip() == uid]
+
+    proxy = _RefreshAvailabilityProxy(
+        by_person_uid={uid: dict(person_record or {})},
+        roster_change_events=p_rce,
+        master_rows=p_master,
+        roster_ledger=p_roster,
+    )
+    club_id, join_date, tenure_intervals = resolve_player_club_and_tenure_intervals(
+        proxy,
+        uid,
+        season=eff_season,
+        as_of_ymd=obs_ymd,
+    )
+    raw_inj = list(prebuckets.get("inj_by_uid", {}).get(uid, ()))
+    if eff_season:
+        raw_inj = [
+            e for e in raw_inj
+            if not str(e.get("season") or "").strip() or str(e.get("season") or "").strip() == eff_season
+        ]
+    annotated_inj = annotate_person_injury_events_for_projection(
+        raw_inj,
+        p_games,
+        observed_until,
+        match_results=public_match_results,
+    )
+    form = compute_player_form(
+        uid,
+        game_logs=p_games,
+        match_results=public_match_results,
+        organizations=organizations,
+        season=eff_season,
+        as_of=observed_until,
+        window_games=5,
+        club_id=club_id,
+        join_date=join_date,
+        tenure_intervals=tenure_intervals,
+        injury_events=annotated_inj,
+        reference_date=observed_until,
+    )
+    return (dict(form.get("availability_status") or {}), annotated_inj)
+
+
 def finalize_runtime_sqlite_and_manifest(
     out_dir: Path,
     shards_dir: Path,
@@ -402,6 +590,7 @@ def finalize_runtime_sqlite_and_manifest(
     roster_events: Sequence[Mapping[str, Any]],
     season_stats: Sequence[Mapping[str, Any]] = (),
     external_entity_ids: Sequence[Mapping[str, Any]] = (),
+    injury_events: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Build immutable runtime_index.sqlite3 in out_dir and record its SHA-256 in shard_manifest.json."""
     from ..club_sharding import _attestation
@@ -415,6 +604,7 @@ def finalize_runtime_sqlite_and_manifest(
         roster_events=roster_events,
         season_stats=season_stats,
         external_entity_ids=external_entity_ids,
+        injury_events=injury_events,
     )
     manifest_path = shards_dir / "shard_manifest.json"
     if manifest_path.is_file():

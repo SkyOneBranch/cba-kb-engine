@@ -138,6 +138,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     identity_registry, bio_profiles, overseas_tenures, youth_tenures = _u['identity_registry'], _u['bio_profiles'], _u['overseas_tenures'], _u['youth_tenures']
     social_profiles_doc, social_posts, stories, shard_stories, story_count = _u['social_profiles_doc'], _u['social_posts'], _u['stories'], _u['shard_stories'], _u['story_count']
     notices, notices_by_person, notices_by_org = _u['notices'], _u['notices_by_person'], _u['notices_by_org']
+    shared_notices = _u.get('shared_notices', notices)
+    shared_notices_by_org = _u.get('shared_notices_by_org', notices_by_org)
     match_results_list, public_match_results, public_combine_rows, withheld_anomalies_all = _u['match_results_list'], _u['public_match_results'], _u['public_combine_rows'], _u['withheld_anomalies_all']
     managed_registrations, historic_uids_by_org, seed_uids, retired = _u['managed_registrations'], _u['historic_uids_by_org'], _u['seed_uids'], _u['retired']
     _effective_roster_ledger, _person_state_by_uid, _bio_reported_clubs, _player_uids_evidence = _u['_effective_roster_ledger'], _u['_person_state_by_uid'], _u['_bio_reported_clubs'], _u['_player_uids_evidence']
@@ -154,11 +156,15 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     norm_season, norm_games = _u['norm_season'], _u['norm_games']
     del _u
     from .dirty_cache import (
-        build_person_prebuckets, build_site_display_digest, collect_reusable_person_html, compute_person_dirty_hash,
+        build_person_prebuckets, build_site_display_digest, collect_reusable_person_html,
+        compute_person_dirty_hash, compute_public_person_availability_and_injuries,
         finalize_runtime_sqlite_and_manifest, load_previous_dirty_hashes, resolve_public_birth_date,
-        save_dirty_hashes, stage_v31_optional_inputs,
+        save_dirty_hashes, stage_v31_optional_inputs, stage_v33_injury_events,
     )
     _ext_id_rows, _rce_rows, _cross_season_gl, _has_cross_gl_backfill = stage_v31_optional_inputs(files, staging)
+    _inj_rows, _pub_site_inj_rows, _has_v33_inj_ext = stage_v33_injury_events(
+        files, shared_notices, staging, revocations=revocations, deletions=deletions, person_orgs_by_uid=pre_revocation_person_orgs,
+    )
     if _cross_season_gl:
         from ..mcp_domains.stats_bridge import _normalize_and_bridge_stats_records, deduplicate_game_log_rows
 
@@ -246,7 +252,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         master_rows=master_rows, public_games=public_games, public_stats=public_stats,
         stories=stories, social_posts=social_posts, withheld_anomalies=withheld_anomalies_all,
         external_entity_ids=_ext_id_rows, roster_change_events=_rce_rows,
-        resolver_decisions=_staged_rdec,
+        injury_events=_pub_site_inj_rows, resolver_decisions=_staged_rdec,
     )
     _prev_dir_for_cache = ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else (previous if previous.is_dir() else None)
     _prev_dirty_hashes = load_previous_dirty_hashes(_prev_dir_for_cache)
@@ -347,11 +353,20 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 pcard["external_entity_ids"] = dict(_prebuckets["ext_ids_by_uid"][_built_uid])
             if _built_uid in _prebuckets["rce_by_uid"]:
                 pcard["roster_change_events"] = list(_prebuckets["rce_by_uid"][_built_uid])
+            _p_avail, _p_inj = compute_public_person_availability_and_injuries(
+                _built_uid, person_record=registry_by_uid.get(_built_uid), prebuckets=_prebuckets,
+                public_match_results=public_match_results, organizations=organizations,
+                roster_ledger=_effective_roster_ledger, checkpoint_target_season=checkpoint.get("target_season"),
+                observed_until=observed_until,
+            )
+            pcard["availability_status"] = _p_avail
+            pcard["injury_events"] = _p_inj
             _cur_dirty_hashes[_built_uid] = compute_person_dirty_hash(
                 _built_uid, person_record=registry_by_uid.get(_built_uid), bio_profile=_bio_rec,
                 prebuckets=_prebuckets, observed_until=observed_until, target_season=target_season,
                 site_display_digest=_site_display_digest, card_markdown=str(pcard.get("markdown") or ""),
-                card_citations=pcard.get("citations"),
+                card_citations=pcard.get("citations"), availability_status=_p_avail, annotated_injury_events=_p_inj,
+                person_notices=notices_by_person.get(_built_uid, ()),
             )
         all_person_cards.append(pcard)
 
@@ -496,6 +511,8 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             game_logs=public_games,
             organizations=organizations,
         )
+        _shared_club_probe = {"markdown": str(club_card.get("markdown") or "")}
+        _append_notices(_shared_club_probe, shared_notices_by_org.get(oid, []))
         _append_notices(club_card, notices_by_org.get(oid, []))
         org_tokens = club_tokens_by_oid[oid]
         departed_uids: set[str] = set()
@@ -544,6 +561,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             club_card["roster_change_events"] = list(_prebuckets["rce_by_org"][oid])
         club_entries.append({
             "club_card": club_card,
+            "shared_markdown": _shared_club_probe["markdown"],
             "org_slug": oid.lower(),
             "active_person_uids": sorted(active_uids),
             "historical_person_uids": sorted(historic_uids_by_org[oid] - active_uids),
@@ -658,9 +676,18 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                         "reason": "TEN_YEAR_IDENTITY_REVOKED",
                     }
                 )
+    from ..official_events import _visible as _off_ev_visible
+    row_revoked_event_disposals: List[Dict[str, Any]] = []
+    if (staging / "official_events.jsonl").is_file():
+        for _ev_r in _parse_json_or_jsonl_bytes((staging / "official_events.jsonl").read_bytes()):
+            if isinstance(_ev_r, Mapping) and _ev_r.get("event_id") and not _off_ev_visible(dict(_ev_r), "public"):
+                _rsn = "OFFICIAL_EVENT_WITHDRAWN" if str(_ev_r.get("status") or "ACTIVE").strip().upper() != "ACTIVE" else "PUBLIC_RIGHTS_REVOKED"
+                for _eoid in (_ev_r.get("organization_ids") or ()):
+                    if _eoid and str(_eoid).strip():
+                        row_revoked_event_disposals.append({"domain": "official_event", "record_id": str(_ev_r["event_id"]).strip(), "organization_id": str(_eoid).strip(), "reason": _rsn})
     dispositions = audit_content(
         previous, inventory, pages, audit_merges, revocations,
-        [*deletions, *registration_transitions, *revoked_person_disposals],
+        [*deletions, *registration_transitions, *revoked_person_disposals, *row_revoked_event_disposals],
         legacy_inventory=legacy_inventory,
     )
     _run_wiki_ratchet_gates(
@@ -829,6 +856,21 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             "combine_metrics": [],
             "external_entity_ids": {} if is_grass else dict(_prebuckets["ext_ids_by_uid"].get(uid) or {}),
             "roster_change_events": [] if is_grass else list(_prebuckets["rce_by_uid"].get(uid) or ()),
+            **(
+                {"availability_status": None, "injury_events": []}
+                if is_grass
+                else dict(
+                    zip(
+                        ("availability_status", "injury_events"),
+                        compute_public_person_availability_and_injuries(
+                            uid, person_record=p, prebuckets=_prebuckets,
+                            public_match_results=public_match_results, organizations=organizations,
+                            roster_ledger=_effective_roster_ledger, checkpoint_target_season=checkpoint.get("target_season"),
+                            observed_until=observed_until,
+                        ),
+                    )
+                )
+            ),
         }
 
     projected_persons = tuple(
@@ -864,7 +906,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         str((ce.get("club_card") or {}).get("organization_id") or ""): {
             "organization_id": (ce.get("club_card") or {}).get("organization_id"),
             "club": (ce.get("club_card") or {}).get("club"),
-            "markdown": (ce.get("club_card") or {}).get("markdown"),
+            "markdown": ce.get("shared_markdown", (ce.get("club_card") or {}).get("markdown")),
             "active_person_uids": ce.get("active_person_uids") or [],
         }
         for ce in club_entries
@@ -887,7 +929,11 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     _existing_cp = _read_json_if_exists(_cp_path, {})
     if isinstance(_existing_cp, dict):
         _cp_doc.update(_existing_cp)
-    _cp_doc["release_id"] = str(_cp_doc.get("release_id") or generation_id or "v2.6.1-1")
+    from .. import __version__ as _pkg_ver_cp
+    _raw_cp_rel = str(_cp_doc.get("release_id") or "").strip()
+    _cp_doc["release_id"] = _raw_cp_rel if (_raw_cp_rel and _raw_cp_rel.lower() != "unknown") else f"v{_pkg_ver_cp}"
+    if _has_v33_inj_ext:
+        _cp_doc["has_v33_injury_extension"] = True
     _resolved_commit = str(_cp_doc.get("code_commit") or os.environ.get("CBA_KB_CODE_COMMIT") or "").strip()
     if not _resolved_commit or _resolved_commit == "unknown":
         try:

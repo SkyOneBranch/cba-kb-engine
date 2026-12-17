@@ -209,7 +209,7 @@ def _resolve_ledger_previous_dir(
         return None
     candidates: List[tuple[tuple[float, float, str], Path]] = []
     for entry in out.parent.iterdir():
-        if not (entry.name.startswith("v2") and entry.name.endswith("_refresh_out")):
+        if not ((entry.name.startswith("v2") and entry.name.endswith("_refresh_out")) or entry.name.startswith("engine_gen_")):
             continue
         valid = _is_valid_ledger_dir(entry, out_resolved)
         if valid is None:
@@ -599,6 +599,7 @@ def _can_short_circuit_noop(
     local_archive_viewer: bool,
     counter_baselines: Optional[Mapping[str, int]],
     enforce_production_floors: bool,
+    reject_synthetic_stubs: bool = True,
 ) -> bool:
     """Return True iff only upstream freshness heartbeat advanced while business/control/admission unchanged."""
     if not previous.is_dir() or not has_upstream_freshness:
@@ -648,15 +649,37 @@ def _can_short_circuit_noop(
     if not all(p.exists() for p in required_paths):
         return False
 
+    if reject_synthetic_stubs and prior_receipt.get("reject_synthetic_stubs") is False:
+        return False
+    if enforce_production_floors and not bool(prior_receipt.get("enforce_production_floors")):
+        return False
+
     if counter_baselines or enforce_production_floors:
+        from ..semantic_invariants import PRODUCTION_COUNTER_BASELINES
+
         prev_inv = _read_json_if_exists(previous / "semantic_invariant_report.json", {})
-        if not isinstance(prev_inv, Mapping) or not prev_inv.get("passed"):
+        if (
+            not isinstance(prev_inv, Mapping)
+            or prev_inv.get("passed") is not True
+            or int(prev_inv.get("total_violations") or 0) != 0
+            or bool(prev_inv.get("counter_lock_failures"))
+        ):
             return False
         prev_metrics = prev_inv.get("counter_metrics") or {}
+        required_baselines: Dict[str, int] = {}
+        if enforce_production_floors:
+            for k, v in PRODUCTION_COUNTER_BASELINES.items():
+                required_baselines[k] = max(required_baselines.get(k, 0), int(v))
+            required_baselines["enabled_invariants"] = max(required_baselines.get("enabled_invariants", 0), 16)
+            required_baselines["html_recent_games_persons"] = max(required_baselines.get("html_recent_games_persons", 0), 15)
+            required_baselines["mcp_public_game_logs_persons"] = max(required_baselines.get("mcp_public_game_logs_persons", 0), 15)
         if counter_baselines:
             for k, v in counter_baselines.items():
-                if isinstance(v, int) and int(prev_metrics.get(k, 0)) < v:
-                    return False
+                if isinstance(v, int):
+                    required_baselines[k] = max(required_baselines.get(k, 0), v)
+        for k, v in required_baselines.items():
+            if int(prev_metrics.get(k, 0)) < v:
+                return False
     return True
 
 
@@ -733,6 +756,17 @@ def _apply_noop_heartbeat_short_circuit(
         public_rights_generation=public_rights_generation,
         public_projection_view=updated_ppv,
     )
+    if (out / "runtime_index.sqlite3").is_file():
+        from ..club_sharding import _attestation
+        sq_sha = hashlib.sha256((out / "runtime_index.sqlite3").read_bytes()).hexdigest()
+        man_p = shards_dir / "shard_manifest.json"
+        man_doc = json.loads(man_p.read_text(encoding="utf-8"))
+        man_doc["runtime_index_sha256"] = sq_sha
+        man_doc["runtime_index_relpath"] = "../runtime_index.sqlite3"
+        man_doc.pop("engine_attestation", None)
+        if attestation_key is not None:
+            man_doc["engine_attestation"] = _attestation(man_doc, attestation_key)
+        atomic(man_p, (json.dumps(man_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     single_sha: Optional[str] = None
     if build_single_bundle:
         single_sha = _write_single_bundle_tarball(staging, out / "instance_bundle.tar.gz")
@@ -778,8 +812,12 @@ def _apply_noop_heartbeat_short_circuit(
             "passed": False,
         },
     }
+    from .. import __version__ as _pkg_ver_noop
+
+    _raw_noop_rel = str(cp_doc.get("release_id") or prior_receipt.get("release_id") or "").strip()
+    _eff_noop_rel = _raw_noop_rel if (_raw_noop_rel and _raw_noop_rel.lower() != "unknown") else f"v{_pkg_ver_noop}"
     receipt = {
-        "release_id": str(cp_doc.get("release_id") or prior_receipt.get("release_id") or "unknown"),
+        "release_id": _eff_noop_rel,
         "observed_until": effective_as_of,
         "copied_files": int(prior_receipt.get("copied_files") or 0),
         "story_count": int(prior_receipt.get("story_count") or 0),
@@ -795,6 +833,8 @@ def _apply_noop_heartbeat_short_circuit(
         "unresolved_person_queries": list(prior_receipt.get("unresolved_person_queries") or ()),
         "reference_year": reference_year,
         "local_archive_viewer": local_archive_viewer,
+        "enforce_production_floors": bool(prior_receipt.get("enforce_production_floors")),
+        "reject_synthetic_stubs": bool(reject_synthetic_stubs),
         "noop_business_short_circuit": True,
         "business_content_digest": business_digest,
         "control_operations_digest": control_digest,

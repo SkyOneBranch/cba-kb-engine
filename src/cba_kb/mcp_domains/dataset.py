@@ -44,6 +44,12 @@ from .stats_bridge import (
 )
 from .tier_guardrails import _sanitize_value_for_tier, record_visible_to_tier, stat_visible_to_tier
 from .analytics_and_packs import _AnalyticsAndPacksMixin
+from .dataset_optional_domains import (
+    extract_optional_domain_rows,
+    extract_verified_bundle_tarball_files,
+    populate_person_pinyin_indexes,
+    query_dataset_injury_events,
+)
 from .verification_and_search import _VerificationAndSearchMixin
 
 
@@ -97,6 +103,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         grassroots_registrations_2025: Optional[List[Dict[str, Any]]] = None,
         external_entity_ids: Optional[Mapping[str, Mapping[str, Any]]] = None,
         roster_change_events: Optional[List[Dict[str, Any]]] = None,
+        injury_availability_events: Optional[List[Dict[str, Any]]] = None,
+        raw_injury_availability_events: Optional[List[Dict[str, Any]]] = None,
+        _has_v33_injury_extension: bool = False,
         _from_disk_cache: bool = False,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
@@ -222,6 +231,33 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         self._demand_miss_counts: Dict[Tuple[str, str], int] = {}
         self.identity_links = identity_links
         self.official_events = official_events or OfficialEvents({})
+        self.raw_injury_availability_events: List[Dict[str, Any]] = [
+            dict(r) for r in (raw_injury_availability_events or ()) if isinstance(r, Mapping)
+        ]
+        if injury_availability_events is not None:
+            self.injury_availability_events: List[Dict[str, Any]] = [
+                dict(r) for r in injury_availability_events if isinstance(r, Mapping)
+            ]
+        else:
+            from .availability_and_injuries import fuse_injury_and_official_events
+
+            _off_init_rows: List[Dict[str, Any]] = []
+            try:
+                _sel_init, _ = self.official_events.select({}, "public", None)
+                _off_init_rows = [dict(r) for r in _sel_init if isinstance(r, Mapping)]
+            except Exception:
+                _off_init_rows = []
+            self.injury_availability_events = fuse_injury_and_official_events(
+                self.raw_injury_availability_events, _off_init_rows
+            )
+        self._has_v33_injury_extension: bool = bool(
+            _has_v33_injury_extension
+            or (operational_checkpoint or {}).get("has_v33_injury_extension")
+            or any(
+                str(r.get("source_table") or "injury_availability_events") != "official_events"
+                for r in self.raw_injury_availability_events
+            )
+        )
         self.rulesets = rulesets
         self.supports_official_events = supports_official_events
         self.published_demands: list[dict] = []
@@ -284,38 +320,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                         doc["revoked_channels"] = rev_chs
 
     def _build_person_pinyin_indexes(self) -> None:
-        """Cross-index v0.7.9 `pinyin_lookup.json['persons']` against registered PERS-* identities."""
-        persons_pl = self.pinyin_lookup.get("persons") if isinstance(self.pinyin_lookup, Mapping) else None
-        if not isinstance(persons_pl, Mapping):
-            return
-        uids_by_name: Dict[str, List[str]] = {}
-        for p in self.persons:
-            uid = str(p.get("person_uid") or "").strip()
-            if not uid:
-                continue
-            for nm in (p.get("canonical_name"), *(p.get("aliases") or ())):
-                norm_nm = _normalize_text(nm)
-                if norm_nm:
-                    uids_by_name.setdefault(norm_nm, [])
-                    if uid not in uids_by_name[norm_nm]:
-                        uids_by_name[norm_nm].append(uid)
-        for p_name, entry in persons_pl.items():
-            if not isinstance(p_name, str) or not isinstance(entry, Mapping):
-                continue
-            matched_uids = uids_by_name.get(_normalize_text(p_name), [])
-            if not matched_uids:
-                continue
-            fp = _normalize_text(entry.get("full_pinyin"))
-            ini = _normalize_text(entry.get("initials"))
-            for uid in matched_uids:
-                if fp and len(fp) >= 2:
-                    lst = self._person_by_pinyin.setdefault(fp, [])
-                    if uid not in lst:
-                        lst.append(uid)
-                if ini and len(ini) >= 2:
-                    lst = self._person_by_initials.setdefault(ini, [])
-                    if uid not in lst:
-                        lst.append(uid)
+        populate_person_pinyin_indexes(
+            self.persons, self.pinyin_lookup, self._person_by_pinyin, self._person_by_initials
+        )
 
     def _build_org_season_index(self) -> Mapping[Tuple[str, str], Tuple[Dict[str, Any], ...]]:
         """Build read-only `(organization_id, season)` index across roster_ledger, master_rows, and foreign_rows."""
@@ -342,7 +349,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
 
     @property
     def release_id(self) -> str:
-        return str(self.operational_checkpoint.get("release_id") or "unknown")
+        from .. import __version__ as _pkg_ver
+        raw = str(self.operational_checkpoint.get("release_id") or "").strip()
+        return raw if (raw and raw.lower() != "unknown") else f"v{_pkg_ver}"
 
     @property
     def code_commit(self) -> str:
@@ -398,7 +407,6 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         foreign_rows: List[Dict[str, Any]] = []
         season_stats: List[Dict[str, Any]] = []
         game_logs: List[Dict[str, Any]] = []
-        cross_season_game_logs: List[Dict[str, Any]] = []
         stories: List[Dict[str, Any]] = []
         roster_ledger: List[Dict[str, Any]] = []
         registration_time_slices: List[Dict[str, Any]] = []
@@ -412,22 +420,14 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         social_profiles: List[Dict[str, Any]] = []
         social_posts: List[Dict[str, Any]] = []
         pinyin_lookup: Dict[str, Any] = {}
-        active_status_reconcile_signals: Dict[str, Any] = {}
         club_season_standings: List[Dict[str, Any]] = []
         club_honors: Dict[str, Any] = {}
         evidence_docs: Optional[List[Dict[str, Any]]] = None
         changes_ledger: Optional[Dict[str, Any]] = None
         match_results: List[Dict[str, Any]] = []
         physical_combine_metrics: List[Dict[str, Any]] = []
-        person_relationships: List[Dict[str, Any]] = []
-        resolver_decisions: List[Dict[str, Any]] = []
-        unmerge_rows: List[Dict[str, Any]] = []
-        withheld_anomalies: List[Dict[str, Any]] = []
         content_envelopes: List[Dict[str, Any]] = []
         news_articles: List[Dict[str, Any]] = []
-        grassroots_registrations_2025: List[Dict[str, Any]] = []
-        ext_ids_map: Dict[str, Dict[str, Any]] = {}
-        rce_rows: List[Dict[str, Any]] = []
 
         for rel_path in sorted(files.keys()):
             data = files[rel_path]
@@ -548,31 +548,6 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 match_results.extend(_parse_json_or_jsonl_bytes(data))
             elif fname_low in ("physical_combine_metrics.jsonl", "physical_combine_metrics.json"):
                 physical_combine_metrics.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("grassroots_registrations_2025.jsonl", "grassroots_registrations_2025.json"):
-                grassroots_registrations_2025.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low == "external_entity_ids.jsonl":
-                for _er in _parse_json_or_jsonl_bytes(data):
-                    if isinstance(_er, Mapping) and _er.get("person_uid"):
-                        ext_ids_map[str(_er["person_uid"]).strip()] = dict(_er)
-            elif fname_low == "roster_change_events.jsonl":
-                rce_rows.extend(dict(_rr) for _rr in _parse_json_or_jsonl_bytes(data) if isinstance(_rr, Mapping))
-            elif "game_logs_by_season" in parent_names and fname_low.endswith(".jsonl"):
-                cross_season_game_logs.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("person_relationships.jsonl", "person_relationships.json"):
-                person_relationships.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("resolver_decisions.jsonl", "resolver_decisions.json"):
-                resolver_decisions.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("identity_unmerge_ledger.jsonl", "identity_unmerge_ledger.json"):
-                unmerge_rows.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("withheld_anomalies.jsonl", "withheld_anomalies.json"):
-                withheld_anomalies.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low == "active_status_reconcile_signals.json":
-                try:
-                    parsed = _parse_json_bytes(data)
-                    if isinstance(parsed, dict):
-                        active_status_reconcile_signals = parsed
-                except (ValueError, UnicodeDecodeError):
-                    active_status_reconcile_signals = {}
 
         from ..file_handoff import original_digest
 
@@ -666,7 +641,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
 
         from .stats_bridge import deduplicate_game_log_rows
 
-        game_logs = deduplicate_game_log_rows(game_logs, cross_season_game_logs)
+        _off_ev_obj = OfficialEvents(files, verified)
+        _opt = extract_optional_domain_rows(files, official_events=_off_ev_obj)
+        game_logs = deduplicate_game_log_rows(game_logs, _opt["cross_season_game_logs"])
         dataset = cls(
             persons=persons,
             bio_profiles=bio_profiles,
@@ -674,7 +651,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             master_rows=master_rows,
             foreign_rows=foreign_rows,
             pinyin_lookup=pinyin_lookup or None,
-            active_status_reconcile_signals=active_status_reconcile_signals or None,
+            active_status_reconcile_signals=_opt["active_status_reconcile_signals"] or None,
             club_season_standings=club_season_standings,
             club_honors=club_honors,
             evidence_docs=evidence_docs,
@@ -696,7 +673,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             social_posts=social_posts,
             demand_ledger_path=demand_ledger_path,
             identity_links=IdentityLinks(files, verified) if "identity_links.jsonl" in files or "identity_unmerge_ledger.jsonl" in files else None,
-            official_events=OfficialEvents(files, verified),
+            official_events=_off_ev_obj,
             supports_official_events=(
                 "official_events.jsonl" in files or bool(operational_checkpoint.get("official_events_enabled"))
                 or any(bool(context.get("seasons")) for context in club_contexts.values())
@@ -712,15 +689,18 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             ],
             match_results=match_results,
             physical_combine_metrics=physical_combine_metrics,
-            person_relationships=person_relationships,
-            resolver_decisions=resolver_decisions,
-            unmerge_rows=unmerge_rows,
-            withheld_anomalies=withheld_anomalies,
+            person_relationships=_opt["person_relationships"],
+            resolver_decisions=_opt["resolver_decisions"],
+            unmerge_rows=_opt["unmerge_rows"],
+            withheld_anomalies=_opt["withheld_anomalies"],
             content_envelopes=content_envelopes,
             news_articles=news_articles,
-            grassroots_registrations_2025=grassroots_registrations_2025,
-            external_entity_ids=ext_ids_map,
-            roster_change_events=rce_rows,
+            grassroots_registrations_2025=_opt["grassroots_registrations_2025"],
+            external_entity_ids=_opt["external_entity_ids"],
+            roster_change_events=_opt["roster_change_events"],
+            injury_availability_events=_opt["injury_availability_events"],
+            raw_injury_availability_events=_opt["raw_injury_availability_events"],
+            _has_v33_injury_extension=_opt["has_v33_injury_extension"],
             verified_evidence_shas=(
                 v_shas | {
                     str(s).strip().lower()
@@ -790,18 +770,22 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         clubs: Optional[Sequence[str]] = None,
         demand_ledger_path: Optional[Path | str] = None,
         load_internal_overlay: bool = True,
+        include_internal_overlay: Optional[bool] = None,
+        attestation_key: Optional[bytes] = None,
     ) -> "KnowledgeDataset":
         from ..club_sharding import _load_manifest_members, _local_manifest, _parse_manifest
-
+        eff_overlay = load_internal_overlay if include_internal_overlay is None else bool(include_internal_overlay)
         root = Path(shard_dir)
         blob = _local_manifest(root)
         manifest = _parse_manifest(blob)
-        files = _load_manifest_members(root, manifest, clubs, load_internal_overlay=load_internal_overlay)
+        files = _load_manifest_members(
+            root, manifest, clubs, attestation_key=attestation_key, load_internal_overlay=eff_overlay
+        )
         if _local_manifest(root) != blob:
             raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
         dataset = cls._from_shard_snapshot(
             files, manifest, blob, local_output=root.parent if root.name == "shards" else None,
-            demand_ledger_path=demand_ledger_path, clubs=clubs, shard_dir=root,
+            demand_ledger_path=demand_ledger_path, clubs=clubs, shard_dir=root, attestation_key=attestation_key,
         )
         if isinstance(files, dict):
             files.clear()
@@ -814,7 +798,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
     from_shards = from_sharded_dir
 
     @classmethod
-    def _from_shard_snapshot(cls, files, manifest, blob, *, local_output, demand_ledger_path, clubs, shard_dir=None):
+    def _from_shard_snapshot(
+        cls, files, manifest, blob, *, local_output, demand_ledger_path, clubs, shard_dir=None, attestation_key=None
+    ):
         from ..club_sharding import (
             _INTERNAL_OVERLAY_FILENAME,
             _is_attested,
@@ -823,7 +809,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         )
 
         has_overlay = shard_dir is not None and (Path(shard_dir) / _INTERNAL_OVERLAY_FILENAME).exists()
-        bound_key = (
+        bound_key = attestation_key if attestation_key is not None else (
             find_shard_attestation_key(shard_dir, manifest=manifest, allow_sibling_fallback=False)
             if shard_dir is not None
             else refresh_attestation_key(local_output)
@@ -890,60 +876,12 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         max_extracted_bytes: int = DEFAULT_MAX_EXTRACTED_BYTES,
         max_members: int = DEFAULT_MAX_MEMBERS,
     ) -> "KnowledgeDataset":
-        path = Path(tarball_path)
-        if not path.is_file():
-            raise ValueError(f"BUNDLE_TARBALL_NOT_FOUND: {path}")
-        compressed_size = path.stat().st_size
-        if compressed_size > max_compressed_bytes:
-            raise ValueError(
-                f"TARBALL_COMPRESSED_SIZE_EXCEEDED: {compressed_size} > {max_compressed_bytes}"
-            )
-
-        files: Dict[str, bytes] = {}
-        total_extracted = 0
-        member_count = 0
-
-        with tarfile.open(path, "r:*") as tf:
-            for member in tf:
-                member_count += 1
-                if member_count > max_members:
-                    raise ValueError(f"TARBALL_TOO_MANY_MEMBERS: > {max_members}")
-
-                if (
-                    member.issym()
-                    or member.islnk()
-                    or member.ischr()
-                    or member.isblk()
-                    or member.isfifo()
-                ):
-                    raise ValueError(f"UNSAFE_TAR_MEMBER_TYPE: {member.name!r}")
-
-                clean_name = _validate_tar_member_name(member.name)
-
-                if member.isdir():
-                    continue
-                if not member.isfile():
-                    raise ValueError(f"UNSUPPORTED_TAR_MEMBER: {member.name!r}")
-                if member.size < 0 or member.size > max_extracted_bytes:
-                    raise ValueError(f"TARBALL_MEMBER_TOO_LARGE: {member.name!r}")
-
-                extracted_stream = tf.extractfile(member)
-                if extracted_stream is None:
-                    continue
-
-                buf = io.BytesIO()
-                while True:
-                    chunk = extracted_stream.read(65536)
-                    if not chunk:
-                        break
-                    total_extracted += len(chunk)
-                    if total_extracted > max_extracted_bytes:
-                        raise ValueError(
-                            f"TARBALL_EXTRACTED_SIZE_EXCEEDED: > {max_extracted_bytes}"
-                        )
-                    buf.write(chunk)
-                files[clean_name] = buf.getvalue()
-
+        files = extract_verified_bundle_tarball_files(
+            tarball_path,
+            max_compressed_bytes=max_compressed_bytes,
+            max_extracted_bytes=max_extracted_bytes,
+            max_members=max_members,
+        )
         return cls._from_file_map(files)
 
     def _attach_mcp_envelope(self, result: Dict[str, Any], tool_name: str) -> Dict[str, Any]:

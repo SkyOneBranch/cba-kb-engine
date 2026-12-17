@@ -254,6 +254,8 @@ _KNOWN_SLO_DOMAINS = frozenset({
     "match_results",
     "registration_roster",
     "social_posts",
+    "injury_availability_events",
+    "club_injuries",
 })
 
 
@@ -404,8 +406,11 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
         )
         for s in (getattr(dataset, "season_stats", ()) or ())
     )
+    _has_v33_dataset = bool(getattr(dataset, "raw_injury_availability_events", None)) or bool(
+        getattr(dataset, "_has_v33_injury_extension", False)
+    )
     _dom_slo = upstream_health.get("domain_slo")
-    _inferred_col_ver = "1.1.0" if _has_v32_dataset else None
+    _inferred_col_ver = "1.1.5" if _has_v33_dataset else ("1.1.0" if _has_v32_dataset else None)
     if _inferred_col_ver is None and isinstance(_dom_slo, Mapping):
         if (
             _dom_slo.get("media_orthogonal_net_7d") is not None
@@ -416,6 +421,8 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
             _inferred_col_ver = "1.0.3"
     if _explicit_col_ver is not None:
         collector_version: Optional[str] = _explicit_col_ver
+    elif _has_v33_dataset:
+        collector_version = "1.1.5"
     elif _has_v32_dataset:
         collector_version = "1.1.0"
         if upstream_health.get("collector_version") in ("1.0.3", "1.0.4"):
@@ -711,5 +718,150 @@ def validate_cross_repo_contract_v3_2(contract: Any) -> List[str]:
             "cba_kb_generated_briefing",
         ]:
             errors.append("agent_mcp_contract_v1.anti_self_ingestion_markers mismatch")
+
+    return errors
+
+
+def validate_cross_repo_contract_v3_3(contract: Any) -> List[str]:
+    """Complete stdlib validator for docs/contracts/cross_repo_contract_v3_3.json (REQ-281 ENG-281-E3)."""
+    errors: List[str] = []
+    if not isinstance(contract, Mapping):
+        return ["contract must be a JSON object"]
+
+    required_top_keys = {
+        "schema",
+        "contract_version",
+        "backward_compatible_with",
+        "transport",
+        "min_versions",
+        "official_pbp_status",
+        "activated_snapshot_extensions_v3_3",
+        "injury_availability_event_v3_3_schema",
+        "engine_mcp_contract_v3_3",
+        "agent_mcp_contract_v1_1",
+    }
+    missing_top = sorted(required_top_keys - set(contract.keys()))
+    if missing_top:
+        errors.append(f"missing required top-level fields: {missing_top}")
+
+    if str(contract.get("schema") or "").strip() != "cba-kb.cross-repo-contract.v3.3":
+        errors.append("schema must be 'cba-kb.cross-repo-contract.v3.3'")
+    if str(contract.get("contract_version") or "").strip() != "3.3.0":
+        errors.append("contract_version must be '3.3.0'")
+    if not isinstance(contract.get("backward_compatible_with"), list) or contract.get("backward_compatible_with") != [
+        "3.2.0",
+        "3.1.0",
+        "3.0.0",
+    ]:
+        errors.append("backward_compatible_with must be ['3.2.0', '3.1.0', '3.0.0']")
+    if contract.get("transport") != "immutable_snapshot_and_one_way_jsonl":
+        errors.append("transport must be 'immutable_snapshot_and_one_way_jsonl'")
+    if contract.get("official_pbp_status") != "UNAVAILABLE_404_SEALED":
+        errors.append("official_pbp_status must be 'UNAVAILABLE_404_SEALED'")
+
+    ext_act = contract.get("activated_snapshot_extensions_v3_3")
+    if not isinstance(ext_act, list) or ext_act != [
+        "injury_availability_events.jsonl",
+        "external_entity_ids.jsonl",
+        "game_logs_by_season/<season>.jsonl",
+        "roster_change_events.jsonl",
+    ]:
+        errors.append("activated_snapshot_extensions_v3_3 mismatch")
+
+    min_vers = contract.get("min_versions")
+    if not isinstance(min_vers, Mapping):
+        errors.append("min_versions must be a JSON object")
+    else:
+        for repo_k, floor in (
+            ("cba-kb-collector", (1, 1, 5)),
+            ("cba-kb-engine", (2, 8, 1)),
+            ("cba-kb-research-agent", (0, 5, 0)),
+        ):
+            vt = _parse_ver_tuple(min_vers.get(repo_k))
+            if vt is None or vt < floor:
+                errors.append(f"min_versions[{repo_k}] must be >= {'.'.join(map(str, floor))}")
+
+    inj_sc = contract.get("injury_availability_event_v3_3_schema")
+    if not isinstance(inj_sc, Mapping):
+        errors.append("injury_availability_event_v3_3_schema must be a JSON object")
+    else:
+        if inj_sc.get("primary_key") != ["event_id"]:
+            errors.append("injury_availability_event_v3_3_schema.primary_key must be ['event_id']")
+        if inj_sc.get("availability_codes") != [
+            "SEASON_ENDING_OUT",
+            "OUT_INDEFINITE",
+            "OUT_WEEKS",
+            "DAY_TO_DAY",
+            "RETURNED_TO_PLAY",
+        ]:
+            errors.append("injury_availability_event_v3_3_schema.availability_codes mismatch")
+        if inj_sc.get("epistemic_bases") != [
+            "OFFICIAL_MEDICAL_NOTICE",
+            "CLUB_OFFICIAL_ANNOUNCEMENT",
+            "COACH_OR_PRESS_STATEMENT",
+            "TIER_AB_MEDIA_REPORT",
+        ]:
+            errors.append("injury_availability_event_v3_3_schema.epistemic_bases mismatch")
+        if inj_sc.get("authority_tiers") != ["A", "B"]:
+            errors.append("injury_availability_event_v3_3_schema.authority_tiers must be ['A', 'B']")
+        if inj_sc.get("mutates_registration_status") is not False:
+            errors.append("injury_availability_event_v3_3_schema.mutates_registration_status must be False")
+
+    eng_c = contract.get("engine_mcp_contract_v3_3")
+    if not isinstance(eng_c, Mapping):
+        errors.append("engine_mcp_contract_v3_3 must be a JSON object")
+    else:
+        if eng_c.get("mcp_tools_count") != 15 or isinstance(eng_c.get("mcp_tools_count"), bool):
+            errors.append("engine_mcp_contract_v3_3.mcp_tools_count must be 15")
+        if eng_c.get("server_info_matches_package_version") is not True:
+            errors.append("engine_mcp_contract_v3_3.server_info_matches_package_version must be True")
+        if eng_c.get("runtime_sqlite_filename") != "runtime_index.sqlite3":
+            errors.append("engine_mcp_contract_v3_3.runtime_sqlite_filename must be 'runtime_index.sqlite3'")
+        if eng_c.get("runtime_sqlite_zero_wal_shm") is not True:
+            errors.append("engine_mcp_contract_v3_3.runtime_sqlite_zero_wal_shm must be True")
+        if eng_c.get("runtime_sqlite_forbidden_in_tarballs") != ["*.sqlite3", "*-wal", "*-shm"]:
+            errors.append("engine_mcp_contract_v3_3.runtime_sqlite_forbidden_in_tarballs mismatch")
+        if eng_c.get("research_pack_v3_3_additions") != [
+            "availability_status",
+            "injury_events",
+            "career_seasons_summary",
+            "shot_zone_profile",
+            "external_ids",
+        ]:
+            errors.append("engine_mcp_contract_v3_3.research_pack_v3_3_additions mismatch")
+        if eng_c.get("availability_status_required_keys") != [
+            "team_completed_games",
+            "player_games_played",
+            "last_played_game_id",
+            "last_played_game_date",
+            "days_since_last_game",
+            "consecutive_team_games_missed",
+            "rolling_window_start_date",
+            "rolling_window_end_date",
+            "absence_flag",
+            "active_injury_status",
+            "active_injury_epistemic_basis",
+        ]:
+            errors.append("engine_mcp_contract_v3_3.availability_status_required_keys mismatch")
+
+    agt_c = contract.get("agent_mcp_contract_v1_1")
+    if not isinstance(agt_c, Mapping):
+        errors.append("agent_mcp_contract_v1_1 must be a JSON object")
+    else:
+        if agt_c.get("agent_mcp_tools_count") != 5 or isinstance(agt_c.get("agent_mcp_tools_count"), bool):
+            errors.append("agent_mcp_contract_v1_1.agent_mcp_tools_count must be 5")
+        if agt_c.get("supported_audiences") != ["club_scout", "club_media"]:
+            errors.append("agent_mcp_contract_v1_1.supported_audiences mismatch")
+        if agt_c.get("entrypoints") != ["cli", "agent_mcp", "dingtalk_stream"]:
+            errors.append("agent_mcp_contract_v1_1.entrypoints mismatch")
+        if agt_c.get("sre_alert_tiers") != ["P0", "P1", "P2", "P3"]:
+            errors.append("agent_mcp_contract_v1_1.sre_alert_tiers mismatch")
+        if agt_c.get("injury_top_banner_and_assertion_circuit_breaker") is not True:
+            errors.append("agent_mcp_contract_v1_1.injury_top_banner_and_assertion_circuit_breaker must be True")
+        if agt_c.get("anti_self_ingestion_markers") != [
+            "DERIVED_BRIEFING_DO_NOT_INGEST",
+            "cba_kb_generated_briefing",
+        ]:
+            errors.append("agent_mcp_contract_v1_1.anti_self_ingestion_markers mismatch")
 
     return errors

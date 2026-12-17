@@ -230,6 +230,33 @@ CONSUMABLE_DOMAIN_CONTRACTS: dict[str, dict[str, Any]] = {
         "key_field": "event_id",
         "historical": True,
     },
+    "injury_availability_events.jsonl": {
+        "contract_family": "3.3",
+        "required_fields": (),
+        "optional_fields": (
+            "event_id",
+            "person_uid",
+            "player_name",
+            "organization_id",
+            "season",
+            "event_date",
+            "availability_code",
+            "epistemic_basis",
+            "authority_tier",
+            "source_url",
+            "raw_sha256",
+            "summary_zh",
+        ),
+        "merge_strategy": "table_by_key",
+        "key_field": "event_id",
+        "historical": True,
+    },
+    "source_health.json": {
+        "contract_family": "3.1",
+        "required_fields": (),
+        "optional_fields": ("schema", "collector_version", "observed_until", "domain_slo"),
+        "historical": False,
+    },
     "game_logs_by_season": {
         "contract_family": "3.1",
         "required_fields": (),
@@ -996,6 +1023,8 @@ def _merge_array(name, old, new):
 def _row_key(name, row):
     path = Path(name)
     stem = path.stem
+    if stem in {"injury_availability_events", "roster_change_events"}:
+        return row.get("event_id")
     if stem == "official_events":
         return (row.get("event_id"), row.get("revision_id")) if row.get("event_id") else None
     if stem == "social_posts":

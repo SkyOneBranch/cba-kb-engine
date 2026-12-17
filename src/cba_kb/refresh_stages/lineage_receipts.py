@@ -183,8 +183,8 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
     )
     _club_honors_doc, _club_season_standings = _u["_club_honors_doc"], _u["_club_season_standings"]
     _cur_dirty_hashes, _dirty_cache_reused_persons = _u["_cur_dirty_hashes"], _u["_dirty_cache_reused_persons"]
-    _rce_rows, _has_cross_gl_backfill, _id_res_metrics = (
-        _u["_rce_rows"], _u["_has_cross_gl_backfill"], _u["_id_res_metrics"],
+    _rce_rows, _inj_rows, _has_cross_gl_backfill, _id_res_metrics = (
+        _u["_rce_rows"], _u.get("_inj_rows") or (), _u["_has_cross_gl_backfill"], _u["_id_res_metrics"],
     )
     del _u
     from .dirty_cache import finalize_runtime_sqlite_and_manifest, save_dirty_hashes
@@ -510,6 +510,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         out, shards_dir, attestation_key=attestation_key,
         evidence_docs=_evidence_docs, game_logs=norm_games, roster_events=_rce_rows,
         season_stats=norm_season, external_entity_ids=_ext_rows_for_sq,
+        injury_events=_inj_rows,
     )
     single_sha: Optional[str] = None
     if build_single_bundle:
@@ -717,9 +718,13 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
 
     sz_undecided_10y, league_undecided_10y = count_ten_year_undecided_rows(master_rows)
 
+    from .. import __version__ as _pkg_ver_rec
+
+    _raw_rec_rel = str(checkpoint.get("release_id") or "").strip()
+    _eff_rec_rel = _raw_rec_rel if (_raw_rec_rel and _raw_rec_rel.lower() != "unknown") else f"v{_pkg_ver_rec}"
     # 8. Redacted refresh receipt
     receipt = {
-        "release_id": str(checkpoint.get("release_id") or "unknown"),
+        "release_id": _eff_rec_rel,
         "observed_until": observed_until,
         "copied_files": copied_files,
         "story_count": story_count,
@@ -739,6 +744,8 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "unresolved_person_queries": unresolved_person_queries,
         "reference_year": reference_year,
         "local_archive_viewer": local_archive_viewer,
+        "enforce_production_floors": bool(enforce_production_floors),
+        "reject_synthetic_stubs": bool(reject_synthetic_stubs),
         "noop_business_short_circuit": False,
         "business_content_digest": business_digest,
         "control_operations_digest": control_digest,

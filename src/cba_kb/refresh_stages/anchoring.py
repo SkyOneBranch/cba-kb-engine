@@ -590,15 +590,33 @@ def _normalize_role_tenures(person, *, organizations: Optional[Sequence[Mapping[
     coalesced: list[dict] = []
     for (oid, role, _), items in grouped.items():
         items.sort(key=lambda x: (x[0], x[1]))
+        def _extract_stints(r_obj: Mapping[str, Any]) -> list[dict]:
+            existing_st = r_obj.get("tenure_stints")
+            if isinstance(existing_st, list) and existing_st:
+                return [dict(x) for x in existing_st if isinstance(x, Mapping)]
+            sd = r_obj.get("start_date") or r_obj.get("effective_from") or r_obj.get("join_date")
+            ed = r_obj.get("end_date") or r_obj.get("effective_to") or r_obj.get("leave_date")
+            if sd or ed:
+                return [{"season": r_obj.get("season") or r_obj.get("season_start"), "start_date": sd, "end_date": ed}]
+            return []
+
         cur_start, cur_end, cur_row = items[0]
         cur_refs = list(cur_row.get("evidence_refs") or ())
+        cur_stints = _extract_stints(cur_row)
         for nxt_start, nxt_end, nxt_row in items[1:]:
             # Coalesce overlapping or consecutive seasons (e.g. 2025-2026 + 2026-2027 -> nxt_start == cur_end)
             if nxt_start <= cur_end:
                 cur_end = max(cur_end, nxt_end)
                 cur_refs = _merge_evidence_refs(cur_refs, nxt_row.get("evidence_refs") or ())
+                nxt_stints = _extract_stints(nxt_row)
+                if cur_stints or nxt_stints:
+                    cur_stints.extend(nxt_stints)
+                    if len(cur_stints) >= 2:
+                        cur_row["tenure_stints"] = cur_stints
+                    if any(not st.get("end_date") for st in cur_stints):
+                        cur_row.pop("end_date", None)
                 for k, v in nxt_row.items():
-                    if k not in ("season_start", "season_end", "season", "evidence_refs") and v is not None and not cur_row.get(k):
+                    if k not in ("season_start", "season_end", "season", "evidence_refs", "tenure_stints", "end_date") and v is not None and not cur_row.get(k):
                         cur_row[k] = v
             else:
                 cur_row["season_start"] = f"{cur_start}-{cur_start + 1}"
@@ -608,6 +626,7 @@ def _normalize_role_tenures(person, *, organizations: Optional[Sequence[Mapping[
                 coalesced.append(cur_row)
                 cur_start, cur_end, cur_row = nxt_start, nxt_end, nxt_row
                 cur_refs = list(nxt_row.get("evidence_refs") or ())
+                cur_stints = _extract_stints(nxt_row)
         cur_row["season_start"] = f"{cur_start}-{cur_start + 1}"
         cur_row["season_end"] = f"{cur_end - 1}-{cur_end}"
         if cur_refs:

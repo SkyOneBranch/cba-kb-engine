@@ -71,6 +71,7 @@ def build_runtime_sqlite_index(
     roster_events: Sequence[Mapping[str, Any]] = (),
     season_stats: Sequence[Mapping[str, Any]] = (),
     external_entity_ids: Sequence[Mapping[str, Any]] = (),
+    injury_events: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Build immutable runtime_index.sqlite3 in DELETE journal mode, VACUUM, and return metadata."""
     out = Path(output_dir)
@@ -385,6 +386,79 @@ def build_runtime_sqlite_index(
                 ),
             )
 
+        conn.execute(
+            """
+            CREATE TABLE injury_availability_events (
+                event_id TEXT PRIMARY KEY,
+                person_uid TEXT,
+                player_name TEXT,
+                organization_id TEXT,
+                season TEXT,
+                event_date TEXT,
+                availability_code TEXT,
+                epistemic_basis TEXT,
+                authority_tier TEXT,
+                source_url TEXT,
+                raw_sha256 TEXT,
+                summary_zh TEXT,
+                mutates_registration_status INTEGER NOT NULL DEFAULT 0,
+                row_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX idx_injury_events_person_date ON injury_availability_events(person_uid, event_date DESC, event_id ASC);"
+        )
+        conn.execute(
+            "CREATE INDEX idx_injury_events_org_season ON injury_availability_events(organization_id, season, event_date DESC);"
+        )
+
+        from .mcp_domains.availability_and_injuries import (
+            injury_event_visible_to_tier,
+            project_injury_event_for_tier,
+        )
+
+        inj_count = 0
+        for raw_inj in injury_events or ():
+            if not isinstance(raw_inj, Mapping):
+                continue
+            if not injury_event_visible_to_tier(raw_inj, "public", surface="public_site"):
+                continue
+            eid_i = str(raw_inj.get("event_id") or "").strip()
+            if not eid_i:
+                continue
+            inj_row = project_injury_event_for_tier(raw_inj, "public")
+            inj_row["mutates_registration_status"] = False
+            puid_raw = inj_row.get("person_uid")
+            puid_i = str(puid_raw).strip() if puid_raw is not None and str(puid_raw).strip() else None
+            oid_raw = inj_row.get("organization_id")
+            oid_i = str(oid_raw).strip() if oid_raw is not None and str(oid_raw).strip() else None
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO injury_availability_events (
+                    event_id, person_uid, player_name, organization_id, season,
+                    event_date, availability_code, epistemic_basis, authority_tier,
+                    source_url, raw_sha256, summary_zh, mutates_registration_status, row_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    eid_i,
+                    puid_i,
+                    str(inj_row.get("player_name") or "").strip() or None,
+                    oid_i,
+                    str(inj_row.get("season") or "").strip() or None,
+                    str(inj_row.get("event_date") or "").strip(),
+                    str(inj_row.get("availability_code") or "").strip(),
+                    str(inj_row.get("epistemic_basis") or "").strip(),
+                    str(inj_row.get("authority_tier") or "").strip() or None,
+                    str(inj_row.get("source_url") or "").strip() or None,
+                    str(inj_row.get("raw_sha256") or "").strip() or None,
+                    str(inj_row.get("summary_zh") or "").strip(),
+                    json.dumps(inj_row, ensure_ascii=False),
+                ),
+            )
+            inj_count += 1
+
         conn.commit()
         conn.execute("VACUUM;")
         conn.commit()
@@ -399,6 +473,7 @@ def build_runtime_sqlite_index(
         "evidence_count": ev_count,
         "game_logs_count": gl_count,
         "roster_events_count": rce_count,
+        "injury_events_count": inj_count,
         "fts5_enabled": use_fts5,
     }
 
@@ -614,3 +689,42 @@ def load_evidence_meta_ro(
         return out
     finally:
         conn.close()
+
+def query_injury_events_ro(
+    db_path: Path,
+    *,
+    person_uid: Optional[str] = None,
+    organization_id: Optional[str] = None,
+    season: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Read-only SQLite query for injury_availability_events."""
+    conn = verify_and_open_runtime_sqlite_ro(db_path, expected_sha256=expected_sha256)
+    try:
+        clauses: List[str] = ["1=1"]
+        params: List[Any] = []
+        if person_uid:
+            clauses.append("person_uid = ?")
+            params.append(str(person_uid).strip())
+        if organization_id:
+            clauses.append("organization_id = ?")
+            params.append(str(organization_id).strip())
+        if season:
+            clauses.append("(season IS NULL OR season = '' OR season = ?)")
+            params.append(str(season).strip())
+        sql = (
+            f"SELECT row_json FROM injury_availability_events "
+            f"WHERE {' AND '.join(clauses)} ORDER BY event_date DESC, event_id ASC"
+        )
+        out: List[Dict[str, Any]] = []
+        for (raw,) in conn.execute(sql, params).fetchall():
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(obj, Mapping):
+                out.append(dict(obj))
+        return out
+    finally:
+        conn.close()
+

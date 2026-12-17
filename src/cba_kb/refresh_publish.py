@@ -483,7 +483,7 @@ class RefreshPublication:
         _fsync_parent_dir(self.target.parent)
         self.before = None
 
-    def publish(self, candidate, data, implementation):
+    def publish(self, candidate, data, implementation, *, attestation_key=None):
         candidate_sha = digest_tree(candidate, omit_receipt=True)
         data["outputs"]["candidate_tree_sha256"] = candidate_sha
         write_json(candidate / RECEIPT, data)
@@ -497,7 +497,7 @@ class RefreshPublication:
             if (shards_dir / "shard_manifest.json").is_file():
                 from .mcp_tools import KnowledgeDataset
 
-                KnowledgeDataset.from_sharded_dir(shards_dir)
+                KnowledgeDataset.from_sharded_dir(shards_dir, attestation_key=attestation_key)
             data["outputs"]["readback_tree_sha256"] = readback
             data["replacement"]["stage"] = "CONFIRMED"
             data["utc_finished"] = utc_now()

@@ -7,7 +7,7 @@ import json
 import re
 import secrets
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timezone
 from urllib.parse import urlsplit
 
@@ -34,19 +34,86 @@ def _date(value: object) -> str:
     return date.fromisoformat(value).isoformat()
 
 
-def _visible(row: dict, tier: str) -> bool:
-    if tier not in ("public", "club_media", "club_scout", "owner"):
+def _rights_visible(row: dict, tier: str) -> bool:
+    if tier not in ("public", "club_media", "club_scout", "owner") or row.get("deleted") is True:
         return False
     visibility = row.get("visibility")
     if visibility is None:
         visibility = "internal_full"
     if tier in ("club_scout", "owner"):
         return visibility in ("public_safe", "club_media", "internal_full")
-    rights = row.get("rights")
-    return (
-        visibility in (("public_safe", "club_media") if tier == "club_media" else ("public_safe",))
-        and isinstance(rights, dict) and rights.get("public_export_allowed") is True
+    rights = row.get("rights") if isinstance(row.get("rights"), Mapping) else {}
+    rev_chs = {
+        str(c).strip()
+        for c in (*(row.get("revoked_channels") or ()), *(rights.get("revoked_channels") or ()))
+        if isinstance(c, str) and str(c).strip()
+    }
+    pub_rev = bool(row.get("public_rights_revoked") is True or rights.get("public_rights_revoked") is True)
+    site_rev = bool(row.get("public_site_revoked") is True or rights.get("public_site_revoked") is True)
+    urs = str(row.get("usage_rights_stage") or rights.get("usage_rights_stage") or "").strip().upper()
+    if tier == "public":
+        if visibility != "public_safe" or pub_rev or site_rev or row.get("public_export_allowed") is False:
+            return False
+        if not isinstance(row.get("rights"), Mapping) or rights.get("public_export_allowed") is not True:
+            return False
+        if "mcp_public" in rev_chs or "public_site" in rev_chs:
+            return False
+        if urs in ("INTERNAL_MODEL_ALLOWED", "INTERNAL_ONLY", "METADATA_LINK_ONLY") or (
+            urs and urs not in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED")
+        ):
+            return False
+        return True
+    if visibility not in ("public_safe", "club_media"):
+        return False
+    if "club_media" in rev_chs or row.get("club_media_revoked") is True or rights.get("club_media_revoked") is True:
+        return False
+    if urs in ("INTERNAL_MODEL_ALLOWED", "INTERNAL_ONLY"):
+        return False
+    had_pub_only_rev = bool(pub_rev or site_rev or "mcp_public" in rev_chs or "public_site" in rev_chs)
+    return isinstance(row.get("rights"), Mapping) and (
+        rights.get("public_export_allowed") is True
+        or (had_pub_only_rev and rights.get("club_media_allowed") is True)
     )
+
+
+def _visible(row: dict, tier: str) -> bool:
+    if tier in ("public", "club_media") and str(row.get("status") or "ACTIVE").strip().upper() != "ACTIVE":
+        return False
+    return _rights_visible(row, tier)
+
+
+def propagate_latest_event_revocations(rows: Sequence[Mapping]) -> list[dict]:
+    minimum, items = datetime.min.replace(tzinfo=timezone.utc), [dict(r) for r in (rows or ()) if isinstance(r, Mapping)]
+    by_eid, sup_by = defaultdict(list), defaultdict(set)
+    for r in items:
+        eid, sup = str(r.get("event_id") or "").strip(), str(r.get("supersedes_event_id") or "").strip()
+        if eid:
+            by_eid[eid].append(r)
+            if sup and sup != eid:
+                sup_by[sup].add(eid)
+    heads = {e: [x for x in g if (known_instant(x.get("known_time")) or minimum) == m] for e, g in by_eid.items() for m in (max((known_instant(x.get("known_time")) or minimum) for x in g),)}
+    for eid, grp in by_eid.items():
+        eff, q, seen = list(heads[eid]), list(sup_by.get(eid, ())), {eid}
+        while q:
+            cur = q.pop()
+            if cur not in seen:
+                seen.add(cur)
+                eff.extend(heads.get(cur, ()))
+                q.extend(sup_by.get(cur, ()))
+        deny_pub, allow_cm, is_del = not all(_visible(x, "public") for x in eff), all(_visible(x, "club_media") for x in eff), any(x.get("deleted") is True for x in eff)
+        chs = {str(c).strip() for x in eff for c in (*(x.get("revoked_channels") or ()), *((x.get("rights") if isinstance(x.get("rights"), Mapping) else {}).get("revoked_channels") or ())) if isinstance(c, str) and str(c).strip()}
+        p_rev = any(x.get("public_rights_revoked") is True or (isinstance(x.get("rights"), Mapping) and x["rights"].get("public_rights_revoked") is True) for x in eff)
+        s_rev = any(x.get("public_site_revoked") is True or (isinstance(x.get("rights"), Mapping) and x["rights"].get("public_site_revoked") is True) for x in eff)
+        chs |= ({"public_site", "mcp_public"} if p_rev else set()) | ({"public_site"} if s_rev else set())
+        bad_urs = next((u for x in eff for u in (str(x.get("usage_rights_stage") or (x.get("rights") if isinstance(x.get("rights"), Mapping) else {}).get("usage_rights_stage") or "").strip().upper(),) if u and u not in ("PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED")), "")
+        for r in (grp if (deny_pub or chs) else ()):
+            rt = {k: v for k, v in (r.get("rights") if isinstance(r.get("rights"), Mapping) else {}).items() if allow_cm or k != "club_media_allowed"}
+            r_chs = sorted({str(c).strip() for c in (r.get("revoked_channels") or ()) if isinstance(c, str) and str(c).strip()} | chs)
+            r.update({**({"revoked_channels": r_chs} if r_chs else {}), **({"public_rights_revoked": True} if p_rev else {}), **({"public_site_revoked": True} if s_rev else {}), **({"deleted": True} if is_del else {})})
+            if deny_pub:
+                rt.update({"public_export_allowed": False, **({"club_media_allowed": True} if allow_cm and (p_rev or s_rev or bool(chs & {"public_site", "mcp_public"})) else {})})
+                r.update({"rights": rt, **({"public_export_allowed": False} if "public_export_allowed" in r else {}), **({"usage_rights_stage": bad_urs} if bad_urs else {}), **({"visibility": "club_media" if allow_cm else "internal_full"} if r.get("visibility") in ("public_safe", "club_media", None, "") else {})})
+    return items
 
 
 def _valid(row: dict, files: Mapping[str, bytes], validated_rows: frozenset[str]) -> bool:
@@ -99,7 +166,7 @@ class OfficialEvents:
         for candidates in self._groups.values():
             if cutoff is not None and tier in ("public", "club_media"):
                 latest = max(known_instant(row.get("known_time")) or minimum for row in candidates)
-                if not all(_visible(row, tier) for row in candidates
+                if not all(_rights_visible(row, tier) for row in candidates
                            if (known_instant(row.get("known_time")) or minimum) == latest):
                     continue
             eligible = []
@@ -114,12 +181,13 @@ class OfficialEvents:
             newest = max(known_instant(row.get("known_time")) or minimum for row in eligible)
             latest = [row for row in eligible if (known_instant(row.get("known_time")) or minimum) == newest]
             # Capture timestamps are transport metadata. Rights are checked across equivalent copies.
-            comparable = [{k: v for k, v in row.items() if k not in ("captured_at", "rights", "visibility")} for row in latest]
+            _meta_ignore = ("captured_at", "rights", "visibility", "revoked_channels", "public_rights_revoked", "public_site_revoked", "public_export_allowed", "usage_rights_stage")
+            comparable = [{k: v for k, v in row.items() if k not in _meta_ignore} for row in latest]
             if any(row != comparable[0] for row in comparable[1:]):
                 gaps += all(_visible(row, tier) for row in latest) and any(_matches(row, filters) for row in latest)
                 continue
             chosen = latest[0]
-            if chosen.get("status") == "WITHDRAWN" or not all(_visible(row, tier) for row in latest):
+            if str(chosen.get("status") or "ACTIVE").strip().upper() != "ACTIVE" or not all(_visible(row, tier) for row in latest):
                 continue
             if _matches(chosen, filters):
                 rec = {field: chosen[field] for field in FIELDS if field in chosen}

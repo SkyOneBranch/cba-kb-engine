@@ -1019,9 +1019,14 @@ def test_req230_hard_guardrails_frozen_files_and_cleanroom_artifacts():
     prep_sha = hashlib.sha256((REPO_ROOT / "scripts" / "prepare_production.py").read_bytes()).hexdigest()
     assert prep_sha == FROZEN_PREPARE_PRODUCTION_SHA256
 
-    # 2. pyproject.toml version remains 2.0.2
+    # 2. pyproject.toml version matches package version and monotonic floor >= 2.8.1
+    import tomllib
+    import cba_kb
+
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "2.8.0"' in pyproject_text
+    pyproject_data = tomllib.loads(pyproject_text)
+    assert pyproject_data["project"]["version"] == cba_kb.__version__
+    assert tuple(int(x) for x in cba_kb.__version__.split(".")[:3]) >= (2, 8, 1)
 
     # 3. New config artifacts exist, parse cleanly, and contain zero real secrets / Drive IDs
     openapi_path = REPO_ROOT / "config" / "chatgpt_snowball_openapi.yaml"

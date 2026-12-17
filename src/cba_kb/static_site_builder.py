@@ -1010,6 +1010,137 @@ def _render_roster_events_html(events: Sequence[Mapping[str, Any]]) -> str:
     return f'<section class="roster-events"><h2>注册及人员事件时间线</h2>{body}</section>'
 
 
+_INJURY_CODE_LABELS_ZH: Dict[str, str] = {
+    "SEASON_ENDING_OUT": "赛季报销",
+    "OUT_INDEFINITE": "无限期伤停",
+    "OUT_WEEKS": "阶段伤停",
+    "DAY_TO_DAY": "每日观察",
+    "RETURNED_TO_PLAY": "伤愈复出",
+}
+
+_ABSENCE_FLAG_LABELS_ZH: Dict[str, str] = {
+    "NONE": "正常出勤",
+    "RECENT_DNP": "近期缺阵（1–2场）",
+    "LONG_ABSENCE_WARNING": "连续缺阵预警（≥3场）",
+}
+
+
+def _render_availability_status_html(avail: Optional[Mapping[str, Any]]) -> str:
+    if not isinstance(avail, Mapping) or not avail:
+        return ""
+    field_specs: List[Tuple[str, str, Any, str]] = [
+        ("team_completed_games", "俱乐部已完赛场次", avail.get("team_completed_games"), f"{avail.get('team_completed_games')} 场"),
+        ("player_games_played", "球员实际出场场次", avail.get("player_games_played"), f"{avail.get('player_games_played')} 场"),
+        ("consecutive_team_games_missed", "连续缺席俱乐部场次", avail.get("consecutive_team_games_missed"), f"{avail.get('consecutive_team_games_missed')} 场"),
+        (
+            "absence_flag",
+            "出勤状态标记",
+            avail.get("absence_flag"),
+            _ABSENCE_FLAG_LABELS_ZH.get(str(avail.get("absence_flag") or ""), "待核实"),
+        ),
+        (
+            "last_played_game_id",
+            "最近出场场次编号",
+            avail.get("last_played_game_id"),
+            str(avail.get("last_played_game_id")) if avail.get("last_played_game_id") is not None else "暂无出场",
+        ),
+        (
+            "last_played_game_date",
+            "最近出场日期",
+            avail.get("last_played_game_date"),
+            str(avail.get("last_played_game_date")) if avail.get("last_played_game_date") is not None else "暂无出场",
+        ),
+        (
+            "days_since_last_game",
+            "距最近出场自然日",
+            avail.get("days_since_last_game"),
+            f"{avail.get('days_since_last_game')} 天" if avail.get("days_since_last_game") is not None else "暂无出场",
+        ),
+        (
+            "rolling_window_start_date",
+            "近期滚动窗口起始日",
+            avail.get("rolling_window_start_date"),
+            str(avail.get("rolling_window_start_date")) if avail.get("rolling_window_start_date") is not None else "暂无样本",
+        ),
+        (
+            "rolling_window_end_date",
+            "近期滚动窗口截止日",
+            avail.get("rolling_window_end_date"),
+            str(avail.get("rolling_window_end_date")) if avail.get("rolling_window_end_date") is not None else "暂无样本",
+        ),
+        (
+            "active_injury_status",
+            "当前有效伤停状态",
+            avail.get("active_injury_status"),
+            _INJURY_CODE_LABELS_ZH.get(str(avail.get("active_injury_status") or ""), "无活跃伤停")
+            if avail.get("active_injury_status") is not None
+            else "无活跃伤停",
+        ),
+        (
+            "active_injury_epistemic_basis",
+            "伤停认识论依据",
+            avail.get("active_injury_epistemic_basis"),
+            _INJURY_BASIS_LABELS_ZH.get(str(avail.get("active_injury_epistemic_basis") or ""), "无活跃伤停")
+            if avail.get("active_injury_epistemic_basis") is not None
+            else "无活跃伤停",
+        ),
+    ]
+    enum_zh_fields = {"absence_flag", "active_injury_status", "active_injury_epistemic_basis"}
+    lis: List[str] = []
+    for fk, label_zh, raw_val, disp_zh in field_specs:
+        is_null = "true" if raw_val is None else "false"
+        encoded_val = disp_zh if (raw_val is not None and fk in enum_zh_fields) else raw_val
+        attr_val = "" if raw_val is None else html.escape(str(encoded_val), quote=True)
+        lis.append(
+            f'<li data-field="{fk}" data-is-null="{is_null}" data-value="{attr_val}">'
+            f"<strong>{html.escape(label_zh)}</strong>：{html.escape(str(disp_zh))}</li>"
+        )
+    return '<section class="availability-status"><h2>赛季出勤与连续缺阵核查</h2><ul>' + "".join(lis) + "</ul></section>"
+
+_INJURY_BASIS_LABELS_ZH: Dict[str, str] = {
+    "OFFICIAL_MEDICAL_NOTICE": "联赛官方伤情通报",
+    "CLUB_OFFICIAL_ANNOUNCEMENT": "俱乐部官方通报",
+    "COACH_OR_PRESS_STATEMENT": "主帅/发布会声明",
+    "TIER_AB_MEDIA_REPORT": "权威媒体报道",
+}
+
+_INJURY_RESOLUTION_LABELS_ZH: Dict[str, str] = {
+    "SUPERSEDED_BY_APPEARANCE": "已复出出场（自动销假）",
+    "ACTIVE": "当前有效",
+}
+
+
+def _render_injury_events_html(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    entity_links: Sequence[Tuple[str, str]] = (),
+) -> str:
+    items: List[str] = []
+    for ev in events or ():
+        if not isinstance(ev, Mapping):
+            continue
+        edate = html.escape(str(ev.get("event_date") or "待核实"))
+        raw_code = str(ev.get("availability_code") or "").strip().upper()
+        code_zh = _INJURY_CODE_LABELS_ZH.get(raw_code, "出勤动态")
+        raw_basis = str(ev.get("epistemic_basis") or "").strip().upper()
+        basis_zh = _INJURY_BASIS_LABELS_ZH.get(raw_basis, "已归档来源")
+        raw_res = str(ev.get("resolution_status") or "").strip().upper()
+        res_zh = _INJURY_RESOLUTION_LABELS_ZH.get(raw_res, "")
+        raw_sum = str(ev.get("summary_zh") or ev.get("summary") or code_zh).strip()
+        esc_sum = html.escape(raw_sum)
+        if entity_links:
+            esc_sum = _apply_entity_links(esc_sum, entity_links)
+        res_tag = f"（{html.escape(res_zh)}）" if res_zh else ""
+        items.append(
+            f"<li><span>{edate}</span> · <strong>{html.escape(code_zh)}</strong>"
+            f"［{html.escape(basis_zh)}］{res_tag}：{esc_sum}</li>"
+        )
+    if not items:
+        return ""
+    return '<section class="injury-events"><h2>伤停与出勤动态时间线</h2><ul>' + "".join(items) + "</ul></section>"
+
+
+
 def _render_wiki_infobox(
     person: Mapping[str, Any],
     *,
@@ -1542,6 +1673,8 @@ def build_public_site(
                 "birth_date": pcard.get("birth_date"),
                 "external_entity_ids": dict(pcard.get("external_entity_ids") or {}) if isinstance(pcard.get("external_entity_ids"), Mapping) else {},
                 "roster_change_events": list(pcard.get("roster_change_events") or ()),
+                "availability_status": dict(pcard.get("availability_status") or {}) if isinstance(pcard.get("availability_status"), Mapping) else None,
+                "injury_events": list(pcard.get("injury_events") or ()),
             }
         )
 
@@ -1674,13 +1807,17 @@ def build_public_site(
         )
         p_ext_html = _render_external_ids_html(person)
         p_rce_html = _render_roster_events_html(person.get("roster_change_events") or ())
+        p_avail_html = _render_availability_status_html(person.get("availability_status"))
+        p_inj_html = _render_injury_events_html(person.get("injury_events") or (), entity_links=co_entity_links)
         p_article_html = (
             '<article class="card-body">\n'
             f"{p_masthead}\n"
             f"{p_body_html}\n"
             f"{p_ext_html}\n"
             f"{p_rce_html}\n"
-            f"{p_ref_bar}\n"
+            + (f"{p_avail_html}\n" if p_avail_html else "")
+            + (f"{p_inj_html}\n" if p_inj_html else "")
+            + f"{p_ref_bar}\n"
             "</article>"
         )
 
@@ -2084,6 +2221,8 @@ def build_multi_club_public_site(
                 "birth_date": pcard.get("birth_date"),
                 "external_entity_ids": dict(pcard.get("external_entity_ids") or {}) if isinstance(pcard.get("external_entity_ids"), Mapping) else {},
                 "roster_change_events": list(pcard.get("roster_change_events") or ()),
+                "availability_status": dict(pcard.get("availability_status") or {}) if isinstance(pcard.get("availability_status"), Mapping) else None,
+                "injury_events": list(pcard.get("injury_events") or ()),
             }
         )
 
@@ -2484,12 +2623,16 @@ def build_multi_club_public_site(
         )
         p_ext_html = _render_external_ids_html(person)
         p_rce_html = _render_roster_events_html(person.get("roster_change_events") or ())
+        p_avail_html = _render_availability_status_html(person.get("availability_status"))
+        p_inj_html = _render_injury_events_html(person.get("injury_events") or (), entity_links=co_entity_links)
         p_article_html = (
             '<article class="card-body">\n'
             f"{p_masthead}\n"
             f"{p_ext_html}\n"
             f"{p_rce_html}\n"
-            f"{p_body_html}\n"
+            + (f"{p_avail_html}\n" if p_avail_html else "")
+            + (f"{p_inj_html}\n" if p_inj_html else "")
+            + f"{p_body_html}\n"
             f"{p_ref_bar}\n"
             "</article>"
         )

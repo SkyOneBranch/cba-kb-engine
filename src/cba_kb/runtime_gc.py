@@ -31,8 +31,8 @@ _CORE_PROTECTED_NAMES = frozenset({
     "briefing_state",
     "engine_current",
 })
-_REFRESH_OUT_RE = re.compile(r"^v[0-9A-Za-z._-]+_refresh_out$")
-_BACKUP_DIR_RE = re.compile(r"^(?:v[0-9A-Za-z._-]+_refresh_out|v260_shards)\.bak_.*$")
+_REFRESH_OUT_RE = re.compile(r"^(?!.*\.bak_)(?:v[0-9A-Za-z._-]+_refresh_out|engine_gen_[0-9A-Za-z._-]+)$")
+_BACKUP_DIR_RE = re.compile(r"^(?:v[0-9A-Za-z._-]+_refresh_out|engine_gen_[0-9A-Za-z._-]+|v260_shards)\.bak_.*$")
 _LEGACY_COLLECTOR_RE = re.compile(r"^v0\d+(?:[._-].*)?$")
 _COLLECTOR_MARKERS = (
     "collector_state.json",
@@ -122,6 +122,8 @@ def _collect_symlink_protected_top_names(runtime_dir: Path) -> Tuple[Set[str], b
 def _collect_pinned_predecessors(
     runtime_dir: Path,
     protect_dirs: Sequence[Path | str] = (),
+    *,
+    active_targets: Sequence[str] = (),
 ) -> Set[str]:
     pinned: Set[str] = set()
     try:
@@ -133,10 +135,22 @@ def _collect_pinned_predecessors(
     if pin_file.is_file() and not pin_file.is_symlink():
         try:
             data = json.loads(pin_file.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                for item in data:
-                    if isinstance(item, str) and item.strip():
-                        pinned.add(item.strip())
+            if isinstance(data, Mapping):
+                edges = data.get("edges") if isinstance(data.get("edges"), Mapping) else {}
+                matched_active = False
+                for act in active_targets or ():
+                    pred = edges.get(act)
+                    if isinstance(pred, str) and pred.strip():
+                        pinned.add(pred.strip())
+                        matched_active = True
+                if not matched_active:
+                    lp = data.get("latest_predecessor")
+                    if isinstance(lp, str) and lp.strip():
+                        pinned.add(lp.strip())
+            elif isinstance(data, list):
+                clean_items = [str(item).strip() for item in data if isinstance(item, str) and str(item).strip()]
+                if clean_items:
+                    pinned.add(clean_items[-1])
         except (OSError, ValueError):
             pass
 
@@ -206,7 +220,12 @@ def prune_instance_runtime(
         raise ValueError("RUNTIME_DIR_NOT_FOUND")
 
     symlink_protected, scan_incomplete = _collect_symlink_protected_top_names(root)
-    pinned_predecessors = _collect_pinned_predecessors(root, protect_dirs=protect_dirs)
+    active_refresh_targets = sorted(n for n in symlink_protected if _REFRESH_OUT_RE.match(n))
+    pinned_predecessors = _collect_pinned_predecessors(
+        root,
+        protect_dirs=protect_dirs,
+        active_targets=active_refresh_targets,
+    )
     children = sorted(
         (p for p in root.iterdir() if not p.name.startswith(".")),
         key=lambda p: p.name,
@@ -228,7 +247,8 @@ def prune_instance_runtime(
 
     for entry in children:
         name = entry.name
-        if (
+        is_refresh_gen_dir = bool(not entry.is_symlink() and _REFRESH_OUT_RE.match(name) and entry.is_dir())
+        if not is_refresh_gen_dir and (
             entry.is_symlink()
             or name in symlink_protected
             or name in pinned_predecessors
@@ -244,11 +264,11 @@ def prune_instance_runtime(
             entries_by_name[name] = {"name": name, "action": "PROTECTED", "reason": reason}
             continue
 
-        if _REFRESH_OUT_RE.match(name) and entry.is_dir():
+        if is_refresh_gen_dir:
             mtime = entry.stat().st_mtime
             valid_info = (
                 _is_valid_ledger_dir(entry, probe_sentinel.resolve(strict=False))
-                if name.startswith("v2")
+                if (name.startswith("v2") or name.startswith("engine_gen_"))
                 else None
             )
             if valid_info is not None:
@@ -291,7 +311,19 @@ def prune_instance_runtime(
     if valid_generations:
         valid_generations.sort(key=lambda item: item[0], reverse=True)
         for idx, (_, entry) in enumerate(valid_generations):
-            if idx < int(keep_generations):
+            if entry.name in symlink_protected:
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "PROTECTED",
+                    "reason": "symlink_or_target",
+                }
+            elif entry.name in pinned_predecessors:
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "PROTECTED",
+                    "reason": "pinned_ledger_predecessor",
+                }
+            elif idx < int(keep_generations):
                 entries_by_name[entry.name] = {
                     "name": entry.name,
                     "action": "KEEP_RECENT",
@@ -304,15 +336,40 @@ def prune_instance_runtime(
                     "reason": f"stale_valid_generation_rank_{idx + 1}",
                 }
         for _, entry in incomplete_generations:
-            entries_by_name[entry.name] = {
-                "name": entry.name,
-                "action": "CANDIDATE_DELETE",
-                "reason": "incomplete_generation_superseded_by_valid",
-            }
+            if entry.name in symlink_protected:
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "PROTECTED",
+                    "reason": "symlink_or_target",
+                }
+            elif entry.name in pinned_predecessors:
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "PROTECTED",
+                    "reason": "pinned_ledger_predecessor",
+                }
+            else:
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "CANDIDATE_DELETE",
+                    "reason": "incomplete_generation_superseded_by_valid",
+                }
     else:
         incomplete_generations.sort(key=lambda item: item[0], reverse=True)
         for idx, (_, entry) in enumerate(incomplete_generations):
-            if idx < int(keep_generations):
+            if entry.name in symlink_protected:
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "PROTECTED",
+                    "reason": "symlink_or_target",
+                }
+            elif entry.name in pinned_predecessors:
+                entries_by_name[entry.name] = {
+                    "name": entry.name,
+                    "action": "PROTECTED",
+                    "reason": "pinned_ledger_predecessor",
+                }
+            elif idx < int(keep_generations):
                 entries_by_name[entry.name] = {
                     "name": entry.name,
                     "action": "KEEP_RECENT",
@@ -409,15 +466,33 @@ def prune_instance_runtime(
                     shutil.rmtree(tombstone)
                 elif tombstone.exists():
                     tombstone.unlink()
+                entries_by_name[name]["action"] = "DELETED"
                 entries_by_name[name]["deleted"] = True
                 deleted.append(name)
+            if deleted:
+                pin_clean_path = root / _PINNED_PREDECESSORS_FILE
+                if pin_clean_path.is_file() and not pin_clean_path.is_symlink():
+                    try:
+                        p_doc = json.loads(pin_clean_path.read_text(encoding="utf-8"))
+                        if isinstance(p_doc, Mapping) and isinstance(p_doc.get("edges"), Mapping):
+                            new_edges = {
+                                ck: pv
+                                for ck, pv in p_doc["edges"].items()
+                                if isinstance(ck, str) and isinstance(pv, str) and (root / ck).is_dir() and (root / pv).is_dir()
+                            }
+                            if new_edges != p_doc.get("edges"):
+                                updated_pin = dict(p_doc)
+                                updated_pin["edges"] = new_edges
+                                pin_clean_path.write_text(json.dumps(updated_pin, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    except (OSError, ValueError):
+                        pass
 
     ordered_entries = [entries_by_name[k] for k in sorted(entries_by_name)]
     summary = {
         "total": len(ordered_entries),
         "protected": sum(1 for e in ordered_entries if e["action"] == "PROTECTED"),
         "keep_recent": sum(1 for e in ordered_entries if e["action"] == "KEEP_RECENT"),
-        "candidate_delete": sum(1 for e in ordered_entries if e["action"] == "CANDIDATE_DELETE"),
+        "candidate_delete": sum(1 for e in ordered_entries if e["action"] in ("CANDIDATE_DELETE", "DELETED")),
         "skipped_foreign": sum(1 for e in ordered_entries if e["action"].startswith("SKIPPED_FOREIGN")),
         "deleted": len(deleted),
     }

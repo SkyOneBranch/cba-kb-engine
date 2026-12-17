@@ -39,10 +39,21 @@ def refresh_rights_path(output: Path) -> Path:
     return output.with_name(f".{output.name}.refresh-revocations")
 
 
+def _resolve_same_uid_dir_symlink(path: Path) -> Path:
+    if path.is_symlink():
+        if os.lstat(path).st_uid != os.geteuid():
+            raise ValueError("UNSAFE_OUTPUT_SYMLINK_OWNER")
+        resolved = path.resolve(strict=True)
+        if not resolved.is_dir():
+            raise ValueError("UNSAFE_OUTPUT_SYMLINK_TARGET")
+        return resolved
+    return path
+
+
 def local_public_rights_generation(output: Path) -> str | None:
     from .file_handoff import read_member
 
-    locator = refresh_rights_path(output)
+    locator = refresh_rights_path(_resolve_same_uid_dir_symlink(output))
     try:
         payload = read_member(locator.parent, locator.name)
     except FileNotFoundError:
@@ -50,8 +61,18 @@ def local_public_rights_generation(output: Path) -> str | None:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _resolve_readable_attestation_key_target(path: Path) -> Path:
+    if path.is_symlink():
+        l_st = os.lstat(path)
+        if l_st.st_uid != os.geteuid():
+            raise ValueError("UNSAFE_SHARD_ATTESTATION_KEY")
+        return path.resolve(strict=True)
+    return path
+
+
 def _read_attestation_key_file(path: Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    target = _resolve_readable_attestation_key_target(path)
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         current = os.fstat(stream.fileno())
         if not stat.S_ISREG(current.st_mode) or current.st_uid != os.geteuid() or current.st_mode & 0o077:
@@ -90,6 +111,9 @@ def find_shard_attestation_key(
     ]
     if root.name == "shards":
         candidates.append(root.parent.parent / f".{root.parent.name}.shard-attestation-key")
+        if root.parent.is_symlink() and os.lstat(root.parent).st_uid == os.geteuid():
+            rp = root.parent.resolve(strict=True)
+            candidates.append(rp.parent / f".{rp.name}.shard-attestation-key")
     for cand in candidates:
         try:
             return _read_attestation_key_file(cand)
@@ -106,16 +130,25 @@ def find_shard_attestation_key(
     return None
 
 
-def refresh_attestation_key(output: Path | None, *, create: bool = False) -> bytes | None:
+def refresh_attestation_key(
+    output: Path | None,
+    *,
+    create: bool = False,
+    key_file: Optional[Path | str] = None,
+) -> bytes | None:
     """Read the operator-owned signing key outside the published artifact."""
-    setting = os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
+    explicit_setting = str(key_file).strip() if key_file is not None and str(key_file).strip() else ""
+    setting = explicit_setting or os.environ.get("CBA_KB_SHARD_ATTESTATION_KEY_FILE")
     if not setting and output is None:
         return None
     path = Path(setting) if setting else output.parent / f".{output.name}.shard-attestation-key"
     if output is not None and (path.resolve() == output.resolve() or output.resolve() in path.resolve().parents):
         raise ValueError("ATTESTATION_KEY_INSIDE_OUTPUT")
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        read_target = _resolve_readable_attestation_key_target(path)
+        if output is not None and (read_target.resolve() == output.resolve() or output.resolve() in read_target.resolve().parents):
+            raise ValueError("ATTESTATION_KEY_INSIDE_OUTPUT")
+        fd = os.open(read_target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         if not create or setting:
             if setting:
@@ -159,6 +192,8 @@ _SPLIT_OVERLAY_JSONL_FILES = frozenset({
     "evidence_chunks.jsonl",
     "content_envelopes.jsonl",
     "evidence_corpus.jsonl",
+    "injury_availability_events.jsonl",
+    "official_events.jsonl",
 })
 _BLOCKED_PUBLIC_CORE_EPISTEMIC = frozenset({
     "INTERNAL_RECORD",
@@ -211,7 +246,12 @@ def _row_is_public_core_allowed(obj: Any, rel_name: str) -> bool:
 
     base = PurePosixPath(rel_name).name.lower()
     if base == "evidence_corpus.jsonl":
-        return obj.get("public_export_allowed") is True
+        rev_chs_ec = obj.get("revoked_channels") or ()
+        if obj.get("public_rights_revoked") is True or obj.get("public_site_revoked") is True:
+            return False
+        if isinstance(rev_chs_ec, list) and ("mcp_public" in rev_chs_ec or "public_site" in rev_chs_ec):
+            return False
+        return obj.get("public_export_allowed") is True and str(obj.get("visibility") or "").strip().lower() == "public_safe"
     if base == "evidence_chunks.jsonl":
         return urs == "PUBLIC_QUOTE_ALLOWED"
     if base == "content_envelopes.jsonl":
@@ -220,6 +260,24 @@ def _row_is_public_core_allowed(obj: Any, rel_name: str) -> bool:
         return (obj.get("public_export_allowed") is True) or (
             isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
         )
+    if base == "injury_availability_events.jsonl":
+        if str(obj.get("status") or "ACTIVE").strip().upper() in ("WITHDRAWN", "DELETED", "RETRACTED") or obj.get("deleted") is True:
+            return False
+        if obj.get("public_rights_revoked") is True or obj.get("public_site_revoked") is True:
+            return False
+        rev_chs = obj.get("revoked_channels") or ()
+        if isinstance(rev_chs, list) and ("mcp_public" in rev_chs or "public_site" in rev_chs):
+            return False
+        return obj.get("public_export_allowed") is not False
+    if base == "official_events.jsonl":
+        if str(obj.get("status") or "ACTIVE").strip().upper() != "ACTIVE" or obj.get("deleted") is True:
+            return False
+        if obj.get("public_rights_revoked") is True or obj.get("public_site_revoked") is True:
+            return False
+        rev_chs = obj.get("revoked_channels") or ()
+        if isinstance(rev_chs, list) and ("mcp_public" in rev_chs or "public_site" in rev_chs):
+            return False
+        return isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
     return False
 
 
@@ -429,11 +487,84 @@ def build_sharded_bundle(
             overlay_row_counts[rel] = _count_jsonl_rows(blob)
         elif rel.lower() in _SPLIT_OVERLAY_JSONL_FILES:
             pub_blob, ov_blob, ov_cnt = _split_public_and_overlay_jsonl(blob, rel)
-            if pub_blob:
+            if pub_blob or rel.lower() == "official_events.jsonl":
                 shared_members.append((rel, pub_blob))
             if ov_blob:
                 overlay_members.append((rel, ov_blob))
                 overlay_row_counts[rel] = ov_cnt
+        elif rel.lower() == "changes_ledger.json":
+            try:
+                cl_doc = json.loads(blob.decode("utf-8"))
+            except Exception:
+                cl_doc = None
+            if isinstance(cl_doc, dict):
+                rev_map = cl_doc.get("current_revoked_channels") if isinstance(cl_doc.get("current_revoked_channels"), Mapping) else (cl_doc.get("revoked_channels") if isinstance(cl_doc.get("revoked_channels"), Mapping) else {})
+                del_set = {str(x).strip() for x in (cl_doc.get("current_deleted_keys") or ()) if str(x).strip()}
+                vis_map = cl_doc.get("current_item_visibility") if isinstance(cl_doc.get("current_item_visibility"), Mapping) else {}
+                pub_cl = dict(cl_doc)
+                had_priv = False
+
+                def _cl_item_pub(it: Any) -> bool:
+                    if not isinstance(it, Mapping):
+                        return False
+                    it_dom = str(it.get("domain") or "").strip()
+                    it_id = str(it.get("item_id") or "").strip()
+                    it_key = f"{it_dom}:{it_id}"
+                    it_orgs = [str(o).strip() for o in (it.get("organization_ids") or ()) if str(o).strip()]
+                    if it_key in del_set or any(f"org:{it_dom}:{o}" in del_set for o in it_orgs):
+                        return False
+                    it_rev = set(rev_map.get(it_key) or ())
+                    for o in it_orgs:
+                        it_rev.update(rev_map.get(f"org:{it_dom}:{o}") or ())
+                    eff_vis = str(vis_map.get(it_key) or it.get("visibility") or "public_safe").strip().lower()
+                    return eff_vis == "public_safe" and "mcp_public" not in it_rev and "public_site" not in it_rev
+
+                def _scrub_cl_lists(container: dict) -> dict:
+                    nonlocal had_priv
+                    out_c = dict(container)
+                    for lk in ("newly_occurred_changes", "historical_backfills_and_corrections", "newly_occurred", "historical_backfills"):
+                        items = container.get(lk)
+                        if isinstance(items, list):
+                            kept = [it for it in items if _cl_item_pub(it)]
+                            if len(kept) != len(items):
+                                had_priv = True
+                            out_c[lk] = kept
+                    return out_c
+
+                pub_cl = _scrub_cl_lists(pub_cl)
+                if isinstance(pub_cl.get("latest_edge"), Mapping):
+                    pub_cl["latest_edge"] = _scrub_cl_lists(dict(pub_cl["latest_edge"]))
+                if isinstance(pub_cl.get("generation_edges"), list):
+                    pub_cl["generation_edges"] = [
+                        _scrub_cl_lists(dict(ed)) if isinstance(ed, Mapping) else ed
+                        for ed in pub_cl["generation_edges"]
+                    ]
+                if isinstance(vis_map, Mapping):
+                    pub_vis = {
+                        k: v for k, v in vis_map.items()
+                        if str(v).strip().lower() == "public_safe"
+                        and k not in del_set
+                        and "mcp_public" not in (rev_map.get(k) or ())
+                        and "public_site" not in (rev_map.get(k) or ())
+                    }
+                    if len(pub_vis) != len(vis_map):
+                        had_priv = True
+                    pub_cl["current_item_visibility"] = pub_vis
+                if rev_map:
+                    had_priv = True
+                    pub_cl["current_revoked_channels"] = {}
+                if del_set:
+                    had_priv = True
+                    pub_cl["current_deleted_keys"] = []
+                if had_priv:
+                    pub_cl_bytes = (json.dumps(pub_cl, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                    shared_members.append((rel, pub_cl_bytes))
+                    overlay_members.append((rel, blob))
+                    overlay_row_counts[rel] = 1
+                else:
+                    shared_members.append((rel, blob))
+            else:
+                shared_members.append((rel, blob))
         else:
             shared_members.append((rel, blob))
 

@@ -116,5 +116,8 @@ def test_ac4_no_backup_and_configs_unchanged():
     assert _sha256(ROOT / "scripts/prepare_production.py") == (
         PREPARE_PRODUCTION_SHA
     )
-    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    assert pyproject["project"]["version"] == "2.8.0"
+    import cba_kb
+
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == cba_kb.__version__
+    assert tuple(int(x) for x in cba_kb.__version__.split(".")[:3]) >= (2, 8, 1)

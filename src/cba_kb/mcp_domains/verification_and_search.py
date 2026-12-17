@@ -721,6 +721,18 @@ class _VerificationAndSearchMixin:
                 continue
             hist_standings.append(dict(sr))
         view.club_season_standings = hist_standings
+        cutoff_ymd = str(getattr(cutoff, "label", "") or "")[:10]
+        if len(cutoff_ymd) == 10 and cutoff_ymd[4:5] == "-" and cutoff_ymd[7:8] == "-":
+            view.injury_availability_events = [
+                dict(ev)
+                for ev in (getattr(self, "injury_availability_events", ()) or ())
+                if isinstance(ev, Mapping) and (not ev.get("event_date") or str(ev.get("event_date"))[:10] <= cutoff_ymd)
+            ]
+            view.roster_change_events = [
+                dict(ev)
+                for ev in (getattr(self, "roster_change_events", ()) or ())
+                if isinstance(ev, Mapping) and (not ev.get("event_date") or str(ev.get("event_date"))[:10] <= cutoff_ymd)
+            ]
         view.by_person_uid = MappingProxyType(view._person_by_uid)
         view.by_org_season = view._build_org_season_index()
         return view, gaps

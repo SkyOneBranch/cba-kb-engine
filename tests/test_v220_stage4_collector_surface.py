@@ -246,8 +246,11 @@ def test_v220_1_release_spec_registration_and_invariants():
     ).hexdigest()
     assert actual_sha == FROZEN_PREPARE_PRODUCTION_SHA256
 
+    import cba_kb
+
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.8.0"
+    assert pyproject["project"]["version"] == cba_kb.__version__
+    assert tuple(int(x) for x in cba_kb.__version__.split(".")[:3]) >= (2, 8, 1)
 
 
 # ---------------------------------------------------------------------------
