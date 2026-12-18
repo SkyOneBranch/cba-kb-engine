@@ -528,7 +528,9 @@ class _EntityAndRosterMixin:
 
         club_display, org_id, _ = self._resolve_club_info(club_query)
 
-        # Use pre-built O(1) by_org_season index when (org_id, season) are known
+        # Use pre-built O(1) by_org_season index when (org_id, season) are known; rebuild if dataset mutated
+        if hasattr(self, "_mutation_epoch") and hasattr(self, "_by_org_season_epoch") and self._mutation_epoch() != self._by_org_season_epoch:
+            self.by_org_season = self._build_org_season_index()
         indexed_rows = self.by_org_season.get((org_id, season), ()) if (org_id and season) else None
         ledger_source = (
             [r for r in indexed_rows if r.get("_index_source") == "roster_ledger"]

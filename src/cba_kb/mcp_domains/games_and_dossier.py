@@ -386,9 +386,11 @@ class _GamesAndDossierMixin:
         effective_auth_tier: str,
         effective_recipient_tier: str,
     ) -> Dict[str, Any]:
-        """Pre-index matches, game_logs, season_stats, standings & linked_content once per tier snapshot (ENG-282-E0)."""
+        """Pre-index matches, game_logs, season_stats, standings, causal analytics & linked_content per tier epoch."""
         from ..content_envelope import link_envelopes_to_games, normalize_content_envelopes
-        from ..game_stats import build_team_org_resolver
+        from ..game_analytics import build_causal_analytics_snapshot
+        from ..game_stats import build_team_org_resolver, resolve_team_org_id
+        from .dataset_optional_domains import _TrackedList
 
         mr_src = getattr(self, "match_results", ()) or ()
         gl_src = getattr(self, "game_logs", ()) or ()
@@ -397,35 +399,40 @@ class _GamesAndDossierMixin:
         sp_src = getattr(self, "social_posts", ()) or ()
         na_src = getattr(self, "news_articles", ()) or ()
         st_src = getattr(self, "club_season_standings", ()) or ()
+        cur_epoch = self._mutation_epoch() if hasattr(self, "_mutation_epoch") else 0
         cache_key = (
-            effective_auth_tier,
-            effective_recipient_tier,
-            self._mutation_epoch() if hasattr(self, "_mutation_epoch") else 0,
-            id(mr_src),
-            len(mr_src),
-            id(gl_src),
-            len(gl_src),
-            id(ss_src),
-            len(ss_src),
-            id(st_src),
-            len(st_src),
-            id(ce_src),
-            len(ce_src),
-            id(sp_src),
-            len(sp_src),
-            id(na_src),
-            len(na_src),
+            effective_auth_tier, effective_recipient_tier, cur_epoch,
+            id(mr_src), len(mr_src), id(gl_src), len(gl_src), id(ss_src), len(ss_src),
+            id(st_src), len(st_src), id(ce_src), len(ce_src), id(sp_src), len(sp_src), id(na_src), len(na_src),
         )
         store = getattr(self, "_dossier_tier_cache_map", None)
-        if isinstance(store, dict) and cache_key in store:
-            return store[cache_key]
+        if isinstance(store, dict):
+            for stale_k in [k for k in store if not isinstance(k, tuple) or len(k) < 3 or k[2] != cur_epoch]:
+                del store[stale_k]
+            if cache_key in store:
+                return store[cache_key]
 
+        team_lookup = build_team_org_resolver(self.organizations)
+        org_display_by_id = {
+            str(o.get("organization_id")).strip(): str(o.get("short_name") or o.get("canonical_name") or o.get("organization_id")).strip()
+            for o in (self.organizations or ())
+            if isinstance(o, Mapping) and str(o.get("organization_id") or "").strip()
+        }
         all_matches = [dict(mr) for mr in mr_src if isinstance(mr, Mapping) and stat_visible_to_tier(mr, effective_auth_tier)]
         matches_by_gid: Dict[str, Dict[str, Any]] = {}
+        org_final_matches: Dict[Tuple[str, str], List[Mapping[str, Any]]] = defaultdict(list)
         for m in all_matches:
             mg = str(m.get("game_id") or "").strip()
             if mg and mg not in matches_by_gid:
                 matches_by_gid[mg] = m
+            if str(m.get("status") or "").strip().upper() == "FINAL":
+                m_sea = str(m.get("season") or "").strip()
+                ho = resolve_team_org_id(m.get("home_org_id"), m.get("home_team"), m.get("home_team_name"), resolver=team_lookup) or str(m.get("home_org_id") or "").strip()
+                ao = resolve_team_org_id(m.get("away_org_id"), m.get("away_team"), m.get("away_team_name"), resolver=team_lookup) or str(m.get("away_org_id") or "").strip()
+                for side_o in ({ho, ao} - {""}):
+                    org_final_matches[("", side_o)].append(m)
+                    if m_sea:
+                        org_final_matches[(m_sea, side_o)].append(m)
 
         visible_logs = [g for g in gl_src if stat_visible_to_tier(g, effective_auth_tier)]
         logs_by_gid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -438,31 +445,43 @@ class _GamesAndDossierMixin:
             if pu:
                 logs_by_uid[pu].append(g)
 
-        visible_season_stats = [
-            s for s in ss_src
-            if isinstance(s, Mapping) and stat_visible_to_tier(s, effective_auth_tier)
-        ]
-        authorized_standings = [
-            sr for sr in (getattr(self, "club_season_standings", ()) or ())
-            if isinstance(sr, Mapping) and standings_visible_to_tier(sr, effective_auth_tier)
-        ]
+        visible_season_stats = [s for s in ss_src if isinstance(s, Mapping) and stat_visible_to_tier(s, effective_auth_tier)]
+        authorized_standings: List[Mapping[str, Any]] = []
+        standings_by_season: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
+        unseasoned_standings: List[Mapping[str, Any]] = []
+        restricted_by_season: Dict[str, set[str]] = defaultdict(set)
+        for sr in st_src:
+            if not isinstance(sr, Mapping):
+                continue
+            sr_sea = str(sr.get("season") or "").strip()
+            sr_oid = str(sr.get("organization_id") or "").strip()
+            if standings_visible_to_tier(sr, effective_auth_tier):
+                authorized_standings.append(sr)
+                standings_by_season[""].append(sr)
+                if sr_sea:
+                    standings_by_season[sr_sea].append(sr)
+                else:
+                    unseasoned_standings.append(sr)
+            elif sr_oid:
+                restricted_by_season[""].add(sr_oid)
+                if sr_sea:
+                    restricted_by_season[sr_sea].add(sr_oid)
 
         def _row_authorized(row: Any) -> bool:
-            if not isinstance(row, Mapping):
-                return False
-            if not record_visible_to_tier(row, effective_auth_tier):
-                return False
-            if effective_recipient_tier == "public" and not _is_public_record_allowed(row):
-                return False
-            return True
+            return (
+                isinstance(row, Mapping)
+                and record_visible_to_tier(row, effective_auth_tier)
+                and (effective_recipient_tier != "public" or _is_public_record_allowed(row))
+            )
 
-        vis_envelopes = [r for r in ce_src if _row_authorized(r)]
-        vis_social = [r for r in sp_src if _row_authorized(r)]
-        vis_news = [r for r in na_src if _row_authorized(r)]
-        envelopes = normalize_content_envelopes(vis_envelopes, social_posts=vis_social, news_articles=vis_news)
+        envelopes = normalize_content_envelopes(
+            [r for r in ce_src if _row_authorized(r)],
+            social_posts=[r for r in sp_src if _row_authorized(r)],
+            news_articles=[r for r in na_src if _row_authorized(r)],
+        )
         linked_by_gid, _ = link_envelopes_to_games(envelopes, all_matches, organizations=self.organizations)
+        causal_snap = build_causal_analytics_snapshot(all_matches, visible_logs, team_lookup=team_lookup)
 
-        from .dataset_optional_domains import _TrackedList
         _ec = getattr(self, "_epoch_cell", None)
         if isinstance(_ec, list) and _ec:
             all_matches = _TrackedList(all_matches, _epoch_cell=_ec)
@@ -471,13 +490,19 @@ class _GamesAndDossierMixin:
         entry = {
             "all_matches": all_matches,
             "matches_by_gid": matches_by_gid,
+            "org_final_matches": org_final_matches,
             "visible_logs": visible_logs,
             "logs_by_gid": logs_by_gid,
             "logs_by_uid": logs_by_uid,
             "visible_season_stats": visible_season_stats,
             "authorized_standings": authorized_standings,
+            "standings_by_season": standings_by_season,
+            "unseasoned_standings": unseasoned_standings,
+            "restricted_by_season": restricted_by_season,
             "linked_by_gid": linked_by_gid,
-            "team_lookup": build_team_org_resolver(self.organizations),
+            "team_lookup": team_lookup,
+            "org_display_by_id": org_display_by_id,
+            "causal_analytics_snapshot": causal_snap,
         }
         if not isinstance(store, dict):
             store = {}
@@ -485,6 +510,8 @@ class _GamesAndDossierMixin:
                 setattr(self, "_dossier_tier_cache_map", store)
             except Exception:
                 return entry
+        for dup_k in [k for k in store if isinstance(k, tuple) and len(k) >= 2 and k[0] == effective_auth_tier and k[1] == effective_recipient_tier]:
+            del store[dup_k]
         store[cache_key] = entry
         return entry
 
@@ -534,14 +561,22 @@ class _GamesAndDossierMixin:
         authorized_standings = tcache["authorized_standings"]
         team_lookup = tcache["team_lookup"]
 
+        m_season_pre = str(target_match.get("season") or "").strip()
+        season_standings_rows = tcache["standings_by_season"].get(m_season_pre, ()) if m_season_pre else authorized_standings
+        analytics_standings_rows = (
+            ([sr for sr in authorized_standings if not str(sr.get("season") or "").strip() or str(sr.get("season") or "").strip() == m_season_pre] if tcache["unseasoned_standings"] else season_standings_rows)
+            if m_season_pre else authorized_standings
+        )
         analytics = compute_causal_game_analytics(
             target_match,
             all_matches,
             visible_logs,
-            authorized_standings,
+            analytics_standings_rows,
             organizations=self.organizations,
             target_game_logs=tcache["logs_by_gid"].get(gid, ()),
             logs_by_uid=tcache["logs_by_uid"],
+            team_lookup=team_lookup,
+            causal_snapshot=tcache["causal_analytics_snapshot"],
         )
         norm_qs, qs_status = normalize_quarter_scores(
             target_match.get("quarter_scores"),
@@ -560,11 +595,9 @@ class _GamesAndDossierMixin:
             resolver=team_lookup,
         ) or str(target_match.get("away_org_id") or "").strip()
 
+        _disp_map = tcache["org_display_by_id"]
         def _org_display(oid: str, fallback: Any) -> str:
-            for o in self.organizations or ():
-                if isinstance(o, Mapping) and str(o.get("organization_id") or "").strip() == oid:
-                    return str(o.get("short_name") or o.get("canonical_name") or oid).strip()
-            return str(fallback or oid).strip()
+            return _disp_map.get(oid) or str(fallback or oid).strip()
 
         logged_counts = analytics["team_totals"]["roster_logged_counts"]
         total_logged = logged_counts["home"] + logged_counts["away"]
@@ -607,17 +640,9 @@ class _GamesAndDossierMixin:
 
         m_season = str(target_match.get("season") or "").strip()
         t_date = str(target_match.get("game_date") or "").strip()[:10]
-        restricted_standing_orgs = {
-            str(sr.get("organization_id") or "").strip()
-            for sr in (getattr(self, "club_season_standings", ()) or ())
-            if isinstance(sr, Mapping)
-            and (not m_season or str(sr.get("season") or "").strip() == m_season)
-            and not standings_visible_to_tier(sr, effective_auth_tier)
-        }
+        restricted_standing_orgs = tcache["restricted_by_season"].get(m_season or "", set())
         standings_ctx: Dict[str, Any] = {"home": None, "away": None}
-        for sr in authorized_standings:
-            if m_season and str(sr.get("season") or "").strip() != m_season:
-                continue
+        for sr in season_standings_rows:
             sr_as_of = str(sr.get("as_of_date") or sr.get("observed_until") or sr.get("snapshot_date") or "").strip()[:10]
             if t_date and sr_as_of and sr_as_of > t_date:
                 continue
@@ -636,8 +661,9 @@ class _GamesAndDossierMixin:
         ).strip()
         for _side, _oid in (("home", home_oid), ("away", away_oid)):
             if standings_ctx[_side] is None and _oid and _oid not in restricted_standing_orgs:
+                _org_m = tcache["org_final_matches"].get((m_season, _oid), ()) if m_season else tcache["org_final_matches"].get(("", _oid), ())
                 standings_ctx[_side] = derive_causal_standing_from_matches(
-                    all_matches, org_id=_oid, season=m_season, target_game_date=t_date,
+                    _org_m, org_id=_oid, season=m_season, target_game_date=t_date,
                     target_game_id=gid, team_lookup=team_lookup, target_competition=_t_comp,
                     target_phase=str(_phase_val or "").strip(), target_timestamp=_t_ts,
                 )

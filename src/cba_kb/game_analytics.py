@@ -11,6 +11,8 @@ Strict invariants:
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .game_stats import (
@@ -263,6 +265,178 @@ def _team_streak_and_recent5(
     return win_streak, loss_streak, r5_w, r5_l, r5_margin
 
 
+def _form_from_outcomes(team_games: Sequence[Tuple[bool, int]]) -> Tuple[int, int, int, int, float]:
+    ws, ls = 0, 0
+    for won, _ in reversed(team_games):
+        if won:
+            if ls > 0:
+                break
+            ws += 1
+        else:
+            if ws > 0:
+                break
+            ls += 1
+    last5 = team_games[-5:]
+    r5_w = sum(1 for won, _ in last5 if won)
+    r5_l = len(last5) - r5_w
+    r5_m = round(sum(m for _, m in last5) / len(last5), 1) if last5 else 0.0
+    return ws, ls, r5_w, r5_l, r5_m
+
+
+def build_causal_analytics_snapshot(
+    all_matches: Sequence[Mapping[str, Any]],
+    game_logs: Sequence[Mapping[str, Any]],
+    *,
+    team_lookup: Mapping[str, str],
+) -> Dict[str, Any]:
+    """Pre-index causal match streaks, recent-5 form, match dates, and player prior highs in O(G + L) (REQ-282 P1-03)."""
+    match_date_by_gid: Dict[str, str] = {}
+    finals_by_sea: Dict[str, List[Tuple[str, str, str, str, int, int]]] = {}
+    unseasoned_finals: List[Tuple[str, str, str, str, int, int]] = []
+    all_finals: List[Tuple[str, str, str, str, int, int]] = []
+
+    for mr in all_matches or ():
+        if not isinstance(mr, Mapping):
+            continue
+        gid = str(mr.get("game_id") or "").strip()
+        gd = str(mr.get("game_date") or "").strip()
+        if gid and gd:
+            match_date_by_gid[gid] = gd
+        if str(mr.get("status") or "").strip().upper() != "FINAL":
+            continue
+        hs, aws = mr.get("home_score"), mr.get("away_score")
+        if not isinstance(hs, int) or isinstance(hs, bool) or not isinstance(aws, int) or isinstance(aws, bool) or hs == aws:
+            continue
+        h_oid = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), mr.get("home_team_name"), resolver=team_lookup) or ""
+        a_oid = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), mr.get("away_team_name"), resolver=team_lookup) or ""
+        sea = str(mr.get("season") or "").strip()
+        rec = (gd, gid, h_oid, a_oid, hs, aws)
+        all_finals.append(rec)
+        if sea:
+            finals_by_sea.setdefault(sea, []).append(rec)
+        else:
+            unseasoned_finals.append(rec)
+
+    known_match_seasons = set(finals_by_sea.keys())
+    team_timelines: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    sea_keys_to_build = {*known_match_seasons, "", *(("__unseasoned__",) if unseasoned_finals else ())}
+    for sea_key in sea_keys_to_build:
+        pool = list(all_finals) if sea_key == "" else (list(unseasoned_finals) if sea_key == "__unseasoned__" else (finals_by_sea.get(sea_key, []) + unseasoned_finals))
+        pool.sort(key=lambda t: (t[0], t[1]))
+        per_org: Dict[str, List[Tuple[Tuple[str, str], str, bool, int]]] = {}
+        for gd, gid, h_oid, a_oid, hs, aws in pool:
+            if h_oid:
+                per_org.setdefault(h_oid, []).append(((gd, gid), gid, hs > aws, hs - aws))
+            if a_oid and a_oid != h_oid:
+                per_org.setdefault(a_oid, []).append(((gd, gid), gid, aws > hs, aws - hs))
+        for oid, items in per_org.items():
+            keys: List[Tuple[str, str]] = []
+            gids: List[str] = []
+            outcomes: List[Tuple[bool, int]] = []
+            prefix_forms: List[Tuple[int, int, int, int, float]] = [(0, 0, 0, 0, 0.0)]
+            gid_positions: Dict[str, List[int]] = {}
+            ws, ls = 0, 0
+            last5: List[Tuple[bool, int]] = []
+            for idx_i, (k_t, gid_i, won, margin) in enumerate(items):
+                keys.append(k_t)
+                gids.append(gid_i)
+                outcomes.append((won, margin))
+                gid_positions.setdefault(gid_i, []).append(idx_i)
+                if won:
+                    ws, ls = ws + 1, 0
+                else:
+                    ls, ws = ls + 1, 0
+                last5 = [*last5[-4:], (won, margin)]
+                r5_w = sum(1 for w, _ in last5 if w)
+                r5_l = len(last5) - r5_w
+                r5_m = round(sum(m for _, m in last5) / len(last5), 1)
+                prefix_forms.append((ws, ls, r5_w, r5_l, r5_m))
+            team_timelines[(sea_key, oid)] = {
+                "keys": keys, "gids": gids, "outcomes": outcomes,
+                "prefix_forms": prefix_forms, "gid_positions": gid_positions,
+            }
+
+    logs_by_uid_sea: Dict[Tuple[str, str], List[Tuple[str, str, float]]] = {}
+    seasons_by_uid: Dict[str, set[str]] = {}
+    unseasoned_logs_by_uid: Dict[str, List[Tuple[str, str, float]]] = {}
+    all_logs_by_uid: Dict[str, List[Tuple[str, str, float]]] = {}
+
+    for row in game_logs or ():
+        if not isinstance(row, Mapping):
+            continue
+        if row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip():
+            continue
+        uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
+        if not uid:
+            continue
+        pts = _metric_of(row, "points")
+        if pts is None:
+            continue
+        r_gid = str(row.get("game_id") or "").strip()
+        r_date = str(row.get("game_date") or "").strip() or match_date_by_gid.get(r_gid, "")
+        if not r_date:
+            continue
+        r_sea = str(row.get("season") or "").strip()
+        item = (r_date, r_gid, float(pts))
+        all_logs_by_uid.setdefault(uid, []).append(item)
+        if r_sea:
+            seasons_by_uid.setdefault(uid, set()).add(r_sea)
+            logs_by_uid_sea.setdefault((uid, r_sea), []).append(item)
+        else:
+            unseasoned_logs_by_uid.setdefault(uid, []).append(item)
+
+    player_ms_timelines: Dict[Tuple[str, str], Tuple[List[Tuple[str, str]], List[Tuple[int, float]]]] = {}
+    for uid, all_items in all_logs_by_uid.items():
+        uid_unsea = unseasoned_logs_by_uid.get(uid, [])
+        p_sea_keys = [*seasons_by_uid.get(uid, ()), "", *(("__unseasoned__",) if uid_unsea else ())]
+        for sea_k in p_sea_keys:
+            seq = list(all_items) if sea_k == "" else (list(uid_unsea) if sea_k == "__unseasoned__" else (logs_by_uid_sea.get((uid, sea_k), []) + uid_unsea))
+            if not seq:
+                continue
+            seq.sort(key=lambda t: (t[0], t[1]))
+            p_keys: List[Tuple[str, str]] = []
+            p_pref: List[Tuple[int, float]] = [(0, -1.0)]
+            cnt, mx = 0, -1.0
+            for rd, rg, fp in seq:
+                p_keys.append((rd, rg))
+                cnt += 1
+                if fp > mx:
+                    mx = fp
+                p_pref.append((cnt, mx))
+            player_ms_timelines[(uid, sea_k)] = (p_keys, p_pref)
+
+    return {
+        "match_date_by_gid": match_date_by_gid,
+        "known_match_seasons": known_match_seasons,
+        "team_timelines": team_timelines,
+        "player_ms_timelines": player_ms_timelines,
+    }
+
+
+def _lookup_snapshot_team_forms(
+    snap: Mapping[str, Any],
+    sea: str,
+    oid: str,
+    target_date: str,
+    target_gid: str,
+) -> Tuple[Tuple[int, int, int, int, float], Tuple[int, int, int, int, float]]:
+    tl_key = ("", oid) if not sea else ((sea, oid) if sea in snap.get("known_match_seasons", ()) else ("__unseasoned__", oid))
+    t_entry = snap["team_timelines"].get(tl_key)
+    if t_entry is None:
+        zero = (0, 0, 0, 0, 0.0)
+        return zero, zero
+    pos = bisect_right(t_entry["keys"], (target_date, target_gid))
+    causal_form = t_entry["prefix_forms"][pos]
+    g_positions = [p for p in t_entry["gid_positions"].get(target_gid, ()) if p < pos]
+    if not g_positions:
+        return causal_form, causal_form
+    if len(g_positions) == 1 and g_positions[0] == pos - 1:
+        return causal_form, t_entry["prefix_forms"][pos - 1]
+    excl = set(g_positions)
+    filtered = [t_entry["outcomes"][i] for i in range(pos) if i not in excl]
+    return causal_form, _form_from_outcomes(filtered)
+
+
 def compute_causal_game_analytics(
     target_match: Mapping[str, Any],
     all_matches: Sequence[Mapping[str, Any]],
@@ -272,9 +446,11 @@ def compute_causal_game_analytics(
     organizations: Optional[Sequence[Mapping[str, Any]]] = None,
     target_game_logs: Optional[Sequence[Mapping[str, Any]]] = None,
     logs_by_uid: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
+    team_lookup: Optional[Mapping[str, str]] = None,
+    causal_snapshot: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute causal angle_candidates[], team_totals, boxscore, top_players, and authoritative_claims_index."""
-    team_lookup = build_team_org_resolver(organizations)
+    team_lookup = team_lookup if team_lookup is not None else build_team_org_resolver(organizations)
     target_gid = str(target_match.get("game_id") or "").strip()
     target_date = str(target_match.get("game_date") or "").strip()
     target_season = str(target_match.get("season") or "").strip()
@@ -323,17 +499,20 @@ def compute_causal_game_analytics(
                 if p.get(m_key) is not None:
                     claims_index[f"{p_uid}.{m_key}"] = p[m_key]
 
-    # Causal match list: strictly <= (target_date, target_gid) within same season
-    causal_matches = [
-        mr
-        for mr in all_matches or ()
-        if isinstance(mr, Mapping)
-        and str(mr.get("status") or "").strip().upper() == "FINAL"
-        and (not target_season or not str(mr.get("season") or "").strip() or str(mr.get("season") or "").strip() == target_season)
-        and (str(mr.get("game_date") or "").strip(), str(mr.get("game_id") or "").strip()) <= (target_date, target_gid)
-    ]
-    causal_matches.sort(key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")))
-    prior_matches = [mr for mr in causal_matches if str(mr.get("game_id") or "").strip() != target_gid]
+    if causal_snapshot is None:
+        causal_matches = [
+            mr
+            for mr in all_matches or ()
+            if isinstance(mr, Mapping)
+            and str(mr.get("status") or "").strip().upper() == "FINAL"
+            and (not target_season or not str(mr.get("season") or "").strip() or str(mr.get("season") or "").strip() == target_season)
+            and (str(mr.get("game_date") or "").strip(), str(mr.get("game_id") or "").strip()) <= (target_date, target_gid)
+        ]
+        causal_matches.sort(key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")))
+        prior_matches = [mr for mr in causal_matches if str(mr.get("game_id") or "").strip() != target_gid]
+    else:
+        causal_matches = ()
+        prior_matches = ()
 
     angles: List[Dict[str, Any]] = []
 
@@ -404,8 +583,13 @@ def compute_causal_game_analytics(
     for side_oid, side_name, side_tag in ((home_oid, home_name, "HOME"), (away_oid, away_name, "AWAY")):
         if not side_oid:
             continue
-        ws, ls, r5w, r5l, r5m = _team_streak_and_recent5(side_oid, causal_matches, team_lookup=team_lookup)
-        prev_ws, prev_ls, _, _, _ = _team_streak_and_recent5(side_oid, prior_matches, team_lookup=team_lookup)
+        if causal_snapshot is not None:
+            (ws, ls, r5w, r5l, r5m), (prev_ws, prev_ls, _, _, _) = _lookup_snapshot_team_forms(
+                causal_snapshot, target_season, side_oid, target_date, target_gid,
+            )
+        else:
+            ws, ls, r5w, r5l, r5m = _team_streak_and_recent5(side_oid, causal_matches, team_lookup=team_lookup)
+            prev_ws, prev_ls, _, _, _ = _team_streak_and_recent5(side_oid, prior_matches, team_lookup=team_lookup)
         if ws >= 2:
             _add_angle(
                 angle_id=f"ANG-STREAK-{side_tag}",
@@ -513,39 +697,52 @@ def compute_causal_game_analytics(
                     )
 
     # 5. PLAYER_MILESTONE (causal prior games strictly < target; skip undated logs)
-    match_date_by_gid = {
-        str(mr.get("game_id") or "").strip(): str(mr.get("game_date") or "").strip()
-        for mr in all_matches or ()
-        if isinstance(mr, Mapping) and str(mr.get("game_id") or "").strip() and str(mr.get("game_date") or "").strip()
-    }
     prior_max_pts: Dict[str, Tuple[int, float]] = {}
-    if logs_by_uid is not None:
-        box_uids = {str(p.get("person_uid") or "").strip() for p in [*boxscore["home"], *boxscore["away"]] if p.get("person_uid")}
-        candidate_prior_rows: List[Mapping[str, Any]] = [
-            r for bu in box_uids for r in (logs_by_uid.get(bu) or ())
-        ]
+    if causal_snapshot is not None:
+        pm_tl = causal_snapshot["player_ms_timelines"]
+        t_key_ms = (target_date, target_gid)
+        for p in [*boxscore["home"], *boxscore["away"]]:
+            bu = str(p.get("person_uid") or "").strip()
+            if not bu or bu in prior_max_pts:
+                continue
+            p_tl = pm_tl.get((bu, "")) if not target_season else (pm_tl.get((bu, target_season)) or pm_tl.get((bu, "__unseasoned__")))
+            if p_tl is not None:
+                pos_p = bisect_left(p_tl[0], t_key_ms)
+                if pos_p > 0:
+                    prior_max_pts[bu] = p_tl[1][pos_p]
     else:
-        candidate_prior_rows = list(game_logs or ())
-    for row in candidate_prior_rows:
-        if not isinstance(row, Mapping):
-            continue
-        if row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip():
-            continue
-        r_season = str(row.get("season") or "").strip()
-        if target_season and r_season and r_season != target_season:
-            continue
-        r_gid = str(row.get("game_id") or "").strip()
-        r_date = str(row.get("game_date") or "").strip() or match_date_by_gid.get(r_gid, "")
-        if not r_date:
-            continue
-        r_key = (r_date, r_gid)
-        if r_key >= (target_date, target_gid):
-            continue
-        uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
-        pts = _metric_of(row, "points")
-        if uid and pts is not None:
-            cnt, mx = prior_max_pts.get(uid, (0, -1.0))
-            prior_max_pts[uid] = (cnt + 1, max(mx, float(pts)))
+        match_date_by_gid = {
+            str(mr.get("game_id") or "").strip(): str(mr.get("game_date") or "").strip()
+            for mr in all_matches or ()
+            if isinstance(mr, Mapping) and str(mr.get("game_id") or "").strip() and str(mr.get("game_date") or "").strip()
+        }
+        if logs_by_uid is not None:
+            box_uids = {str(p.get("person_uid") or "").strip() for p in [*boxscore["home"], *boxscore["away"]] if p.get("person_uid")}
+            candidate_prior_rows: List[Mapping[str, Any]] = [
+                r for bu in box_uids for r in (logs_by_uid.get(bu) or ())
+            ]
+        else:
+            candidate_prior_rows = list(game_logs or ())
+        for row in candidate_prior_rows:
+            if not isinstance(row, Mapping):
+                continue
+            if row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip():
+                continue
+            r_season = str(row.get("season") or "").strip()
+            if target_season and r_season and r_season != target_season:
+                continue
+            r_gid = str(row.get("game_id") or "").strip()
+            r_date = str(row.get("game_date") or "").strip() or match_date_by_gid.get(r_gid, "")
+            if not r_date:
+                continue
+            r_key = (r_date, r_gid)
+            if r_key >= (target_date, target_gid):
+                continue
+            uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
+            pts = _metric_of(row, "points")
+            if uid and pts is not None:
+                cnt, mx = prior_max_pts.get(uid, (0, -1.0))
+                prior_max_pts[uid] = (cnt + 1, max(mx, float(pts)))
 
     for p in [*boxscore["home"], *boxscore["away"]]:
         uid = p["person_uid"]

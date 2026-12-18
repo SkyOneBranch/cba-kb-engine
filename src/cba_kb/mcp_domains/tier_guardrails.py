@@ -279,3 +279,164 @@ def _extract_https_urls(obj: Any) -> List[str]:
 
     _walk(obj)
     return urls
+
+
+import copy
+from typing import Any, Dict, List, Mapping, Optional
+
+TRACKED_DATASET_ATTRS = frozenset({
+    "persons", "bio_profiles", "organizations", "master_rows", "foreign_rows",
+    "season_stats", "game_logs", "match_results", "club_season_standings",
+    "content_envelopes", "social_posts", "news_articles", "roster_ledger",
+    "raw_injury_availability_events", "injury_availability_events", "official_events",
+    "stories", "club_honors", "operational_checkpoint", "coverage_ledger", "changes_ledger",
+})
+
+
+class _TrackedDict(dict):
+    """Dict subclass bumping a shared dataset epoch counter on any in-place mutation (REQ-282 P2-01)."""
+    __slots__ = ("_epoch_cell",)
+
+    def __init__(self, *args: Any, _epoch_cell: Optional[List[int]] = None, **kwargs: Any) -> None:
+        object.__setattr__(self, "_epoch_cell", _epoch_cell if _epoch_cell is not None else [0])
+        super().__init__(*args, **kwargs)
+
+    def __setitem__(self, k: Any, v: Any) -> None:
+        super().__setitem__(k, wrap_tracked_container(v, self._epoch_cell))
+        self._epoch_cell[0] += 1
+
+    def __delitem__(self, k: Any) -> None:
+        super().__delitem__(k)
+        self._epoch_cell[0] += 1
+
+    def pop(self, *args: Any) -> Any:
+        had = len(args) >= 1 and args[0] in self
+        res = super().pop(*args)
+        if had:
+            self._epoch_cell[0] += 1
+        return res
+
+    def popitem(self) -> Any:
+        res = super().popitem()
+        self._epoch_cell[0] += 1
+        return res
+
+    def clear(self) -> None:
+        if len(self) > 0:
+            super().clear()
+            self._epoch_cell[0] += 1
+
+    def setdefault(self, k: Any, default: Any = None) -> Any:
+        if k not in self:
+            self[k] = default
+        return self[k]
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        other = dict(*args, **kwargs)
+        for k, v in other.items():
+            super().__setitem__(k, wrap_tracked_container(v, self._epoch_cell))
+        if other:
+            self._epoch_cell[0] += 1
+
+    def __ior__(self, other: Any) -> "_TrackedDict":
+        items = other.items() if isinstance(other, Mapping) else other
+        changed = False
+        for k, v in items:
+            super().__setitem__(k, wrap_tracked_container(v, self._epoch_cell))
+            changed = True
+        if changed:
+            self._epoch_cell[0] += 1
+        return self
+
+    def copy(self) -> Dict[str, Any]:
+        return dict(self)
+
+    def __deepcopy__(self, memo: Any) -> Dict[str, Any]:
+        return {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in self.items()}
+
+
+class _TrackedList(list):
+    """List subclass bumping a shared dataset epoch counter on any in-place mutation (REQ-282 P2-01)."""
+    __slots__ = ("_epoch_cell",)
+
+    def __init__(self, iterable: Any = (), *, _epoch_cell: Optional[List[int]] = None) -> None:
+        object.__setattr__(self, "_epoch_cell", _epoch_cell if _epoch_cell is not None else [0])
+        super().__init__(iterable)
+
+    def __setitem__(self, idx: Any, val: Any) -> None:
+        wrapped = [wrap_tracked_container(x, self._epoch_cell) for x in val] if isinstance(idx, slice) else wrap_tracked_container(val, self._epoch_cell)
+        super().__setitem__(idx, wrapped)
+        self._epoch_cell[0] += 1
+
+    def __delitem__(self, idx: Any) -> None:
+        super().__delitem__(idx)
+        self._epoch_cell[0] += 1
+
+    def append(self, val: Any) -> None:
+        super().append(wrap_tracked_container(val, self._epoch_cell))
+        self._epoch_cell[0] += 1
+
+    def extend(self, iterable: Any) -> None:
+        items = [wrap_tracked_container(x, self._epoch_cell) for x in iterable]
+        super().extend(items)
+        if items:
+            self._epoch_cell[0] += 1
+
+    def insert(self, idx: int, val: Any) -> None:
+        super().insert(idx, wrap_tracked_container(val, self._epoch_cell))
+        self._epoch_cell[0] += 1
+
+    def pop(self, *args: Any) -> Any:
+        res = super().pop(*args)
+        self._epoch_cell[0] += 1
+        return res
+
+    def remove(self, val: Any) -> None:
+        super().remove(val)
+        self._epoch_cell[0] += 1
+
+    def clear(self) -> None:
+        if len(self) > 0:
+            super().clear()
+            self._epoch_cell[0] += 1
+
+    def sort(self, *args: Any, **kwargs: Any) -> None:
+        super().sort(*args, **kwargs)
+        self._epoch_cell[0] += 1
+
+    def reverse(self) -> None:
+        super().reverse()
+        self._epoch_cell[0] += 1
+
+    def __iadd__(self, iterable: Any) -> "_TrackedList":
+        self.extend(iterable)
+        return self
+
+    def __imul__(self, n: int) -> "_TrackedList":
+        orig_len = len(self)
+        super().__imul__(n)
+        if n > 1 and orig_len > 0:
+            for i in range(orig_len, len(self)):
+                list.__setitem__(self, i, wrap_tracked_container(copy.deepcopy(self[i]), self._epoch_cell))
+        if len(self) != orig_len:
+            self._epoch_cell[0] += 1
+        return self
+
+    def copy(self) -> List[Any]:
+        return list(self)
+
+    def __deepcopy__(self, memo: Any) -> List[Any]:
+        return [copy.deepcopy(x, memo) for x in self]
+
+
+def wrap_tracked_container(val: Any, epoch_cell: List[int]) -> Any:
+    if type(val) is dict or isinstance(val, _TrackedDict):
+        td = _TrackedDict(_epoch_cell=epoch_cell)
+        for k, v in val.items():
+            dict.__setitem__(td, k, wrap_tracked_container(v, epoch_cell))
+        return td
+    if type(val) is list or isinstance(val, _TrackedList):
+        return _TrackedList((wrap_tracked_container(x, epoch_cell) for x in val), _epoch_cell=epoch_cell)
+    return val
+
+

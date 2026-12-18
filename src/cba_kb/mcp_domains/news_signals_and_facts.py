@@ -441,8 +441,13 @@ def _get_or_build_signals_index(
         for s in visible_season_stats if isinstance(s, Mapping)
     ))
     cache_key = (tier, ds_epoch, id(all_matches), len(all_matches), id(visible_logs), len(visible_logs), id(visible_season_stats), len(visible_season_stats), ss_extra)
-    if ds_epoch is not None and isinstance(cache, dict) and cache.get("key") == cache_key:
-        return cache["index"]
+    if ds_epoch is not None and isinstance(cache, dict):
+        if cache.get("key") == cache_key:
+            return cache["index"]
+        if cache.get("epoch") == ds_epoch and isinstance(cache.get("tiers"), dict):
+            t_hit = cache["tiers"].get(tier)
+            if isinstance(t_hit, tuple) and len(t_hit) == 2 and t_hit[0] == cache_key:
+                return t_hit[1]
 
     lookup = build_team_org_resolver((getattr(dataset, "organizations", ()) or ()) if dataset is not None else ())
     final_by_season: Dict[str, List[Tuple[str, str, str, str, int, int, Mapping[str, Any]]]] = defaultdict(list)
@@ -587,7 +592,9 @@ def _get_or_build_signals_index(
     }
     if dataset is not None and ds_epoch is not None:
         try:
-            setattr(dataset, "_req282_signals_cache", {"key": cache_key, "index": idx})
+            tiers_map = dict(cache["tiers"]) if (isinstance(cache, dict) and cache.get("epoch") == ds_epoch and isinstance(cache.get("tiers"), dict)) else {}
+            tiers_map[tier] = (cache_key, idx)
+            setattr(dataset, "_req282_signals_cache", {"epoch": ds_epoch, "tiers": tiers_map})
         except Exception:
             pass
     return idx

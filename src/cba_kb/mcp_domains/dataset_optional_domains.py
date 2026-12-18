@@ -516,158 +516,20 @@ def populate_person_pinyin_indexes(
                     lst.append(uid)
 
 
-TRACKED_DATASET_ATTRS = frozenset({
-    "persons", "bio_profiles", "organizations", "master_rows", "foreign_rows",
-    "season_stats", "game_logs", "match_results", "club_season_standings",
-    "content_envelopes", "social_posts", "news_articles", "roster_ledger",
-    "raw_injury_availability_events", "injury_availability_events", "official_events",
-})
-
-
-class _TrackedDict(dict):
-    """Dict subclass bumping a shared dataset epoch counter on any in-place mutation (REQ-282 P2-01)."""
-    __slots__ = ("_epoch_cell",)
-
-    def __init__(self, *args: Any, _epoch_cell: Optional[List[int]] = None, **kwargs: Any) -> None:
-        object.__setattr__(self, "_epoch_cell", _epoch_cell if _epoch_cell is not None else [0])
-        super().__init__(*args, **kwargs)
-
-    def __setitem__(self, k: Any, v: Any) -> None:
-        super().__setitem__(k, wrap_tracked_container(v, self._epoch_cell))
-        self._epoch_cell[0] += 1
-
-    def __delitem__(self, k: Any) -> None:
-        super().__delitem__(k)
-        self._epoch_cell[0] += 1
-
-    def pop(self, *args: Any) -> Any:
-        res = super().pop(*args)
-        self._epoch_cell[0] += 1
-        return res
-
-    def popitem(self) -> Any:
-        res = super().popitem()
-        self._epoch_cell[0] += 1
-        return res
-
-    def clear(self) -> None:
-        if len(self) > 0:
-            super().clear()
-            self._epoch_cell[0] += 1
-
-    def setdefault(self, k: Any, default: Any = None) -> Any:
-        if k not in self:
-            self[k] = default
-        return self[k]
-
-    def update(self, *args: Any, **kwargs: Any) -> None:
-        other = dict(*args, **kwargs)
-        for k, v in other.items():
-            super().__setitem__(k, wrap_tracked_container(v, self._epoch_cell))
-        if other:
-            self._epoch_cell[0] += 1
-
-    def copy(self) -> Dict[str, Any]:
-        return dict(self)
-
-    def __deepcopy__(self, memo: Any) -> Dict[str, Any]:
-        return {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in self.items()}
-
-
-class _TrackedList(list):
-    """List subclass bumping a shared dataset epoch counter on any in-place mutation (REQ-282 P2-01)."""
-    __slots__ = ("_epoch_cell",)
-
-    def __init__(self, iterable: Any = (), *, _epoch_cell: Optional[List[int]] = None) -> None:
-        object.__setattr__(self, "_epoch_cell", _epoch_cell if _epoch_cell is not None else [0])
-        super().__init__(iterable)
-
-    def __setitem__(self, idx: Any, val: Any) -> None:
-        wrapped = [wrap_tracked_container(x, self._epoch_cell) for x in val] if isinstance(idx, slice) else wrap_tracked_container(val, self._epoch_cell)
-        super().__setitem__(idx, wrapped)
-        self._epoch_cell[0] += 1
-
-    def __delitem__(self, idx: Any) -> None:
-        super().__delitem__(idx)
-        self._epoch_cell[0] += 1
-
-    def append(self, val: Any) -> None:
-        super().append(wrap_tracked_container(val, self._epoch_cell))
-        self._epoch_cell[0] += 1
-
-    def extend(self, iterable: Any) -> None:
-        items = [wrap_tracked_container(x, self._epoch_cell) for x in iterable]
-        super().extend(items)
-        if items:
-            self._epoch_cell[0] += 1
-
-    def insert(self, idx: int, val: Any) -> None:
-        super().insert(idx, wrap_tracked_container(val, self._epoch_cell))
-        self._epoch_cell[0] += 1
-
-    def pop(self, *args: Any) -> Any:
-        res = super().pop(*args)
-        self._epoch_cell[0] += 1
-        return res
-
-    def remove(self, val: Any) -> None:
-        super().remove(val)
-        self._epoch_cell[0] += 1
-
-    def clear(self) -> None:
-        if len(self) > 0:
-            super().clear()
-            self._epoch_cell[0] += 1
-
-    def sort(self, *args: Any, **kwargs: Any) -> None:
-        super().sort(*args, **kwargs)
-        self._epoch_cell[0] += 1
-
-    def reverse(self) -> None:
-        super().reverse()
-        self._epoch_cell[0] += 1
-
-    def __iadd__(self, iterable: Any) -> "_TrackedList":
-        self.extend(iterable)
-        return self
-
-    def copy(self) -> List[Any]:
-        return list(self)
-
-    def __deepcopy__(self, memo: Any) -> List[Any]:
-        return [copy.deepcopy(x, memo) for x in self]
-
-
-def wrap_tracked_container(val: Any, epoch_cell: List[int]) -> Any:
-    if type(val) is dict or isinstance(val, _TrackedDict):
-        td = _TrackedDict(_epoch_cell=epoch_cell)
-        for k, v in val.items():
-            dict.__setitem__(td, k, wrap_tracked_container(v, epoch_cell))
-        return td
-    if type(val) is list or isinstance(val, _TrackedList):
-        return _TrackedList((wrap_tracked_container(x, epoch_cell) for x in val), _epoch_cell=epoch_cell)
-    return val
-
+from .tier_guardrails import TRACKED_DATASET_ATTRS, _TrackedDict, _TrackedList, wrap_tracked_container
 
 _INACTIVE_ROSTER_STATUSES = frozenset({
-    "DEPARTED",
-    "DEPARTED_OR_TRANSFERRED",
-    "WAIVED",
-    "TRANSFERRED",
-    "CANCELLED",
+    "DEPARTED", "DEPARTED_OR_TRANSFERRED", "WAIVED", "TRANSFERRED", "CANCELLED", "RETIRED", "INACTIVE", "HISTORICAL",
 })
 _EN_NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
 
 
 def _expand_season_range(s_start: str, s_end: str) -> List[str]:
-    m1 = re.match(r"^(\d{4})-\d{4}$", s_start.strip())
-    m2 = re.match(r"^(\d{4})-\d{4}$", s_end.strip())
+    m1, m2 = re.match(r"^(\d{4})-\d{4}$", s_start.strip()), re.match(r"^(\d{4})-\d{4}$", s_end.strip())
     if not (m1 and m2):
         return [s for s in (s_start.strip(), s_end.strip()) if s]
     y1, y2 = int(m1.group(1)), int(m2.group(1))
-    if y2 < y1 or (y2 - y1) > 25:
-        return [s_start.strip(), s_end.strip()]
-    return [f"{yr}-{yr + 1}" for yr in range(y1, y2 + 1)]
+    return [s_start.strip(), s_end.strip()] if (y2 < y1 or (y2 - y1) > 25) else [f"{yr}-{yr + 1}" for yr in range(y1, y2 + 1)]
 
 
 def bridge_active_foreign_rows_to_persons(
@@ -697,18 +559,20 @@ def bridge_active_foreign_rows_to_persons(
         return cres.organization_id if (cres.is_resolved and cres.organization_id) else ""
 
     for r in out:
-        oid = str(r.get("organization_id") or "").strip().upper()
-        if not oid.startswith("ORG-CBA-"):
+        if not str(r.get("organization_id") or "").strip().upper().startswith("ORG-CBA-"):
             sea = str(r.get("season") or "").strip() or None
             for ck in ("organization_id", "club_official", "organization_name", "club"):
-                resolved = _resolve_oid(r.get(ck), sea)
-                if resolved:
+                if resolved := _resolve_oid(r.get(ck), sea):
                     r["organization_id"] = resolved
                     break
 
-    dated_org_seasons: Dict[str, Set[Tuple[str, str]]] = {}
+    active_org_seasons: Dict[str, Set[Tuple[str, str]]] = {}
+    all_dated_org_seasons: Dict[str, Set[Tuple[str, str]]] = {}
+    departed_org_seasons: Dict[str, Set[Tuple[str, str]]] = {}
     undated_current_orgs: Dict[str, Set[str]] = {}
+    undated_departed_orgs: Dict[str, Set[str]] = {}
     valid_persons: Dict[str, Mapping[str, Any]] = {}
+
     for p in persons:
         if not isinstance(p, Mapping):
             continue
@@ -717,35 +581,25 @@ def bridge_active_foreign_rows_to_persons(
         if not u_up.startswith("PERS-") or u_up.startswith("PERS-GRASS-") or u_up.startswith("PERS-HIST-"):
             continue
         valid_persons[uid] = p
-        cur_orgs: Set[str] = set()
-        for ck in ("primary_organization_id", "organization_id", "current_organization_id", "current_club", "primary_club"):
-            resolved = _resolve_oid(p.get(ck))
-            if resolved:
-                cur_orgs.add(resolved)
-        undated_current_orgs[uid] = cur_orgs
-
-        d_set: Set[Tuple[str, str]] = set()
+        undated_current_orgs[uid] = {
+            oid_c for ck in ("primary_organization_id", "organization_id", "current_organization_id", "current_club", "primary_club")
+            if (oid_c := _resolve_oid(p.get(ck)))
+        }
+        act_s, all_s, dep_s = set(), set(), set()
         for t in p.get("role_tenures") or ():
             if not isinstance(t, Mapping):
                 continue
-            t_oid = ""
-            for tk in ("organization_id", "organization_name", "club"):
-                t_oid = _resolve_oid(t.get(tk))
-                if t_oid:
-                    break
+            t_oid = next((x for tk in ("organization_id", "organization_name", "club") if (x := _resolve_oid(t.get(tk)))), "")
             if not t_oid:
                 continue
-            t_sea = str(t.get("season") or "").strip()
-            t_st = str(t.get("season_start") or "").strip()
-            t_en = str(t.get("season_end") or "").strip()
-            if t_sea:
-                d_set.add((t_oid, t_sea))
-            elif t_st and t_en:
-                for s_i in _expand_season_range(t_st, t_en):
-                    d_set.add((t_oid, s_i))
-            elif t_st:
-                d_set.add((t_oid, t_st))
-        dated_org_seasons[uid] = d_set
+            t_inact = str(t.get("status") or "").strip().upper() in _INACTIVE_ROSTER_STATUSES
+            t_sea, t_st, t_en = str(t.get("season") or "").strip(), str(t.get("season_start") or "").strip(), str(t.get("season_end") or "").strip()
+            spans = [t_sea] if t_sea else (_expand_season_range(t_st, t_en) if (t_st and t_en) else ([t_st] if t_st else []))
+            for s_i in spans:
+                all_s.add((t_oid, s_i))
+                (dep_s if t_inact else act_s).add((t_oid, s_i))
+        active_org_seasons[uid], all_dated_org_seasons[uid], departed_org_seasons[uid] = act_s, all_s, dep_s
+        undated_departed_orgs[uid] = set()
 
     for row in (roster_ledger or ()):
         if not isinstance(row, Mapping):
@@ -753,34 +607,30 @@ def bridge_active_foreign_rows_to_persons(
         uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
         if uid not in valid_persons:
             continue
-        st_u = str(row.get("status") or "").strip().upper()
-        mv_u = str(row.get("movement_category") or "").strip().upper()
-        if st_u in _INACTIVE_ROSTER_STATUSES or mv_u in _INACTIVE_ROSTER_STATUSES:
-            continue
+        st_u, mv_u = str(row.get("status") or "").strip().upper(), str(row.get("movement_category") or "").strip().upper()
+        is_inact = st_u in _INACTIVE_ROSTER_STATUSES or mv_u in _INACTIVE_ROSTER_STATUSES
         r_sea = str(row.get("season") or "").strip()
-        if not r_sea:
+        r_oid = next((x for ck in ("organization_id", "team_id", "club", "organization_name") if (x := _resolve_oid(row.get(ck), r_sea or None))), "")
+        if not r_oid:
             continue
-        for ck in ("organization_id", "team_id", "club", "organization_name"):
-            r_oid = _resolve_oid(row.get(ck), r_sea)
-            if r_oid:
-                dated_org_seasons[uid].add((r_oid, r_sea))
-                break
+        if r_sea:
+            all_dated_org_seasons[uid].add((r_oid, r_sea))
+            (departed_org_seasons[uid] if is_inact else active_org_seasons[uid]).add((r_oid, r_sea))
+        elif is_inact:
+            undated_departed_orgs[uid].add(r_oid)
 
     for coll in (season_stats or (), game_logs or ()):
         for row in coll:
             if not isinstance(row, Mapping):
                 continue
             uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
-            if uid not in valid_persons:
-                continue
             r_sea = str(row.get("season") or "").strip()
-            if not r_sea:
+            if uid not in valid_persons or not r_sea:
                 continue
-            for ck in ("organization_id", "team_id", "club", "organization_name"):
-                r_oid = _resolve_oid(row.get(ck), r_sea)
-                if r_oid:
-                    dated_org_seasons[uid].add((r_oid, r_sea))
-                    break
+            r_oid = next((x for ck in ("organization_id", "team_id", "club", "organization_name") if (x := _resolve_oid(row.get(ck), r_sea))), "")
+            if r_oid:
+                all_dated_org_seasons[uid].add((r_oid, r_sea))
+                active_org_seasons[uid].add((r_oid, r_sea))
 
     def _split_zh_parts(s: str) -> Tuple[str, str]:
         s_clean = str(s or "").strip()
@@ -793,16 +643,12 @@ def bridge_active_foreign_rows_to_persons(
         return "", (norm if len(norm) >= 2 else "")
 
     def _split_en_parts(s: str) -> Tuple[List[str], str]:
-        cleaned = re.sub(r"[.,\-_/]+", " ", str(s or "").strip())
-        toks = [pt.casefold() for pt in cleaned.split() if pt.isalpha()]
+        toks = [pt.casefold() for pt in re.sub(r"[.,\-_/]+", " ", str(s or "").strip()).split() if pt.isalpha()]
         while len(toks) >= 3 and toks[-1] in _EN_NAME_SUFFIXES:
             toks.pop()
         if not toks:
             return [], ""
-        if len(toks) == 1:
-            return [], (toks[0] if len(toks[0]) >= 2 else "")
-        sur = toks[-1] if len(toks[-1]) >= 2 else ""
-        return toks[:-1], sur
+        return ([], (toks[0] if len(toks[0]) >= 2 else "")) if len(toks) == 1 else (toks[:-1], (toks[-1] if len(toks[-1]) >= 2 else ""))
 
     def _has_name_conflict(zh_r: str, en_r: str, p: Mapping[str, Any]) -> bool:
         r_eg, r_es = _split_en_parts(en_r)
@@ -810,57 +656,75 @@ def bridge_active_foreign_rows_to_persons(
         if r_es and p_es and r_es != p_es:
             return True
         if r_eg and p_eg:
-            rg0, pg0 = r_eg[0], p_eg[0]
-            if len(rg0) == 1 or len(pg0) == 1:
-                if rg0[0] != pg0[0]:
-                    return True
-            elif rg0 != pg0:
+            if (r_eg[0][0] != p_eg[0][0]) if (len(r_eg[0]) == 1 or len(p_eg[0]) == 1) else (r_eg[0] != p_eg[0]):
                 return True
         r_zg, r_zs = _split_zh_parts(zh_r)
         p_zg, p_zs = _split_zh_parts(str(p.get("canonical_name") or ""))
         if r_zs and p_zs and r_zg and p_zg and r_zs != p_zs:
             return True
         if r_zg:
-            if r_zg.isascii():
-                if p_eg and not p_eg[0].startswith(r_zg[0]):
-                    return True
-            elif p_zg and not p_zg.isascii() and r_zg != p_zg:
+            if r_zg.isascii() and p_eg and not p_eg[0].startswith(r_zg[0]):
+                return True
+            if not r_zg.isascii() and p_zg and not p_zg.isascii() and r_zg != p_zg:
                 return True
         return False
 
     def _eligible_for_club_season(uid: str, oid: str, sea: str) -> Tuple[bool, bool]:
-        """Return (eligible, allow_surname_fallback) for (uid, oid, sea)."""
+        """Return (eligible_for_full_name, eligible_for_mononym_surname) for (uid, oid, sea)."""
         p_obj = valid_persons[uid]
-        if str(p_obj.get("status") or "").strip().upper() in {"RETIRED", "INACTIVE", "HISTORICAL", "DEPARTED"}:
+        if str(p_obj.get("status") or "").strip().upper() in _INACTIVE_ROSTER_STATUSES:
             return False, False
         p_last = str(p_obj.get("last_active_season") or "").strip()
         if sea and p_last and p_last < sea:
             return False, False
-        d_set = dated_org_seasons.get(uid) or set()
-        if sea:
-            if (oid, sea) in d_set:
-                return True, True
-            if oid not in (undated_current_orgs.get(uid) or set()):
+        p_act = str(p_obj.get("active_season") or p_obj.get("current_season") or p_obj.get("season") or "").strip()
+        if sea and p_act and p_act != sea:
+            return False, False
+        p_seas = p_obj.get("seasons")
+        if sea and isinstance(p_seas, (list, tuple, set)) and p_seas:
+            s_norm = {str(x).strip() for x in p_seas if str(x).strip()}
+            if s_norm and sea not in s_norm:
                 return False, False
-            if not d_set:
-                return True, True
-            if any(s == sea for _, s in d_set) or any(o == oid and s != sea for o, s in d_set):
-                return False, False
-            p_act = str(p_obj.get("active_season") or p_obj.get("current_season") or "").strip()
-            if p_act:
-                return (p_act == sea), False
-            m_sea = re.match(r"^(\d{4})-\d{4}$", sea)
-            dated_yrs = [int(m.group(1)) for _, s in d_set if (m := re.match(r"^(\d{4})-\d{4}$", s))]
-            if m_sea and dated_yrs and (int(m_sea.group(1)) - max(dated_yrs)) > 1:
-                return False, False
+        act_set, all_set, dep_set = active_org_seasons[uid], all_dated_org_seasons[uid], departed_org_seasons[uid]
+        if not sea:
+            ok = (not all_set) and (not p_act) and (oid in undated_current_orgs[uid]) and (oid not in undated_departed_orgs[uid])
+            return ok, False
+        if (oid, sea) in act_set:
+            return True, True
+        if (oid, sea) in dep_set or oid in undated_departed_orgs[uid] or oid not in undated_current_orgs[uid]:
+            return False, False
+        if not all_set:
             return True, False
-        return ((not d_set) and (oid in (undated_current_orgs.get(uid) or set()))), False
+        if any(s == sea for _, s in all_set) or any(o == oid and s != sea for o, s in all_set):
+            return False, False
+        m_sea = re.match(r"^(\d{4})-\d{4}$", sea)
+        dated_yrs = [int(m.group(1)) for _, s in all_set if (m := re.match(r"^(\d{4})-\d{4}$", s))]
+        if m_sea and dated_yrs and (int(m_sea.group(1)) - max(dated_yrs)) > 1:
+            return False, False
+        return True, False
 
+    def _person_surnames(p: Mapping[str, Any]) -> Tuple[Set[str], Set[str]]:
+        en_s, zh_s = set(), set()
+        if es_p := _split_en_parts(str(p.get("english_name") or ""))[1]:
+            en_s.add(es_p)
+        if zs_p := _split_zh_parts(str(p.get("canonical_name") or ""))[1]:
+            zh_s.add(zs_p)
+        for al in p.get("aliases") or ():
+            al_s = str(al or "").strip()
+            if not al_s:
+                continue
+            if al_s.isascii():
+                if es_a := _split_en_parts(al_s)[1]:
+                    en_s.add(es_a)
+            elif zs_a := _split_zh_parts(al_s)[1]:
+                zh_s.add(zs_a)
+        return en_s, zh_s
+
+    person_surs_by_uid = {u: _person_surnames(p) for u, p in valid_persons.items()}
     en_surname_rows: Dict[Tuple[str, str, str], Set[str]] = {}
     zh_surname_rows: Dict[Tuple[str, str, str], Set[str]] = {}
     for r in out:
-        oid = str(r.get("organization_id") or "").strip()
-        sea = str(r.get("season") or "").strip()
+        oid, sea = str(r.get("organization_id") or "").strip(), str(r.get("season") or "").strip()
         if not (oid and sea):
             continue
         zh_r = str(r.get("player_zh") or r.get("canonical_name") or r.get("player_name") or "").strip()
@@ -877,8 +741,7 @@ def bridge_active_foreign_rows_to_persons(
         cur_u = str(r.get("person_uid") or r.get("player_uid") or "").strip()
         if cur_u.upper().startswith("PERS-") and str(r.get("identity_track") or "").upper() != "UNDECIDED":
             continue
-        oid = str(r.get("organization_id") or "").strip()
-        sea = str(r.get("season") or "").strip()
+        oid, sea = str(r.get("organization_id") or "").strip(), str(r.get("season") or "").strip()
         if not oid:
             continue
         zh_r = str(r.get("player_zh") or r.get("canonical_name") or r.get("player_name") or "").strip()
@@ -890,52 +753,70 @@ def bridge_active_foreign_rows_to_persons(
         zh_has_full = bool(r_zg and not r_zg.isascii() and zs)
         r_has_full_name = en_has_full or zh_has_full
 
+        all_pool_uids: List[str] = []
         club_cands: List[str] = []
         sur_allowed_uids: Set[str] = set()
         for u in valid_persons:
             ok_c, ok_sur = _eligible_for_club_season(u, oid, sea)
-            if ok_c and not _has_name_conflict(zh_r, en_r, valid_persons[u]):
-                club_cands.append(u)
-                if ok_sur:
-                    sur_allowed_uids.add(u)
+            if ok_c:
+                all_pool_uids.append(u)
+                if not _has_name_conflict(zh_r, en_r, valid_persons[u]):
+                    club_cands.append(u)
+                    if ok_sur:
+                        sur_allowed_uids.add(u)
         if not club_cands:
             continue
 
-        r_en_canon = "".join([*r_eg, es]) if en_has_full else en_n
-        exact_uids = []
-        for u in club_cands:
-            p = valid_persons[u]
-            p_zh, p_en = _cnorm(p.get("canonical_name")), _cnorm(p.get("english_name"))
-            p_eg_u, p_es_u = _split_en_parts(str(p.get("english_name") or ""))
-            p_en_canon = "".join([*p_eg_u, p_es_u]) if (p_eg_u and p_es_u) else p_en
-            p_als = {_cnorm(a) for a in (p.get("aliases") or ()) if a}
-            en_match = bool(en_n and (en_n == p_en or en_n in p_als or (r_en_canon and r_en_canon == p_en_canon)))
-            zh_exact = bool(zh_n and ((zh_n == p_zh and (not en_has_full or not p_en or en_match)) or (zh_n in p_als and (not en_has_full or en_match))))
-            en_exact = bool(en_has_full and en_match)
-            if zh_exact or en_exact:
-                exact_uids.append(u)
+        if r_has_full_name:
+            r_en_canon = "".join([*r_eg, es]) if en_has_full else ""
+            full_matches: List[str] = []
+            for u in club_cands:
+                p = valid_persons[u]
+                p_zh = _cnorm(p.get("canonical_name"))
+                p_zg_u, _ = _split_zh_parts(str(p.get("canonical_name") or ""))
+                p_eg_u, p_es_u = _split_en_parts(str(p.get("english_name") or ""))
+                p_en_canon = "".join([*p_eg_u, p_es_u]) if (p_eg_u and len(p_eg_u[0]) >= 2 and p_es_u) else ""
+                full_zh_als, full_en_als = set(), set()
+                for al in p.get("aliases") or ():
+                    al_s = str(al or "").strip()
+                    if not al_s:
+                        continue
+                    ag, asu = _split_en_parts(al_s)
+                    if ag and len(ag[0]) >= 2 and asu:
+                        full_en_als.add("".join([*ag, asu]))
+                    zg_a, zs_a = _split_zh_parts(al_s)
+                    if zg_a and not zg_a.isascii() and zs_a:
+                        full_zh_als.add(_cnorm(al_s))
+                en_ok = bool(en_has_full and r_en_canon and (r_en_canon == p_en_canon or r_en_canon in full_en_als))
+                zh_ok = bool(zh_has_full and zh_n and ((p_zg_u and not p_zg_u.isascii() and zh_n == p_zh) or zh_n in full_zh_als) and (not en_has_full or not p_en_canon or en_ok))
+                if en_ok or zh_ok:
+                    full_matches.append(u)
+            if len(full_matches) == 1:
+                r["person_uid"] = full_matches[0]
+                r["player_uid"] = full_matches[0]
+                r["identity_track"] = "CONFIRMED"
+            continue
 
+        pool_en_cnt = sum(1 for u in all_pool_uids if es and es in person_surs_by_uid[u][0])
+        pool_zh_cnt = sum(1 for u in all_pool_uids if zs and zs in person_surs_by_uid[u][1])
         surname_collided = (
-            (bool(es) and len(en_surname_rows.get((oid, sea, es), ())) > 1)
-            or (bool(zs) and len(zh_surname_rows.get((oid, sea, zs), ())) > 1)
+            (bool(es) and (len(en_surname_rows.get((oid, sea, es), ())) > 1 or pool_en_cnt > 1))
+            or (bool(zs) and (len(zh_surname_rows.get((oid, sea, zs), ())) > 1 or pool_zh_cnt > 1))
         )
-        if len(exact_uids) == 1 and (r_has_full_name or not surname_collided):
-            r["person_uid"] = exact_uids[0]
-            r["player_uid"] = exact_uids[0]
-            r["identity_track"] = "CONFIRMED"
-            continue
-        # Never degrade to surname-only fallback when row carries an explicit full name or collides!
-        if len(exact_uids) > 1 or surname_collided or r_has_full_name:
+        if surname_collided:
             continue
 
-        sur_uids = [
+        mono_uids = [
             u for u in club_cands
-            if u in sur_allowed_uids and ((zs and zs == _split_zh_parts(str(valid_persons[u].get("canonical_name") or ""))[1])
-            or (es and len(es) >= 3 and es == _split_en_parts(str(valid_persons[u].get("english_name") or ""))[1]))
+            if u in sur_allowed_uids and (
+                (zs and zs in person_surs_by_uid[u][1])
+                or (zh_n and zh_n in {_cnorm(a) for a in (valid_persons[u].get("aliases") or ()) if a})
+                or (es and len(es) >= 3 and es in person_surs_by_uid[u][0])
+            )
         ]
-        if len(sur_uids) == 1:
-            r["person_uid"] = sur_uids[0]
-            r["player_uid"] = sur_uids[0]
+        if len(mono_uids) == 1:
+            r["person_uid"] = mono_uids[0]
+            r["player_uid"] = mono_uids[0]
             r["identity_track"] = "CONFIRMED"
 
     return out

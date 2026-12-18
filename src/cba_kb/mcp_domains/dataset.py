@@ -336,6 +336,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                         if "mcp_public" not in rev_chs:
                             rev_chs.append("mcp_public")
                         doc["revoked_channels"] = rev_chs
+        self._by_org_season_epoch = self._mutation_epoch()
 
     def _mutation_epoch(self) -> int:
         cell = self.__dict__.get("_epoch_cell")
@@ -380,6 +381,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                     acc.setdefault((oid_k, seas_k), []).append(
                         {"_index_source": source_tag, **row}
                     )
+        self._by_org_season_epoch = self._mutation_epoch()
         return MappingProxyType({k: tuple(v) for k, v in acc.items()})
 
     @property
