@@ -516,20 +516,11 @@ def populate_person_pinyin_indexes(
                     lst.append(uid)
 
 
-from .tier_guardrails import TRACKED_DATASET_ATTRS, _TrackedDict, _TrackedList, wrap_tracked_container
-
-_INACTIVE_ROSTER_STATUSES = frozenset({
-    "DEPARTED", "DEPARTED_OR_TRANSFERRED", "WAIVED", "TRANSFERRED", "CANCELLED", "RETIRED", "INACTIVE", "HISTORICAL",
-})
-_EN_NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
-
-
-def _expand_season_range(s_start: str, s_end: str) -> List[str]:
-    m1, m2 = re.match(r"^(\d{4})-\d{4}$", s_start.strip()), re.match(r"^(\d{4})-\d{4}$", s_end.strip())
-    if not (m1 and m2):
-        return [s for s in (s_start.strip(), s_end.strip()) if s]
-    y1, y2 = int(m1.group(1)), int(m2.group(1))
-    return [s_start.strip(), s_end.strip()] if (y2 < y1 or (y2 - y1) > 25) else [f"{yr}-{yr + 1}" for yr in range(y1, y2 + 1)]
+from .tier_guardrails import (
+    TRACKED_DATASET_ATTRS, _EN_NAME_SUFFIXES, _INACTIVE_ROSTER_STATUSES, _TrackedDict, _TrackedList,
+    _expand_season_range, _extract_row_epoch, _infer_cba_season_from_ymd, _is_pub_rec, _is_pub_stat,
+    _row_has_inactive_status, wrap_tracked_container,
+)
 
 
 def bridge_active_foreign_rows_to_persons(
@@ -541,7 +532,7 @@ def bridge_active_foreign_rows_to_persons(
     season_stats: Sequence[Mapping[str, Any]] = (),
     game_logs: Sequence[Mapping[str, Any]] = (),
 ) -> List[Dict[str, Any]]:
-    """Deterministically bridge unanchored foreign_rows to unique club-season PERS-* identities (ENG-282-E2)."""
+    """Deterministically bridge public foreign_rows to unique club-season PERS-* identities (ENG-282-E2)."""
     from ..club_registry import ClubRegistry, _norm as _cnorm
 
     reg = ClubRegistry(organizations) if organizations else ClubRegistry.builtin()
@@ -567,14 +558,28 @@ def bridge_active_foreign_rows_to_persons(
                     break
 
     active_org_seasons: Dict[str, Set[Tuple[str, str]]] = {}
+    explicit_reg_active_seasons: Dict[str, Set[Tuple[str, str]]] = {}
     all_dated_org_seasons: Dict[str, Set[Tuple[str, str]]] = {}
     departed_org_seasons: Dict[str, Set[Tuple[str, str]]] = {}
     undated_current_orgs: Dict[str, Set[str]] = {}
     undated_departed_orgs: Dict[str, Set[str]] = {}
     valid_persons: Dict[str, Mapping[str, Any]] = {}
 
+    # Track per-(uid, oid, sea) evidence: [reg_act_cnt, reg_act_max_ts, reg_inact_cnt, reg_inact_max_ts, has_undated_inact, stat_cnt]
+    ev_state: Dict[Tuple[str, str, str], List[Any]] = {}
+
+    def _slot(u: str, o: str, s: str) -> List[Any]:
+        st = ev_state.get((u, o, s))
+        if st is None:
+            st = [0, None, 0, None, False, 0]
+            ev_state[(u, o, s)] = st
+        return st
+
+    _ACT_TS_KEYS = ("effective_at", "effective_date", "published_at", "registered_at", "registration_date", "start_date", "updated_at", "known_time")
+    _INACT_TS_KEYS = ("end_date", "ended_at", "departed_at", "left_at", "effective_at", "effective_date", "published_at", "updated_at", "known_time")
+
     for p in persons:
-        if not isinstance(p, Mapping):
+        if not isinstance(p, Mapping) or not _is_pub_rec(p):
             continue
         uid = str(p.get("person_uid") or "").strip()
         u_up = uid.upper()
@@ -585,43 +590,87 @@ def bridge_active_foreign_rows_to_persons(
             oid_c for ck in ("primary_organization_id", "organization_id", "current_organization_id", "current_club", "primary_club")
             if (oid_c := _resolve_oid(p.get(ck)))
         }
-        act_s, all_s, dep_s = set(), set(), set()
+        active_org_seasons[uid], explicit_reg_active_seasons[uid] = set(), set()
+        all_dated_org_seasons[uid], departed_org_seasons[uid], undated_departed_orgs[uid] = set(), set(), set()
+
         for t in p.get("role_tenures") or ():
-            if not isinstance(t, Mapping):
+            if not isinstance(t, Mapping) or not _is_pub_rec(t):
                 continue
             t_oid = next((x for tk in ("organization_id", "organization_name", "club") if (x := _resolve_oid(t.get(tk)))), "")
             if not t_oid:
                 continue
-            t_inact = str(t.get("status") or "").strip().upper() in _INACTIVE_ROSTER_STATUSES
-            t_sea, t_st, t_en = str(t.get("season") or "").strip(), str(t.get("season_start") or "").strip(), str(t.get("season_end") or "").strip()
-            spans = [t_sea] if t_sea else (_expand_season_range(t_st, t_en) if (t_st and t_en) else ([t_st] if t_st else []))
-            for s_i in spans:
-                all_s.add((t_oid, s_i))
-                (dep_s if t_inact else act_s).add((t_oid, s_i))
-        active_org_seasons[uid], all_dated_org_seasons[uid], departed_org_seasons[uid] = act_s, all_s, dep_s
-        undated_departed_orgs[uid] = set()
+            has_end_date = bool(str(t.get("end_date") or t.get("ended_at") or t.get("departed_at") or t.get("left_at") or "").strip())
+            t_inact = _row_has_inactive_status(t) or has_end_date
+            t_sea = str(t.get("season") or "").strip()
+            t_st = str(t.get("season_start") or "").strip() or _infer_cba_season_from_ymd(t.get("start_date"))
+            t_en = str(t.get("season_end") or "").strip() or _infer_cba_season_from_ymd(t.get("end_date") or t.get("ended_at") or t.get("departed_at") or t.get("left_at"))
+            if t_sea:
+                spans = [t_sea]
+            elif t_st and t_en:
+                spans = _expand_season_range(t_st, t_en)
+            elif t_st:
+                spans = [t_st]
+            elif t_en:
+                spans = [t_en]
+            else:
+                spans = []
+            if not spans:
+                if t_inact:
+                    undated_departed_orgs[uid].add(t_oid)
+                else:
+                    undated_current_orgs[uid].add(t_oid)
+                continue
+            ts_val = _extract_row_epoch(t, _INACT_TS_KEYS if t_inact else _ACT_TS_KEYS)
+            for idx_sp, s_i in enumerate(spans):
+                all_dated_org_seasons[uid].add((t_oid, s_i))
+                sl = _slot(uid, t_oid, s_i)
+                # For multi-season tenure ending with end_date/DEPARTED, mark at least the terminal span inactive (and all spans if explicitly DEPARTED)
+                span_inact = _row_has_inactive_status(t) or (has_end_date and idx_sp == len(spans) - 1)
+                if span_inact:
+                    sl[2] += 1
+                    if ts_val is None:
+                        sl[4] = True
+                    elif sl[3] is None or ts_val > sl[3]:
+                        sl[3] = ts_val
+                else:
+                    sl[0] += 1
+                    if ts_val is not None and (sl[1] is None or ts_val > sl[1]):
+                        sl[1] = ts_val
 
     for row in (roster_ledger or ()):
-        if not isinstance(row, Mapping):
+        if not isinstance(row, Mapping) or not _is_pub_rec(row):
             continue
         uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
         if uid not in valid_persons:
             continue
-        st_u, mv_u = str(row.get("status") or "").strip().upper(), str(row.get("movement_category") or "").strip().upper()
-        is_inact = st_u in _INACTIVE_ROSTER_STATUSES or mv_u in _INACTIVE_ROSTER_STATUSES
+        is_inact = _row_has_inactive_status(row)
         r_sea = str(row.get("season") or "").strip()
         r_oid = next((x for ck in ("organization_id", "team_id", "club", "organization_name") if (x := _resolve_oid(row.get(ck), r_sea or None))), "")
         if not r_oid:
             continue
-        if r_sea:
-            all_dated_org_seasons[uid].add((r_oid, r_sea))
-            (departed_org_seasons[uid] if is_inact else active_org_seasons[uid]).add((r_oid, r_sea))
-        elif is_inact:
-            undated_departed_orgs[uid].add(r_oid)
+        if not r_sea:
+            if is_inact:
+                undated_departed_orgs[uid].add(r_oid)
+            continue
+        all_dated_org_seasons[uid].add((r_oid, r_sea))
+        sl = _slot(uid, r_oid, r_sea)
+        ts_val = _extract_row_epoch(row, _INACT_TS_KEYS if is_inact else _ACT_TS_KEYS)
+        if is_inact:
+            sl[2] += 1
+            if ts_val is None:
+                sl[4] = True
+            elif sl[3] is None or ts_val > sl[3]:
+                sl[3] = ts_val
+        else:
+            sl[0] += 1
+            if ts_val is not None and (sl[1] is None or ts_val > sl[1]):
+                sl[1] = ts_val
 
-    for coll in (season_stats or (), game_logs or ()):
+    for is_gl, coll in ((False, season_stats or ()), (True, game_logs or ())):
         for row in coll:
-            if not isinstance(row, Mapping):
+            if not isinstance(row, Mapping) or not _is_pub_stat(row):
+                continue
+            if is_gl and (row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip()):
                 continue
             uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
             r_sea = str(row.get("season") or "").strip()
@@ -630,7 +679,22 @@ def bridge_active_foreign_rows_to_persons(
             r_oid = next((x for ck in ("organization_id", "team_id", "club", "organization_name") if (x := _resolve_oid(row.get(ck), r_sea))), "")
             if r_oid:
                 all_dated_org_seasons[uid].add((r_oid, r_sea))
-                active_org_seasons[uid].add((r_oid, r_sea))
+                _slot(uid, r_oid, r_sea)[5] += 1
+
+    # Resolve net club-season active vs departed status (waiver beats prior games unless newer re-registration exists)
+    for (uid, oid_s, sea_s), (r_act, r_act_ts, r_inact, r_inact_ts, has_undated_inact, st_cnt) in ev_state.items():
+        if r_inact > 0:
+            if r_act > 0 and (not has_undated_inact) and (r_act_ts is not None) and (r_inact_ts is not None) and (r_act_ts > r_inact_ts):
+                active_org_seasons[uid].add((oid_s, sea_s))
+                explicit_reg_active_seasons[uid].add((oid_s, sea_s))
+            else:
+                departed_org_seasons[uid].add((oid_s, sea_s))
+        else:
+            if r_act > 0:
+                active_org_seasons[uid].add((oid_s, sea_s))
+                explicit_reg_active_seasons[uid].add((oid_s, sea_s))
+            elif st_cnt > 0 and oid_s not in undated_departed_orgs[uid]:
+                active_org_seasons[uid].add((oid_s, sea_s))
 
     def _split_zh_parts(s: str) -> Tuple[str, str]:
         s_clean = str(s or "").strip()
@@ -670,9 +734,8 @@ def bridge_active_foreign_rows_to_persons(
         return False
 
     def _eligible_for_club_season(uid: str, oid: str, sea: str) -> Tuple[bool, bool]:
-        """Return (eligible_for_full_name, eligible_for_mononym_surname) for (uid, oid, sea)."""
         p_obj = valid_persons[uid]
-        if str(p_obj.get("status") or "").strip().upper() in _INACTIVE_ROSTER_STATUSES:
+        if _row_has_inactive_status(p_obj):
             return False, False
         p_last = str(p_obj.get("last_active_season") or "").strip()
         if sea and p_last and p_last < sea:
@@ -690,6 +753,8 @@ def bridge_active_foreign_rows_to_persons(
             ok = (not all_set) and (not p_act) and (oid in undated_current_orgs[uid]) and (oid not in undated_departed_orgs[uid])
             return ok, False
         if (oid, sea) in act_set:
+            if oid in undated_departed_orgs[uid] and (oid, sea) not in explicit_reg_active_seasons[uid]:
+                return False, False
             return True, True
         if (oid, sea) in dep_set or oid in undated_departed_orgs[uid] or oid not in undated_current_orgs[uid]:
             return False, False
@@ -724,6 +789,8 @@ def bridge_active_foreign_rows_to_persons(
     en_surname_rows: Dict[Tuple[str, str, str], Set[str]] = {}
     zh_surname_rows: Dict[Tuple[str, str, str], Set[str]] = {}
     for r in out:
+        if not _is_pub_rec(r):
+            continue
         oid, sea = str(r.get("organization_id") or "").strip(), str(r.get("season") or "").strip()
         if not (oid and sea):
             continue
@@ -738,6 +805,8 @@ def bridge_active_foreign_rows_to_persons(
             zh_surname_rows.setdefault((oid, sea, zs), set()).add(sig)
 
     for r in out:
+        if not _is_pub_rec(r):
+            continue
         cur_u = str(r.get("person_uid") or r.get("player_uid") or "").strip()
         if cur_u.upper().startswith("PERS-") and str(r.get("identity_track") or "").upper() != "UNDECIDED":
             continue

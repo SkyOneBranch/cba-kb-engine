@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..mcp_auth import tier_allows_internal, tier_allows_quote_spans
 from .definitions import _INTERNAL_FILE_EXT_RE, _INTERNAL_MARKER_SUBSTRINGS
@@ -440,3 +440,62 @@ def wrap_tracked_container(val: Any, epoch_cell: List[int]) -> Any:
     return val
 
 
+_INACTIVE_ROSTER_STATUSES = frozenset({
+    "DEPARTED", "DEPARTED_OR_TRANSFERRED", "WAIVED", "TRANSFERRED", "CANCELLED", "CANCELED",
+    "DELETED", "REVOKED", "UNREGISTERED", "SUPERSEDED", "RETIRED", "INACTIVE", "HISTORICAL",
+    "取消注册", "撤销注册", "离队", "裁掉", "退役", "转会",
+})
+_EN_NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
+
+
+def _expand_season_range(s_start: str, s_end: str) -> List[str]:
+    m1, m2 = re.match(r"^(\d{4})-\d{4}$", s_start.strip()), re.match(r"^(\d{4})-\d{4}$", s_end.strip())
+    if not (m1 and m2):
+        return [s for s in (s_start.strip(), s_end.strip()) if s]
+    y1, y2 = int(m1.group(1)), int(m2.group(1))
+    return [s_start.strip(), s_end.strip()] if (y2 < y1 or (y2 - y1) > 25) else [f"{yr}-{yr + 1}" for yr in range(y1, y2 + 1)]
+
+
+def _infer_cba_season_from_ymd(raw: Any) -> str:
+    m = re.match(r"^(\d{4})-(\d{2})", str(raw or "").strip())
+    if not m:
+        return ""
+    yr, mo = int(m.group(1)), int(m.group(2))
+    return f"{yr}-{yr + 1}" if mo >= 9 else f"{yr - 1}-{yr}"
+
+
+def _extract_row_epoch(row: Mapping[str, Any], keys: Sequence[str]) -> Optional[float]:
+    from datetime import datetime, timezone
+    for k in keys:
+        txt = str(row.get(k) or "").strip()
+        if not txt:
+            continue
+        norm = txt[:-1] + "+00:00" if txt.endswith(("Z", "z")) else txt
+        for cand in (norm, txt[:10] if len(txt) >= 10 else ""):
+            if not cand:
+                continue
+            try:
+                dt = datetime.fromisoformat(cand)
+                dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def _row_has_inactive_status(row: Mapping[str, Any]) -> bool:
+    if row.get("is_current_active") is False or row.get("superseded") is True:
+        return True
+    for k in ("status", "status_code", "registration_status", "registration_status_raw", "movement_category", "tenure_status", "display_status"):
+        v = str(row.get(k) or "").strip().upper()
+        if v and (v in _INACTIVE_ROSTER_STATUSES or any(tok in v for tok in ("CANCELLED", "CANCELED", "WAIVED", "DEPARTED", "取消注册", "撤销注册"))):
+            return True
+    return False
+
+
+def _is_pub_rec(row: Mapping[str, Any]) -> bool:
+    return record_visible_to_tier(row, "public") and _is_public_record_allowed(row)
+
+
+def _is_pub_stat(row: Mapping[str, Any]) -> bool:
+    return stat_visible_to_tier(row, "public") and _is_public_record_allowed(row)

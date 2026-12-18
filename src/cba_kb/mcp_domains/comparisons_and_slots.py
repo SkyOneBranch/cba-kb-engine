@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timezone
 import math
 import re
@@ -373,6 +374,162 @@ def derive_causal_standing_from_matches(
         "rank": None,
         "streak_label": streak_label,
         "brief": f"{wins}胜{losses}负",
+        "source_mode": "DERIVED_FROM_FINAL_MATCHES",
+    }
+
+
+def build_causal_standings_snapshot(
+    all_matches: Sequence[Mapping[str, Any]],
+    *,
+    team_lookup: Mapping[str, str],
+) -> Dict[Tuple[str, str, str, str], Dict[str, Any]]:
+    """Pre-index causal team FINAL records by (season, org_id, competition, phase) for O(log G) lookup (R3-P1-06)."""
+    from ..game_stats import resolve_team_org_id
+
+    raw_buckets: Dict[Tuple[str, str, str, str], List[Tuple[float, str, str, bool, bool]]] = {}
+    for m in all_matches or ():
+        if not isinstance(m, Mapping) or str(m.get("status") or "").strip().upper() != "FINAL":
+            continue
+        m_date = str(m.get("game_date") or "").strip()[:10]
+        if not m_date:
+            continue
+        hs, as_ = _safe_int(m.get("home_score")), _safe_int(m.get("away_score"))
+        if hs is None or as_ is None or hs == as_:
+            continue
+        h_oid = resolve_team_org_id(m.get("home_org_id"), m.get("home_team"), m.get("home_team_name"), resolver=team_lookup) or str(m.get("home_org_id") or "").strip()
+        a_oid = resolve_team_org_id(m.get("away_org_id"), m.get("away_team"), m.get("away_team_name"), resolver=team_lookup) or str(m.get("away_org_id") or "").strip()
+        if not (h_oid or a_oid):
+            continue
+        m_sea = str(m.get("season") or "").strip()
+        m_comp = str(m.get("competition") or m.get("competition_type") or "").strip().lower()
+        m_phase = str(m.get("phase") or m.get("match_type") or "").strip().lower()
+        m_gid = str(m.get("game_id") or "").strip()
+        m_ts_raw = str(m.get("tipoff_at") or m.get("scheduled_at") or m.get("start_time") or m.get("game_date") or "").strip()
+        m_dt = _parse_match_dt(m_ts_raw)
+        has_dt = m_dt is not None
+        if has_dt:
+            sort_ts = m_dt.timestamp()
+        else:
+            try:
+                sort_ts = datetime.fromisoformat(f"{m_date}T00:00:00+00:00").timestamp()
+            except ValueError:
+                sort_ts = 0.0
+        sea_keys = (m_sea, "") if m_sea else ("",)
+        comp_keys = (m_comp, "") if m_comp else ("",)
+        phase_keys = (m_phase, "") if m_phase else ("",)
+        sides = []
+        if h_oid:
+            sides.append((h_oid, hs > as_))
+        if a_oid and a_oid != h_oid:
+            sides.append((a_oid, as_ > hs))
+        for side_oid, won in sides:
+            rec = (sort_ts, m_date, m_gid, has_dt, won)
+            for sk in sea_keys:
+                for ck in comp_keys:
+                    for pk in phase_keys:
+                        raw_buckets.setdefault((sk, side_oid, ck, pk), []).append(rec)
+
+    snap: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+    for bkey, items in raw_buckets.items():
+        items.sort(key=lambda x: (x[0], x[2]))
+        dates: List[str] = []
+        ts_list: List[float] = []
+        prefix: List[Tuple[int, int, int, bool]] = [(0, 0, 0, False)]
+        by_gid: Dict[str, List[Tuple[float, str, bool, int]]] = {}
+        has_any_dt = False
+        w, l, st, lw = 0, 0, 0, False
+        for idx_i, (s_ts, md, mg, hdt, won) in enumerate(items):
+            dates.append(md)
+            ts_list.append(s_ts)
+            if hdt:
+                has_any_dt = True
+            if mg:
+                by_gid.setdefault(mg, []).append((s_ts, md, won, idx_i))
+            if won:
+                w += 1
+            else:
+                l += 1
+            st = (st + 1) if ((w + l) > 1 and won == lw) else 1
+            lw = won
+            prefix.append((w, l, st, lw))
+        snap[bkey] = {"items": items, "dates": dates, "ts_list": ts_list, "prefix": prefix, "by_gid": by_gid, "has_any_dt": has_any_dt}
+    return snap
+
+
+def lookup_causal_standing_from_snapshot(
+    snap: Mapping[Tuple[str, str, str, str], Mapping[str, Any]],
+    *,
+    org_id: str,
+    season: str,
+    target_game_date: str,
+    target_game_id: str,
+    target_competition: str = "",
+    target_phase: str = "",
+    target_timestamp: str = "",
+) -> Optional[Dict[str, Any]]:
+    """O(log G) exact counterpart of derive_causal_standing_from_matches with zero match-list scans."""
+    if not org_id or not target_game_date:
+        return None
+    b = snap.get((season.strip(), org_id, target_competition.strip().lower(), target_phase.strip().lower()))
+    if b is None:
+        return None
+    t_dt = _parse_match_dt(target_timestamp)
+    if not b["has_any_dt"] and t_dt is None:
+        pos = bisect_left(b["dates"], target_game_date)
+        w, l, st, lw = b["prefix"][pos]
+        for _, _, t_won, _ in b["by_gid"].get(target_game_id, ()):
+            if (w + l) == 0:
+                w, l, st, lw = (1, 0, 1, True) if t_won else (0, 1, 1, False)
+            else:
+                w, l = (w + 1, l) if t_won else (w, l + 1)
+                st = (st + 1) if (t_won == lw) else 1
+                lw = t_won
+    else:
+        try:
+            day_ts = datetime.fromisoformat(f"{target_game_date}T00:00:00+00:00").timestamp()
+        except ValueError:
+            day_ts = 0.0
+        t_ts = t_dt.timestamp() if t_dt is not None else day_ts
+        # Safe prefix strictly < min(day_ts, t_ts) - 86400s (guarantees m_date < target_game_date and m_dt < t_dt)
+        safe_cut = min(day_ts, t_ts) - 172800.0
+        pos_safe = bisect_left(b["ts_list"], safe_cut)
+        w, l, st, lw = b["prefix"][pos_safe]
+        upper_cut = max(day_ts, t_ts) + 172800.0
+        pos_hi = bisect_right(b["ts_list"], upper_cut)
+        tail: List[Tuple[float, int, str, bool]] = []
+        seen_idx: Set[int] = set()
+        items = b["items"]
+        for i in range(pos_safe, pos_hi):
+            s_ts, md, mg, hdt, won = items[i]
+            if mg != target_game_id:
+                if t_dt is not None and hdt:
+                    if s_ts > t_ts:
+                        continue
+                elif md >= target_game_date:
+                    continue
+            seen_idx.add(i)
+            tail.append((s_ts, 1 if mg == target_game_id else 0, mg, won))
+        for s_ts, md, t_won, idx_g in b["by_gid"].get(target_game_id, ()):
+            if idx_g >= pos_safe and idx_g not in seen_idx:
+                tail.append((s_ts, 1, target_game_id, t_won))
+        tail.sort(key=lambda x: (x[0], x[1], x[2]))
+        for _, _, _, won in tail:
+            if (w + l) == 0:
+                w, l, st, lw = (1, 0, 1, True) if won else (0, 1, 1, False)
+            else:
+                w, l = (w + 1, l) if won else (w, l + 1)
+                st = (st + 1) if (won == lw) else 1
+                lw = won
+    if (w + l) == 0:
+        return None
+    return {
+        "organization_id": org_id,
+        "season": season or None,
+        "wins": w,
+        "losses": l,
+        "rank": None,
+        "streak_label": f"{st}{'连胜' if lw else '连败'}",
+        "brief": f"{w}胜{l}负",
         "source_mode": "DERIVED_FROM_FINAL_MATCHES",
     }
 

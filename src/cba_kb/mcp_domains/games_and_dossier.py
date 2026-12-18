@@ -389,6 +389,7 @@ class _GamesAndDossierMixin:
         """Pre-index matches, game_logs, season_stats, standings, causal analytics & linked_content per tier epoch."""
         from ..content_envelope import link_envelopes_to_games, normalize_content_envelopes
         from ..game_analytics import build_causal_analytics_snapshot
+        from .comparisons_and_slots import build_causal_standings_snapshot
         from ..game_stats import build_team_org_resolver, resolve_team_org_id
         from .dataset_optional_domains import _TrackedList
 
@@ -481,6 +482,7 @@ class _GamesAndDossierMixin:
         )
         linked_by_gid, _ = link_envelopes_to_games(envelopes, all_matches, organizations=self.organizations)
         causal_snap = build_causal_analytics_snapshot(all_matches, visible_logs, team_lookup=team_lookup)
+        standings_snap = build_causal_standings_snapshot(all_matches, team_lookup=team_lookup)
 
         _ec = getattr(self, "_epoch_cell", None)
         if isinstance(_ec, list) and _ec:
@@ -503,6 +505,7 @@ class _GamesAndDossierMixin:
             "team_lookup": team_lookup,
             "org_display_by_id": org_display_by_id,
             "causal_analytics_snapshot": causal_snap,
+            "causal_standings_snapshot": standings_snap,
         }
         if not isinstance(store, dict):
             store = {}
@@ -633,23 +636,27 @@ class _GamesAndDossierMixin:
         from .comparisons_and_slots import (
             apply_consensus_guardrail,
             compute_opponent_strength_context,
-            derive_causal_standing_from_matches,
             enrich_standing_context,
             fold_envelopes_by_origin_source_key,
+            lookup_causal_standing_from_snapshot,
         )
 
         m_season = str(target_match.get("season") or "").strip()
         t_date = str(target_match.get("game_date") or "").strip()[:10]
         restricted_standing_orgs = tcache["restricted_by_season"].get(m_season or "", set())
         standings_ctx: Dict[str, Any] = {"home": None, "away": None}
-        for sr in season_standings_rows:
+        best_st_ord: Dict[str, Tuple[str, int]] = {}
+        for idx_sr, sr in enumerate(season_standings_rows):
             sr_as_of = str(sr.get("as_of_date") or sr.get("observed_until") or sr.get("snapshot_date") or "").strip()[:10]
             if t_date and sr_as_of and sr_as_of > t_date:
                 continue
             s_oid = str(sr.get("organization_id") or "").strip()
-            if s_oid == home_oid:
+            ord_k = (sr_as_of, idx_sr)
+            if s_oid == home_oid and ("home" not in best_st_ord or ord_k >= best_st_ord["home"]):
+                best_st_ord["home"] = ord_k
                 standings_ctx["home"] = enrich_standing_context(sr)
-            elif s_oid == away_oid:
+            elif s_oid == away_oid and ("away" not in best_st_ord or ord_k >= best_st_ord["away"]):
+                best_st_ord["away"] = ord_k
                 standings_ctx["away"] = enrich_standing_context(sr)
         _t_comp = str(target_match.get("competition") or target_match.get("competition_type") or "").strip()
         _t_ts = str(
@@ -661,10 +668,9 @@ class _GamesAndDossierMixin:
         ).strip()
         for _side, _oid in (("home", home_oid), ("away", away_oid)):
             if standings_ctx[_side] is None and _oid and _oid not in restricted_standing_orgs:
-                _org_m = tcache["org_final_matches"].get((m_season, _oid), ()) if m_season else tcache["org_final_matches"].get(("", _oid), ())
-                standings_ctx[_side] = derive_causal_standing_from_matches(
-                    _org_m, org_id=_oid, season=m_season, target_game_date=t_date,
-                    target_game_id=gid, team_lookup=team_lookup, target_competition=_t_comp,
+                standings_ctx[_side] = lookup_causal_standing_from_snapshot(
+                    tcache["causal_standings_snapshot"], org_id=_oid, season=m_season, target_game_date=t_date,
+                    target_game_id=gid, target_competition=_t_comp,
                     target_phase=str(_phase_val or "").strip(), target_timestamp=_t_ts,
                 )
 
@@ -672,10 +678,12 @@ class _GamesAndDossierMixin:
             "home": build_team_names_context(
                 self, home_oid, season=m_season, standings_rows=authorized_standings,
                 match_team_fallback=target_match.get("home_team_name") or target_match.get("home_team"),
+                as_of_date=t_date or None,
             ) if home_oid else None,
             "away": build_team_names_context(
                 self, away_oid, season=m_season, standings_rows=authorized_standings,
                 match_team_fallback=target_match.get("away_team_name") or target_match.get("away_team"),
+                as_of_date=t_date or None,
             ) if away_oid else None,
         }
 

@@ -126,8 +126,9 @@ def build_team_names_context(
     season: Optional[str] = None,
     standings_rows: Optional[Sequence[Mapping[str, Any]]] = None,
     match_team_fallback: Optional[str] = None,
+    as_of_date: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Build Wire v3.4.0 5-key team_names context per (organization_id, season)."""
+    """Build Wire v3.4.0 5-key team_names context per (organization_id, season), respecting causal as_of_date."""
     oid = str(organization_id or "").strip().upper()
     if not oid:
         return None
@@ -144,21 +145,32 @@ def build_team_names_context(
     cp_doc = getattr(dataset, "operational_checkpoint", None) if dataset is not None else None
     default_season = str(cp_doc.get("target_season") or "").strip() if isinstance(cp_doc, Mapping) else ""
     req_season = str(season or "").strip()
+    cutoff_ymd = str(as_of_date or "").strip()[:10]
+    req_sea_is_span = bool(cutoff_ymd and len(req_season) == 9 and req_season[4] == "-" and req_season[:4].isdigit() and req_season[5:].isdigit())
 
-    hist_names: Dict[str, str] = {}
-    corp_from_standings: Dict[str, str] = {}
-    for sr in eff_standings:
+    hist_best: Dict[str, Tuple[Tuple[str, int], str]] = {}
+    corp_best: Dict[str, Tuple[Tuple[str, int], str]] = {}
+    for idx_sr, sr in enumerate(eff_standings):
         if not isinstance(sr, Mapping):
             continue
         if str(sr.get("organization_id") or "").strip().upper() != oid:
             continue
+        sr_as_of = str(sr.get("as_of_date") or sr.get("observed_until") or sr.get("snapshot_date") or "").strip()[:10]
+        if cutoff_ymd and sr_as_of and sr_as_of > cutoff_ymd:
+            continue
         sr_sea = str(sr.get("season") or "").strip()
+        if req_sea_is_span and len(sr_sea) == 9 and sr_sea[4] == "-" and sr_sea[:4].isdigit() and sr_sea[5:].isdigit() and sr_sea > req_season:
+            continue
+        ord_key = (sr_as_of, idx_sr)
         st_nm = str(sr.get("season_team_name") or sr.get("team_name") or "").strip()
         cc_nm = str(sr.get("canonical_club_name") or "").strip()
-        if sr_sea and st_nm:
-            hist_names[sr_sea] = st_nm
-        if sr_sea and cc_nm:
-            corp_from_standings[sr_sea] = cc_nm
+        if sr_sea and st_nm and (sr_sea not in hist_best or ord_key >= hist_best[sr_sea][0]):
+            hist_best[sr_sea] = (ord_key, st_nm)
+        if sr_sea and cc_nm and (sr_sea not in corp_best or ord_key >= corp_best[sr_sea][0]):
+            corp_best[sr_sea] = (ord_key, cc_nm)
+
+    hist_names: Dict[str, str] = {k: v[1] for k, v in hist_best.items()}
+    corp_from_standings: Dict[str, str] = {k: v[1] for k, v in corp_best.items()}
 
     historical_sorted = {k: hist_names[k] for k in sorted(hist_names.keys())}
     eff_season = req_season or default_season or (sorted(hist_names.keys())[-1] if hist_names else "")

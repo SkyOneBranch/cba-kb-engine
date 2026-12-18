@@ -633,7 +633,8 @@ def compute_causal_game_analytics(
 
     # 4. STANDINGS_DELTA & 6. UPSET (respect as_of_date / observed_until / snapshot_date <= target_date)
     standings_by_org: Dict[str, Mapping[str, Any]] = {}
-    for sr in standings or ():
+    standings_ord_by_org: Dict[str, Tuple[str, int]] = {}
+    for idx_sr, sr in enumerate(standings or ()):
         if not isinstance(sr, Mapping):
             continue
         sr_season = str(sr.get("season") or "").strip()
@@ -643,7 +644,9 @@ def compute_causal_game_analytics(
         if target_date and sr_as_of and sr_as_of > target_date:
             continue
         oid = str(sr.get("organization_id") or "").strip()
-        if oid:
+        ord_k = (sr_as_of, idx_sr)
+        if oid and (oid not in standings_ord_by_org or ord_k >= standings_ord_by_org[oid]):
+            standings_ord_by_org[oid] = ord_k
             standings_by_org[oid] = sr
 
     h_st = standings_by_org.get(home_oid)

@@ -436,7 +436,7 @@ def _get_or_build_signals_index(
     """Build O(G + L + S) pre-computed causal snapshots once per dataset/tier epoch (ENG-282-E0/E1)."""
     ds_epoch = dataset._mutation_epoch() if (dataset is not None and hasattr(dataset, "_mutation_epoch")) else (0 if dataset is not None else None)
     cache = getattr(dataset, "_req282_signals_cache", None) if dataset is not None else None
-    ss_extra = 0 if isinstance(visible_season_stats, _TrackedList) else hash(tuple(
+    ss_extra = 0 if (isinstance(visible_season_stats, _TrackedList) or isinstance(getattr(dataset, "_epoch_cell", None), list)) else hash(tuple(
         (s.get("person_uid"), s.get("season"), tuple(sorted(st.items())) if isinstance((st := s.get("season_totals")), Mapping) else st)
         for s in visible_season_stats if isinstance(s, Mapping)
     ))
@@ -450,20 +450,27 @@ def _get_or_build_signals_index(
                 return t_hit[1]
 
     lookup = build_team_org_resolver((getattr(dataset, "organizations", ()) or ()) if dataset is not None else ())
+    def _is_valid_ymd(d: str) -> bool:
+        return len(d) == 10 and d[4] == "-" and d[7] == "-" and d[:4].isdigit() and d[5:7].isdigit() and d[8:10].isdigit()
+
     final_by_season: Dict[str, List[Tuple[str, str, str, str, int, int, Mapping[str, Any]]]] = defaultdict(list)
     final_date_by_gid: Dict[str, str] = {}
+    any_match_date_by_gid: Dict[str, str] = {}
     for mr in all_matches:
         if not isinstance(mr, Mapping):
             continue
         gid = str(mr.get("game_id") or "").strip()
+        gd = str(mr.get("game_date") or "").strip()[:10]
+        if gid and _is_valid_ymd(gd):
+            any_match_date_by_gid[gid] = gd
         if not gid or str(mr.get("status") or "").strip().upper() != "FINAL":
             continue
         sea = str(mr.get("season") or "").strip()
-        gd = str(mr.get("game_date") or "").strip()[:10]
         hs, aws = _exact_int_or_none(mr.get("home_score")), _exact_int_or_none(mr.get("away_score"))
         h_o = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), mr.get("home_team_name"), resolver=lookup) or str(mr.get("home_org_id") or "").strip()
         a_o = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), mr.get("away_team_name"), resolver=lookup) or str(mr.get("away_org_id") or "").strip()
-        final_date_by_gid[gid] = gd
+        if _is_valid_ymd(gd):
+            final_date_by_gid[gid] = gd
         if sea and hs is not None and aws is not None:
             final_by_season[sea].append((gd, gid, h_o, a_o, hs, aws, mr))
 
@@ -518,6 +525,7 @@ def _get_or_build_signals_index(
         extreme_vals_by_season[sea] = e_vals
 
     logs_by_uid_season: Dict[Tuple[str, str], List[Tuple[str, str, Mapping[str, Any]]]] = defaultdict(list)
+    undated_logs_by_uid_season: Dict[Tuple[str, str], List[Tuple[str, Mapping[str, Any]]]] = defaultdict(list)
     logs_by_gid: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
     for gl in visible_logs:
         if not isinstance(gl, Mapping):
@@ -529,9 +537,13 @@ def _get_or_build_signals_index(
             continue
         uid = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
         sea = str(gl.get("season") or "").strip()
-        gd = final_date_by_gid.get(gid) or str(gl.get("game_date") or "").strip()[:10]
-        if uid and sea and gid:
-            logs_by_uid_season[(uid, sea)].append((gd, gid, gl))
+        if not (uid and sea):
+            continue
+        raw_gd = any_match_date_by_gid.get(gid) or str(gl.get("game_date") or "").strip()[:10]
+        if gid and _is_valid_ymd(raw_gd):
+            logs_by_uid_season[(uid, sea)].append((raw_gd, gid, gl))
+        else:
+            undated_logs_by_uid_season[(uid, sea)].append((gid, gl))
 
     player_prior_by_game: Dict[Tuple[str, str, str], Tuple[str, Dict[str, Any]]] = {}
     player_prior_keys: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
@@ -586,7 +598,7 @@ def _get_or_build_signals_index(
         "lookup": lookup, "final_by_season": final_by_season, "final_date_by_gid": final_date_by_gid,
         "extreme_by_game": extreme_by_game, "extreme_keys_by_season": extreme_keys_by_season, "extreme_vals_by_season": extreme_vals_by_season,
         "entering_streak_by_game": entering_streak_by_game, "streak_keys_by_team": streak_keys_by_team, "streak_vals_by_team": streak_vals_by_team,
-        "h2h_by_pair": h2h_by_pair, "logs_by_uid_season": logs_by_uid_season, "logs_by_gid": logs_by_gid,
+        "h2h_by_pair": h2h_by_pair, "logs_by_uid_season": logs_by_uid_season, "undated_logs_by_uid_season": undated_logs_by_uid_season, "logs_by_gid": logs_by_gid,
         "player_prior_by_game": player_prior_by_game, "player_prior_keys": player_prior_keys, "player_after_vals": player_after_vals,
         "sstats_by_uid": sstats_by_uid, "elig_cache": {},
     }
@@ -728,11 +740,17 @@ def compute_game_news_value_signals(
             elig_cache[elig_key] = elig_info
         p_snap = _lookup_player_prior_snap(idx, pu, m_season, gid, t_date, causal_tuple)
 
+        has_valid_tdate = len(t_date) == 10 and t_date[4] == "-" and t_date[7] == "-" and t_date[:4].isdigit()
+        undated_for_p = [gl_u for gid_u, gl_u in idx["undated_logs_by_uid_season"].get((pu, m_season), ()) if not gid or gid_u != gid]
+        other_dated_exists = (not has_valid_tdate) and any(gid_d != gid for _, gid_d, _ in idx["logs_by_uid_season"].get((pu, m_season), ()))
+
         for g_metric, tot_field, unit_zh, thresholds in _MILESTONE_LADDERS:
-            if not elig_info["metric_eligible"].get(tot_field):
+            if not elig_info["metric_eligible"].get(tot_field) or other_dated_exists:
                 continue
             prior_base = elig_info["prior_exact_totals"].get(tot_field)
             if prior_base is None or not p_snap["metric_complete"].get(g_metric, True):
+                continue
+            if any((_exact_int_or_none(_metric_of(gl_u, g_metric)) is None or _exact_int_or_none(_metric_of(gl_u, g_metric)) != 0) for gl_u in undated_for_p):
                 continue
             sk = box_short_map[g_metric]
             this_val = _exact_int_or_none(pr.get(sk) if sk in pr else pr.get(g_metric))
