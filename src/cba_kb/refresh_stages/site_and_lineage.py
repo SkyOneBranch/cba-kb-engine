@@ -248,16 +248,25 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         for _rln in (staging / "resolver_decisions.jsonl").read_text(encoding="utf-8").splitlines():
             if _rln.strip():
                 _staged_rdec.append(json.loads(_rln))
+    _club_season_standings_early: List[Dict[str, Any]] = []
+    if (staging / "club_season_standings.jsonl").is_file():
+        _club_season_standings_early = [
+            dict(r) for r in _parse_json_or_jsonl_bytes((staging / "club_season_standings.jsonl").read_bytes()) if isinstance(r, Mapping)
+        ]
     _prebuckets = build_person_prebuckets(
         master_rows=master_rows, public_games=public_games, public_stats=public_stats,
         stories=stories, social_posts=social_posts, withheld_anomalies=withheld_anomalies_all,
         external_entity_ids=_ext_id_rows, roster_change_events=_rce_rows,
         injury_events=_pub_site_inj_rows, resolver_decisions=_staged_rdec,
+        foreign_rows=foreign_rows, roster_ledger=_effective_roster_ledger,
     )
     _prev_dir_for_cache = ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else (previous if previous.is_dir() else None)
     _prev_dirty_hashes = load_previous_dirty_hashes(_prev_dir_for_cache)
     _freshness_summary = _compute_freshness_summary(source, observed_until)
-    _site_display_digest = build_site_display_digest(persons=persons, clubs=organizations, freshness_notice=_freshness_summary["notice_zh"], local_archive_viewer=local_archive_viewer)
+    _site_display_digest = build_site_display_digest(
+        persons=persons, clubs=organizations, freshness_notice=_freshness_summary["notice_zh"],
+        local_archive_viewer=local_archive_viewer, club_season_standings=_club_season_standings_early,
+    )
     _cur_dirty_hashes: Dict[str, str] = {}
     _dirty_cache_reused_persons = 0
     _bio_by_uid: Dict[str, Mapping[str, Any]] = {}
@@ -289,16 +298,15 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         and _ot.get("rights_tier") == "D01_FACTUAL_INDEX_ONLY"
         and _has_verified_public_overseas_ref(_ot)
     ]
+    _avail_cache_by_uid: Dict[str, tuple[Dict[str, Any], List[Dict[str, Any]]]] = {}
+    _eff_roster_by_uid = _prebuckets["roster_by_uid"]
     for q in person_queries:
         candidates = exact_candidates.get(q, [])
         resolved = candidates[0] if q.startswith("PERS-") and len(candidates) == 1 else None
         local_registry, local_roster = person_registry_arg, _effective_roster_ledger
         if resolved is not None and q in registry_by_uid:
             local_registry = {**person_registry_arg, "persons": [registry_by_uid[q]]}
-            local_roster = [
-                r for r in _effective_roster_ledger
-                if isinstance(r, Mapping) and str(r.get("person_uid") or "").strip() == q
-            ]
+            local_roster = list(_eff_roster_by_uid.get(q, ()))
             if not local_roster and q not in managed_registrations:
                 name = str(resolved.get("player_name") or "").strip().casefold()
                 local_roster = roster_by_name[name]
@@ -359,6 +367,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 roster_ledger=_effective_roster_ledger, checkpoint_target_season=checkpoint.get("target_season"),
                 observed_until=observed_until,
             )
+            _avail_cache_by_uid[_built_uid] = (_p_avail, _p_inj)
             pcard["availability_status"] = _p_avail
             pcard["injury_events"] = _p_inj
             _cur_dirty_hashes[_built_uid] = compute_person_dirty_hash(
@@ -817,7 +826,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             social_proj = _ppv_project_social(
                 uid,
                 profiles=_sp_list,
-                posts=social_posts,
+                posts=_prebuckets["social_by_uid"].get(uid, ()),
                 visibility="public_safe",
             )
             social_profiles_pub = list(social_proj.get("accounts") or ()) if isinstance(social_proj, Mapping) else []
@@ -862,11 +871,15 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 else dict(
                     zip(
                         ("availability_status", "injury_events"),
-                        compute_public_person_availability_and_injuries(
-                            uid, person_record=p, prebuckets=_prebuckets,
-                            public_match_results=public_match_results, organizations=organizations,
-                            roster_ledger=_effective_roster_ledger, checkpoint_target_season=checkpoint.get("target_season"),
-                            observed_until=observed_until,
+                        (
+                            _avail_cache_by_uid[uid]
+                            if uid in _avail_cache_by_uid
+                            else compute_public_person_availability_and_injuries(
+                                uid, person_record=p, prebuckets=_prebuckets,
+                                public_match_results=public_match_results, organizations=organizations,
+                                roster_ledger=_effective_roster_ledger, checkpoint_target_season=checkpoint.get("target_season"),
+                                observed_until=observed_until,
+                            )
                         ),
                     )
                 )
@@ -961,9 +974,19 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     })
     if _cp_verified_shas:
         _cp_doc["verified_evidence_shas"] = _cp_verified_shas
+    import time as _time_sl
+
     _id_res_metrics = ctx.get("_identity_resolution_metrics") or {}
     if _id_res_metrics:
         _cp_doc["identity_resolution_metrics"] = dict(_id_res_metrics)
+    _stage_timings_ms = dict(ctx.get("_stage_timings_ms") or {})
+    _t_sl_prev = float(ctx.get("_t_stage_mark") or _time_sl.monotonic())
+    _t_sl_start = float(ctx.get("_t_refresh_start") or _t_sl_prev)
+    _now_sl = _time_sl.monotonic()
+    _stage_timings_ms["cards_site_and_ppv_ms"] = max(0, int(round((_now_sl - _t_sl_prev) * 1000)))
+    _stage_timings_ms["total_ms"] = max(0, int(round((_now_sl - _t_sl_start) * 1000)))
+    _t_stage_mark = _now_sl
+    _cp_doc.pop("stage_timings_ms", None)
     write_json(_cp_path, _cp_doc)
 
     from .lineage_receipts import _finalize_lineage_shards_and_receipt

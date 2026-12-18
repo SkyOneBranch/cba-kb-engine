@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import tarfile
+import time
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
@@ -156,6 +157,9 @@ def _build_refresh_output(
     counter_baselines: Optional[Mapping[str, int]] = None,
     enforce_production_floors: bool = False,
 ) -> tuple[dict, list, dict]:
+    _t_refresh_start = time.monotonic()
+    _t_stage_mark = _t_refresh_start
+    _stage_timings_ms: Dict[str, int] = {}
     paths = sorted(files)
     source_manifest = source.manifest_sha
     collector_manifest = legacy_collector_digest(source.files.get("collector_shard_manifest.json"))
@@ -358,6 +362,9 @@ def _build_refresh_output(
 
         shutil.rmtree(feeds_dir)
 
+    _now_m = time.monotonic()
+    _stage_timings_ms["staging_and_controls_ms"] = max(0, int(round((_now_m - _t_stage_mark) * 1000)))
+    _t_stage_mark = _now_m
     # 4. Deterministic three-tier identity resolution + season_stats & game_logs PERS-* bridge & flatten
     reg_doc = _read_json_if_exists(staging / "person_registry.json", {})
     persons = (reg_doc.get("persons") or []) if isinstance(reg_doc, dict) else (reg_doc if isinstance(reg_doc, list) else [])
@@ -555,10 +562,17 @@ def _build_refresh_output(
     withheld_anomalies_all: List[Dict[str, Any]] = list(_stats_anomalies)
     if (staging / "physical_combine_metrics.jsonl").is_file() or clean_combine_rows:
         atomic(staging / "physical_combine_metrics.jsonl", jsonl_bytes(clean_combine_rows))
-    public_games_for_kp = [g for g in norm_games if stat_visible_to_tier(g, "public")]
+    _kp_by_gid_pipe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for _g_kp in norm_games:
+        if stat_visible_to_tier(_g_kp, "public"):
+            _gid_kp = str(_g_kp.get("game_id") or "").strip()
+            if _gid_kp:
+                _kp_by_gid_pipe[_gid_kp].append(_g_kp)
     for mr in match_results_list:
         if str(mr.get("status") or "").strip().upper() == "FINAL":
-            mr["key_players"] = compute_match_key_players(mr, public_games_for_kp)
+            mr["key_players"] = compute_match_key_players(
+                mr, _kp_by_gid_pipe.get(str(mr.get("game_id") or "").strip(), ()),
+            )
     if (staging / "match_results.jsonl").is_file() or match_results_list:
         atomic(staging / "match_results.jsonl", jsonl_bytes(match_results_list))
     public_match_results = [project_public_stat_row(mr) for mr in match_results_list if stat_visible_to_tier(mr, "public")]
@@ -994,6 +1008,9 @@ def _build_refresh_output(
         },
     )
 
+    _now_m = time.monotonic()
+    _stage_timings_ms["identity_and_stats_ms"] = max(0, int(round((_now_m - _t_stage_mark) * 1000)))
+    _t_stage_mark = _now_m
     from .pipeline_io import _finalize_pipeline_inputs_and_dispatch
     return _finalize_pipeline_inputs_and_dispatch(locals())
 

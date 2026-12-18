@@ -702,6 +702,9 @@ def _apply_noop_heartbeat_short_circuit(
     operational_freshness_digest: str,
 ) -> tuple[dict, list, dict]:
     """Reuse verified HTML/projection outputs while advancing operational freshness & checkpoint."""
+    import time as _time_noop
+
+    _t0_noop = _time_noop.monotonic()
     prior_receipt = _read_json_if_exists(previous / RECEIPT, {})
     for child in sorted(previous.iterdir()):
         if child.name == RECEIPT:
@@ -734,6 +737,7 @@ def _apply_noop_heartbeat_short_circuit(
             pass
     cp_doc["observed_until"] = effective_as_of
     cp_doc["freshness"] = freshness_summary
+    cp_doc.pop("stage_timings_ms", None)
     write_json(staging / "operational_checkpoint.json", cp_doc)
 
     # Update published_projection_view.json freshness & as_of
@@ -772,6 +776,9 @@ def _apply_noop_heartbeat_short_circuit(
         single_sha = _write_single_bundle_tarball(staging, out / "instance_bundle.tar.gz")
 
     tier_checks = _audit_shard_projections(shards_dir, attestation_key)
+    _noop_ms = max(0, int(round((_time_noop.monotonic() - _t0_noop) * 1000)))
+    cp_doc["stage_timings_ms"] = {"noop_short_circuit_ms": _noop_ms, "total_ms": _noop_ms}
+    write_json(staging / "operational_checkpoint.json", cp_doc)
     dispositions_doc = _read_json_if_exists(out / "content_diff.json", {})
     dispositions = list(dispositions_doc.get("records") or ()) if isinstance(dispositions_doc, Mapping) else []
 

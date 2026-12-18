@@ -56,10 +56,20 @@ def build_person_dossier_payload(
         club_hint=arguments.get("club_hint"),
     )
     if person is None:
+        st_err = (meta_or_err or {}).get("status", "NOT_FOUND")
+        rm_err = (meta_or_err or {}).get("resolution_meta") or {
+            "mode": "AMBIGUOUS_REJECTED" if st_err == "AMBIGUOUS" else "NOT_FOUND_REJECTED",
+            "queried_name": str(arguments.get("name") or arguments.get("person_uid") or ""),
+            "resolved_person_uid": None,
+            "resolved_name": None,
+            "candidates": list((meta_or_err or {}).get("matches") or ()),
+        }
         return {
-            "status": (meta_or_err or {}).get("status", "NOT_FOUND"),
+            "status": st_err,
+            "not_found": True,
             "effective_tier": tier,
             "resolution": meta_or_err,
+            "resolution_meta": rm_err,
         }
 
     uid = str(person["person_uid"])
@@ -72,11 +82,19 @@ def build_person_dossier_payload(
     obs_until, gen_id, _p_fresh, warn_zh = build_freshness_envelope(self)
     result: Dict[str, Any] = {
         "status": "FOUND",
+        "not_found": False,
         "person_uid": uid,
         "canonical_name": person.get("canonical_name"),
         "observed_until": obs_until,
         "generation_id": gen_id,
         "effective_tier": tier,
+        "resolution_meta": (meta_or_err.get("resolution_meta") if isinstance(meta_or_err, Mapping) and meta_or_err.get("resolution_meta") else {
+            "mode": "EXACT",
+            "queried_name": str(arguments.get("name") or arguments.get("person_uid") or uid),
+            "resolved_person_uid": uid,
+            "resolved_name": person.get("canonical_name"),
+            "candidates": [],
+        }),
     }
     if warn_zh:
         result["freshness_warning_zh"] = warn_zh

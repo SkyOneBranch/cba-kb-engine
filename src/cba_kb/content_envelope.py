@@ -1,20 +1,20 @@
-"""ContentEnvelope v1 normalization & deterministic Game Context Linker (REQ-268 M3).
+"""ContentEnvelope v1/v3.4 normalization & deterministic Game Context Linker (REQ-268 M3 / REQ-282 ENG-282-E0,E2).
 
 100% Python stdlib.
 Strict invariants (Evidence != Fact):
-- Public short_excerpt is hard-truncated to <= 80 chars with source_url preserved.
+- Public short_excerpt and attributed_quotes[].quote_zh are hard-truncated to <= 80 chars.
 - Governance/rights metadata (visibility, visibility_policy, rights, public_export_allowed,
   public_rights_revoked, revoked_channels) are always preserved across normalization.
-- 3 deterministic linking tiers only:
-  1) EXACT_EXPLICIT (confidence 1.0)
-  2) DETERMINISTIC_DUAL_CLUB_WINDOW (confidence 0.95)
-  3) DETERMINISTIC_SINGLE_CLUB_RECAP_WINDOW (confidence 0.85, requires match/recap evidence)
-- Missing/unparseable published_at -> UNLINKED_MISSING_TIME (even if explicit_game_id is set).
-- >= 2 candidate games or back-to-back single-club ambiguity -> UNLINKED_AMBIGUOUS
-  (never forced into single game's linked_content).
+- Single-game envelope hygiene (ENG-282-E2):
+  * League-wide registration bulletins (/news_register/ URLs or registration summary tables) are
+    excluded from single-game linked_content (even when explicit_game_id is present).
+  * Single-game mentioned-club cardinality lock (<= 2 clubs): multi-game roundups mentioning >= 3
+    clubs are excluded from single-game linked_content (UNLINKED_MULTI_CLUB_ROUNDUP).
+- O(N) pre-indexed club->match lookup (ENG-282-E0).
 """
 from __future__ import annotations
 
+from collections import defaultdict
 import copy
 from datetime import date, datetime, time, timedelta, timezone
 import re
@@ -24,6 +24,8 @@ from .game_stats import build_team_org_resolver, resolve_team_org_id
 from .mcp_domains.tier_guardrails import PUBLIC_EXCERPT_MAX_CHARS
 
 _PUBLIC_EXCERPT_MAX_CHARS = PUBLIC_EXCERPT_MAX_CHARS
+_ATTRIBUTED_QUOTE_MAX_CHARS = 80
+_SINGLE_GAME_ORG_CARDINALITY_LOCK = 2
 _SINGLE_CLUB_ELIGIBLE_ACCOUNT_TYPES = frozenset({
     "official_club",
     "official_league",
@@ -35,6 +37,7 @@ _RECAP_KEYWORDS_RE = re.compile(
     r"(赛后|战报|客场|主场|惜败|战胜|击败|力克|逆转|比分|得分|篮板|助攻|加时|常规赛|季后赛|青年赛|本场|复盘|赛果|比赛)"
 )
 _NON_MATCH_GENERIC_RE = re.compile(r"(公益|慈善|青训营|招募|招生|签名会|球迷日|周边|商城)")
+_REG_BULLETIN_TITLE_RE = re.compile(r"(国内球员注册信息|外籍球员注册信息|注册信息公示表|自由球员名单公示)")
 _VISIBILITY_STRICTNESS = {
     "internal_full": 4,
     "private": 4,
@@ -86,6 +89,27 @@ def truncate_public_excerpt(text: Any, max_chars: int = _PUBLIC_EXCERPT_MAX_CHAR
     return s[: max(0, limit - 1)] + "…"
 
 
+def _normalize_attributed_quotes(raw_quotes: Any) -> Optional[List[Dict[str, Any]]]:
+    if not isinstance(raw_quotes, (list, tuple)):
+        return None
+    out: List[Dict[str, Any]] = []
+    for q in raw_quotes:
+        if not isinstance(q, Mapping):
+            continue
+        q_txt = str(q.get("quote_zh") or q.get("quote") or q.get("text") or "").strip()
+        if not q_txt:
+            continue
+        item: Dict[str, Any] = {
+            "speaker": str(q.get("speaker") or "").strip() or None,
+            "quote_zh": truncate_public_excerpt(q_txt, _ATTRIBUTED_QUOTE_MAX_CHARS),
+        }
+        for opt_k in ("speaker_role", "source_name", "publisher_name", "source_url"):
+            if q.get(opt_k):
+                item[opt_k] = str(q[opt_k]).strip()
+        out.append(item)
+    return out
+
+
 def _canonical_source_sig(src_url: str, pub_raw: Any) -> Optional[Tuple[str, str]]:
     u = src_url.strip().rstrip("/").casefold()
     if not u:
@@ -106,13 +130,27 @@ def _has_match_recap_evidence(env: Mapping[str, Any]) -> bool:
     return has_score or bool(_RECAP_KEYWORDS_RE.search(text))
 
 
+def _is_registration_bulletin(env: Mapping[str, Any]) -> bool:
+    url_low = str(env.get("source_url") or "").strip().lower()
+    if "/news_register/" in url_low:
+        return True
+    for k in ("content_kind", "envelope_kind", "source_kind"):
+        kv = str(env.get(k) or "").strip().lower()
+        if kv in ("registration_bulletin", "news_register", "registration_table"):
+            return True
+    title = str(env.get("title") or "").strip()
+    if title and _REG_BULLETIN_TITLE_RE.search(title):
+        return True
+    return False
+
+
 def normalize_content_envelopes(
     envelopes: Sequence[Mapping[str, Any]],
     *,
     social_posts: Sequence[Mapping[str, Any]] = (),
     news_articles: Sequence[Mapping[str, Any]] = (),
 ) -> List[Dict[str, Any]]:
-    """Normalize ContentEnvelope v1 rows and backwards-compatible social/news items."""
+    """Normalize ContentEnvelope v1/v3.4 rows and backwards-compatible social/news items."""
     by_id: Dict[str, Dict[str, Any]] = {}
     by_sig: Dict[Tuple[str, str], Dict[str, Any]] = {}
     out: List[Dict[str, Any]] = []
@@ -143,11 +181,11 @@ def normalize_content_envelopes(
             and raw_linking.startswith(excerpt[:-1])
         )
         linking_val = raw_linking if is_trusted_continuation else (excerpt if len(excerpt) > PUBLIC_EXCERPT_MAX_CHARS else "")
+        norm_quotes = _normalize_attributed_quotes(raw.get("attributed_quotes"))
 
         sig = _canonical_source_sig(src_url, pub_s)
         existing = by_id.get(env_id) or (by_sig.get(sig) if sig is not None else None)
         if existing is not None:
-            # Strictest-wins governance merge BEFORE merging any text fields (B1)
             raw_domain = str(raw.get("sensitivity_domain") or "public").strip().lower()
             if raw_domain and raw_domain != "public":
                 existing["sensitivity_domain"] = raw_domain
@@ -175,6 +213,8 @@ def normalize_content_envelopes(
                 existing["revoked_channels"] = merged_ch
             if "raw_full_text" in raw and "raw_full_text" not in existing:
                 existing["raw_full_text"] = copy.deepcopy(raw["raw_full_text"])
+            if norm_quotes and not existing.get("attributed_quotes"):
+                existing["attributed_quotes"] = norm_quotes
 
             if not existing.get("title") and title:
                 existing["title"] = title
@@ -202,6 +242,8 @@ def normalize_content_envelopes(
         }
         if linking_val:
             item["_linking_excerpt"] = linking_val
+        if norm_quotes is not None:
+            item["attributed_quotes"] = norm_quotes
         for gov_key in (
             "visibility",
             "visibility_policy",
@@ -219,6 +261,7 @@ def normalize_content_envelopes(
             "club_ids",
             "source_id",
             "source_name",
+            "publisher_name",
             "epistemic_status",
             "evidence_grade",
             "authority_tier",
@@ -247,17 +290,19 @@ def _extract_mentioned_orgs(
     env: Mapping[str, Any],
     *,
     team_lookup: Mapping[str, str],
+    scan_tokens: Sequence[Tuple[str, str]],
 ) -> Set[str]:
     orgs: Set[str] = set()
-    for c in env.get("mentioned_clubs") or ():
-        oid = resolve_team_org_id(c, resolver=team_lookup)
-        if oid:
-            orgs.add(oid)
+    for field_k in ("mentioned_clubs", "organization_ids", "club_ids"):
+        for c in env.get(field_k) or ():
+            oid = resolve_team_org_id(c, resolver=team_lookup)
+            if oid:
+                orgs.add(oid)
     excerpt_text = env.get("_linking_excerpt") or env.get("short_excerpt") or ""
     hay = f"{env.get('title') or ''} {excerpt_text}".casefold()
     if hay.strip():
-        for tok, oid in team_lookup.items():
-            if len(tok) >= 2 and not tok.isdigit() and tok in hay:
+        for tok, oid in scan_tokens:
+            if tok in hay:
                 orgs.add(oid)
     return orgs
 
@@ -268,14 +313,18 @@ def link_envelopes_to_games(
     *,
     organizations: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
-    """Deterministically link ContentEnvelopes to match_results without guessing.
-
-    Returns (linked_by_game_id, all_annotated_envelopes).
-    """
+    """Deterministically link ContentEnvelopes to match_results in O(N) with single-game cardinality lock."""
     team_lookup = build_team_org_resolver(organizations)
+    scan_tokens: List[Tuple[str, str]] = [
+        (tok, oid)
+        for tok, oid in team_lookup.items()
+        if len(tok) >= 2 and not tok.isdigit() and not tok.startswith("org-cba-")
+    ]
+
     matches_by_gid: Dict[str, Dict[str, Any]] = {}
-    match_infos: List[Dict[str, Any]] = []
-    club_dates: Dict[str, List[date]] = {}
+    matches_by_org: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    matches_by_pair: Dict[frozenset[str], List[Dict[str, Any]]] = defaultdict(list)
+    club_dates: Dict[str, List[date]] = defaultdict(list)
 
     for mr in match_results or ():
         if not isinstance(mr, Mapping):
@@ -293,13 +342,18 @@ def link_envelopes_to_games(
             "window": win,
         }
         matches_by_gid[gid] = info
-        match_infos.append(info)
+        if h_oid:
+            matches_by_org[h_oid].append(info)
+        if a_oid and a_oid != h_oid:
+            matches_by_org[a_oid].append(info)
+        if h_oid and a_oid:
+            matches_by_pair[frozenset((h_oid, a_oid))].append(info)
         if win is not None:
             gdate = win[2]
             if h_oid:
-                club_dates.setdefault(h_oid, []).append(gdate)
+                club_dates[h_oid].append(gdate)
             if a_oid:
-                club_dates.setdefault(a_oid, []).append(gdate)
+                club_dates[a_oid].append(gdate)
 
     linked_by_gid: Dict[str, List[Dict[str, Any]]] = {}
     annotated: List[Dict[str, Any]] = []
@@ -312,6 +366,7 @@ def link_envelopes_to_games(
         eval_env = dict(env)
         if linking_excerpt:
             eval_env["_linking_excerpt"] = linking_excerpt
+
         pub_dt = _parse_published_dt(env.get("published_at"))
         if pub_dt is None:
             env["link_status"] = "UNLINKED_MISSING_TIME"
@@ -321,8 +376,37 @@ def link_envelopes_to_games(
             annotated.append(env)
             continue
 
+        # ENG-282-E2: Exclude /news_register/ & registration summary bulletins from single-game dossiers
+        if _is_registration_bulletin(eval_env):
+            env["link_status"] = "UNLINKED_REGISTRATION_BULLETIN"
+            env["linked_game_id"] = None
+            env["link_rule"] = None
+            env["link_confidence"] = 0.0
+            annotated.append(env)
+            continue
+
+        mentioned_orgs = _extract_mentioned_orgs(eval_env, team_lookup=team_lookup, scan_tokens=scan_tokens)
+
+        # ENG-282-E2: Enforce single_game_envelope_org_cardinality_lock == 2
+        if len(mentioned_orgs) > _SINGLE_GAME_ORG_CARDINALITY_LOCK:
+            env["link_status"] = "UNLINKED_MULTI_CLUB_ROUNDUP"
+            env["linked_game_id"] = None
+            env["link_rule"] = None
+            env["link_confidence"] = 0.0
+            annotated.append(env)
+            continue
+
         explicit_gid = str(env.get("explicit_game_id") or "").strip()
         if explicit_gid and explicit_gid in matches_by_gid:
+            ex_info = matches_by_gid[explicit_gid]
+            ex_orgs = {o for o in (ex_info.get("home_oid"), ex_info.get("away_oid")) if o}
+            if mentioned_orgs and ex_orgs and not mentioned_orgs.issubset(ex_orgs):
+                env["link_status"] = "UNLINKED_CLUB_MISMATCH"
+                env["linked_game_id"] = None
+                env["link_rule"] = None
+                env["link_confidence"] = 0.0
+                annotated.append(env)
+                continue
             env["link_status"] = "LINKED"
             env["linked_game_id"] = explicit_gid
             env["link_rule"] = "EXACT_EXPLICIT"
@@ -331,35 +415,32 @@ def link_envelopes_to_games(
             annotated.append(env)
             continue
 
-        mentioned_orgs = _extract_mentioned_orgs(eval_env, team_lookup=team_lookup)
+        # Tier 2: DETERMINISTIC_DUAL_CLUB_WINDOW (strictly == 2 mentioned clubs)
+        if len(mentioned_orgs) == 2:
+            pair_key = frozenset(mentioned_orgs)
+            dual_hits = [
+                info["game_id"]
+                for info in matches_by_pair.get(pair_key, ())
+                if info["window"] is not None and info["window"][0] <= pub_dt <= info["window"][1]
+            ]
+            if len(dual_hits) == 1:
+                gid = dual_hits[0]
+                env["link_status"] = "LINKED"
+                env["linked_game_id"] = gid
+                env["link_rule"] = "DETERMINISTIC_DUAL_CLUB_WINDOW"
+                env["link_confidence"] = 0.95
+                linked_by_gid.setdefault(gid, []).append(env)
+                annotated.append(env)
+                continue
+            if len(dual_hits) >= 2:
+                env["link_status"] = "UNLINKED_AMBIGUOUS"
+                env["linked_game_id"] = None
+                env["link_rule"] = None
+                env["link_confidence"] = 0.0
+                annotated.append(env)
+                continue
 
-        # Tier 2: DETERMINISTIC_DUAL_CLUB_WINDOW
-        dual_hits = [
-            info["game_id"]
-            for info in match_infos
-            if info["window"] is not None
-            and info["home_oid"] in mentioned_orgs
-            and info["away_oid"] in mentioned_orgs
-            and info["window"][0] <= pub_dt <= info["window"][1]
-        ]
-        if len(dual_hits) == 1:
-            gid = dual_hits[0]
-            env["link_status"] = "LINKED"
-            env["linked_game_id"] = gid
-            env["link_rule"] = "DETERMINISTIC_DUAL_CLUB_WINDOW"
-            env["link_confidence"] = 0.95
-            linked_by_gid.setdefault(gid, []).append(env)
-            annotated.append(env)
-            continue
-        if len(dual_hits) >= 2:
-            env["link_status"] = "UNLINKED_AMBIGUOUS"
-            env["linked_game_id"] = None
-            env["link_rule"] = None
-            env["link_confidence"] = 0.0
-            annotated.append(env)
-            continue
-
-        # Tier 3: DETERMINISTIC_SINGLE_CLUB_RECAP_WINDOW
+        # Tier 3: DETERMINISTIC_SINGLE_CLUB_RECAP_WINDOW (strictly == 1 mentioned club)
         acct_type = str(env.get("account_type") or "").strip()
         if (
             acct_type in _SINGLE_CLUB_ELIGIBLE_ACCOUNT_TYPES
@@ -367,15 +448,16 @@ def link_envelopes_to_games(
             and _has_match_recap_evidence(eval_env)
         ):
             sole_org = next(iter(mentioned_orgs))
+            org_matches = matches_by_org.get(sole_org, ())
             single_hits = []
-            for info in match_infos:
+            in_any_window = False
+            for info in org_matches:
                 if info["window"] is None:
-                    continue
-                if sole_org not in (info["home_oid"], info["away_oid"]):
                     continue
                 start_dt, end_dt, gdate = info["window"]
                 if not (start_dt <= pub_dt <= end_dt):
                     continue
+                in_any_window = True
                 nearby = [
                     d for d in club_dates.get(sole_org, ())
                     if abs((d - gdate).days) <= 1
@@ -391,12 +473,7 @@ def link_envelopes_to_games(
                 linked_by_gid.setdefault(gid, []).append(env)
                 annotated.append(env)
                 continue
-            if len(single_hits) >= 2 or any(
-                info["window"] is not None
-                and sole_org in (info["home_oid"], info["away_oid"])
-                and info["window"][0] <= pub_dt <= info["window"][1]
-                for info in match_infos
-            ):
+            if len(single_hits) >= 2 or in_any_window:
                 env["link_status"] = "UNLINKED_AMBIGUOUS"
                 env["linked_game_id"] = None
                 env["link_rule"] = None

@@ -593,25 +593,32 @@ def normalize_quarter_scores(
     }, "AVAILABLE"
 
 
+_BASE_SPECS_RESOLVER_CACHE: Optional[Dict[str, str]] = None
+
+
 def build_team_org_resolver(
     organizations: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, str]:
     """Build deterministic token -> canonical ORG-CBA-* lookup from organizations & ClubRegistry."""
-    from .club_registry import _CLUB_SPECS
+    global _BASE_SPECS_RESOLVER_CACHE
+    if _BASE_SPECS_RESOLVER_CACHE is None:
+        from .club_registry import _CLUB_SPECS
 
-    resolver: Dict[str, str] = {}
-    for spec in _CLUB_SPECS:
-        oid = spec.organization_id
-        for tok in (
-            oid,
-            spec.canonical_name,
-            spec.short_name,
-            *spec.short_names,
-            *spec.predecessors,
-        ):
-            s = str(tok or "").strip().casefold()
-            if s:
-                resolver[s] = oid
+        base_r: Dict[str, str] = {}
+        for spec in _CLUB_SPECS:
+            oid = spec.organization_id
+            for tok in (
+                oid,
+                spec.canonical_name,
+                spec.short_name,
+                *spec.short_names,
+                *spec.predecessors,
+            ):
+                s = str(tok or "").strip().casefold()
+                if s:
+                    base_r[s] = oid
+        _BASE_SPECS_RESOLVER_CACHE = base_r
+    resolver: Dict[str, str] = dict(_BASE_SPECS_RESOLVER_CACHE)
     for org in organizations or ():
         if not isinstance(org, Mapping):
             continue

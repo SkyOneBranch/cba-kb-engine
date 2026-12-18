@@ -822,7 +822,9 @@ def _validate_admitted_contract(rel: str, blob: bytes, contract_key: str) -> Non
                 raise ValueError(err)
             for req_field in required:
                 val = row.get(req_field)
-                if req_field not in row or val is None:
+                if (req_field not in row or val is None) and contract_key == "registration_roster.jsonl" and req_field == "registration_type":
+                    val = row.get("role")
+                if val is None:
                     raise ValueError(err)
                 if isinstance(val, str) and not val.strip():
                     raise ValueError(err)
@@ -1159,10 +1161,15 @@ def registration_rows(source, people, orgs, quarantine, *, uid_remap=None):
                 or (verified_owners and verified_owners != {uid})):
             quarantine["REGISTRATION_IDENTITY_OR_SCOPE"] += 1
             continue
-        kind, season = row.get("registration_type"), row.get("season")
         raw_role = str(row.get("role") or "").strip()
+        kind = row.get("registration_type") or (
+            "DOMESTIC" if raw_role.upper() == "PLAYER" else ("STAFF" if raw_role else None)
+        )
+        season = row.get("season")
+        if not raw_role and kind in {"DOMESTIC", "FOREIGN"}:
+            raw_role = "PLAYER"
         role = normalize_coach_role_code(raw_role) if kind == "STAFF" else raw_role.upper()
-        name = row.get("canonical_name")
+        name = row.get("canonical_name") or row.get("player_name")
         if (kind not in {"DOMESTIC", "FOREIGN", "STAFF"} or not _valid_season(season)
                 or not role or (kind == "STAFF") == (role == "PLAYER")
                 or not isinstance(name, str) or not name.strip()):
@@ -1543,6 +1550,52 @@ def deduplicate_stats(rows, *, games=False, merges=None):
             if take_cur:
                 del records[prev_key]
                 by_natural[nat] = (key, row)
+                if merges is not None:
+                    merges.append((prev_row, row))
+            else:
+                del records[key]
+                if merges is not None:
+                    merges.append((row, prev_row))
+    else:
+        def _season_row_completeness(r: Mapping[str, Any]) -> tuple[int, int, int]:
+            st = r.get("season_totals")
+            st_cnt = sum(1 for v in st.values() if v is not None) if isinstance(st, Mapping) else 0
+            sz = r.get("shot_zones")
+            sz_cnt = sum(1 for v in sz.values() if v is not None) if isinstance(sz, Mapping) else 0
+            top_cnt = sum(1 for v in r.values() if v is not None)
+            return (st_cnt, sz_cnt, top_cnt)
+
+        by_nat_season: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = {}
+        for key, row in list(records.items()):
+            p_ident = row.get("person_uid") or row.get("provider_player_id") or row.get("player_name")
+            sea = row.get("season")
+            if not (p_ident and sea):
+                continue
+            nat_s = (
+                str(p_ident),
+                str(row.get("competition") or "CBA"),
+                str(sea),
+                str(_dim_val(row, "match_type") or "REGULAR"),
+                str(row.get("scope") or ""),
+                str(row.get("team_id") or row.get("club") or ""),
+                str(row.get("semantic_grain") or ""),
+            )
+            prev_pair = by_nat_season.get(nat_s)
+            if prev_pair is None:
+                by_nat_season[nat_s] = (key, row)
+                continue
+            prev_key, prev_row = prev_pair
+            if row.get("record_id") and prev_row.get("record_id") and row.get("record_id") != prev_row.get("record_id"):
+                continue
+            cur_ts = str(row.get("captured_at") or (row.get("provenance") or {}).get("captured_at") or "")
+            prev_ts = str(prev_row.get("captured_at") or (prev_row.get("provenance") or {}).get("captured_at") or "")
+            if cur_ts != prev_ts:
+                take_cur = cur_ts > prev_ts
+            else:
+                take_cur = _season_row_completeness(row) >= _season_row_completeness(prev_row)
+            if take_cur:
+                del records[prev_key]
+                by_nat_season[nat_s] = (key, row)
                 if merges is not None:
                     merges.append((prev_row, row))
             else:

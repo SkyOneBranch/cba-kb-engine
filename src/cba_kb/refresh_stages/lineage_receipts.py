@@ -492,6 +492,15 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
     write_json(staging / "changes_ledger.json", _changes_ledger)
 
     # 6. Publish validated effective control files & build sharded bundle + optional single tarball
+    import time as _time_lr
+
+    _lr_timings = dict(ctx.get("_stage_timings_ms") or {})
+    _t_lr_prev = float(ctx.get("_t_stage_mark") or _time_lr.monotonic())
+    _t_lr_start = float(ctx.get("_t_refresh_start") or _t_lr_prev)
+    _now_lr = _time_lr.monotonic()
+    _lr_timings["lineage_and_changes_ms"] = max(0, int(round((_now_lr - _t_lr_prev) * 1000)))
+    _lr_timings["total_ms"] = max(0, int(round((_now_lr - _t_lr_start) * 1000)))
+
     atomic(staging / "public_rights_revocations.jsonl", jsonl_bytes(revocations or ()))
     atomic(staging / "source_deletions.jsonl", jsonl_bytes(deletions or ()))
     shards_dir = out / "shards"
@@ -760,6 +769,11 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "identity_resolution_metrics": dict(_id_res_metrics),
         "runtime_index_sha256": _runtime_sq_meta["runtime_index_sha256"],
         "dirty_cache_reused_persons": _dirty_cache_reused_persons,
+        "stage_timings_ms": {
+            **_lr_timings,
+            "shards_sqlite_and_invariants_ms": max(0, int(round((_time_lr.monotonic() - _now_lr) * 1000))),
+            "total_ms": max(0, int(round((_time_lr.monotonic() - _t_lr_start) * 1000))),
+        },
     }
     if source_manifest is not None:
         receipt["source_manifest_sha256"] = source_manifest
@@ -770,6 +784,12 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
     if source_quarantine:
         receipt["input_rows_quarantined"] = dict(source_quarantine)
     tier_checks = _audit_shard_projections(shards_dir, attestation_key)
+    _cp_lr_path = staging / "operational_checkpoint.json"
+    if _cp_lr_path.is_file():
+        _cp_lr_doc = _read_json_if_exists(_cp_lr_path, {})
+        if isinstance(_cp_lr_doc, dict):
+            _cp_lr_doc["stage_timings_ms"] = dict(receipt["stage_timings_ms"])
+            write_json(_cp_lr_path, _cp_lr_doc)
     from .veteran_bridges import apply_output_dir_permissions
     apply_output_dir_permissions(out, staging, shards_dir, cards_dir, public_site_root)
     return receipt, dispositions, tier_checks

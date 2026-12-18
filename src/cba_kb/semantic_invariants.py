@@ -1517,15 +1517,23 @@ def run_semantic_invariants(
     game_dossiers_built = 0
     linked_content_games_count = 0
     _inv_pub_auth = AuthContext("public", "semantic-invariants", "inv", True)
+    from .game_stats import build_team_org_resolver as _inv_build_resolver
+
     _ds_matches = [m for m in (getattr(ds, "match_results", ()) or ()) if isinstance(m, Mapping)]
     _ds_logs = [g for g in (getattr(ds, "game_logs", ()) or ()) if isinstance(g, Mapping) and stat_visible_to_tier(g, "public")]
+    _ds_logs_by_gid: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
+    for _g_inv in _ds_logs:
+        _gk_inv = str(_g_inv.get("game_id") or "").strip()
+        if _gk_inv:
+            _ds_logs_by_gid[_gk_inv].append(_g_inv)
     _ds_orgs = getattr(ds, "organizations", ()) or ()
+    _ds_resolver = _inv_build_resolver(_ds_orgs)
     for _mr in _ds_matches:
         if str(_mr.get("status") or "").strip().upper() == "FINAL":
-            _kp = compute_match_key_players(_mr, _ds_logs, organizations=_ds_orgs)
+            _gid = str(_mr.get("game_id") or "").strip()
+            _kp = compute_match_key_players(_mr, _ds_logs_by_gid.get(_gid, ()), organizations=_ds_orgs, resolver=_ds_resolver)
             if _kp.get("home") or _kp.get("away"):
                 final_matches_with_key_players += 1
-            _gid = str(_mr.get("game_id") or "").strip()
             if _gid and hasattr(ds, "tool_get_game_dossier"):
                 _dossier = ds.tool_get_game_dossier({"game_id": _gid, "recipient_tier": "public"}, _inv_pub_auth)
                 if isinstance(_dossier, Mapping) and _dossier.get("found") is True:

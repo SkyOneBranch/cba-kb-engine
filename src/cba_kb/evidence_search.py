@@ -2589,6 +2589,13 @@ def build_changes_ledger(
         g for g in (current_game_logs or ()) if isinstance(g, Mapping) and _stat_visibility(g) == "public_safe"
     ]
 
+    _kp_logs_by_gid: Dict[str, List[Mapping[str, Any]]] = {}
+    for _gl_kp in public_logs_for_kp or ():
+        if isinstance(_gl_kp, Mapping):
+            _gk_kp = str(_gl_kp.get("game_id") or "").strip()
+            if _gk_kp:
+                _kp_logs_by_gid.setdefault(_gk_kp, []).append(_gl_kp)
+
     for mr in current_match_results or ():
         if not isinstance(mr, Mapping):
             continue
@@ -2628,9 +2635,9 @@ def build_changes_ledger(
         home_brief = format_standing_brief(standings_by_org_season.get((home_oid.upper(), m_season))) if home_oid else None
         away_brief = format_standing_brief(standings_by_org_season.get((away_oid.upper(), m_season))) if away_oid else None
         kp_val = mr.get("key_players")
-        if not kp_val and public_logs_for_kp:
+        if not kp_val and _kp_logs_by_gid:
             from .game_stats import compute_match_key_players
-            kp_val = compute_match_key_players(mr, public_logs_for_kp)
+            kp_val = compute_match_key_players(mr, _kp_logs_by_gid.get(gid, ()))
         home_name = str(mr.get("home_team") or home_oid or "").strip()
         away_name = str(mr.get("away_team") or away_oid or "").strip()
         _append_change(

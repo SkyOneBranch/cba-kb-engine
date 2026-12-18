@@ -45,8 +45,12 @@ from .stats_bridge import (
 from .tier_guardrails import _sanitize_value_for_tier, record_visible_to_tier, stat_visible_to_tier
 from .analytics_and_packs import _AnalyticsAndPacksMixin
 from .dataset_optional_domains import (
+    TRACKED_DATASET_ATTRS,
+    bridge_active_foreign_rows_to_persons,
+    wrap_tracked_container,
     extract_optional_domain_rows,
     extract_verified_bundle_tarball_files,
+    parse_core_dataset_files,
     populate_person_pinyin_indexes,
     query_dataset_injury_events,
 )
@@ -173,11 +177,25 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         self._raw_physical_combine_metrics = [
             copy.deepcopy(dict(c)) for c in (physical_combine_metrics or ()) if isinstance(c, Mapping)
         ]
+        self.foreign_rows = bridge_active_foreign_rows_to_persons(
+            self.foreign_rows,
+            persons=self.persons,
+            organizations=self.organizations,
+            roster_ledger=roster_ledger or (),
+            season_stats=self.season_stats,
+            game_logs=self.game_logs,
+        )
         dedup_matches = deduplicate_match_results(self._raw_match_results, organizations=organizations)
-        public_games_for_kp = [g for g in self.game_logs if stat_visible_to_tier(g, "public")]
+        _kp_by_gid: Dict[str, List[Dict[str, Any]]] = {}
+        for _g in self.game_logs:
+            if stat_visible_to_tier(_g, "public"):
+                _kgid = str(_g.get("game_id") or "").strip()
+                if _kgid:
+                    _kp_by_gid.setdefault(_kgid, []).append(_g)
         for m_row in dedup_matches:
             if str(m_row.get("status") or "").strip().upper() == "FINAL":
-                m_row["key_players"] = compute_match_key_players(m_row, public_games_for_kp)
+                _mgid = str(m_row.get("game_id") or "").strip()
+                m_row["key_players"] = compute_match_key_players(m_row, _kp_by_gid.get(_mgid, ()))
         self.match_results = dedup_matches
         self.stories = stories
         self.roster_ledger = roster_ledger
@@ -318,10 +336,28 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                         if "mcp_public" not in rev_chs:
                             rev_chs.append("mcp_public")
                         doc["revoked_channels"] = rev_chs
+        self._by_org_season_epoch = self._mutation_epoch()
+
+    def _mutation_epoch(self) -> int:
+        cell = self.__dict__.get("_epoch_cell")
+        return int(cell[0]) if isinstance(cell, list) and cell else 0
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in TRACKED_DATASET_ATTRS:
+            cell = self.__dict__.get("_epoch_cell")
+            if not isinstance(cell, list) or not cell:
+                cell = [0]
+                object.__setattr__(self, "_epoch_cell", cell)
+            cell[0] += 1
+            value = wrap_tracked_container(value, cell)
+            self.__dict__.pop("_dossier_tier_cache_map", None)
+            self.__dict__.pop("_req282_signals_cache", None)
+        object.__setattr__(self, name, value)
 
     def _build_person_pinyin_indexes(self) -> None:
         populate_person_pinyin_indexes(
-            self.persons, self.pinyin_lookup, self._person_by_pinyin, self._person_by_initials
+            self.persons, self.pinyin_lookup, self._person_by_pinyin, self._person_by_initials,
+            club_registry=self.club_registry,
         )
 
     def _build_org_season_index(self) -> Mapping[Tuple[str, str], Tuple[Dict[str, Any], ...]]:
@@ -345,6 +381,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                     acc.setdefault((oid_k, seas_k), []).append(
                         {"_index_source": source_tag, **row}
                     )
+        self._by_org_season_epoch = self._mutation_epoch()
         return MappingProxyType({k: tuple(v) for k, v in acc.items()})
 
     @property
@@ -400,154 +437,19 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         chunks_manifest_attested: bool = False,
         from_engine_shard: Optional[bool] = None,
     ) -> "KnowledgeDataset":
-        persons: List[Dict[str, Any]] = []
-        bio_profiles: Dict[str, Dict[str, Any]] = {}
-        organizations: List[Dict[str, Any]] = []
-        master_rows: List[Dict[str, Any]] = []
-        foreign_rows: List[Dict[str, Any]] = []
-        season_stats: List[Dict[str, Any]] = []
-        game_logs: List[Dict[str, Any]] = []
-        stories: List[Dict[str, Any]] = []
-        roster_ledger: List[Dict[str, Any]] = []
-        registration_time_slices: List[Dict[str, Any]] = []
-        coach_role_facets: Dict[str, Any] = {}
-        overseas_tenures: List[Dict[str, Any]] = []
-        youth_tenures: List[Dict[str, Any]] = []
-        coverage_ledger: Dict[str, Any] = {}
-        operational_checkpoint: Dict[str, Any] = {}
-        shenzhen_pilot_context: Dict[str, Any] = {}
-        club_contexts: Dict[str, Dict[str, Any]] = {}
-        social_profiles: List[Dict[str, Any]] = []
-        social_posts: List[Dict[str, Any]] = []
-        pinyin_lookup: Dict[str, Any] = {}
-        club_season_standings: List[Dict[str, Any]] = []
-        club_honors: Dict[str, Any] = {}
-        evidence_docs: Optional[List[Dict[str, Any]]] = None
-        changes_ledger: Optional[Dict[str, Any]] = None
-        match_results: List[Dict[str, Any]] = []
-        physical_combine_metrics: List[Dict[str, Any]] = []
-        content_envelopes: List[Dict[str, Any]] = []
-        news_articles: List[Dict[str, Any]] = []
-
-        for rel_path in sorted(files.keys()):
-            data = files[rel_path]
-            posix = PurePosixPath(rel_path.replace("\\", "/"))
-            fname = posix.name
-            fname_low = fname.lower()
-            parent_names = {p.lower() for p in posix.parts[:-1]}
-
-            if fname_low == "person_registry.json":
-                parsed = _parse_json_bytes(data)
-                if isinstance(parsed, dict) and isinstance(parsed.get("persons"), list):
-                    persons.extend(p for p in parsed["persons"] if isinstance(p, dict))
-                elif isinstance(parsed, list):
-                    persons.extend(p for p in parsed if isinstance(p, dict))
-            elif fname_low == "person_bio_profiles.json":
-                parsed = _parse_json_bytes(data)
-                raw_profiles = parsed.get("profiles") if isinstance(parsed, dict) and "profiles" in parsed else parsed
-                if isinstance(raw_profiles, dict):
-                    for uid, prof in raw_profiles.items():
-                        if isinstance(prof, dict):
-                            bio_profiles[str(uid)] = prof
-                elif isinstance(raw_profiles, list):
-                    for prof in raw_profiles:
-                        if isinstance(prof, dict) and prof.get("person_uid"):
-                            bio_profiles[str(prof["person_uid"])] = prof
-            elif fname_low == "organization_profiles.json":
-                parsed = _parse_json_bytes(data)
-                if isinstance(parsed, dict) and isinstance(parsed.get("organizations"), list):
-                    organizations.extend(o for o in parsed["organizations"] if isinstance(o, dict))
-                elif isinstance(parsed, list):
-                    organizations.extend(o for o in parsed if isinstance(o, dict))
-            elif fname_low in ("master_rows.jsonl", "master_rows.json"):
-                master_rows.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("foreign_rows.jsonl", "foreign_rows.json"):
-                foreign_rows.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low == "master.csv" or (fname_low.endswith(".csv") and ("domestic" in fname_low or "foreign" in fname_low)):
-                master_rows.extend(_parse_csv_bytes(data))
-            elif "game_logs" in parent_names and (fname_low.endswith(".json") or fname_low.endswith(".jsonl")):
-                game_logs.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low.startswith("season_stats") and (fname_low.endswith(".json") or fname_low.endswith(".jsonl")):
-                season_stats.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("story_records.jsonl", "story_records.json"):
-                stories.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("club_season_roster_ledger.jsonl", "club_season_roster_ledger.json"):
-                roster_ledger.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("registration_time_slices.jsonl", "registration_time_slices.json"):
-                registration_time_slices.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low == "coach_role_facets.json":
-                parsed = _parse_json_bytes(data)
-                if isinstance(parsed, dict):
-                    coach_role_facets = parsed
-            elif fname_low in ("person_overseas_tenures.jsonl", "person_overseas_tenures.json"):
-                overseas_tenures.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("youth_national_tenures.jsonl", "youth_national_tenures.json"):
-                youth_tenures.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low == "coverage_ledger.json":
-                parsed = _parse_json_bytes(data)
-                if isinstance(parsed, dict):
-                    coverage_ledger = parsed
-            elif fname_low == "operational_checkpoint.json":
-                parsed = _parse_json_bytes(data)
-                if isinstance(parsed, dict):
-                    operational_checkpoint = parsed
-            elif fname_low == "shenzhen_pilot_context.json":
-                parsed = _parse_json_bytes(data)
-                if isinstance(parsed, dict):
-                    shenzhen_pilot_context = parsed
-                    oid = str(parsed.get("organization_id") or "ORG-CBA-SHENZHEN")
-                    club_contexts.setdefault(oid, {}).update(parsed)
-            elif fname_low in ("club_context.json", "club_pack.json"):
-                parsed = _parse_json_bytes(data)
-                if isinstance(parsed, dict):
-                    oid = str(parsed.get("organization_id") or "").strip()
-                    if not oid and len(posix.parts) >= 2:
-                        oid = posix.parts[-2]
-                    if oid:
-                        club_contexts.setdefault(oid, {}).update(parsed)
-            elif fname_low == "social_profiles.json":
-                parsed = _parse_json_bytes(data)
-                if isinstance(parsed, dict) and isinstance(parsed.get("profiles"), list):
-                    social_profiles.extend(p for p in parsed["profiles"] if isinstance(p, dict))
-                elif isinstance(parsed, list):
-                    social_profiles.extend(p for p in parsed if isinstance(p, dict))
-            elif fname_low in ("social_posts.jsonl", "social_posts.json"):
-                social_posts.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("content_envelopes.jsonl", "content_envelopes.json"):
-                content_envelopes.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("news_articles.jsonl", "news_articles.json"):
-                news_articles.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("foreign_rows.jsonl", "foreign_rows.json"):
-                foreign_rows.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low == "pinyin_lookup.json":
-                try:
-                    parsed = _parse_json_bytes(data)
-                    if isinstance(parsed, dict):
-                        pinyin_lookup = parsed
-                except (ValueError, UnicodeDecodeError):
-                    pinyin_lookup = {}
-            elif fname_low in ("club_season_standings.jsonl", "club_season_standings.json"):
-                club_season_standings.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low == "club_honors.json":
-                try:
-                    parsed = _parse_json_bytes(data)
-                    if isinstance(parsed, dict):
-                        club_honors = parsed
-                except (ValueError, UnicodeDecodeError):
-                    club_honors = {}
-            elif fname_low in ("evidence_corpus.jsonl", "evidence_corpus.json"):
-                evidence_docs = _parse_json_or_jsonl_bytes(data)
-            elif fname_low == "changes_ledger.json":
-                try:
-                    parsed = _parse_json_bytes(data)
-                    if isinstance(parsed, dict):
-                        changes_ledger = parsed
-                except (ValueError, UnicodeDecodeError):
-                    changes_ledger = {}
-            elif fname_low in ("match_results.jsonl", "match_results.json"):
-                match_results.extend(_parse_json_or_jsonl_bytes(data))
-            elif fname_low in ("physical_combine_metrics.jsonl", "physical_combine_metrics.json"):
-                physical_combine_metrics.extend(_parse_json_or_jsonl_bytes(data))
+        _core = parse_core_dataset_files(files)
+        persons, bio_profiles, organizations = _core["persons"], _core["bio_profiles"], _core["organizations"]
+        master_rows, foreign_rows = _core["master_rows"], _core["foreign_rows"]
+        season_stats, game_logs, stories = _core["season_stats"], _core["game_logs"], _core["stories"]
+        roster_ledger, registration_time_slices = _core["roster_ledger"], _core["registration_time_slices"]
+        coach_role_facets, overseas_tenures, youth_tenures = _core["coach_role_facets"], _core["overseas_tenures"], _core["youth_tenures"]
+        coverage_ledger, operational_checkpoint = _core["coverage_ledger"], _core["operational_checkpoint"]
+        shenzhen_pilot_context, club_contexts = _core["shenzhen_pilot_context"], _core["club_contexts"]
+        social_profiles, social_posts, pinyin_lookup = _core["social_profiles"], _core["social_posts"], _core["pinyin_lookup"]
+        club_season_standings, club_honors = _core["club_season_standings"], _core["club_honors"]
+        evidence_docs, changes_ledger = _core["evidence_docs"], _core["changes_ledger"]
+        match_results, physical_combine_metrics = _core["match_results"], _core["physical_combine_metrics"]
+        content_envelopes, news_articles = _core["content_envelopes"], _core["news_articles"]
 
         from ..file_handoff import original_digest
 
@@ -843,16 +745,13 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         expected_sq_sha = manifest.get("runtime_index_sha256")
         sq_base = Path(local_output) if local_output is not None else (Path(shard_dir).parent if shard_dir is not None else None)
         sq_candidate = (sq_base / "runtime_index.sqlite3") if sq_base is not None else None
-        if sq_candidate is not None and (sq_candidate.is_file() or expected_sq_sha):
+        if sq_candidate is not None and (sq_candidate.is_symlink() or sq_candidate.exists()):
             from ..runtime_sqlite import verify_and_open_runtime_sqlite_ro
 
-            if sq_candidate.is_file():
-                _conn = verify_and_open_runtime_sqlite_ro(sq_candidate, expected_sha256=expected_sq_sha)
-                _conn.close()
-                dataset._runtime_sqlite_path = sq_candidate
-                dataset._runtime_sqlite_sha256 = str(expected_sq_sha) if expected_sq_sha else None
-            elif expected_sq_sha and local_output is not None:
-                raise ValueError("RUNTIME_INDEX_SHA256_MISMATCH")
+            _conn = verify_and_open_runtime_sqlite_ro(sq_candidate, expected_sha256=expected_sq_sha)
+            _conn.close()
+            dataset._runtime_sqlite_path = sq_candidate
+            dataset._runtime_sqlite_sha256 = str(expected_sq_sha) if expected_sq_sha else None
         gc.collect()
         return dataset
 

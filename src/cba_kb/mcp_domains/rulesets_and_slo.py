@@ -222,40 +222,15 @@ def _safe_int(val: Any) -> Optional[int]:
 
 _SAFE_SLO_DOMAIN_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
 _ALLOWED_SLO_WARNING_CODES = frozenset({
-    "ZERO_GROWTH_WARNING",
-    "STALE_SOURCE_WARNING",
-    "COVERAGE_DROP_WARNING",
-    "FRESHNESS_SLA_BREACH",
-    "SCHEMA_DRIFT_WARNING",
-    "LOW_CONFIDENCE_WARNING",
-    "UPSTREAM_HEALTH_DEGRADED",
-    "PARTIAL_INGEST_WARNING",
-    "EMPTY_DOMAIN_WARNING",
-    "INGEST_LAG_WARNING",
-    "ROW_DELTA_NEGATIVE_WARNING",
-    "SLO_BREACH",
-    "SLO_DEGRADED",
-    "DOMAIN_ROW_DROP",
-    "DOMAIN_ZERO_GROWTH_EXCEEDED",
-    "SHENZHEN_ORTHOGONAL_LOW_NET",
+    "ZERO_GROWTH_WARNING", "STALE_SOURCE_WARNING", "COVERAGE_DROP_WARNING", "FRESHNESS_SLA_BREACH",
+    "SCHEMA_DRIFT_WARNING", "LOW_CONFIDENCE_WARNING", "UPSTREAM_HEALTH_DEGRADED", "PARTIAL_INGEST_WARNING",
+    "EMPTY_DOMAIN_WARNING", "INGEST_LAG_WARNING", "ROW_DELTA_NEGATIVE_WARNING", "SLO_BREACH", "SLO_DEGRADED",
+    "DOMAIN_ROW_DROP", "DOMAIN_ZERO_GROWTH_EXCEEDED", "SHENZHEN_ORTHOGONAL_LOW_NET",
 })
 _KNOWN_SLO_DOMAINS = frozenset({
-    "games",
-    "rosters",
-    "news_articles",
-    "evidence_chunks",
-    "official_events",
-    "career_stats",
-    "person_registry",
-    "organizations",
-    "content_envelopes",
-    "social_signals",
-    "rulesets",
-    "match_results",
-    "registration_roster",
-    "social_posts",
-    "injury_availability_events",
-    "club_injuries",
+    "games", "rosters", "news_articles", "evidence_chunks", "official_events", "career_stats",
+    "person_registry", "organizations", "content_envelopes", "social_signals", "rulesets",
+    "match_results", "registration_roster", "social_posts", "injury_availability_events", "club_injuries",
 })
 
 
@@ -729,16 +704,9 @@ def validate_cross_repo_contract_v3_3(contract: Any) -> List[str]:
         return ["contract must be a JSON object"]
 
     required_top_keys = {
-        "schema",
-        "contract_version",
-        "backward_compatible_with",
-        "transport",
-        "min_versions",
-        "official_pbp_status",
-        "activated_snapshot_extensions_v3_3",
-        "injury_availability_event_v3_3_schema",
-        "engine_mcp_contract_v3_3",
-        "agent_mcp_contract_v1_1",
+        "schema", "contract_version", "backward_compatible_with", "transport", "min_versions",
+        "official_pbp_status", "activated_snapshot_extensions_v3_3", "injury_availability_event_v3_3_schema",
+        "engine_mcp_contract_v3_3", "agent_mcp_contract_v1_1",
     }
     missing_top = sorted(required_top_keys - set(contract.keys()))
     if missing_top:
@@ -830,17 +798,9 @@ def validate_cross_repo_contract_v3_3(contract: Any) -> List[str]:
         ]:
             errors.append("engine_mcp_contract_v3_3.research_pack_v3_3_additions mismatch")
         if eng_c.get("availability_status_required_keys") != [
-            "team_completed_games",
-            "player_games_played",
-            "last_played_game_id",
-            "last_played_game_date",
-            "days_since_last_game",
-            "consecutive_team_games_missed",
-            "rolling_window_start_date",
-            "rolling_window_end_date",
-            "absence_flag",
-            "active_injury_status",
-            "active_injury_epistemic_basis",
+            "team_completed_games", "player_games_played", "last_played_game_id", "last_played_game_date",
+            "days_since_last_game", "consecutive_team_games_missed", "rolling_window_start_date",
+            "rolling_window_end_date", "absence_flag", "active_injury_status", "active_injury_epistemic_basis",
         ]:
             errors.append("engine_mcp_contract_v3_3.availability_status_required_keys mismatch")
 
@@ -864,4 +824,102 @@ def validate_cross_repo_contract_v3_3(contract: Any) -> List[str]:
         ]:
             errors.append("agent_mcp_contract_v1_1.anti_self_ingestion_markers mismatch")
 
+    return errors
+
+
+def validate_cross_repo_contract_v3_4(contract: Any) -> List[str]:
+    """Complete stdlib validator for docs/contracts/cross_repo_contract_v3_4.json (REQ-282 ENG-282-E3)."""
+    errors: List[str] = []
+    if not isinstance(contract, Mapping):
+        return ["contract must be a JSON object"]
+    req_top = {
+        "schema", "contract_version", "backward_compatible_with", "transport",
+        "min_versions", "official_pbp_status", "collector_v3_4_guarantees",
+        "engine_mcp_contract_v3_4", "agent_mcp_contract_v1_2",
+    }
+    miss = sorted(req_top - set(contract.keys()))
+    if miss:
+        errors.append(f"missing required top-level fields: {miss}")
+    if contract.get("schema") != "cba-kb.cross-repo-contract.v3.4":
+        errors.append("schema must be 'cba-kb.cross-repo-contract.v3.4'")
+    if contract.get("contract_version") != "3.4.0":
+        errors.append("contract_version must be '3.4.0'")
+    if contract.get("backward_compatible_with") != ["3.3.0", "3.2.0", "3.1.0", "3.0.0"]:
+        errors.append("backward_compatible_with mismatch")
+    if contract.get("transport") != "immutable_snapshot_and_one_way_jsonl":
+        errors.append("transport mismatch")
+    if contract.get("official_pbp_status") != "UNAVAILABLE_404_SEALED":
+        errors.append("official_pbp_status mismatch")
+    mv = contract.get("min_versions")
+    if not isinstance(mv, Mapping):
+        errors.append("min_versions must be a JSON object")
+    else:
+        for rk, fl in (("cba-kb-collector", (1, 2, 0)), ("cba-kb-engine", (2, 8, 2)), ("cba-kb-research-agent", (0, 6, 0))):
+            vt = _parse_ver_tuple(mv.get(rk))
+            if vt is None or vt < fl:
+                errors.append(f"min_versions[{rk}] below floor")
+    cg = contract.get("collector_v3_4_guarantees")
+    if not isinstance(cg, Mapping):
+        errors.append("collector_v3_4_guarantees must be a JSON object")
+    else:
+        if cg.get("boxscore_team_score_conservation_checked") is not True or cg.get("debut_player_career_auto_backfill") is not True:
+            errors.append("collector_v3_4_guarantees boolean checks invalid")
+        if cg.get("career_stats_season_totals_optional_key") != "season_totals":
+            errors.append("career_stats_season_totals_optional_key mismatch")
+        if cg.get("career_season_totals_fields") != [
+            "points_total", "rebounds_total", "assists_total", "steals_total", "blocks_total",
+            "fgm_total", "fga_total", "tpm_total", "tpa_total", "ftm_total", "fta_total",
+        ]:
+            errors.append("career_season_totals_fields mismatch")
+        if cg.get("content_envelope_optional_quotes_key") != "attributed_quotes" or cg.get("attributed_quote_max_chars") != 80:
+            errors.append("attributed_quotes guarantees mismatch")
+        if cg.get("instance_state_index_isolation") is not True:
+            errors.append("instance_state_index_isolation must be True")
+    ec = contract.get("engine_mcp_contract_v3_4")
+    if not isinstance(ec, Mapping):
+        errors.append("engine_mcp_contract_v3_4 must be a JSON object")
+    else:
+        if ec.get("mcp_tools_count") != 15 or isinstance(ec.get("mcp_tools_count"), bool):
+            errors.append("engine_mcp_contract_v3_4.mcp_tools_count must be 15")
+        if ec.get("server_info_matches_package_version") is not True:
+            errors.append("server_info_matches_package_version must be True")
+        if ec.get("team_naming_contexts") != [
+            "competition_name", "display_competition_name", "corporate_name", "short_tag", "historical_season_names",
+        ]:
+            errors.append("team_naming_contexts mismatch")
+        if ec.get("game_dossier_v3_4_additions") != [
+            "team_names", "atomic_fact_units", "news_value_score", "news_value_signals", "quarter_inflections",
+        ]:
+            errors.append("game_dossier_v3_4_additions mismatch")
+        if ec.get("news_value_signal_codes") != [
+            "EXACT_CAREER_MILESTONE", "SEASON_RECORD_EXTREME", "UPSET_WIN", "QUARTER_INFLECTION",
+            "STAR_UNDERPERFORMANCE", "PLAYER_SEASON_HIGH", "KEY_INJURY_MATCHUP", "STREAK_EXTENDED_OR_BROKEN",
+        ]:
+            errors.append("news_value_signal_codes mismatch")
+        if ec.get("entity_resolution_fallback_modes") != [
+            "EXACT", "ALIAS", "PINYIN_HOMOPHONE", "CLUB_SCOPED_EDIT_DISTANCE_1", "AMBIGUOUS_REJECTED", "NOT_FOUND_REJECTED",
+        ]:
+            errors.append("entity_resolution_fallback_modes mismatch")
+        if ec.get("single_game_envelope_org_cardinality_lock") != 2 or ec.get("foreign_roster_active_person_bridging") is not True:
+            errors.append("envelope lock or foreign bridging mismatch")
+    ac = contract.get("agent_mcp_contract_v1_2")
+    if not isinstance(ac, Mapping):
+        errors.append("agent_mcp_contract_v1_2 must be a JSON object")
+    else:
+        if ac.get("agent_mcp_tools_count") != 5 or isinstance(ac.get("agent_mcp_tools_count"), bool):
+            errors.append("agent_mcp_tools_count must be 5")
+        if ac.get("dual_briefing_consumers") != ["hosted_research_agent", "muse_client"]:
+            errors.append("dual_briefing_consumers mismatch")
+        if ac.get("offseason_cadence_mode") != "WEEKLY_OFFSEASON_DIGEST":
+            errors.append("offseason_cadence_mode mismatch")
+        if ac.get("verification_tracks") != ["FIRST_ORDER_ATOMIC_FACT_UNIT", "SECOND_ORDER_ATTRIBUTED_MEDIA_CONTEXT"]:
+            errors.append("verification_tracks mismatch")
+        if ac.get("dingtalk_entrypoints") != ["fixed_template_6x3", "controlled_nl_qa_max_5_hops"]:
+            errors.append("dingtalk_entrypoints mismatch")
+        if ac.get("content_brief_v1_additions") != ["content_briefs", "svg_cards"]:
+            errors.append("content_brief_v1_additions mismatch")
+        if ac.get("ops_alert_dedup_window_hours") != 24:
+            errors.append("ops_alert_dedup_window_hours must be 24")
+        if ac.get("anti_self_ingestion_markers") != ["DERIVED_BRIEFING_DO_NOT_INGEST", "cba_kb_generated_briefing"]:
+            errors.append("anti_self_ingestion_markers mismatch")
     return errors

@@ -27,6 +27,8 @@ def build_person_prebuckets(
     roster_change_events: Sequence[Mapping[str, Any]] = (),
     injury_events: Sequence[Mapping[str, Any]] = (),
     resolver_decisions: Sequence[Mapping[str, Any]] = (),
+    foreign_rows: Sequence[Mapping[str, Any]] = (),
+    roster_ledger: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Build O(M) one-pass by_person_uid and by_name memory dictionaries before the person loop."""
     master_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -136,7 +138,20 @@ def build_person_prebuckets(
             uid_d: rows_d
             for uid_d, rows_d in _group_decisions_by_uid(resolver_decisions).items()
         },
+        "foreign_by_uid": _group_foreign_by_uid(foreign_rows),
+        "roster_by_uid": _group_injury_by_key(roster_ledger, "person_uid"),
     }
+
+
+def _group_foreign_by_uid(foreign_rows: Sequence[Mapping[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for row in foreign_rows or ():
+        if not isinstance(row, Mapping):
+            continue
+        uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
+        if uid:
+            grouped[uid].append(dict(row))
+    return grouped
 
 
 def _group_injury_by_key(injury_events: Sequence[Mapping[str, Any]], key: str) -> Dict[str, List[Dict[str, Any]]]:
@@ -168,8 +183,9 @@ def build_site_display_digest(
     clubs: Sequence[Mapping[str, Any]],
     freshness_notice: str = "",
     local_archive_viewer: bool = True,
+    club_season_standings: Sequence[Mapping[str, Any]] = (),
 ) -> str:
-    """Digest of site-wide entity display names and notices that can appear in linked person HTML."""
+    """Digest of site-wide entity display names, season_team_name contexts, and notices."""
     payload = {
         "freshness_notice": str(freshness_notice or ""),
         "local_archive_viewer": bool(local_archive_viewer),
@@ -186,6 +202,16 @@ def build_site_display_digest(
             )
             for c in (clubs or ())
             if isinstance(c, Mapping) and c.get("organization_id")
+        ),
+        "season_team_names": sorted(
+            (
+                str(sr.get("organization_id") or "").strip(),
+                str(sr.get("season") or "").strip(),
+                str(sr.get("season_team_name") or sr.get("team_name") or "").strip(),
+                str(sr.get("canonical_club_name") or "").strip(),
+            )
+            for sr in (club_season_standings or ())
+            if isinstance(sr, Mapping) and sr.get("organization_id")
         ),
     }
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -221,6 +247,7 @@ def compute_person_dirty_hash(
         "person": person_record or {},
         "bio": bio_profile or {},
         "master": prebuckets.get("master_by_uid", {}).get(person_uid, []),
+        "foreign": prebuckets.get("foreign_by_uid", {}).get(person_uid, []),
         "games": prebuckets.get("games_by_uid", {}).get(person_uid, []),
         "stats": prebuckets.get("stats_by_uid", {}).get(person_uid)
         or prebuckets.get("stats_by_name", {}).get(_norm_key((person_record or {}).get("canonical_name")), []),
@@ -537,7 +564,11 @@ def compute_public_person_availability_and_injuries(
     p_games = list(prebuckets.get("games_by_uid", {}).get(uid, ()))
     p_rce = list(prebuckets.get("rce_by_uid", {}).get(uid, ()))
     p_master = list(prebuckets.get("master_by_uid", {}).get(uid, ()))
-    p_roster = [r for r in (roster_ledger or ()) if isinstance(r, Mapping) and str(r.get("person_uid") or "").strip() == uid]
+    roster_by_uid = prebuckets.get("roster_by_uid")
+    if isinstance(roster_by_uid, Mapping):
+        p_roster = list(roster_by_uid.get(uid, ()))
+    else:
+        p_roster = [r for r in (roster_ledger or ()) if isinstance(r, Mapping) and str(r.get("person_uid") or "").strip() == uid]
 
     proxy = _RefreshAvailabilityProxy(
         by_person_uid={uid: dict(person_record or {})},

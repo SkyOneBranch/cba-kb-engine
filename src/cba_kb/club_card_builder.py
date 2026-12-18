@@ -1220,6 +1220,11 @@ def build_club_panorama_card(
                     "| 日期 | 轮次 | 主客 | 对手 | 比分 | 胜负 | 本队最佳球员 |",
                     "| --- | --- | --- | --- | --- | --- | --- |",
                 ])
+                _r5_gids = {str(m.get("game_id") or "").strip() for m in recent_5_matches if m.get("game_id")}
+                _r5_logs_by_gid: Dict[str, List[Mapping[str, Any]]] = {}
+                for _gl5 in game_logs or ():
+                    if isinstance(_gl5, Mapping) and str(_gl5.get("game_id") or "").strip() in _r5_gids:
+                        _r5_logs_by_gid.setdefault(str(_gl5.get("game_id")).strip(), []).append(_gl5)
                 for mr in recent_5_matches:
                     is_home = str(mr.get("home_org_id") or "").strip() == organization_id
                     ha = "主" if is_home else "客"
@@ -1234,7 +1239,12 @@ def build_club_panorama_card(
                         wl = "胜" if won else ("负" if hs != aws else "平")
                     else:
                         wl = "—"
-                    kp = compute_match_key_players(mr, game_logs or (), top_k=1, organizations=organizations)
+                    kp = compute_match_key_players(
+                        mr,
+                        _r5_logs_by_gid.get(str(mr.get("game_id") or "").strip(), ()),
+                        top_k=1,
+                        organizations=organizations,
+                    )
                     team_kp = kp["home"] if is_home else kp["away"]
                     if team_kp:
                         bp = team_kp[0]
