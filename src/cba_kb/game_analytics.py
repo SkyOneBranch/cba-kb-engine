@@ -270,6 +270,8 @@ def compute_causal_game_analytics(
     standings: Sequence[Mapping[str, Any]],
     *,
     organizations: Optional[Sequence[Mapping[str, Any]]] = None,
+    target_game_logs: Optional[Sequence[Mapping[str, Any]]] = None,
+    logs_by_uid: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Compute causal angle_candidates[], team_totals, boxscore, top_players, and authoritative_claims_index."""
     team_lookup = build_team_org_resolver(organizations)
@@ -293,11 +295,12 @@ def compute_causal_game_analytics(
     home_name = _club_display_name(home_oid, target_match.get("home_team_name") or target_match.get("home_team"), organizations)
     away_name = _club_display_name(away_oid, target_match.get("away_team_name") or target_match.get("away_team"), organizations)
 
+    scoped_game_logs = target_game_logs if target_game_logs is not None else game_logs
     boxscore, top_players = compute_boxscore_and_top_players(
-        target_match, game_logs, organizations=organizations, team_lookup=team_lookup, top_k=3,
+        target_match, scoped_game_logs, organizations=organizations, team_lookup=team_lookup, top_k=3,
     )
     team_totals = compute_game_team_totals(
-        target_match, game_logs, organizations=organizations, team_lookup=team_lookup,
+        target_match, scoped_game_logs, organizations=organizations, team_lookup=team_lookup,
     )
 
     claims_index: Dict[str, Any] = {}
@@ -516,7 +519,14 @@ def compute_causal_game_analytics(
         if isinstance(mr, Mapping) and str(mr.get("game_id") or "").strip() and str(mr.get("game_date") or "").strip()
     }
     prior_max_pts: Dict[str, Tuple[int, float]] = {}
-    for row in game_logs or ():
+    if logs_by_uid is not None:
+        box_uids = {str(p.get("person_uid") or "").strip() for p in [*boxscore["home"], *boxscore["away"]] if p.get("person_uid")}
+        candidate_prior_rows: List[Mapping[str, Any]] = [
+            r for bu in box_uids for r in (logs_by_uid.get(bu) or ())
+        ]
+    else:
+        candidate_prior_rows = list(game_logs or ())
+    for row in candidate_prior_rows:
         if not isinstance(row, Mapping):
             continue
         if row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip():
@@ -532,8 +542,7 @@ def compute_causal_game_analytics(
         if r_key >= (target_date, target_gid):
             continue
         uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
-        metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
-        pts = _stat_num(dict(metrics), dict(row), "points")
+        pts = _metric_of(row, "points")
         if uid and pts is not None:
             cnt, mx = prior_max_pts.get(uid, (0, -1.0))
             prior_max_pts[uid] = (cnt + 1, max(mx, float(pts)))
@@ -599,6 +608,14 @@ def compute_club_recent_form(
     streak_label = f"{ws}连胜" if ws > 0 else (f"{ls}连败" if ls > 0 else "暂无连胜/连败")
 
     recent_desc = list(reversed(club_matches[-5:]))
+    recent_gids = {str(m.get("game_id") or "").strip() for m in recent_desc if m.get("game_id")}
+    logs_by_recent_gid: Dict[str, List[Mapping[str, Any]]] = {}
+    if recent_gids:
+        for gl_r in game_logs or ():
+            if isinstance(gl_r, Mapping):
+                gk_r = str(gl_r.get("game_id") or "").strip()
+                if gk_r in recent_gids:
+                    logs_by_recent_gid.setdefault(gk_r, []).append(gl_r)
     recent_games: List[Dict[str, Any]] = []
     for mr in recent_desc:
         h_oid = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), mr.get("home_team_name"), resolver=team_lookup)
@@ -618,7 +635,13 @@ def compute_club_recent_form(
         wl = "—"
         if isinstance(hs, int) and isinstance(aws, int) and hs != aws:
             wl = "胜" if ((hs > aws) if is_home else (aws > hs)) else "负"
-        kp = compute_match_key_players(mr, game_logs, top_k=1, organizations=organizations, resolver=team_lookup)
+        kp = compute_match_key_players(
+            mr,
+            logs_by_recent_gid.get(str(mr.get("game_id") or "").strip(), ()),
+            top_k=1,
+            organizations=organizations,
+            resolver=team_lookup,
+        )
         team_kp = kp["home"] if is_home else kp["away"]
         best_player = team_kp[0] if team_kp else None
         recent_games.append({

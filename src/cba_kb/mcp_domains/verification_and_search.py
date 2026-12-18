@@ -697,10 +697,17 @@ class _VerificationAndSearchMixin:
                 continue
             cutoff_matches.append(mr)
         dedup_hist_matches = deduplicate_match_results(cutoff_matches, organizations=view.organizations)
-        pub_hist_games = [g for g in view.game_logs if stat_visible_to_tier(g, "public")]
+        hist_kp_by_gid: Dict[str, List[Dict[str, Any]]] = {}
+        for g in view.game_logs:
+            if stat_visible_to_tier(g, "public"):
+                gk = str(g.get("game_id") or "").strip()
+                if gk:
+                    hist_kp_by_gid.setdefault(gk, []).append(g)
         for m_row in dedup_hist_matches:
             if str(m_row.get("status") or "").strip().upper() == "FINAL":
-                m_row["key_players"] = compute_match_key_players(m_row, pub_hist_games)
+                m_row["key_players"] = compute_match_key_players(
+                    m_row, hist_kp_by_gid.get(str(m_row.get("game_id") or "").strip(), ()),
+                )
         view.match_results = dedup_hist_matches
         view.foreign_rows = available(self.foreign_rows, "foreign_rows")
         hist_standings: List[Dict[str, Any]] = []
@@ -837,6 +844,8 @@ class _VerificationAndSearchMixin:
                 revoked_override.setdefault(skey, set()).add("mcp_public")
             _set_stricter_vis(skey, st.get("visibility"))
 
+        from .news_signals_and_facts import build_team_names_context
+
         result = query_changes_ledger(
             self.changes_ledger,
             tier=auth_context.effective_tier,
@@ -851,6 +860,26 @@ class _VerificationAndSearchMixin:
             visibility_override=vis_override,
             deleted_keys_override=del_override,
         )
+        for bucket_key in ("newly_occurred_changes", "historical_backfills_and_corrections", "changes"):
+            rows_b = result.get(bucket_key)
+            if isinstance(rows_b, list):
+                for ch_item in rows_b:
+                    if isinstance(ch_item, dict):
+                        oids_c = [
+                            str(x).strip()
+                            for x in (
+                                *(ch_item.get("organization_ids") or ()),
+                                ch_item.get("home_org_id"),
+                                ch_item.get("away_org_id"),
+                            )
+                            if x and str(x).strip()
+                        ]
+                        ch_sea = str(ch_item.get("season") or "").strip() or None
+                        ch_item["team_names"] = {
+                            oid_c: ctx_tn
+                            for oid_c in dict.fromkeys(oids_c)
+                            if (ctx_tn := build_team_names_context(self, oid_c, season=ch_sea)) is not None
+                        }
         return _sanitize_value_for_tier(result, auth_context.effective_tier)
 
     def list_evidence_resources(self, auth_context: AuthContext) -> List[Dict[str, Any]]:

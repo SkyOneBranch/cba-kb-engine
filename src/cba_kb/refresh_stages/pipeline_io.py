@@ -537,6 +537,32 @@ def _finalize_pipeline_inputs_and_dispatch(ctx: Mapping[str, Any]) -> tuple[dict
         master_rows = _persisted_master
         atomic(staging / "master_rows.jsonl", jsonl_bytes(master_rows))
     if foreign_rows:
+        from ..mcp_domains.dataset_optional_domains import bridge_active_foreign_rows_to_persons
+
+        foreign_rows = bridge_active_foreign_rows_to_persons(
+            foreign_rows,
+            persons=persons,
+            organizations=clubs,
+            roster_ledger=roster_ledger,
+            season_stats=norm_season,
+            game_logs=norm_games,
+        )
+        _for_bridged_updated = False
+        for _fr_b in foreign_rows:
+            if isinstance(_fr_b, Mapping) and _fr_b.get("identity_track") == "CONFIRMED" and str(_fr_b.get("season") or "").strip() == target_season:
+                _fu = str(_fr_b.get("person_uid") or "").strip()
+                _fc = str(_fr_b.get("club_official") or _fr_b.get("organization_name") or "").strip()
+                if _fu and _fc and _fu in _person_state_by_uid and not _person_state_by_uid[_fu].get("current_club"):
+                    _person_state_by_uid[_fu]["current_club"] = _fc
+                    _for_bridged_updated = True
+        if _for_bridged_updated:
+            write_json(
+                staging / "person_registry.json",
+                {
+                    **(reg_doc if isinstance(reg_doc, dict) and reg_doc.get("schema") else {"schema": "cba-kb.person-registry.v1"}),
+                    "persons": persons,
+                },
+            )
         for _frow in foreign_rows:
             if isinstance(_frow, dict):
                 _surl = str(_frow.get("source_url") or "").strip()
@@ -606,6 +632,13 @@ def _finalize_pipeline_inputs_and_dispatch(ctx: Mapping[str, Any]) -> tuple[dict
             shared_notices_by_org[oid].append(s_notice)
 
 
+    import time as _time_pio
+
+    _stage_timings_ms = dict(_base_ctx.get("_stage_timings_ms") or {})
+    _t_prev_mark = float(_base_ctx.get("_t_stage_mark") or _time_pio.monotonic())
+    _now_pio = _time_pio.monotonic()
+    _stage_timings_ms["anchoring_and_foreign_bridge_ms"] = max(0, int(round((_now_pio - _t_prev_mark) * 1000)))
+    _t_stage_mark = _now_pio
     _merged = dict(_base_ctx)
     _merged.update({k: v for k, v in locals().items() if k not in ("ctx", "_base_ctx", "_merged")})
     return _build_site_shards_and_receipt(_merged)

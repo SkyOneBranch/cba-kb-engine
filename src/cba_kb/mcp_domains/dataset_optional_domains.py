@@ -1,14 +1,15 @@
-"""Optional v3.1..v3.3 snapshot domain loaders, pure-memory/SQLite homologous injury queries & tarball extraction (REQ-281).
+"""Optional v3.1..v3.4 snapshot domain loaders, core file parser, foreign roster bridging & pinyin indexing (REQ-282).
 
-Pre-split from ``dataset.py`` to enforce ``mcp_domains/*.py <= 1,200`` lines while ensuring
-100% identity between SQLite ``mode=ro`` queries and pure-memory ``KnowledgeDataset`` fallback.
+Pre-split from ``dataset.py`` & ``roster_and_origins.py`` (ENG-282-E0) to enforce ``mcp_domains/*.py <= 950``
+lines while ensuring 100% identity between SQLite ``mode=ro`` queries and pure-memory ``KnowledgeDataset`` fallback.
 """
 from __future__ import annotations
 
+import copy
 import io
 from pathlib import Path, PurePosixPath
 import tarfile
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .availability_and_injuries import (
     annotate_injury_events_with_appearances,
@@ -23,10 +24,187 @@ from .definitions import (
     DEFAULT_MAX_MEMBERS,
 )
 from .stats_bridge import (
+    _normalize_text,
+    _parse_csv_bytes,
     _parse_json_bytes,
     _parse_json_or_jsonl_bytes,
     _validate_tar_member_name,
 )
+
+
+def parse_core_dataset_files(files: Mapping[str, bytes]) -> Dict[str, Any]:
+    """Parse core snapshot JSON/JSONL/CSV members into normalized Python collections."""
+    persons: List[Dict[str, Any]] = []
+    bio_profiles: Dict[str, Dict[str, Any]] = {}
+    organizations: List[Dict[str, Any]] = []
+    master_rows: List[Dict[str, Any]] = []
+    foreign_rows: List[Dict[str, Any]] = []
+    season_stats: List[Dict[str, Any]] = []
+    game_logs: List[Dict[str, Any]] = []
+    stories: List[Dict[str, Any]] = []
+    roster_ledger: List[Dict[str, Any]] = []
+    registration_time_slices: List[Dict[str, Any]] = []
+    coach_role_facets: Dict[str, Any] = {}
+    overseas_tenures: List[Dict[str, Any]] = []
+    youth_tenures: List[Dict[str, Any]] = []
+    coverage_ledger: Dict[str, Any] = {}
+    operational_checkpoint: Dict[str, Any] = {}
+    shenzhen_pilot_context: Dict[str, Any] = {}
+    club_contexts: Dict[str, Dict[str, Any]] = {}
+    social_profiles: List[Dict[str, Any]] = []
+    social_posts: List[Dict[str, Any]] = []
+    pinyin_lookup: Dict[str, Any] = {}
+    club_season_standings: List[Dict[str, Any]] = []
+    club_honors: Dict[str, Any] = {}
+    evidence_docs: Optional[List[Dict[str, Any]]] = None
+    changes_ledger: Optional[Dict[str, Any]] = None
+    match_results: List[Dict[str, Any]] = []
+    physical_combine_metrics: List[Dict[str, Any]] = []
+    content_envelopes: List[Dict[str, Any]] = []
+    news_articles: List[Dict[str, Any]] = []
+
+    for rel_path in sorted(files.keys()):
+        data = files[rel_path]
+        posix = PurePosixPath(rel_path.replace("\\", "/"))
+        fname_low = posix.name.lower()
+        parent_names = {p.lower() for p in posix.parts[:-1]}
+
+        if fname_low == "person_registry.json":
+            parsed = _parse_json_bytes(data)
+            items = parsed.get("persons") if isinstance(parsed, dict) and isinstance(parsed.get("persons"), list) else parsed
+            if isinstance(items, list):
+                persons.extend(p for p in items if isinstance(p, dict))
+        elif fname_low == "person_bio_profiles.json":
+            parsed = _parse_json_bytes(data)
+            raw_profiles = parsed.get("profiles") if isinstance(parsed, dict) and "profiles" in parsed else parsed
+            if isinstance(raw_profiles, dict):
+                for uid, prof in raw_profiles.items():
+                    if isinstance(prof, dict):
+                        bio_profiles[str(uid)] = prof
+            elif isinstance(raw_profiles, list):
+                for prof in raw_profiles:
+                    if isinstance(prof, dict) and prof.get("person_uid"):
+                        bio_profiles[str(prof["person_uid"])] = prof
+        elif fname_low == "organization_profiles.json":
+            parsed = _parse_json_bytes(data)
+            items = parsed.get("organizations") if isinstance(parsed, dict) and isinstance(parsed.get("organizations"), list) else parsed
+            if isinstance(items, list):
+                organizations.extend(o for o in items if isinstance(o, dict))
+        elif fname_low in ("master_rows.jsonl", "master_rows.json"):
+            master_rows.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("foreign_rows.jsonl", "foreign_rows.json"):
+            foreign_rows.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low == "master.csv" or (fname_low.endswith(".csv") and ("domestic" in fname_low or "foreign" in fname_low)):
+            master_rows.extend(_parse_csv_bytes(data))
+        elif "game_logs" in parent_names and (fname_low.endswith(".json") or fname_low.endswith(".jsonl")):
+            game_logs.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low.startswith("season_stats") and (fname_low.endswith(".json") or fname_low.endswith(".jsonl")):
+            season_stats.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("story_records.jsonl", "story_records.json"):
+            stories.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("club_season_roster_ledger.jsonl", "club_season_roster_ledger.json"):
+            roster_ledger.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("registration_time_slices.jsonl", "registration_time_slices.json"):
+            registration_time_slices.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low == "coach_role_facets.json":
+            parsed = _parse_json_bytes(data)
+            if isinstance(parsed, dict):
+                coach_role_facets = parsed
+        elif fname_low in ("person_overseas_tenures.jsonl", "person_overseas_tenures.json"):
+            overseas_tenures.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("youth_national_tenures.jsonl", "youth_national_tenures.json"):
+            youth_tenures.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low == "coverage_ledger.json":
+            parsed = _parse_json_bytes(data)
+            if isinstance(parsed, dict):
+                coverage_ledger = parsed
+        elif fname_low == "operational_checkpoint.json":
+            parsed = _parse_json_bytes(data)
+            if isinstance(parsed, dict):
+                operational_checkpoint = parsed
+        elif fname_low == "shenzhen_pilot_context.json":
+            parsed = _parse_json_bytes(data)
+            if isinstance(parsed, dict):
+                shenzhen_pilot_context = parsed
+                oid = str(parsed.get("organization_id") or "ORG-CBA-SHENZHEN")
+                club_contexts.setdefault(oid, {}).update(parsed)
+        elif fname_low in ("club_context.json", "club_pack.json"):
+            parsed = _parse_json_bytes(data)
+            if isinstance(parsed, dict):
+                oid = str(parsed.get("organization_id") or "").strip() or (posix.parts[-2] if len(posix.parts) >= 2 else "")
+                if oid:
+                    club_contexts.setdefault(oid, {}).update(parsed)
+        elif fname_low == "social_profiles.json":
+            parsed = _parse_json_bytes(data)
+            items = parsed.get("profiles") if isinstance(parsed, dict) and isinstance(parsed.get("profiles"), list) else parsed
+            if isinstance(items, list):
+                social_profiles.extend(p for p in items if isinstance(p, dict))
+        elif fname_low in ("social_posts.jsonl", "social_posts.json"):
+            social_posts.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("content_envelopes.jsonl", "content_envelopes.json"):
+            content_envelopes.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("news_articles.jsonl", "news_articles.json"):
+            news_articles.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low == "pinyin_lookup.json":
+            try:
+                parsed = _parse_json_bytes(data)
+                if isinstance(parsed, dict):
+                    pinyin_lookup = parsed
+            except (ValueError, UnicodeDecodeError):
+                pinyin_lookup = {}
+        elif fname_low in ("club_season_standings.jsonl", "club_season_standings.json"):
+            club_season_standings.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low == "club_honors.json":
+            try:
+                parsed = _parse_json_bytes(data)
+                if isinstance(parsed, dict):
+                    club_honors = parsed
+            except (ValueError, UnicodeDecodeError):
+                club_honors = {}
+        elif fname_low in ("evidence_corpus.jsonl", "evidence_corpus.json"):
+            evidence_docs = _parse_json_or_jsonl_bytes(data)
+        elif fname_low == "changes_ledger.json":
+            try:
+                parsed = _parse_json_bytes(data)
+                if isinstance(parsed, dict):
+                    changes_ledger = parsed
+            except (ValueError, UnicodeDecodeError):
+                changes_ledger = {}
+        elif fname_low in ("match_results.jsonl", "match_results.json"):
+            match_results.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("physical_combine_metrics.jsonl", "physical_combine_metrics.json"):
+            physical_combine_metrics.extend(_parse_json_or_jsonl_bytes(data))
+
+    return {
+        "persons": persons,
+        "bio_profiles": bio_profiles,
+        "organizations": organizations,
+        "master_rows": master_rows,
+        "foreign_rows": foreign_rows,
+        "season_stats": season_stats,
+        "game_logs": game_logs,
+        "stories": stories,
+        "roster_ledger": roster_ledger,
+        "registration_time_slices": registration_time_slices,
+        "coach_role_facets": coach_role_facets,
+        "overseas_tenures": overseas_tenures,
+        "youth_tenures": youth_tenures,
+        "coverage_ledger": coverage_ledger,
+        "operational_checkpoint": operational_checkpoint,
+        "shenzhen_pilot_context": shenzhen_pilot_context,
+        "club_contexts": club_contexts,
+        "social_profiles": social_profiles,
+        "social_posts": social_posts,
+        "pinyin_lookup": pinyin_lookup,
+        "club_season_standings": club_season_standings,
+        "club_honors": club_honors,
+        "evidence_docs": evidence_docs,
+        "changes_ledger": changes_ledger,
+        "match_results": match_results,
+        "physical_combine_metrics": physical_combine_metrics,
+        "content_envelopes": content_envelopes,
+        "news_articles": news_articles,
+    }
 
 
 def extract_optional_domain_rows(
@@ -34,7 +212,7 @@ def extract_optional_domain_rows(
     *,
     official_events: Any = None,
 ) -> Dict[str, Any]:
-    """Extract optional v3.1..v3.3 extension domains safely (always using row.get('person_uid'))."""
+    """Extract optional v3.1..v3.4 extension domains safely (always using row.get('person_uid'))."""
     grassroots_registrations_2025: List[Dict[str, Any]] = []
     ext_ids_map: Dict[str, Dict[str, Any]] = {}
     rce_rows: List[Dict[str, Any]] = []
@@ -159,8 +337,6 @@ def query_dataset_injury_events(
     eff_matches = match_results if match_results is not None else getattr(dataset, "match_results", None)
 
     sq_path = getattr(dataset, "_runtime_sqlite_path", None)
-    # runtime_index.sqlite3 stores strictly PUBLIC_SAFE non-revoked/non-deleted injury events;
-    # higher tiers merge authorized overlay rows from in-memory dataset.injury_availability_events.
     if eff_tier == "public" and sq_path is not None and Path(sq_path).is_file():
         from ..runtime_sqlite import query_injury_events_ro
 
@@ -274,17 +450,17 @@ def populate_person_pinyin_indexes(
     pinyin_lookup: Any,
     person_by_pinyin: Dict[str, List[str]],
     person_by_initials: Dict[str, List[str]],
+    *,
+    club_registry: Any = None,
 ) -> None:
-    """Cross-index v0.7.9 pinyin_lookup.json['persons'] against registered PERS-* identities."""
-    from .stats_bridge import _normalize_text
+    """Index registered PERS-* identities by both pinyin_lookup.json and built-in stdlib syllables."""
+    from ..club_registry import ClubRegistry
 
-    persons_pl = pinyin_lookup.get("persons") if isinstance(pinyin_lookup, Mapping) else None
-    if not isinstance(persons_pl, Mapping):
-        return
+    reg = club_registry if club_registry is not None else ClubRegistry.builtin()
     uids_by_name: Dict[str, List[str]] = {}
     for p in persons:
         uid = str(p.get("person_uid") or "").strip()
-        if not uid:
+        if not uid or uid.upper().startswith("PERS-GRASS-"):
             continue
         for nm in (p.get("canonical_name"), *(p.get("aliases") or ())):
             norm_nm = _normalize_text(nm)
@@ -292,6 +468,34 @@ def populate_person_pinyin_indexes(
                 uids_by_name.setdefault(norm_nm, [])
                 if uid not in uids_by_name[norm_nm]:
                     uids_by_name[norm_nm].append(uid)
+            if isinstance(nm, str) and len(norm_nm) >= 2 and not norm_nm.isascii():
+                for fp in reg.derive_pinyin_candidates(nm):
+                    if len(fp) >= 2:
+                        lst = person_by_pinyin.setdefault(fp, [])
+                        if uid not in lst:
+                            lst.append(uid)
+                # Derive first-letter initials from built-in char syllables
+                char_inits: List[Set[str]] = []
+                ok_ini = True
+                for ch in norm_nm:
+                    syls = getattr(reg, "_char_syllables", {}).get(ch)
+                    if not syls:
+                        ok_ini = False
+                        break
+                    char_inits.append({sy[0] for sy in syls if sy})
+                if ok_ini and char_inits:
+                    combos = [""]
+                    for opts in char_inits:
+                        combos = [pfx + c for pfx in combos for c in sorted(opts)][:16]
+                    for ini_c in combos:
+                        if len(ini_c) >= 2:
+                            lst_i = person_by_initials.setdefault(ini_c, [])
+                            if uid not in lst_i:
+                                lst_i.append(uid)
+
+    persons_pl = pinyin_lookup.get("persons") if isinstance(pinyin_lookup, Mapping) else None
+    if not isinstance(persons_pl, Mapping):
+        return
     for p_name, entry in persons_pl.items():
         if not isinstance(p_name, str) or not isinstance(entry, Mapping):
             continue
@@ -309,3 +513,159 @@ def populate_person_pinyin_indexes(
                 lst = person_by_initials.setdefault(ini, [])
                 if uid not in lst:
                     lst.append(uid)
+
+
+def bridge_active_foreign_rows_to_persons(
+    foreign_rows: Sequence[Mapping[str, Any]],
+    *,
+    persons: Sequence[Mapping[str, Any]],
+    organizations: Sequence[Mapping[str, Any]] = (),
+    roster_ledger: Sequence[Mapping[str, Any]] = (),
+    season_stats: Sequence[Mapping[str, Any]] = (),
+    game_logs: Sequence[Mapping[str, Any]] = (),
+) -> List[Dict[str, Any]]:
+    """Deterministically bridge unanchored foreign_rows to unique club-season PERS-* identities (ENG-282-E2)."""
+    from ..club_registry import ClubRegistry, _norm as _cnorm
+
+    reg = ClubRegistry(organizations) if organizations else ClubRegistry.builtin()
+    out = [copy.deepcopy(dict(r)) for r in (foreign_rows or ()) if isinstance(r, Mapping)]
+    if not out or not persons:
+        return out
+
+    for r in out:
+        oid = str(r.get("organization_id") or "").strip().upper()
+        if not oid.startswith("ORG-CBA-"):
+            sea = str(r.get("season") or "").strip() or None
+            for ck in ("organization_id", "club_official", "organization_name", "club"):
+                cv = str(r.get(ck) or "").strip()
+                if cv:
+                    cres = reg.resolve_strict(cv, season=sea)
+                    if cres.is_resolved and cres.organization_id:
+                        r["organization_id"] = cres.organization_id
+                        break
+
+    orgs_by_uid: Dict[str, Set[str]] = {}
+    valid_persons: Dict[str, Mapping[str, Any]] = {}
+    for p in persons:
+        if not isinstance(p, Mapping):
+            continue
+        uid = str(p.get("person_uid") or "").strip()
+        u_up = uid.upper()
+        if not u_up.startswith("PERS-") or u_up.startswith("PERS-GRASS-") or u_up.startswith("PERS-HIST-"):
+            continue
+        valid_persons[uid] = p
+        p_orgs: Set[str] = set()
+        for k in ("primary_organization_id", "organization_id", "current_organization_id"):
+            v = str(p.get(k) or "").strip()
+            if v.startswith("ORG-"):
+                p_orgs.add(v)
+        for ck in ("current_club", "primary_club", "last_registered_club"):
+            cv = str(p.get(ck) or "").strip()
+            if cv:
+                cres = reg.resolve_strict(cv)
+                if cres.is_resolved and cres.organization_id:
+                    p_orgs.add(cres.organization_id)
+        for t in p.get("role_tenures") or ():
+            if isinstance(t, Mapping):
+                for tk in ("organization_id", "organization_name", "club"):
+                    tv = str(t.get(tk) or "").strip()
+                    if tv.startswith("ORG-"):
+                        p_orgs.add(tv)
+                    elif tv:
+                        cres = reg.resolve_strict(tv)
+                        if cres.is_resolved and cres.organization_id:
+                            p_orgs.add(cres.organization_id)
+        orgs_by_uid[uid] = p_orgs
+
+    for coll in (roster_ledger or (), season_stats or (), game_logs or ()):
+        for row in coll:
+            if not isinstance(row, Mapping):
+                continue
+            uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
+            if uid not in valid_persons:
+                continue
+            for ck in ("organization_id", "team_id", "club", "organization_name"):
+                cv = str(row.get(ck) or "").strip()
+                if cv.startswith("ORG-"):
+                    orgs_by_uid.setdefault(uid, set()).add(cv)
+                elif cv:
+                    cres = reg.resolve_strict(cv)
+                    if cres.is_resolved and cres.organization_id:
+                        orgs_by_uid.setdefault(uid, set()).add(cres.organization_id)
+
+    def _zh_surname_tok(s: str) -> str:
+        s_clean = s.strip()
+        for sep in ("·", "•", ".", "・", "-"):
+            if sep in s_clean:
+                tail = s_clean.split(sep)[-1].strip()
+                if len(tail) >= 2:
+                    return _cnorm(tail)
+        return _cnorm(s_clean) if len(_cnorm(s_clean)) >= 2 else ""
+
+    def _en_surname_tok(s: str) -> str:
+        parts = [pt for pt in s.strip().replace(",", " ").split() if len(pt) >= 2 and pt.isalpha()]
+        return parts[-1].casefold() if parts else ""
+
+    en_surname_rows: Dict[Tuple[str, str, str], Set[str]] = {}
+    zh_surname_rows: Dict[Tuple[str, str, str], Set[str]] = {}
+    for r in out:
+        oid = str(r.get("organization_id") or "").strip()
+        sea = str(r.get("season") or "").strip()
+        if not (oid and sea):
+            continue
+        zh_r = str(r.get("player_zh") or r.get("canonical_name") or r.get("player_name") or "").strip()
+        en_r = str(r.get("player_en") or r.get("player_name_en") or "").strip()
+        sig = f"{_cnorm(zh_r)}|{_cnorm(en_r)}"
+        es, zs = _en_surname_tok(en_r), _zh_surname_tok(zh_r)
+        if es:
+            en_surname_rows.setdefault((oid, sea, es), set()).add(sig)
+        if zs:
+            zh_surname_rows.setdefault((oid, sea, zs), set()).add(sig)
+
+    for r in out:
+        cur_u = str(r.get("person_uid") or r.get("player_uid") or "").strip()
+        if cur_u.upper().startswith("PERS-") and str(r.get("identity_track") or "").upper() != "UNDECIDED":
+            continue
+        oid = str(r.get("organization_id") or "").strip()
+        sea = str(r.get("season") or "").strip()
+        if not oid:
+            continue
+        zh_r = str(r.get("player_zh") or r.get("canonical_name") or r.get("player_name") or "").strip()
+        en_r = str(r.get("player_en") or r.get("player_name_en") or "").strip()
+        zh_n, en_n = _cnorm(zh_r), _cnorm(en_r)
+        en_has_full = len([pt for pt in en_r.replace(",", " ").split() if len(pt) >= 2]) >= 2
+        club_cands = [u for u, u_orgs in orgs_by_uid.items() if oid in u_orgs]
+        if not club_cands:
+            continue
+
+        exact_uids = []
+        for u in club_cands:
+            p = valid_persons[u]
+            p_zh, p_en = _cnorm(p.get("canonical_name")), _cnorm(p.get("english_name"))
+            p_als = {_cnorm(a) for a in (p.get("aliases") or ()) if a}
+            if (zh_n and (zh_n == p_zh or zh_n in p_als)) or (en_has_full and en_n and (en_n == p_en or en_n in p_als)):
+                exact_uids.append(u)
+        es, zs = _en_surname_tok(en_r), _zh_surname_tok(zh_r)
+        surname_collided = (
+            (bool(es) and len(en_surname_rows.get((oid, sea, es), ())) > 1)
+            or (bool(zs) and len(zh_surname_rows.get((oid, sea, zs), ())) > 1)
+        )
+        if len(exact_uids) == 1 and (en_has_full or not surname_collided):
+            r["person_uid"] = exact_uids[0]
+            r["player_uid"] = exact_uids[0]
+            r["identity_track"] = "CONFIRMED"
+            continue
+        if len(exact_uids) > 1 or surname_collided:
+            continue
+
+        sur_uids = [
+            u for u in club_cands
+            if (zs and zs == _zh_surname_tok(str(valid_persons[u].get("canonical_name") or "")))
+            or (es and len(es) >= 3 and es == _en_surname_tok(str(valid_persons[u].get("english_name") or "")))
+        ]
+        if len(sur_uids) == 1:
+            r["person_uid"] = sur_uids[0]
+            r["player_uid"] = sur_uids[0]
+            r["identity_track"] = "CONFIRMED"
+
+    return out

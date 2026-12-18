@@ -808,3 +808,5 @@ def collect_club_linked_content(
         if guarded is not None:
             matched.append(guarded)
     return fold_envelopes_by_origin_source_key(matched)
+
+from .dataset_optional_domains import bridge_active_foreign_rows_to_persons  # noqa: E402,F401

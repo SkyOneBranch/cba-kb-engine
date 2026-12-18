@@ -1,0 +1,93 @@
+{
+  "schema": "cba-kb.cross-repo-contract.v3.4",
+  "contract_version": "3.4.0",
+  "backward_compatible_with": ["3.3.0", "3.2.0", "3.1.0", "3.0.0"],
+  "transport": "immutable_snapshot_and_one_way_jsonl",
+  "min_versions": {
+    "cba-kb-collector": "1.2.0",
+    "cba-kb-engine": "2.8.2",
+    "cba-kb-research-agent": "0.6.0"
+  },
+  "official_pbp_status": "UNAVAILABLE_404_SEALED",
+  "collector_v3_4_guarantees": {
+    "boxscore_team_score_conservation_checked": true,
+    "debut_player_career_auto_backfill": true,
+    "career_stats_season_totals_optional_key": "season_totals",
+    "career_season_totals_fields": [
+      "points_total",
+      "rebounds_total",
+      "assists_total",
+      "steals_total",
+      "blocks_total",
+      "fgm_total",
+      "fga_total",
+      "tpm_total",
+      "tpa_total",
+      "ftm_total",
+      "fta_total"
+    ],
+    "content_envelope_optional_quotes_key": "attributed_quotes",
+    "attributed_quote_max_chars": 80,
+    "instance_state_index_isolation": true
+  },
+  "engine_mcp_contract_v3_4": {
+    "mcp_tools_count": 15,
+    "server_info_matches_package_version": true,
+    "team_naming_contexts": [
+      "competition_name",
+      "display_competition_name",
+      "corporate_name",
+      "short_tag",
+      "historical_season_names"
+    ],
+    "game_dossier_v3_4_additions": [
+      "team_names",
+      "atomic_fact_units",
+      "news_value_score",
+      "news_value_signals",
+      "quarter_inflections"
+    ],
+    "news_value_signal_codes": [
+      "EXACT_CAREER_MILESTONE",
+      "SEASON_RECORD_EXTREME",
+      "UPSET_WIN",
+      "QUARTER_INFLECTION",
+      "STAR_UNDERPERFORMANCE",
+      "PLAYER_SEASON_HIGH",
+      "KEY_INJURY_MATCHUP",
+      "STREAK_EXTENDED_OR_BROKEN"
+    ],
+    "entity_resolution_fallback_modes": [
+      "EXACT",
+      "ALIAS",
+      "PINYIN_HOMOPHONE",
+      "CLUB_SCOPED_EDIT_DISTANCE_1",
+      "AMBIGUOUS_REJECTED",
+      "NOT_FOUND_REJECTED"
+    ],
+    "single_game_envelope_org_cardinality_lock": 2,
+    "foreign_roster_active_person_bridging": true
+  },
+  "agent_mcp_contract_v1_2": {
+    "agent_mcp_tools_count": 5,
+    "dual_briefing_consumers": ["hosted_research_agent", "muse_client"],
+    "offseason_cadence_mode": "WEEKLY_OFFSEASON_DIGEST",
+    "verification_tracks": [
+      "FIRST_ORDER_ATOMIC_FACT_UNIT",
+      "SECOND_ORDER_ATTRIBUTED_MEDIA_CONTEXT"
+    ],
+    "dingtalk_entrypoints": [
+      "fixed_template_6x3",
+      "controlled_nl_qa_max_5_hops"
+    ],
+    "content_brief_v1_additions": [
+      "content_briefs",
+      "svg_cards"
+    ],
+    "ops_alert_dedup_window_hours": 24,
+    "anti_self_ingestion_markers": [
+      "DERIVED_BRIEFING_DO_NOT_INGEST",
+      "cba_kb_generated_briefing"
+    ]
+  }
+}

@@ -212,15 +212,18 @@ class _EntityAndRosterMixin:
                             seen_ids.add(oid)
                             alias_or_partial_matches.append(self._org_match_dict(o))
 
+        matched_mode = "EXACT"
         if exact_id_matches:
             matches = exact_id_matches
         elif exact_name_matches:
             matches = exact_name_matches
         else:
             matches = alias_or_partial_matches
+            matched_mode = "ALIAS"
 
-        # REQ-261-1 Cut 1c: Person pinyin / initials / homophone fallback (only when standard search finds nothing)
+        # REQ-261-1 / REQ-282: Person pinyin / initials / homophone fallback + club-scoped edit-distance-1
         person_pinyin_matched = False
+        person_ed1_matched = False
         if not matches and entity_kind in ("any", "person") and q_cf:
             cand_uids: List[str] = []
             if len(q_cf) >= 2 and q_cf.isascii():
@@ -230,8 +233,10 @@ class _EntityAndRosterMixin:
             elif len(q_cf) >= 2 and not q_cf.isascii():
                 for py_cand in self.club_registry.derive_pinyin_candidates(query):
                     for u in self._person_by_pinyin.get(py_cand, ()):
-                        if u not in cand_uids:
-                            cand_uids.append(u)
+                        if u in self._person_by_uid and u not in cand_uids:
+                            cn_clean = _normalize_text(self._person_by_uid[u].get("canonical_name"))
+                            if not cn_clean or cn_clean.isascii() or len(cn_clean) == len(q_cf):
+                                cand_uids.append(u)
             if cand_uids:
                 matches = [
                     self._person_match_dict(self._person_by_uid[u])
@@ -239,6 +244,30 @@ class _EntityAndRosterMixin:
                     if u in self._person_by_uid
                 ]
                 person_pinyin_matched = bool(matches)
+                if person_pinyin_matched:
+                    matched_mode = "PINYIN_HOMOPHONE"
+
+        if not matches and club_hint and entity_kind in ("any", "person") and len(q_cf) >= 2 and not q_cf.isascii():
+            from ..club_registry import _levenshtein_1_or_more
+            ed1_matches: List[Dict[str, Any]] = []
+            for p in self.persons:
+                uid_p = str(p.get("person_uid") or "").strip()
+                if not uid_p or uid_p.upper().startswith("PERS-GRASS-"):
+                    continue
+                pm = self._person_match_dict(p)
+                if not (
+                    self._club_matches(pm.get("club"), club_hint)
+                    or self._club_matches(p.get("primary_organization_id"), club_hint)
+                    or self._club_matches(p.get("last_registered_club"), club_hint)
+                ):
+                    continue
+                cn_p = _normalize_text(p.get("canonical_name"))
+                if len(cn_p) >= 2 and not cn_p.isascii() and _levenshtein_1_or_more(q_cf, cn_p) == 1:
+                    ed1_matches.append(pm)
+            if ed1_matches:
+                matches = ed1_matches
+                person_ed1_matched = True
+                matched_mode = "CLUB_SCOPED_EDIT_DISTANCE_1"
 
         if club_hint and len(matches) > 1:
             def _match_club_hint(m: Mapping[str, Any]) -> bool:
@@ -269,8 +298,36 @@ class _EntityAndRosterMixin:
         if person_pinyin_matched and resp.get("status") == "RESOLVED" and matches:
             target_nm = matches[0].get("canonical_name") or matches[0].get("entity_id")
             correction_notice = f"已为您按拼音/同音匹配「{target_nm}」（输入词「{query}」）"
+        elif person_ed1_matched and resp.get("status") == "RESOLVED" and matches:
+            target_nm = matches[0].get("canonical_name") or matches[0].get("entity_id")
+            correction_notice = f"已为您按队内相近姓名匹配「{target_nm}」（输入词「{query}」）"
         if correction_notice and resp.get("status") == "RESOLVED":
             resp["correction_notice"] = correction_notice
+        st_r = resp.get("status")
+        if st_r == "RESOLVED" and matches:
+            resp["resolution_meta"] = {
+                "mode": matched_mode,
+                "queried_name": query,
+                "resolved_person_uid": matches[0].get("entity_id") if matches[0].get("entity_kind") == "person" else None,
+                "resolved_name": matches[0].get("canonical_name"),
+                "candidates": [],
+            }
+        elif st_r == "AMBIGUOUS":
+            resp["resolution_meta"] = {
+                "mode": "AMBIGUOUS_REJECTED",
+                "queried_name": query,
+                "resolved_person_uid": None,
+                "resolved_name": None,
+                "candidates": list(matches),
+            }
+        else:
+            resp["resolution_meta"] = {
+                "mode": "NOT_FOUND_REJECTED",
+                "queried_name": query,
+                "resolved_person_uid": None,
+                "resolved_name": None,
+                "candidates": [],
+            }
         return resp
 
     def record_loaded_supply(self) -> None:
@@ -374,8 +431,26 @@ class _EntityAndRosterMixin:
             uid_s = str(person_uid).strip()
             p = self._person_by_uid.get(uid_s)
             if p is not None:
-                return p, None
-            return None, {"status": "NOT_FOUND", "person_uid": uid_s}
+                return p, {
+                    "resolution_meta": {
+                        "mode": "EXACT",
+                        "queried_name": uid_s,
+                        "resolved_person_uid": uid_s,
+                        "resolved_name": p.get("canonical_name"),
+                        "candidates": [],
+                    }
+                }
+            return None, {
+                "status": "NOT_FOUND",
+                "person_uid": uid_s,
+                "resolution_meta": {
+                    "mode": "NOT_FOUND_REJECTED",
+                    "queried_name": uid_s,
+                    "resolved_person_uid": None,
+                    "resolved_name": None,
+                    "candidates": [],
+                },
+            }
 
         if name:
             res = self.tool_resolve_entity(
@@ -385,7 +460,10 @@ class _EntityAndRosterMixin:
             if res["status"] == "RESOLVED":
                 uid = res["matches"][0]["entity_id"]
                 notice = res.get("correction_notice")
-                return self._person_by_uid.get(uid), ({"correction_notice": notice} if notice else None)
+                meta_d: Dict[str, Any] = {"resolution_meta": res.get("resolution_meta")}
+                if notice:
+                    meta_d["correction_notice"] = notice
+                return self._person_by_uid.get(uid), meta_d
             return None, res
 
         raise ValueError("Either person_uid or name is required")
@@ -710,10 +788,13 @@ class _EntityAndRosterMixin:
             organizations=self.organizations,
         )
 
+        from .news_signals_and_facts import build_team_names_context
+
         alias_meta = build_club_alias_metadata(self.club_registry, org_id, self.by_org_id.get(org_id or ""))
         result = {
             "club": club_display,
             "organization_id": org_id,
+            "team_names": build_team_names_context(self, org_id, season=season or None) if org_id else None,
             "canonical_name": alias_meta["canonical_name"],
             "short_name": alias_meta["short_name"],
             "current_sponsor_names": alias_meta["current_sponsor_names"],
