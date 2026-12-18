@@ -45,7 +45,9 @@ from .stats_bridge import (
 from .tier_guardrails import _sanitize_value_for_tier, record_visible_to_tier, stat_visible_to_tier
 from .analytics_and_packs import _AnalyticsAndPacksMixin
 from .dataset_optional_domains import (
+    TRACKED_DATASET_ATTRS,
     bridge_active_foreign_rows_to_persons,
+    wrap_tracked_container,
     extract_optional_domain_rows,
     extract_verified_bundle_tarball_files,
     parse_core_dataset_files,
@@ -334,6 +336,22 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                         if "mcp_public" not in rev_chs:
                             rev_chs.append("mcp_public")
                         doc["revoked_channels"] = rev_chs
+
+    def _mutation_epoch(self) -> int:
+        cell = self.__dict__.get("_epoch_cell")
+        return int(cell[0]) if isinstance(cell, list) and cell else 0
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in TRACKED_DATASET_ATTRS:
+            cell = self.__dict__.get("_epoch_cell")
+            if not isinstance(cell, list) or not cell:
+                cell = [0]
+                object.__setattr__(self, "_epoch_cell", cell)
+            cell[0] += 1
+            value = wrap_tracked_container(value, cell)
+            self.__dict__.pop("_dossier_tier_cache_map", None)
+            self.__dict__.pop("_req282_signals_cache", None)
+        object.__setattr__(self, name, value)
 
     def _build_person_pinyin_indexes(self) -> None:
         populate_person_pinyin_indexes(

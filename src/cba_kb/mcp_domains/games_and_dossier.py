@@ -396,14 +396,24 @@ class _GamesAndDossierMixin:
         ce_src = getattr(self, "content_envelopes", ()) or ()
         sp_src = getattr(self, "social_posts", ()) or ()
         na_src = getattr(self, "news_articles", ()) or ()
+        st_src = getattr(self, "club_season_standings", ()) or ()
         cache_key = (
             effective_auth_tier,
             effective_recipient_tier,
+            self._mutation_epoch() if hasattr(self, "_mutation_epoch") else 0,
+            id(mr_src),
             len(mr_src),
+            id(gl_src),
             len(gl_src),
+            id(ss_src),
             len(ss_src),
+            id(st_src),
+            len(st_src),
+            id(ce_src),
             len(ce_src),
+            id(sp_src),
             len(sp_src),
+            id(na_src),
             len(na_src),
         )
         store = getattr(self, "_dossier_tier_cache_map", None)
@@ -452,6 +462,12 @@ class _GamesAndDossierMixin:
         envelopes = normalize_content_envelopes(vis_envelopes, social_posts=vis_social, news_articles=vis_news)
         linked_by_gid, _ = link_envelopes_to_games(envelopes, all_matches, organizations=self.organizations)
 
+        from .dataset_optional_domains import _TrackedList
+        _ec = getattr(self, "_epoch_cell", None)
+        if isinstance(_ec, list) and _ec:
+            all_matches = _TrackedList(all_matches, _epoch_cell=_ec)
+            visible_logs = _TrackedList(visible_logs, _epoch_cell=_ec)
+            visible_season_stats = _TrackedList(visible_season_stats, _epoch_cell=_ec)
         entry = {
             "all_matches": all_matches,
             "matches_by_gid": matches_by_gid,

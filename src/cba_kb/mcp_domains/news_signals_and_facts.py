@@ -5,13 +5,14 @@ Pre-split from ``analytics_and_packs.py`` (ENG-282-E0) and re-exports multi-cont
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..game_analytics import _metric_of, _select_summable_phase_rows, normalize_competition_phase
 from ..game_stats import build_team_org_resolver, resolve_team_org_id
-from .dataset_optional_domains import query_dataset_injury_events
+from .dataset_optional_domains import _TrackedList, query_dataset_injury_events
 from .team_names_and_resolution import (
     CORPORATE_NAME_BY_ORG,
     SHORT_TAG_BY_ORG,
@@ -416,6 +417,15 @@ def compute_quarter_inflections(
     return out
 
 
+_EMPTY_PLAYER_PRIOR_SNAP: Dict[str, Any] = {
+    "metric_sums": {m: 0 for m, _, _, _ in _MILESTONE_LADDERS},
+    "metric_complete": {m: True for m, _, _, _ in _MILESTONE_LADDERS},
+    "pts_count": 0,
+    "pts_sum": 0.0,
+    "pts_max": None,
+}
+
+
 def _get_or_build_signals_index(
     dataset: Any,
     all_matches: Sequence[Mapping[str, Any]],
@@ -423,13 +433,18 @@ def _get_or_build_signals_index(
     visible_season_stats: Sequence[Mapping[str, Any]],
     tier: str,
 ) -> Dict[str, Any]:
-    """Build O(N) pre-indexed lookup tables once per dataset/tier snapshot."""
-    cache = getattr(dataset, "_req282_signals_cache", None)
-    cache_key = (tier, len(all_matches), len(visible_logs), len(visible_season_stats))
-    if isinstance(cache, dict) and cache.get("key") == cache_key:
+    """Build O(G + L + S) pre-computed causal snapshots once per dataset/tier epoch (ENG-282-E0/E1)."""
+    ds_epoch = dataset._mutation_epoch() if (dataset is not None and hasattr(dataset, "_mutation_epoch")) else (0 if dataset is not None else None)
+    cache = getattr(dataset, "_req282_signals_cache", None) if dataset is not None else None
+    ss_extra = 0 if isinstance(visible_season_stats, _TrackedList) else hash(tuple(
+        (s.get("person_uid"), s.get("season"), tuple(sorted(st.items())) if isinstance((st := s.get("season_totals")), Mapping) else st)
+        for s in visible_season_stats if isinstance(s, Mapping)
+    ))
+    cache_key = (tier, ds_epoch, id(all_matches), len(all_matches), id(visible_logs), len(visible_logs), id(visible_season_stats), len(visible_season_stats), ss_extra)
+    if ds_epoch is not None and isinstance(cache, dict) and cache.get("key") == cache_key:
         return cache["index"]
 
-    lookup = build_team_org_resolver(getattr(dataset, "organizations", ()) or ())
+    lookup = build_team_org_resolver((getattr(dataset, "organizations", ()) or ()) if dataset is not None else ())
     final_by_season: Dict[str, List[Tuple[str, str, str, str, int, int, Mapping[str, Any]]]] = defaultdict(list)
     final_date_by_gid: Dict[str, str] = {}
     for mr in all_matches:
@@ -446,8 +461,56 @@ def _get_or_build_signals_index(
         final_date_by_gid[gid] = gd
         if sea and hs is not None and aws is not None:
             final_by_season[sea].append((gd, gid, h_o, a_o, hs, aws, mr))
-    for sea in final_by_season:
-        final_by_season[sea].sort(key=lambda t: (t[0], t[1]))
+
+    extreme_by_game: Dict[Tuple[str, str], Tuple[str, int, int, int, int]] = {}
+    extreme_keys_by_season: Dict[str, List[Tuple[str, str]]] = {}
+    extreme_vals_by_season: Dict[str, List[Tuple[int, int, int, int]]] = {}
+    entering_streak_by_game: Dict[Tuple[str, str, str], Tuple[str, Optional[bool], int]] = {}
+    streak_keys_by_team: Dict[Tuple[str, str], List[Tuple[str, str]]] = defaultdict(list)
+    streak_vals_by_team: Dict[Tuple[str, str], List[Tuple[Optional[bool], int]]] = defaultdict(list)
+    h2h_by_pair: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
+
+    for sea, rows in final_by_season.items():
+        rows.sort(key=lambda t: (t[0], t[1]))
+        e_keys: List[Tuple[str, str]] = []
+        e_vals: List[Tuple[int, int, int, int]] = []
+        run_cnt = 0
+        run_min = 10**9
+        run_max = -10**9
+        run_margin = 0
+        cur_streak: Dict[str, Tuple[Optional[bool], int]] = {}
+        for gd, gid, h_o, a_o, hs, aws, _mr in rows:
+            run_cnt += 1
+            run_min, run_max, run_margin = min(run_min, hs, aws), max(run_max, hs, aws), max(run_margin, abs(hs - aws))
+            extreme_by_game[(sea, gid)] = (gd, run_cnt, run_min, run_max, run_margin)
+            e_keys.append((gd, gid))
+            e_vals.append((run_cnt, run_min, run_max, run_margin))
+
+            if h_o:
+                st_h = cur_streak.get(h_o, (None, 0))
+                entering_streak_by_game[(sea, gid, h_o)] = (gd, st_h[0], st_h[1])
+            if a_o:
+                st_a = cur_streak.get(a_o, (None, 0))
+                entering_streak_by_game[(sea, gid, a_o)] = (gd, st_a[0], st_a[1])
+
+            if hs != aws:
+                for t_oid, t_won in ((h_o, hs > aws), (a_o, aws > hs)):
+                    if not t_oid:
+                        continue
+                    prev_res, prev_len = cur_streak.get(t_oid, (None, 0))
+                    nxt = (t_won, (prev_len + 1) if prev_res is t_won else 1)
+                    cur_streak[t_oid] = nxt
+                    streak_keys_by_team[(sea, t_oid)].append((gd, gid))
+                    streak_vals_by_team[(sea, t_oid)].append(nxt)
+
+            if h_o and a_o:
+                pk = (sea, min(h_o, a_o), max(h_o, a_o))
+                h2h_by_pair[pk].append({
+                    "game_id": gid, "game_date": gd, "home_org_id": h_o,
+                    "home_score": hs, "away_org_id": a_o, "away_score": aws,
+                })
+        extreme_keys_by_season[sea] = e_keys
+        extreme_vals_by_season[sea] = e_vals
 
     logs_by_uid_season: Dict[Tuple[str, str], List[Tuple[str, str, Mapping[str, Any]]]] = defaultdict(list)
     logs_by_gid: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
@@ -464,8 +527,48 @@ def _get_or_build_signals_index(
         gd = final_date_by_gid.get(gid) or str(gl.get("game_date") or "").strip()[:10]
         if uid and sea and gid:
             logs_by_uid_season[(uid, sea)].append((gd, gid, gl))
-    for k in logs_by_uid_season:
-        logs_by_uid_season[k].sort(key=lambda t: (t[0], t[1]))
+
+    player_prior_by_game: Dict[Tuple[str, str, str], Tuple[str, Dict[str, Any]]] = {}
+    player_prior_keys: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+    player_after_vals: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+
+    for k, plogs in logs_by_uid_season.items():
+        plogs.sort(key=lambda t: (t[0], t[1]))
+        uid_k, sea_k = k
+        m_sums: Dict[str, int] = {m: 0 for m, _, _, _ in _MILESTONE_LADDERS}
+        m_comp: Dict[str, bool] = {m: True for m, _, _, _ in _MILESTONE_LADDERS}
+        p_cnt = 0
+        p_sum = 0.0
+        p_max: Optional[float] = None
+        p_keys: List[Tuple[str, str]] = []
+        p_after: List[Dict[str, Any]] = []
+        idx_p = 0
+        n_p = len(plogs)
+        while idx_p < n_p:
+            gd_cur, gid_cur, _ = plogs[idx_p]
+            before_snap = {"metric_sums": dict(m_sums), "metric_complete": dict(m_comp), "pts_count": p_cnt, "pts_sum": p_sum, "pts_max": p_max}
+            player_prior_by_game[(uid_k, sea_k, gid_cur)] = (gd_cur, before_snap)
+            while idx_p < n_p and plogs[idx_p][0] == gd_cur and plogs[idx_p][1] == gid_cur:
+                gl_row = plogs[idx_p][2]
+                for g_metric, _, _, _ in _MILESTONE_LADDERS:
+                    if m_comp[g_metric]:
+                        v_l = _exact_int_or_none(_metric_of(gl_row, g_metric))
+                        if v_l is None:
+                            m_comp[g_metric] = False
+                        else:
+                            m_sums[g_metric] += v_l
+                pts_v = _metric_of(gl_row, "points")
+                if pts_v is not None:
+                    f_pts = float(pts_v)
+                    p_cnt += 1
+                    p_sum += f_pts
+                    if p_max is None or f_pts > p_max:
+                        p_max = f_pts
+                idx_p += 1
+            p_keys.append((gd_cur, gid_cur))
+            p_after.append({"metric_sums": dict(m_sums), "metric_complete": dict(m_comp), "pts_count": p_cnt, "pts_sum": p_sum, "pts_max": p_max})
+        player_prior_keys[k] = p_keys
+        player_after_vals[k] = p_after
 
     sstats_by_uid: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
     for sr in visible_season_stats:
@@ -475,19 +578,32 @@ def _get_or_build_signals_index(
                 sstats_by_uid[u].append(sr)
 
     idx = {
-        "lookup": lookup,
-        "final_by_season": final_by_season,
-        "final_date_by_gid": final_date_by_gid,
-        "logs_by_uid_season": logs_by_uid_season,
-        "logs_by_gid": logs_by_gid,
-        "sstats_by_uid": sstats_by_uid,
+        "lookup": lookup, "final_by_season": final_by_season, "final_date_by_gid": final_date_by_gid,
+        "extreme_by_game": extreme_by_game, "extreme_keys_by_season": extreme_keys_by_season, "extreme_vals_by_season": extreme_vals_by_season,
+        "entering_streak_by_game": entering_streak_by_game, "streak_keys_by_team": streak_keys_by_team, "streak_vals_by_team": streak_vals_by_team,
+        "h2h_by_pair": h2h_by_pair, "logs_by_uid_season": logs_by_uid_season, "logs_by_gid": logs_by_gid,
+        "player_prior_by_game": player_prior_by_game, "player_prior_keys": player_prior_keys, "player_after_vals": player_after_vals,
+        "sstats_by_uid": sstats_by_uid, "elig_cache": {},
     }
-    if dataset is not None:
+    if dataset is not None and ds_epoch is not None:
         try:
             setattr(dataset, "_req282_signals_cache", {"key": cache_key, "index": idx})
         except Exception:
             pass
     return idx
+
+
+def _lookup_player_prior_snap(idx: Mapping[str, Any], pu: str, m_season: str, gid: str, t_date: str, causal_tuple: Tuple[str, str]) -> Mapping[str, Any]:
+    hit = idx["player_prior_by_game"].get((pu, m_season, gid))
+    if hit is not None and (not t_date or hit[0] == t_date):
+        return hit[1]
+    p_keys = idx["player_prior_keys"].get((pu, m_season))
+    if not p_keys:
+        return _EMPTY_PLAYER_PRIOR_SNAP
+    pos = bisect_left(p_keys, causal_tuple)
+    if pos <= 0:
+        return _EMPTY_PLAYER_PRIOR_SNAP
+    return idx["player_after_vals"][(pu, m_season)][pos - 1]
 
 
 def compute_game_news_value_signals(
@@ -504,7 +620,7 @@ def compute_game_news_value_signals(
     visible_season_stats: Sequence[Mapping[str, Any]],
     tier: str = "public",
 ) -> Tuple[int, List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Deterministically compute (news_value_score, news_value_signals, quarter_inflections)."""
+    """Deterministically compute (news_value_score, news_value_signals, quarter_inflections) in O(1) per game."""
     idx = _get_or_build_signals_index(dataset, all_matches, visible_logs, visible_season_stats, tier)
     gid = str(match_header.get("game_id") or target_match.get("game_id") or "").strip()
     m_season = str(match_header.get("season") or target_match.get("season") or "").strip()
@@ -563,11 +679,8 @@ def compute_game_news_value_signals(
                                 "player_name": pnm, "availability_code": av.get("active_injury_status") or "LONG_ABSENCE_WARNING",
                                 "consecutive_team_games_missed": missed, "summary_zh": f"连续缺席{missed}场",
                             })
-        prior_h2h = [
-            {"game_id": gid_i, "game_date": gd_i, "home_org_id": ho_i, "home_score": hs_i, "away_org_id": ao_i, "away_score": as_i}
-            for gd_i, gid_i, ho_i, ao_i, hs_i, as_i, _ in idx["final_by_season"].get(m_season, ())
-            if (not t_date or gd_i <= t_date) and {ho_i, ao_i} == {h_oid, a_oid}
-        ]
+        pair_h2h = idx["h2h_by_pair"].get((m_season, min(h_oid, a_oid), max(h_oid, a_oid)), ())
+        prior_h2h = [g for g in pair_h2h if not t_date or g["game_date"] <= t_date]
         if inj_items:
             p_desc = "；".join(
                 f"{x['team_name']}·{x['player_name']}（{x.get('summary_zh') or x.get('availability_code') or '伤停'}"
@@ -597,33 +710,28 @@ def compute_game_news_value_signals(
                 all_box_players.append((side_oid, str(pr.get("person_uid")).strip(), pr))
 
     box_short_map = {"points": "pts", "rebounds": "reb", "assists": "ast", "steals": "stl", "blocks": "blk"}
+    elig_cache: Dict[Tuple[str, str], Dict[str, Any]] = idx["elig_cache"]
+
     for side_oid, pu, pr in all_box_players:
         pname = str(pr.get("player_name") or pu).strip()
-        elig_info = check_exact_career_milestone_eligibility(idx["sstats_by_uid"].get(pu, ()), target_season=m_season)
-        cur_logs = idx["logs_by_uid_season"].get((pu, m_season), ())
+        elig_key = (pu, m_season)
+        elig_info = elig_cache.get(elig_key)
+        if elig_info is None:
+            elig_info = check_exact_career_milestone_eligibility(idx["sstats_by_uid"].get(pu, ()), target_season=m_season)
+            elig_cache[elig_key] = elig_info
+        p_snap = _lookup_player_prior_snap(idx, pu, m_season, gid, t_date, causal_tuple)
+
         for g_metric, tot_field, unit_zh, thresholds in _MILESTONE_LADDERS:
             if not elig_info["metric_eligible"].get(tot_field):
                 continue
             prior_base = elig_info["prior_exact_totals"].get(tot_field)
-            if prior_base is None:
+            if prior_base is None or not p_snap["metric_complete"].get(g_metric, True):
                 continue
             sk = box_short_map[g_metric]
             this_val = _exact_int_or_none(pr.get(sk) if sk in pr else pr.get(g_metric))
             if this_val is None or this_val <= 0:
                 continue
-            prior_cur_sum = 0
-            cur_complete = True
-            for gd_l, gid_l, gl_row in cur_logs:
-                if (gd_l, gid_l) >= causal_tuple or gid_l == gid:
-                    continue
-                v_l = _exact_int_or_none(_metric_of(gl_row, g_metric))
-                if v_l is None:
-                    cur_complete = False
-                    break
-                prior_cur_sum += v_l
-            if not cur_complete:
-                continue
-            before_tot = prior_base + prior_cur_sum
+            before_tot = prior_base + int(p_snap["metric_sums"].get(g_metric, 0))
             after_tot = before_tot + this_val
             for th in thresholds:
                 if before_tot < th <= after_tot:
@@ -639,31 +747,92 @@ def compute_game_news_value_signals(
                     })
                     break
 
-    causal_finals = [item for item in idx["final_by_season"].get(m_season, ()) if (item[0], item[1]) <= causal_tuple]
-    if len(causal_finals) >= 2 and hs is not None and aws is not None:
-        all_team_scores = [sc for _, _, _, _, h_s, a_s, _ in causal_finals for sc in (h_s, a_s)]
-        min_sc, max_sc = min(all_team_scores), max(all_team_scores)
-        max_margin = max(abs(h_s - a_s) for _, _, _, _, h_s, a_s, _ in causal_finals)
-        for side_oid, side_nm, sc in ((h_oid, h_disp, hs), (a_oid, a_disp, aws)):
-            if sc == min_sc and sc <= 75:
+        prior_cnt = int(p_snap["pts_count"])
+        prior_sum = float(p_snap["pts_sum"])
+        prior_max_raw = p_snap["pts_max"]
+        this_pts = _exact_int_or_none(pr.get("pts") if "pts" in pr else pr.get("points"))
+        this_min = pr.get("minutes") if "minutes" in pr else pr.get("minutes_played")
+        this_fgm = _exact_int_or_none(pr.get("fgm") if "fgm" in pr else pr.get("field_goals_made"))
+        this_fga = _exact_int_or_none(pr.get("fga") if "fga" in pr else pr.get("field_goals_attempted"))
+
+        if prior_cnt >= 5 and this_pts is not None and isinstance(this_min, (int, float)) and float(this_min) >= 15.0:
+            prior_ppg = round(prior_sum / float(prior_cnt), 1)
+            low_pts = this_pts <= 0.35 * prior_ppg
+            cold_fg = bool(this_fgm is not None and this_fga is not None and this_fga >= 8 and (this_fgm / float(this_fga)) < 0.20)
+            if prior_ppg >= 12.0 and (low_pts or cold_fg):
+                mins_int = int(round(float(this_min)))
+                fg_pct_val = round((this_fgm / float(this_fga)) * 100.0, 1) if (this_fgm is not None and this_fga) else None
+                if low_pts:
+                    u_kind = "LOW_SCORING_AND_COLD_SHOOTING" if cold_fg else "LOW_SCORING"
+                    shot_tail = f"（投篮{this_fga}投{this_fgm}中）" if (this_fgm is not None and this_fga is not None) else ""
+                    u_summary = f"{pname}本场出战{mins_int}分钟仅得{this_pts}分{shot_tail}，显著低于本季赛前场均{prior_ppg:.1f}分"
+                elif float(this_pts) < prior_ppg:
+                    u_kind = "COLD_SHOOTING_BELOW_AVG"
+                    u_summary = (
+                        f"{pname}本场出战{mins_int}分钟运动战投篮{this_fga}投仅{this_fgm}中"
+                        f"（命中率{fg_pct_val:.1f}%），得{this_pts}分（低于本季赛前场均{prior_ppg:.1f}分）"
+                    )
+                else:
+                    u_kind = "COLD_SHOOTING"
+                    cmp_zh = f"高于本季赛前场均{prior_ppg:.1f}分" if float(this_pts) > prior_ppg else f"持平本季赛前场均{prior_ppg:.1f}分"
+                    u_summary = (
+                        f"{pname}本场出战{mins_int}分钟虽得{this_pts}分（{cmp_zh}），"
+                        f"但运动战投篮{this_fga}投仅{this_fgm}中（命中率{fg_pct_val:.1f}%）"
+                    )
                 signals.append({
-                    "code": "SEASON_RECORD_EXTREME", "weight": 30, "entity_ids": [side_oid] if side_oid else [],
-                    "summary_zh": f"{side_nm}全场仅得{sc}分，创{m_season}赛季全联盟单场最低得分纪录",
-                    "details": {"extreme_kind": "TEAM_SEASON_LOW_SCORE", "value": sc, "season": m_season},
+                    "code": "STAR_UNDERPERFORMANCE", "weight": 18, "entity_ids": [pu, side_oid] if side_oid else [pu],
+                    "summary_zh": u_summary,
+                    "details": {
+                        "person_uid": pu, "player_name": pname, "points": this_pts,
+                        "prior_games": prior_cnt, "prior_season_avg_pts": prior_ppg,
+                        "fgm": this_fgm, "fga": this_fga, "fg_pct": fg_pct_val,
+                        "underperformance_kind": u_kind,
+                        "below_prior_season_avg_pts": bool(float(this_pts) < prior_ppg),
+                    },
                 })
-            elif sc == max_sc and sc >= 130:
+
+        if prior_cnt >= 3 and this_pts is not None and prior_max_raw is not None:
+            prior_max = int(round(float(prior_max_raw)))
+            prior_ppg = round(prior_sum / float(prior_cnt), 1)
+            if this_pts > prior_max and (this_pts >= 18 or (this_pts >= 15 and (this_pts - prior_ppg) >= 8.0)):
                 signals.append({
-                    "code": "SEASON_RECORD_EXTREME", "weight": 26, "entity_ids": [side_oid] if side_oid else [],
-                    "summary_zh": f"{side_nm}全场轰下{sc}分，创{m_season}赛季全联盟单场最高得分纪录",
-                    "details": {"extreme_kind": "TEAM_SEASON_HIGH_SCORE", "value": sc, "season": m_season},
+                    "code": "PLAYER_SEASON_HIGH", "weight": 15, "entity_ids": [pu, side_oid] if side_oid else [pu],
+                    "summary_zh": f"{pname}砍下个人本季单场新高{this_pts}分（赛前场均{prior_ppg:.1f}分，前序最高{prior_max}分）",
+                    "details": {"person_uid": pu, "player_name": pname, "points": this_pts, "prior_season_high_pts": prior_max, "prior_season_avg_pts": prior_ppg},
                 })
-        if abs(hs - aws) == max_margin and abs(hs - aws) >= 30:
-            w_oid, w_nm = (h_oid, h_disp) if hs > aws else (a_oid, a_disp)
-            signals.append({
-                "code": "SEASON_RECORD_EXTREME", "weight": 24, "entity_ids": [w_oid] if w_oid else [],
-                "summary_zh": f"{w_nm}单场净胜{abs(hs - aws)}分，创{m_season}赛季全联盟最大分差纪录",
-                "details": {"extreme_kind": "SEASON_MAX_MARGIN", "value": abs(hs - aws), "season": m_season},
-            })
+
+    if hs is not None and aws is not None:
+        ext_hit = idx["extreme_by_game"].get((m_season, gid))
+        if ext_hit is not None and (not t_date or ext_hit[0] == t_date):
+            c_cnt, min_sc, max_sc, max_margin = ext_hit[1], ext_hit[2], ext_hit[3], ext_hit[4]
+        else:
+            e_keys = idx["extreme_keys_by_season"].get(m_season) or ()
+            pos_e = bisect_right(e_keys, causal_tuple) if e_keys else 0
+            if pos_e > 0:
+                c_cnt, min_sc, max_sc, max_margin = idx["extreme_vals_by_season"][m_season][pos_e - 1]
+            else:
+                c_cnt, min_sc, max_sc, max_margin = 0, hs, aws, abs(hs - aws)
+        if c_cnt >= 2:
+            for side_oid, side_nm, sc in ((h_oid, h_disp, hs), (a_oid, a_disp, aws)):
+                if sc == min_sc and sc <= 75:
+                    signals.append({
+                        "code": "SEASON_RECORD_EXTREME", "weight": 30, "entity_ids": [side_oid] if side_oid else [],
+                        "summary_zh": f"{side_nm}全场仅得{sc}分，创{m_season}赛季全联盟单场最低得分纪录",
+                        "details": {"extreme_kind": "TEAM_SEASON_LOW_SCORE", "value": sc, "season": m_season},
+                    })
+                elif sc == max_sc and sc >= 130:
+                    signals.append({
+                        "code": "SEASON_RECORD_EXTREME", "weight": 26, "entity_ids": [side_oid] if side_oid else [],
+                        "summary_zh": f"{side_nm}全场轰下{sc}分，创{m_season}赛季全联盟单场最高得分纪录",
+                        "details": {"extreme_kind": "TEAM_SEASON_HIGH_SCORE", "value": sc, "season": m_season},
+                    })
+            if abs(hs - aws) == max_margin and abs(hs - aws) >= 30:
+                w_oid, w_nm = (h_oid, h_disp) if hs > aws else (a_oid, a_disp)
+                signals.append({
+                    "code": "SEASON_RECORD_EXTREME", "weight": 24, "entity_ids": [w_oid] if w_oid else [],
+                    "summary_zh": f"{w_nm}单场净胜{abs(hs - aws)}分，创{m_season}赛季全联盟最大分差纪录",
+                    "details": {"extreme_kind": "SEASON_MAX_MARGIN", "value": abs(hs - aws), "season": m_season},
+                })
 
     if hs is not None and aws is not None and hs != aws:
         st_h = standings_context.get("home") if isinstance(standings_context.get("home"), Mapping) else {}
@@ -693,55 +862,22 @@ def compute_game_news_value_signals(
             "details": {"inflections": q_inflections},
         })
 
-    for side_oid, pu, pr in all_box_players:
-        pname = str(pr.get("player_name") or pu).strip()
-        prior_p_logs = [gl for gd_l, gid_l, gl in idx["logs_by_uid_season"].get((pu, m_season), ()) if (gd_l, gid_l) < causal_tuple and gid_l != gid]
-        prior_pts = [v for gl in prior_p_logs if (v := _metric_of(gl, "points")) is not None]
-        this_pts = _exact_int_or_none(pr.get("pts") if "pts" in pr else pr.get("points"))
-        this_min = pr.get("minutes") if "minutes" in pr else pr.get("minutes_played")
-        this_fgm = _exact_int_or_none(pr.get("fgm") if "fgm" in pr else pr.get("field_goals_made"))
-        this_fga = _exact_int_or_none(pr.get("fga") if "fga" in pr else pr.get("field_goals_attempted"))
-
-        if len(prior_pts) >= 5 and this_pts is not None and isinstance(this_min, (int, float)) and float(this_min) >= 15.0:
-            prior_ppg = round(sum(prior_pts) / float(len(prior_pts)), 1)
-            cold_fg = bool(this_fgm is not None and this_fga is not None and this_fga >= 8 and (this_fgm / float(this_fga)) < 0.20)
-            if prior_ppg >= 12.0 and (this_pts <= 0.35 * prior_ppg or cold_fg):
-                shot_tail = f"（投篮{this_fga}投{this_fgm}中）" if (this_fgm is not None and this_fga is not None) else ""
-                signals.append({
-                    "code": "STAR_UNDERPERFORMANCE", "weight": 18, "entity_ids": [pu, side_oid] if side_oid else [pu],
-                    "summary_zh": f"{pname}本场出战{int(round(float(this_min)))}分钟仅得{this_pts}分{shot_tail}，显著低于本季赛前场均{prior_ppg:.1f}分",
-                    "details": {"person_uid": pu, "player_name": pname, "points": this_pts, "prior_games": len(prior_pts), "prior_season_avg_pts": prior_ppg, "fgm": this_fgm, "fga": this_fga},
-                })
-
-        if len(prior_pts) >= 3 and this_pts is not None:
-            prior_max = int(round(max(prior_pts)))
-            prior_ppg = round(sum(prior_pts) / float(len(prior_pts)), 1)
-            if this_pts > prior_max and (this_pts >= 18 or (this_pts >= 15 and (this_pts - prior_ppg) >= 8.0)):
-                signals.append({
-                    "code": "PLAYER_SEASON_HIGH", "weight": 15, "entity_ids": [pu, side_oid] if side_oid else [pu],
-                    "summary_zh": f"{pname}砍下个人本季单场新高{this_pts}分（赛前场均{prior_ppg:.1f}分，前序最高{prior_max}分）",
-                    "details": {"person_uid": pu, "player_name": pname, "points": this_pts, "prior_season_high_pts": prior_max, "prior_season_avg_pts": prior_ppg},
-                })
-
     if hs is not None and aws is not None and hs != aws:
-        prior_finals = [item for item in causal_finals if item[1] != gid and (item[0], item[1]) < causal_tuple]
         for side_oid, side_nm, side_won in ((h_oid, h_disp, hs > aws), (a_oid, a_disp, aws > hs)):
             if not side_oid:
                 continue
-            team_prior_outcomes = [
-                (hs_i > as_i) if ho_i == side_oid else (as_i > hs_i)
-                for _, _, ho_i, ao_i, hs_i, as_i, _ in prior_finals
-                if hs_i != as_i and side_oid in (ho_i, ao_i)
-            ]
-            if not team_prior_outcomes:
-                continue
-            last_res = team_prior_outcomes[-1]
-            entering_len = 0
-            for outcome in reversed(team_prior_outcomes):
-                if outcome == last_res:
-                    entering_len += 1
+            st_hit = idx["entering_streak_by_game"].get((m_season, gid, side_oid))
+            if st_hit is not None and (not t_date or st_hit[0] == t_date):
+                last_res, entering_len = st_hit[1], st_hit[2]
+            else:
+                s_keys = idx["streak_keys_by_team"].get((m_season, side_oid)) or ()
+                pos_s = bisect_left(s_keys, causal_tuple) if s_keys else 0
+                if pos_s > 0:
+                    last_res, entering_len = idx["streak_vals_by_team"][(m_season, side_oid)][pos_s - 1]
                 else:
-                    break
+                    last_res, entering_len = None, 0
+            if last_res is None or entering_len <= 0:
+                continue
             if last_res is True and side_won and entering_len >= 3:
                 signals.append({
                     "code": "STREAK_EXTENDED_OR_BROKEN", "weight": 14, "entity_ids": [side_oid],
