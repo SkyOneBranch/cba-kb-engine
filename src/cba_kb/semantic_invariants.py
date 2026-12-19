@@ -375,20 +375,26 @@ def run_semantic_invariants(
 
     ppv = json.loads(ppv_path.read_text(encoding="utf-8"))
     _shared_tar_cache: Dict[Path, Dict[str, bytes]] = {}
-    from .club_sharding import _is_attested, _load_manifest_members, _local_manifest, _parse_manifest
+    if (shards_dir / "shard_manifest.json").is_file():
+        from .club_sharding import _is_attested, _load_manifest_members, _local_manifest, _parse_manifest
 
-    manifest = _parse_manifest(_local_manifest(shards_dir))
-    if attestation_key is not None and not _is_attested(manifest, attestation_key):
-        raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
-    files = _load_manifest_members(
-        shards_dir,
-        manifest,
-        None,
-        attestation_key=attestation_key,
-        load_internal_overlay=False,
-        archive_cache=_shared_tar_cache,
-    )
-    ds = KnowledgeDataset._from_file_map(files, audited_shards=True)
+        manifest = _parse_manifest(_local_manifest(shards_dir))
+        if attestation_key is not None and not _is_attested(manifest, attestation_key):
+            raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
+        files = _load_manifest_members(
+            shards_dir,
+            manifest,
+            None,
+            attestation_key=attestation_key,
+            load_internal_overlay=False,
+            archive_cache=_shared_tar_cache,
+        )
+        ds = KnowledgeDataset._from_file_map(files, audited_shards=True)
+    else:
+        ds = KnowledgeDataset.from_sharded_dir(
+            shards_dir,
+            attestation_key=attestation_key,
+        )
 
     auth = AuthContext("public", "semantic-invariant-gate", "gate:public", True)
     registry = ClubRegistry(organizations=ds.organizations)
