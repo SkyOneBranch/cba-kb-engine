@@ -126,6 +126,8 @@ def build_causal_analytics_view(
     view._as_of_game_cutoff = as_of_game
     view.materialized_analytics = None
     view.published_projection_view = {}
+    view._runtime_sqlite_path = None
+    view._runtime_sqlite_sha256 = None
 
     cutoff_ymd = cutoff_inclusive_ymd(cutoff)
     cutoff_tuple: Tuple[str, str] = (

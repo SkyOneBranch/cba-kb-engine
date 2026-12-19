@@ -209,7 +209,7 @@ def is_active_player_record(
     return True
 
 
-def resolve_active_roster_player_uids(
+def _resolve_active_roster_with_authority(
     dataset: Any,
     org_id: str,
     season: str,
@@ -227,7 +227,7 @@ def resolve_active_roster_player_uids(
 
     target_oid = str(org_id or "").strip().upper()
     if not target_oid or dataset is None:
-        return set()
+        return set(), False
     p_by_uid = getattr(dataset, "by_person_uid", None) or getattr(dataset, "_person_by_uid", None) or {}
     eff_ref = effective_roster_ref_date(dataset, ref_date)
     active_uids: Set[str] = set()
@@ -276,6 +276,22 @@ def resolve_active_roster_player_uids(
                 ):
                     active_uids.add(u)
 
+    return active_uids, has_auth_roster
+
+
+def resolve_active_roster_player_uids(
+    dataset: Any,
+    org_id: str,
+    season: str,
+    *,
+    visible_logs: Sequence[Mapping[str, Any]] = (),
+    team_lookup: Optional[Mapping[str, str]] = None,
+    ref_date: Optional[str] = None,
+) -> Set[str]:
+    """Return active current-season player UIDs for (org_id, season)."""
+    active_uids, _ = _resolve_active_roster_with_authority(
+        dataset, org_id, season, visible_logs=visible_logs, team_lookup=team_lookup, ref_date=ref_date
+    )
     return active_uids
 
 
@@ -296,9 +312,11 @@ def collect_active_roster_uids_for_side(
             for _, _, g in gl_list:
                 if isinstance(g, Mapping):
                     side_logs.append(g)
-    uids = resolve_active_roster_player_uids(
+    uids, has_auth_roster = _resolve_active_roster_with_authority(
         dataset, side_oid, m_season, visible_logs=side_logs, ref_date=ref_date
     )
+    if has_auth_roster:
+        return uids
     return uids or None
 
 

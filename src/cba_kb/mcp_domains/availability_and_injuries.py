@@ -228,6 +228,10 @@ def _normalize_single_injury_row(
         out["public_rights_revoked"] = True
     if raw.get("public_site_revoked") is True or "public_site" in rev_chs:
         out["public_site_revoked"] = True
+    for _tk in ("known_time", "published_at", "captured_at", "effective_from"):
+        _tv = raw.get(_tk)
+        if _tv is not None and str(_tv).strip():
+            out[_tk] = str(_tv).strip()
     return out
 
 

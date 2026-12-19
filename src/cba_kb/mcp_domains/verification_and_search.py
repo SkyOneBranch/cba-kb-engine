@@ -399,6 +399,8 @@ class _VerificationAndSearchMixin:
         view.demand_ledger_path = None
         view.published_projection_view = {}
         view.materialized_analytics = None
+        view._runtime_sqlite_path = None
+        view._runtime_sqlite_sha256 = None
         gaps = 0
 
         person_uid = args.get("person_uid") or args.get("person_hint")
