@@ -740,9 +740,9 @@ class _VerificationAndSearchMixin:
                 continue
             hist_standings.append(dict(sr))
         view.club_season_standings = hist_standings
-        from .causal_views import row_within_historical_cutoff
+        from .causal_views import cutoff_inclusive_ymd, row_within_historical_cutoff
 
-        cutoff_ymd = str(getattr(cutoff, "label", "") or "")[:10]
+        cutoff_ymd = cutoff_inclusive_ymd(cutoff)
         for _ev_attr in ("injury_availability_events", "raw_injury_availability_events", "roster_change_events"):
             setattr(view, _ev_attr, [
                 dict(ev) for ev in (getattr(self, _ev_attr, ()) or ())
