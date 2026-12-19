@@ -28,15 +28,83 @@ MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
 MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r3"
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"shards", "public_site", "__pycache__"})
-_FINGERPRINT_SKIP_FILES = frozenset({
-    MATERIALIZED_VIEWS_FILENAME,
-    "runtime_index.sqlite3",
-    "runtime_index.sqlite3-wal",
-    "runtime_index.sqlite3-shm",
-    "runtime_index.sqlite3-journal",
-    ".identity-links.lock",
+_FINGERPRINT_EXACT_NAMES = frozenset({
+    "person_registry.json",
+    "person_bio_profiles.json",
+    "organization_profiles.json",
+    "master_rows.jsonl",
+    "master_rows.json",
+    "foreign_rows.jsonl",
+    "foreign_rows.json",
+    "master.csv",
+    "match_results.jsonl",
+    "match_results.json",
+    "game_logs.jsonl",
+    "game_logs.json",
+    "career_stats.jsonl",
+    "career_stats.json",
+    "club_season_standings.jsonl",
+    "club_season_standings.json",
+    "club_season_roster_ledger.jsonl",
+    "club_season_roster_ledger.json",
+    "roster_ledger.jsonl",
+    "roster_ledger.json",
+    "registration_time_slices.jsonl",
+    "registration_time_slices.json",
+    "roster_change_events.jsonl",
+    "roster_change_events.json",
+    "injury_availability_events.jsonl",
+    "injury_availability_events.json",
+    "official_events.jsonl",
+    "official_events.json",
+    "role_tenures.jsonl",
+    "role_tenures.json",
+    "coach_role_facets.json",
+    "shenzhen_pilot_context.json",
+    "club_context.json",
+    "club_pack.json",
+    "club_contexts.jsonl",
+    "pinyin_lookup.json",
+    "active_status_reconcile_signals.json",
+    "public_rights_revocations.jsonl",
+    "revocations.jsonl",
+    "source_deletions.jsonl",
+    "deletions.jsonl",
+    "identity_links.jsonl",
+    "identity_unmerge_ledger.jsonl",
+    "canonical_facts.json",
+    "operational_checkpoint.json",
 })
-_FINGERPRINT_DATA_EXTS = frozenset({".json", ".jsonl", ".csv"})
+_CHECKPOINT_SEMANTIC_KEYS = (
+    "target_season",
+    "observed_until",
+    "data_as_of_date",
+    "official_events_enabled",
+    "has_v33_injury_extension",
+)
+
+
+def _is_materialized_dependency(rel_parts: Tuple[str, ...]) -> bool:
+    """Mirror dataset_optional_domains.py loaders (both root and nested subdirectories)."""
+    if not rel_parts:
+        return False
+    fname_low = rel_parts[-1].lower()
+    if fname_low == MATERIALIZED_VIEWS_FILENAME or fname_low.startswith(".") or ".tmp." in fname_low:
+        return False
+    parent_names = {part.lower() for part in rel_parts[:-1]}
+    if parent_names & _FINGERPRINT_SKIP_DIRS:
+        return False
+    if fname_low in _FINGERPRINT_EXACT_NAMES:
+        return True
+    if "game_logs" in parent_names and (fname_low.endswith(".json") or fname_low.endswith(".jsonl")):
+        return True
+    if "game_logs_by_season" in parent_names and fname_low.endswith(".jsonl"):
+        return True
+    if fname_low.startswith("season_stats") and (fname_low.endswith(".json") or fname_low.endswith(".jsonl")):
+        return True
+    if fname_low.endswith(".csv") and ("domestic" in fname_low or "foreign" in fname_low):
+        return True
+    return False
 
 
 def _parse_iso_ymd_opt(raw: Any) -> Optional[_date]:
@@ -50,7 +118,7 @@ def _parse_iso_ymd_opt(raw: Any) -> Optional[_date]:
 
 
 def compute_materialized_views_fingerprint(staging_dir: Path) -> str:
-    """Compute deterministic SHA-256 fingerprint over ALL dataset input files recursively in staging_dir."""
+    """Compute deterministic SHA-256 fingerprint over all dataset dependency files recursively in staging_dir."""
     root = Path(staging_dir)
     h = hashlib.sha256()
     h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}\n".encode("utf-8"))
@@ -60,17 +128,20 @@ def compute_materialized_views_fingerprint(staging_dir: Path) -> str:
             if p.is_symlink() or not p.is_file():
                 continue
             rel = p.relative_to(root)
-            if any(part in _FINGERPRINT_SKIP_DIRS for part in rel.parts[:-1]):
-                continue
-            if p.name in _FINGERPRINT_SKIP_FILES or p.name.startswith(".") or ".tmp." in p.name:
-                continue
-            if p.suffix.lower() not in _FINGERPRINT_DATA_EXTS:
-                continue
-            entries.append((rel.as_posix(), p))
+            if _is_materialized_dependency(rel.parts):
+                entries.append((rel.as_posix(), p))
     for rel_posix, p in sorted(entries, key=lambda x: x[0]):
         h.update(rel_posix.encode("utf-8"))
         h.update(b":")
-        h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii"))
+        raw = p.read_bytes()
+        if p.name.lower() == "operational_checkpoint.json":
+            try:
+                cp_obj = json.loads(raw.decode("utf-8"))
+                if isinstance(cp_obj, Mapping):
+                    raw = canonical_json_bytes({k: cp_obj.get(k) for k in _CHECKPOINT_SEMANTIC_KEYS})
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                pass
+        h.update(hashlib.sha256(raw).hexdigest().encode("ascii"))
         h.update(b"\n")
     return h.hexdigest()
 
