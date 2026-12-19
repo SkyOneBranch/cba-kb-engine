@@ -84,9 +84,10 @@ def build_runtime_sqlite_index(
     use_fts5 = _has_sqlite_fts5()
     conn = sqlite3.connect(str(db_path))
     try:
-        conn.execute("PRAGMA journal_mode=DELETE;")
-        conn.execute("PRAGMA synchronous=FULL;")
+        conn.execute("PRAGMA journal_mode=MEMORY;")
+        conn.execute("PRAGMA synchronous=OFF;")
         conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-64000;")
 
         conn.execute(
             """
@@ -233,7 +234,7 @@ def build_runtime_sqlite_index(
 
         from .mcp_domains.stats_bridge import _game_log_dedup_key
 
-        gl_count = 0
+        gl_batch = []
         seen_gl_keys: set[tuple[str, str, str]] = set()
         for raw_gl in game_logs or ():
             if not isinstance(raw_gl, Mapping):
@@ -248,13 +249,7 @@ def build_runtime_sqlite_index(
             pts = metrics.get("points") if "points" in metrics else gl.get("points")
             reb = metrics.get("rebounds") if "rebounds" in metrics else gl.get("rebounds")
             ast = metrics.get("assists") if "assists" in metrics else gl.get("assists")
-            conn.execute(
-                """
-                INSERT INTO game_logs_indexed (
-                    game_id, person_uid, player_name, season, game_date,
-                    team_id, opponent, visibility, points, rebounds, assists, row_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+            gl_batch.append(
                 (
                     str(gl.get("game_id") or "").strip(),
                     str(gl.get("person_uid") or gl.get("player_uid") or "").strip(),
@@ -268,9 +263,19 @@ def build_runtime_sqlite_index(
                     float(reb) if isinstance(reb, (int, float)) else None,
                     float(ast) if isinstance(ast, (int, float)) else None,
                     json.dumps(gl, ensure_ascii=False),
-                ),
+                )
             )
-            gl_count += 1
+        if gl_batch:
+            conn.executemany(
+                """
+                INSERT INTO game_logs_indexed (
+                    game_id, person_uid, player_name, season, game_date,
+                    team_id, opponent, visibility, points, rebounds, assists, row_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                gl_batch,
+            )
+        gl_count = len(gl_batch)
 
         rce_count = 0
         for raw_ev in roster_events or ():
@@ -460,6 +465,8 @@ def build_runtime_sqlite_index(
             inj_count += 1
 
         conn.commit()
+        conn.execute("PRAGMA journal_mode=DELETE;")
+        conn.execute("PRAGMA synchronous=FULL;")
         conn.execute("VACUUM;")
         conn.commit()
     finally:

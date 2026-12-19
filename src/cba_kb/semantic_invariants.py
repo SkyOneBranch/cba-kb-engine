@@ -1620,28 +1620,43 @@ def run_semantic_invariants(
                     return "envelope_not_public_allowed"
             return None
 
+        _shared_tar_cache: Dict[Path, Dict[str, bytes]] = {}
         for _pub_tar in _inv17_public_tars:
-            with _tarfile.open(_pub_tar, "r:gz") as _pub_tf:
-                for _m in _pub_tf.getmembers():
-                    if not _m.isfile():
-                        continue
-                    _m_base = Path(_m.name).name.lower()
-                    if _m_base in _inv17_combine_files:
-                        _add_violation("INV-17", f"public_archive_combine_file_leak:{_pub_tar.name}:{_m.name}")
-                    elif _m_base in _inv17_split_jsonl:
-                        _ef = _pub_tf.extractfile(_m)
-                        _raw_blob = _ef.read() if _ef is not None else b""
-                        for _lno, _raw_ln in enumerate(_raw_blob.splitlines(), 1):
-                            _st = _raw_ln.strip()
-                            if not _st:
-                                continue
-                            try:
-                                _row_obj = json.loads(_st.decode("utf-8"))
-                            except Exception:
-                                _row_obj = None
-                            _reason = _inv17_row_leak_reason(_row_obj, _m_base)
-                            if _reason is not None:
-                                _add_violation("INV-17", f"public_archive_restricted_row_leak:{_pub_tar.name}:{_m.name}:{_lno}:{_reason}")
+            _members_map = _shared_tar_cache.get(_pub_tar)
+            if _members_map is None:
+                _members_map = {}
+                with _tarfile.open(_pub_tar, "r:gz") as _pub_tf:
+                    for _m in _pub_tf.getmembers():
+                        if not _m.isfile():
+                            continue
+                        _m_base_i = Path(_m.name).name.lower()
+                        if _m_base_i in _inv17_combine_files or _m_base_i in _inv17_split_jsonl or _m_base_i == "materialized_analytics_v1.json":
+                            _ef = _pub_tf.extractfile(_m)
+                            _members_map[_m.name] = _ef.read() if _ef is not None else b""
+                        else:
+                            _members_map[_m.name] = b""
+                _shared_tar_cache[_pub_tar] = _members_map
+            for _m_name, _raw_blob in _members_map.items():
+                _m_base = Path(_m_name).name.lower()
+                if _m_base in _inv17_combine_files:
+                    _add_violation("INV-17", f"public_archive_combine_file_leak:{_pub_tar.name}:{_m_name}")
+                elif _m_base == "materialized_analytics_v1.json":
+                    _mat_s = _raw_blob.decode("utf-8", errors="ignore")
+                    for _ck in ("wingspan_cm", "body_fat_pct", "standing_reach_cm", "internal_combine"):
+                        if _ck in _mat_s:
+                            _add_violation("INV-17", f"materialized_analytics_combine_leak:{_pub_tar.name}:{_ck}")
+                elif _m_base in _inv17_split_jsonl:
+                    for _lno, _raw_ln in enumerate(_raw_blob.splitlines(), 1):
+                        _st = _raw_ln.strip()
+                        if not _st:
+                            continue
+                        try:
+                            _row_obj = json.loads(_st.decode("utf-8"))
+                        except Exception:
+                            _row_obj = None
+                        _reason = _inv17_row_leak_reason(_row_obj, _m_base)
+                        if _reason is not None:
+                            _add_violation("INV-17", f"public_archive_restricted_row_leak:{_pub_tar.name}:{_m_name}:{_lno}:{_reason}")
     def _combine_num_re(val: float) -> re.Pattern[str]:
         if val == int(val):
             return re.compile(rf"(?<![0-9.]){re.escape(str(int(val)))}(?:\.0+)?(?![0-9.])")

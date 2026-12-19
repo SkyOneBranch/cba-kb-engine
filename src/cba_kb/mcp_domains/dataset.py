@@ -111,6 +111,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         raw_injury_availability_events: Optional[List[Dict[str, Any]]] = None,
         _has_v33_injury_extension: bool = False,
         _from_disk_cache: bool = False,
+        materialized_analytics: Optional[Dict[str, Any]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -218,6 +219,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         self.roster_change_events: List[Dict[str, Any]] = [dict(r) for r in (roster_change_events or ()) if isinstance(r, Mapping)]
         self._runtime_sqlite_path: Optional[Path] = None
         self._runtime_sqlite_sha256: Optional[str] = None
+        self.materialized_analytics: Optional[Dict[str, Any]] = (
+            dict(materialized_analytics) if isinstance(materialized_analytics, Mapping) else None
+        )
         self.club_season_standings = list(club_season_standings or [])
         self.club_honors = dict(club_honors or {})
         if demand_ledger_path is not None:
@@ -622,6 +626,11 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                     json.loads(files["canonical_facts.json"].decode("utf-8"))
                 )
                 if "canonical_facts.json" in files
+                else None
+            ),
+            materialized_analytics=(
+                json.loads(files["materialized_analytics_v1.json"].decode("utf-8"))
+                if "materialized_analytics_v1.json" in files
                 else None
             ),
         )

@@ -923,3 +923,5 @@ def validate_cross_repo_contract_v3_4(contract: Any) -> List[str]:
         if ac.get("anti_self_ingestion_markers") != ["DERIVED_BRIEFING_DO_NOT_INGEST", "cba_kb_generated_briefing"]:
             errors.append("anti_self_ingestion_markers mismatch")
     return errors
+
+from .contract_v35_validator import validate_cross_repo_contract_v3_5  # noqa: E402,F401

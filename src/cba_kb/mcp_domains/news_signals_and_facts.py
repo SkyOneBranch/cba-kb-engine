@@ -4,6 +4,7 @@ Pre-split from ``analytics_and_packs.py`` (ENG-282-E0) and re-exports multi-cont
 4-tier entity resolution, and ``resolve_assertions_for_dataset`` from ``team_names_and_resolution``.
 """
 from __future__ import annotations
+from .fact_unit_helpers import collect_active_roster_uids_for_side, is_active_player_for_injury_signal, mint_rebound_pair_and_signal_afus
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
@@ -110,11 +111,7 @@ def _make_count_unit(
 
 
 def build_game_atomic_fact_units(
-    match_header: Mapping[str, Any],
-    quarter_scores: Optional[Mapping[str, Any]],
-    team_totals: Optional[Mapping[str, Any]],
-    boxscore: Optional[Mapping[str, Any]],
-    team_names: Optional[Mapping[str, Any]] = None,
+    match_header: Mapping[str, Any], quarter_scores: Optional[Mapping[str, Any]], team_totals: Optional[Mapping[str, Any]], boxscore: Optional[Mapping[str, Any]], team_names: Optional[Mapping[str, Any]] = None, news_value_signals: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Deterministically mint entity-bound Chinese atomic fact units for a single game (0 != None)."""
     units: List[Dict[str, Any]] = []
@@ -171,12 +168,7 @@ def build_game_atomic_fact_units(
             b_pts = [_exact_int_or_none(r.get("pts") if "pts" in r else r.get("points")) for r in b_rows]
             if b_rows and all(v is not None for v in b_pts) and sum(int(v) for v in b_pts if v is not None) == side_sc:
                 synth_tt: Dict[str, Any] = {}
-                for tk_out, bk1, bk2 in (
-                    ("fgm", "fgm", "field_goals_made"), ("fga", "fga", "field_goals_attempted"),
-                    ("fg3m", "fg3m", "three_point_made"), ("fg3a", "fg3a", "three_point_attempted"),
-                    ("ftm", "ftm", "free_throws_made"), ("fta", "fta", "free_throws_attempted"),
-                    ("reb", "reb", "rebounds"), ("ast", "ast", "assists"), ("tov", "tov", "turnovers"),
-                ):
+                for tk_out, bk1, bk2 in (("fgm", "fgm", "field_goals_made"), ("fga", "fga", "field_goals_attempted"), ("fg3m", "fg3m", "three_point_made"), ("fg3a", "fg3a", "three_point_attempted"), ("ftm", "ftm", "free_throws_made"), ("fta", "fta", "free_throws_attempted"), ("reb", "reb", "rebounds"), ("oreb", "oreb", "offensive_rebounds"), ("dreb", "dreb", "defensive_rebounds"), ("ast", "ast", "assists"), ("tov", "tov", "turnovers")):
                     vals_k = [_exact_int_or_none(r.get(bk1) if bk1 in r else r.get(bk2)) for r in b_rows]
                     if all(v is not None for v in vals_k):
                         synth_tt[tk_out] = sum(int(v) for v in vals_k if v is not None)
@@ -190,7 +182,7 @@ def build_game_atomic_fact_units(
                 su = _make_shooting_unit(oid, tname, fam, lab, verb, tt.get(mk), tt.get(ak))
                 if su is not None:
                     units.append(su)
-            for fam, key_n, suf in (("team_rebounds", "reb", "篮板"), ("team_assists", "ast", "助攻"), ("team_turnovers", "tov", "失误")):
+            for fam, key_n, suf in (("team_rebounds", "reb", "篮板"), ("team_offensive_rebounds", "oreb", "前场篮板"), ("team_defensive_rebounds", "dreb", "后场篮板"), ("team_assists", "ast", "助攻"), ("team_turnovers", "tov", "失误")):
                 cu = _make_count_unit(oid, tname, fam, tt.get(key_n), suf)
                 if cu is not None:
                     units.append(cu)
@@ -227,6 +219,8 @@ def build_game_atomic_fact_units(
                 su = _make_shooting_unit(puid, pname, fam, lab, verb, m_v, a_v)
                 if su is not None:
                     units.append(su)
+
+    units.extend(mint_rebound_pair_and_signal_afus(h_oid=h_oid, a_oid=a_oid, h_name=h_name, a_name=a_name, team_totals=team_totals, news_value_signals=news_value_signals))
     return units
 
 
@@ -663,12 +657,14 @@ def compute_game_news_value_signals(
                 dataset, organization_id=side_oid, season=m_season or None,
                 as_of_ymd=t_date or None, match_results=all_matches, tier=tier,
             )
+            active_uids_side = collect_active_roster_uids_for_side(dataset, idx, side_oid, m_season)
+            p_by_uid = getattr(dataset, "persons_by_uid", None) or {}
             for ev in org_injs:
-                if str(ev.get("resolution_status") or "ACTIVE").upper() != "ACTIVE":
-                    continue
-                if str(ev.get("availability_code") or "").upper() == "RETURNED_TO_PLAY":
+                if str(ev.get("resolution_status") or "ACTIVE").upper() != "ACTIVE" or str(ev.get("availability_code") or "").upper() == "RETURNED_TO_PLAY":
                     continue
                 pu = str(ev.get("person_uid") or "").strip()
+                if not is_active_player_for_injury_signal(pu, p_by_uid, active_uids_side):
+                    continue
                 pnm = str(ev.get("player_name") or (dataset._person_display_name(pu) if pu and hasattr(dataset, "_person_display_name") else pu)).strip()
                 if pu and pu not in inj_eids:
                     inj_eids.append(pu)
@@ -678,6 +674,8 @@ def compute_game_news_value_signals(
                 })
             if hasattr(dataset, "_club_roster_uids") and hasattr(dataset, "_compute_person_form_and_injuries"):
                 for r_uid in dataset._club_roster_uids(side_oid, m_season or None):
+                    if not r_uid or not is_active_player_for_injury_signal(str(r_uid), p_by_uid, active_uids_side):
+                        continue
                     p_only_logs = [gl for _, _, gl in idx["logs_by_uid_season"].get((r_uid, m_season), ())]
                     raw_f, _ = dataset._compute_person_form_and_injuries(
                         r_uid, vis_logs=p_only_logs, season=m_season or None,

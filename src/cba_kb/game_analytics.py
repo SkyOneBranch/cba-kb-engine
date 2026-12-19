@@ -102,6 +102,12 @@ def _boxscore_entry(row: Mapping[str, Any]) -> Dict[str, Any]:
     ftm = _stat_num(dict(metrics), dict(row), "free_throws_made")
     fta = _stat_num(dict(metrics), dict(row), "free_throws_attempted")
     mins = _stat_num(dict(metrics), dict(row), "minutes_played")
+    oreb = _stat_num(dict(metrics), dict(row), "offensive_rebounds")
+    if oreb is None:
+        oreb = _stat_num(dict(metrics), dict(row), "oreb")
+    dreb = _stat_num(dict(metrics), dict(row), "defensive_rebounds")
+    if dreb is None:
+        dreb = _stat_num(dict(metrics), dict(row), "dreb")
     return {
         "person_uid": uid,
         "person_id": uid,
@@ -110,6 +116,8 @@ def _boxscore_entry(row: Mapping[str, Any]) -> Dict[str, Any]:
         "minutes": _num_val(mins),
         "pts": _num_val(pts),
         "reb": _num_val(reb),
+        "oreb": _num_val(oreb),
+        "dreb": _num_val(dreb),
         "ast": _num_val(ast),
         "stl": _num_val(stl),
         "blk": _num_val(blk),
@@ -161,7 +169,7 @@ def compute_boxscore_and_top_players(
 
 def _sum_team_box(entries: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {"logged_players": len(entries)}
-    for k in ("pts", "reb", "ast", "stl", "blk", "tov", "fg3m", "fg3a", "ftm", "fta"):
+    for k in ("pts", "reb", "oreb", "dreb", "ast", "stl", "blk", "tov", "fg3m", "fg3a", "ftm", "fta"):
         if not entries or any(not isinstance(e.get(k), (int, float)) for e in entries):
             out[k] = None
         else:

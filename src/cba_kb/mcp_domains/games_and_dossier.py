@@ -37,7 +37,7 @@ class _GamesAndDossierMixin:
     ) -> Dict[str, Any]:
         tier = auth_context.effective_tier
         mode = str(arguments.get("mode") or "").strip()
-        if mode not in ("season_stats", "game_logs", "matches", "standings"):
+        if mode not in ("season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders"):
             raise ValueError(f"Invalid mode: {mode!r}")
 
         applicable_domain = str(arguments.get("applicable_domain") or "").strip() or None
@@ -57,6 +57,40 @@ class _GamesAndDossierMixin:
             sea_s = str(sr.get("season") or "").strip()
             if oid_s and sea_s:
                 standings_by_org_season[(oid_s, sea_s)] = sr
+
+        if mode == "daily_slate":
+            from .thick_query_views import compute_daily_slate
+
+            return compute_daily_slate(
+                self,
+                active_on_date=active_on_date,
+                club=str(arguments.get("club") or "").strip() or None,
+                season=str(arguments.get("season") or "").strip() or None,
+                tier=tier,
+                standings_by_org_season=standings_by_org_season,
+            )
+
+        if mode == "team_leaders":
+            from .thick_query_views import compute_team_leaders
+
+            aro_raw = arguments.get("active_roster_only")
+            aro = True if aro_raw is None else bool(aro_raw)
+            mg_raw = arguments.get("min_games")
+            mg = int(mg_raw) if isinstance(mg_raw, int) and not isinstance(mg_raw, bool) else None
+            lim_raw = arguments.get("limit")
+            lim = int(lim_raw) if isinstance(lim_raw, int) and not isinstance(lim_raw, bool) else None
+            return compute_team_leaders(
+                self,
+                club=str(arguments.get("club") or "").strip(),
+                season=str(arguments.get("season") or "").strip() or None,
+                sort_by=str(arguments.get("sort_by") or "").strip() or None,
+                min_games=mg,
+                active_roster_only=aro,
+                limit=lim,
+                as_of=str(arguments.get("as_of") or "").strip() or None,
+                as_of_game=str(arguments.get("as_of_game") or "").strip() or None,
+                tier=tier,
+            )
 
         if mode == "standings":
             club_q = str(arguments.get("club") or "").strip()
@@ -148,6 +182,9 @@ class _GamesAndDossierMixin:
             season_q = str(arguments.get("season") or "").strip()
             match_type_q = str(arguments.get("match_type") or "").strip()
             status_q = str(arguments.get("status") or "").strip().upper()
+            scope_q = str(arguments.get("scope") or "").strip().lower()
+            if scope_q and scope_q not in ("all", "upcoming", "completed"):
+                raise ValueError(f"Invalid scope for matches: {scope_q!r}")
             date_from = str(arguments.get("date_from") or "").strip()
             date_to = str(arguments.get("date_to") or "").strip()
             limit = arguments.get("limit")
@@ -168,19 +205,28 @@ class _GamesAndDossierMixin:
                     continue
                 if match_type_q and str(mr.get("match_type") or "").strip() != match_type_q:
                     continue
-                if status_q and str(mr.get("status") or "").strip().upper() != status_q:
+                mr_status = str(mr.get("status") or "").strip().upper()
+                if status_q and mr_status != status_q:
+                    continue
+                if scope_q == "completed" and mr_status != "FINAL":
+                    continue
+                if scope_q == "upcoming" and mr_status == "FINAL":
                     continue
                 gdate = str(mr.get("game_date") or "").strip()
                 if date_from and gdate < date_from:
                     continue
                 if date_to and gdate > date_to:
                     continue
+                home_match = False
+                away_match = False
                 if club_q:
                     home_match = self._club_matches(mr.get("home_org_id") or mr.get("home_team"), club_q) or self._club_matches(mr.get("home_team"), club_q)
                     away_match = self._club_matches(mr.get("away_org_id") or mr.get("away_team"), club_q) or self._club_matches(mr.get("away_team"), club_q)
                     if not (home_match or away_match):
                         continue
                 row_copy = copy.deepcopy(dict(mr)) if tier_allows_internal(tier) else project_public_stat_row(mr)
+                if club_q:
+                    row_copy["home_away"] = "HOME" if home_match else ("AWAY" if away_match else None)
                 if str(row_copy.get("status") or "").strip().upper() == "FINAL":
                     mgid = str(row_copy.get("game_id") or "").strip()
                     row_copy["key_players"] = compute_match_key_players(
@@ -208,16 +254,24 @@ class _GamesAndDossierMixin:
                 row_copy["source_badge"] = "[A·CBA官方数据]"
                 row_copy["epistemic_status"] = "CANONICAL_FACT"
                 matched.append(row_copy)
+            summary_m = {
+                "total_games": len(matched),
+                "completed_games": sum(1 for r in matched if str(r.get("status") or "").strip().upper() == "FINAL"),
+                "upcoming_games": sum(1 for r in matched if str(r.get("status") or "").strip().upper() != "FINAL"),
+            }
+            sort_desc = not (scope_q == "upcoming" or (not scope_q and status_q == "SCHEDULED"))
             matched.sort(
                 key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")),
-                reverse=(status_q != "SCHEDULED"),
+                reverse=sort_desc,
             )
             if isinstance(limit, int) and limit > 0:
                 matched = matched[:limit]
             res_m = {
                 "status": "FOUND" if matched else "NOT_FOUND",
                 "mode": "matches",
+                "scope": scope_q or ("completed" if status_q == "FINAL" else ("upcoming" if status_q == "SCHEDULED" else "all")),
                 "count": len(matched),
+                "summary": summary_m,
                 "matches": matched,
                 "records": matched,
                 "effective_tier": tier,
@@ -687,9 +741,6 @@ class _GamesAndDossierMixin:
             ) if away_oid else None,
         }
 
-        atomic_units = build_game_atomic_fact_units(
-            match_header, norm_qs, analytics["team_totals"], analytics["boxscore"], team_names_ctx,
-        )
         nv_score, nv_signals, q_inflections = compute_game_news_value_signals(
             self,
             target_match=target_match,
@@ -702,6 +753,10 @@ class _GamesAndDossierMixin:
             visible_logs=visible_logs,
             visible_season_stats=visible_season_stats,
             tier=effective_auth_tier,
+        )
+        atomic_units = build_game_atomic_fact_units(
+            match_header, norm_qs, analytics["team_totals"], analytics["boxscore"], team_names_ctx,
+            news_value_signals=nv_signals,
         )
 
         linked_items = []

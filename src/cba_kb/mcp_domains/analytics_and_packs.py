@@ -254,6 +254,12 @@ class _AnalyticsAndPacksMixin:
             oid = self._resolve_org_id_for_analytics(str(club_arg))
             if not oid:
                 raise ValueError("ORGANIZATION_NOT_FOUND")
+            if as_of is None and as_of_game is None and window_games == 5 and tier == "public":
+                mat_pf = (getattr(self, "materialized_analytics", None) or {}).get("player_form")
+                if isinstance(mat_pf, Mapping):
+                    pf_key = f"{oid}|{str(season or '').strip()}"
+                    if pf_key in mat_pf:
+                        return copy.deepcopy(mat_pf[pf_key])
             players: List[Dict[str, Any]] = []
             all_flags: List[Dict[str, Any]] = []
             eff_as_of = as_of or (as_of_game[0] if as_of_game else None)
@@ -305,6 +311,12 @@ class _AnalyticsAndPacksMixin:
         season = args.get("season")
         as_of = args.get("as_of")
         as_of_game = self._resolve_as_of_game(args.get("as_of_game"))
+        if as_of is None and as_of_game is None and tier == "public":
+            mat_tp = (getattr(self, "materialized_analytics", None) or {}).get("team_profile")
+            if isinstance(mat_tp, Mapping):
+                tp_key = f"{oid}|{str(season or '').strip()}"
+                if tp_key in mat_tp:
+                    return copy.deepcopy(mat_tp[tp_key])
         vis_logs = self._visible_game_logs(tier)
 
         profile = compute_team_profile(
@@ -349,6 +361,8 @@ class _AnalyticsAndPacksMixin:
                 "net_rtg_est": profile.get("net_rtg_est"),
             },
         )
+        if isinstance(profile.get("record"), Mapping) and "games_played" in profile["record"]:
+            profile.setdefault("games_played", profile["record"]["games_played"])
         profile["club"] = oid
         profile["team_name"] = team_name
         profile["team_names"] = build_team_names_context(self, oid, season=season)

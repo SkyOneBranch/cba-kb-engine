@@ -164,8 +164,8 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["season_stats", "game_logs", "matches", "standings"],
-                    "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）、matches（场次赛果与赛程）或 standings（俱乐部积分榜）。",
+                    "enum": ["season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders"],
+                    "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）、matches（场次赛果与赛程）、standings（俱乐部积分榜）、daily_slate（指定比赛日全量盘面）或 team_leaders（球队在册球员多指标榜单）。",
                 },
                 "person_uid": {
                     "type": "string",
@@ -190,6 +190,19 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "status": {
                     "type": "string",
                     "description": "按比赛状态筛选（matches 模式），例如 FINAL / SCHEDULED / POSTPONED。",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["all", "upcoming", "completed"],
+                    "description": "按赛程范围筛选（matches 模式）：all（全部）、upcoming（未赛，按日期升序）或 completed（已赛，按日期降序）。",
+                },
+                "active_roster_only": {
+                    "type": "boolean",
+                    "description": "team_leaders 模式下是否严格仅含本季在册球员（默认 true，自动剔除历史离队旧将）。",
+                },
+                "min_games": {
+                    "type": "integer",
+                    "description": "team_leaders 模式下最低出场门槛（未指定时自动按球队已完赛场次动态取值：>=5场取3，否则取1）。",
                 },
                 "applicable_domain": {
                     "type": "string",
@@ -225,7 +238,7 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 },
                 "sort_by": {
                     "type": "string",
-                    "enum": ["game_date", "points", "rebounds", "assists", "season"],
+                    "enum": ["game_date", "season", "minutes", "points", "rebounds", "assists", "steals", "blocks", "tpm", "ts_pct", "efg_pct"],
                     "description": "排序字段。",
                 },
                 "limit": {

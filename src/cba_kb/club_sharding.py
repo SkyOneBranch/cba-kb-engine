@@ -317,7 +317,7 @@ def _is_forbidden_shard_member(rel_path: str) -> bool:
 
 def _write_deterministic_tar_gz(dest_path: Path, members: Sequence[Tuple[str, bytes]]) -> str:
     buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
             for rel, data in sorted(members, key=lambda x: x[0]):
                 ti = tarfile.TarInfo(name=rel)
