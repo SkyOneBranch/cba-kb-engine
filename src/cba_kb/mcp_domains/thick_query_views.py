@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import copy
 from collections import defaultdict
+from datetime import date as _date
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from ..known_time import parse_as_of
 
 from ..evidence_search import extract_standing_fields, format_standing_brief
 from ..game_analytics import compute_boxscore_and_top_players, compute_game_team_totals
@@ -140,19 +143,106 @@ def _resolve_club_org_id(dataset: Any, club_q: str, team_lookup: Mapping[str, st
     return ""
 
 
+_INACTIVE_ROSTER_STATUSES = frozenset({
+    "CANCELLED", "CANCELED", "DELETED", "TERMINATED", "WAIVED", "RELEASED", "INACTIVE", "EXPIRED",
+})
+_CANCELLED_MATCH_STATUSES = frozenset({"CANCELLED", "CANCELED", "VOID", "FORFEITED_CANCELLED"})
+
+
+def _validate_iso_date_arg(val: Any, field_name: str) -> str:
+    """Validate optional ISO YYYY-MM-DD date string strictly (fail-closed)."""
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise ValueError(f"Invalid {field_name}: expected YYYY-MM-DD string, got {val!r}")
+    s = val.strip()
+    if not s:
+        return ""
+    if len(s) != 10:
+        raise ValueError(f"Invalid {field_name}: expected YYYY-MM-DD, got {val!r}")
+    try:
+        _date.fromisoformat(s)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field_name}: {val!r}") from exc
+    return s
+
+
+def _resolve_strict_cutoff_tuple(
+    dataset: Any,
+    as_of: Any,
+    as_of_game: Any,
+    visible_matches: Sequence[Mapping[str, Any]],
+) -> Optional[Tuple[str, str]]:
+    """Validate as_of & as_of_game strictly and return the stricter (earlier) causal cutoff tuple."""
+    as_of_ymd: Optional[str] = None
+    if as_of is not None:
+        if not isinstance(as_of, str) or not as_of.strip():
+            raise ValueError(f"INVALID_AS_OF: {as_of!r}")
+        as_of_ymd = parse_as_of(as_of).label[:10]
+
+    game_tuple: Optional[Tuple[str, str]] = None
+    if as_of_game is not None:
+        if not isinstance(as_of_game, str) or not as_of_game.strip():
+            raise ValueError(f"INVALID_AS_OF_GAME: {as_of_game!r}")
+        gid = as_of_game.strip()
+        if hasattr(dataset, "_resolve_as_of_game"):
+            game_tuple = dataset._resolve_as_of_game(gid)
+        else:
+            for mr in visible_matches:
+                if str(mr.get("game_id") or "").strip() == gid:
+                    game_tuple = (str(mr.get("game_date") or "").strip()[:10], gid)
+                    break
+            if game_tuple is None:
+                raise ValueError(f"AS_OF_GAME_NOT_FOUND: {gid}")
+
+    ds_cutoff = getattr(dataset, "_cutoff", None)
+    ds_ymd = str(getattr(ds_cutoff, "label", "") or "")[:10] if ds_cutoff is not None else None
+    ds_game = getattr(dataset, "_as_of_game_cutoff", None)
+
+    cands: List[Tuple[str, str]] = []
+    if as_of_ymd:
+        cands.append((as_of_ymd, "\uffff"))
+    if game_tuple:
+        cands.append(game_tuple)
+    if ds_ymd and len(ds_ymd) == 10:
+        cands.append((ds_ymd, "\uffff"))
+    if isinstance(ds_game, tuple) and len(ds_game) == 2:
+        cands.append(ds_game)
+    return min(cands) if cands else None
+
+
+def _row_within_validity_window(row: Mapping[str, Any], ref_date: Optional[str]) -> bool:
+    st = str(row.get("status_code") or row.get("registration_status") or row.get("status") or "").strip().upper()
+    if st in _INACTIVE_ROSTER_STATUSES:
+        return False
+    if ref_date and len(ref_date) == 10:
+        ef = str(row.get("effective_from") or row.get("effective_at") or "").strip()[:10]
+        et = str(row.get("effective_to") or row.get("valid_to") or "").strip()[:10]
+        if ef and len(ef) == 10 and ef > ref_date:
+            return False
+        if et and len(et) == 10 and et < ref_date:
+            return False
+    return True
+
+
 def _active_roster_player_uids(
     dataset: Any,
     org_id: str,
     season: str,
     visible_logs: Sequence[Mapping[str, Any]],
     team_lookup: Mapping[str, str],
+    *,
+    ref_date: Optional[str] = None,
 ) -> Set[str]:
-    """Return active current-season player UIDs for (org_id, season), excluding coaches & retired."""
+    """Return active current-season player UIDs for (org_id, season), excluding coaches, retired & expired."""
     p_by_uid = getattr(dataset, "by_person_uid", None) or getattr(dataset, "_person_by_uid", None) or {}
     uids: Set[str] = set()
 
     def _is_player(uid: str) -> bool:
-        if not uid or uid.startswith("PERS-HIST-"):
+        if not uid:
+            return False
+        u_up = uid.upper()
+        if u_up.startswith(("PERS-HIST-", "PERS-GRASS-", "PERS-COACH-", "PERS-STAFF-")):
             return False
         prec = p_by_uid.get(uid)
         if isinstance(prec, Mapping):
@@ -165,10 +255,21 @@ def _active_roster_player_uids(
                 return False
             if proles and "PLAYER" not in proles:
                 return False
+            tenures = prec.get("role_tenures")
+            if isinstance(tenures, list) and tenures and season:
+                season_roles = {
+                    str(rt.get("role") or "").strip().upper()
+                    for rt in tenures
+                    if isinstance(rt, Mapping)
+                    and str(rt.get("season") or "").strip() == season
+                    and _row_within_validity_window(rt, ref_date)
+                }
+                if season_roles and "PLAYER" not in season_roles and season_roles & _NON_PLAYER_ROLES:
+                    return False
         return True
 
     for mr in getattr(dataset, "master_rows", ()) or ():
-        if not isinstance(mr, Mapping):
+        if not isinstance(mr, Mapping) or not _row_within_validity_window(mr, ref_date):
             continue
         if str(mr.get("organization_id") or "").strip().upper() == org_id and (
             not season or str(mr.get("season") or "").strip() == season
@@ -178,7 +279,7 @@ def _active_roster_player_uids(
                 uids.add(u)
 
     for fr in getattr(dataset, "foreign_rows", ()) or ():
-        if not isinstance(fr, Mapping):
+        if not isinstance(fr, Mapping) or not _row_within_validity_window(fr, ref_date):
             continue
         f_oid = resolve_team_org_id(
             fr.get("organization_id"), fr.get("club"), fr.get("team"), resolver=team_lookup
@@ -217,46 +318,36 @@ def compute_daily_slate(
     bypass_materialized: bool = False,
 ) -> Dict[str, Any]:
     """Build daily_slate view for a date or inclusive [date_from, date_to] range."""
-    is_historical = bool(
-        bypass_materialized
-        or getattr(dataset, "_cutoff", None) is not None
-        or (as_of and str(as_of).strip())
-        or (as_of_game and str(as_of_game).strip())
-    )
     visible_matches = [
         mr for mr in (getattr(dataset, "match_results", ()) or ())
         if isinstance(mr, Mapping) and stat_visible_to_tier(mr, tier)
     ]
-    cutoff_tuple: Optional[Tuple[str, str]] = None
-    as_of_g = str(as_of_game or "").strip() or None
-    as_of_s = str(as_of or "").strip()[:10] or None
-    if as_of_g:
-        if hasattr(dataset, "_resolve_as_of_game"):
-            cutoff_tuple = dataset._resolve_as_of_game(as_of_g)
-        else:
-            for mr in visible_matches:
-                if str(mr.get("game_id") or "").strip() == as_of_g:
-                    cutoff_tuple = (str(mr.get("game_date") or "").strip()[:10], as_of_g)
-                    break
-            if cutoff_tuple is None:
-                raise ValueError(f"AS_OF_GAME_NOT_FOUND: {as_of_g}")
-    elif as_of_s:
-        cutoff_tuple = (as_of_s, "\uffff")
+    cutoff_tuple = _resolve_strict_cutoff_tuple(dataset, as_of, as_of_game, visible_matches)
+    is_historical = bool(bypass_materialized or cutoff_tuple is not None)
 
     if cutoff_tuple is not None:
+        cutoff_ymd = cutoff_tuple[0]
         visible_matches = [
             mr for mr in visible_matches
             if (str(mr.get("game_date") or "").strip()[:10], str(mr.get("game_id") or "").strip()) <= cutoff_tuple
         ]
+        # Causally filter standings_by_org_season as well (defense-in-depth for direct calls)
+        standings_by_org_season = {
+            k: sr for k, sr in standings_by_org_season.items()
+            if all(
+                not (sr.get(tk) and len(str(sr.get(tk)).strip()) >= 10 and str(sr.get(tk)).strip()[:10] > cutoff_ymd)
+                for tk in ("known_time", "published_at", "captured_at", "as_of_date", "observed_until")
+            )
+        }
 
     season_q = str(season or "").strip()
     club_q = str(club or "").strip()
-    d_from = str(date_from or "").strip()[:10]
-    d_to = str(date_to or "").strip()[:10]
+    d_from = _validate_iso_date_arg(date_from, "date_from")
+    d_to = _validate_iso_date_arg(date_to, "date_to")
     if d_from and d_to and d_from > d_to:
         raise ValueError(f"Invalid date range for daily_slate: date_from={d_from!r} > date_to={d_to!r}")
 
-    a_date = str(active_on_date or "").strip()[:10]
+    a_date = _validate_iso_date_arg(active_on_date, "active_on_date")
     is_range_mode = bool((d_from or d_to) and not a_date)
     if a_date:
         target_date = a_date
@@ -296,6 +387,13 @@ def compute_daily_slate(
     visible_season_stats = [
         s for s in (getattr(dataset, "season_stats", ()) or ())
         if isinstance(s, Mapping) and stat_visible_to_tier(s, tier)
+        and (
+            cutoff_tuple is None
+            or all(
+                not (s.get(tk) and len(str(s.get(tk)).strip()) >= 10 and str(s.get(tk)).strip()[:10] > cutoff_tuple[0])
+                for tk in ("known_time", "published_at", "captured_at", "as_of_date")
+            )
+        )
     ]
     logs_by_gid: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
     for g in visible_logs:
@@ -328,6 +426,8 @@ def compute_daily_slate(
 
         gid = str(mr.get("game_id") or "").strip()
         status = str(mr.get("status") or "").strip().upper()
+        if status in _CANCELLED_MATCH_STATUSES:
+            continue
         st_rows_all = list(standings_by_org_season.values())
         team_names_ctx = {
             "home": build_team_names_context(
@@ -518,11 +618,14 @@ def compute_team_leaders(
     as_of_game: Optional[str],
     tier: str,
     bypass_materialized: bool = False,
+    _unbounded_materialization: bool = False,
 ) -> Dict[str, Any]:
     """Compute club leaderboard with active-roster filter, dynamic min_games & multi-metric sorting."""
     sort_key = str(sort_by or "minutes").strip().lower()
     if sort_key not in TEAM_LEADER_SORT_FIELDS:
         raise ValueError(f"Invalid sort_by for team_leaders: {sort_key!r}")
+    if not isinstance(active_roster_only, bool):
+        raise ValueError(f"Invalid active_roster_only for team_leaders: {active_roster_only!r}")
 
     team_lookup = build_team_org_resolver(getattr(dataset, "organizations", ()) or ())
     org_id = _resolve_club_org_id(dataset, club, team_lookup)
@@ -531,18 +634,18 @@ def compute_team_leaders(
         if isinstance(mr, Mapping) and stat_visible_to_tier(mr, tier)
     ]
     target_season = str(season or "").strip() or _default_target_season(dataset, visible_matches)
-    as_of_s = str(as_of or "").strip()[:10] or None
-    as_of_g = str(as_of_game or "").strip() or None
+    cutoff_tuple = _resolve_strict_cutoff_tuple(dataset, as_of, as_of_game, visible_matches)
 
-    eff_limit = 10 if limit is None else int(limit)
-    if eff_limit < 1:
-        raise ValueError(f"Invalid limit for team_leaders: {limit!r}")
-    is_historical = bool(
-        bypass_materialized
-        or getattr(dataset, "_cutoff", None) is not None
-        or as_of_s is not None
-        or as_of_g is not None
-    )
+    if _unbounded_materialization:
+        eff_limit: Optional[int] = None
+    else:
+        if limit is None:
+            eff_limit = 10
+        elif isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= 200:
+            eff_limit = int(limit)
+        else:
+            raise ValueError(f"Invalid limit for team_leaders (must be 1..200): {limit!r}")
+    is_historical = bool(bypass_materialized or cutoff_tuple is not None)
 
     # Materialized fast path (unfiltered, strictly non-historical, default active_roster_only & min_games)
     if (
@@ -561,7 +664,8 @@ def compute_team_leaders(
                 cached = copy.deepcopy(tl_map[hit_key])
                 rows = list(cached.get("leaders") or [])
                 rows.sort(key=lambda r: _leader_sort_key(r, sort_key))
-                rows = rows[:eff_limit]
+                if eff_limit is not None:
+                    rows = rows[:eff_limit]
                 for idx, r in enumerate(rows, start=1):
                     r["rank"] = idx
                 tname = str(cached.get("club_name") or org_id)
@@ -594,20 +698,7 @@ def compute_team_leaders(
             "effective_tier": tier,
         }, tier)
 
-    # Causal horizon cutoff (fail-closed on unknown as_of_game)
-    cutoff_tuple: Optional[Tuple[str, str]] = None
-    if as_of_g:
-        if hasattr(dataset, "_resolve_as_of_game"):
-            cutoff_tuple = dataset._resolve_as_of_game(as_of_g)
-        else:
-            for mr in visible_matches:
-                if str(mr.get("game_id") or "").strip() == as_of_g:
-                    cutoff_tuple = (str(mr.get("game_date") or "").strip()[:10], as_of_g)
-                    break
-            if cutoff_tuple is None:
-                raise ValueError(f"AS_OF_GAME_NOT_FOUND: {as_of_g}")
-    elif as_of_s:
-        cutoff_tuple = (as_of_s, "\uffff")
+    # Causal horizon cutoff already validated & resolved above
 
     def _within_cutoff(gdate: str, gid: str) -> bool:
         if cutoff_tuple is None:
@@ -640,7 +731,14 @@ def compute_team_leaders(
 
     active_uids: Optional[Set[str]] = None
     if active_roster_only:
-        active_uids = _active_roster_player_uids(dataset, org_id, target_season, visible_logs, team_lookup)
+        active_uids = _active_roster_player_uids(
+            dataset,
+            org_id,
+            target_season,
+            visible_logs,
+            team_lookup,
+            ref_date=cutoff_tuple[0] if cutoff_tuple is not None else None,
+        )
 
     # Aggregate stats per player (Unknown != 0; exclude explicit DNP rows)
     agg: Dict[str, Dict[str, Any]] = {}
@@ -684,6 +782,14 @@ def compute_team_leaders(
                 "gids": set(),
                 "sums": {dst: 0.0 for dst, _ in _STAT_KEY_MAP},
                 "counts": {dst: 0 for dst, _ in _STAT_KEY_MAP},
+                "efg_fgm": 0.0,
+                "efg_tpm": 0.0,
+                "efg_fga": 0.0,
+                "efg_n": 0,
+                "ts_pts": 0.0,
+                "ts_fga": 0.0,
+                "ts_fta": 0.0,
+                "ts_n": 0,
             }
             agg[uid] = rec
         if gid:
@@ -693,11 +799,24 @@ def compute_team_leaders(
         else:
             rec["gids"].add(f"_anon_{len(rec['gids'])}")
 
+        row_vals: Dict[str, Optional[float]] = {}
         for dst, key in _STAT_KEY_MAP:
             v = _stat_num(md, rd, key)
+            row_vals[dst] = float(v) if v is not None else None
             if v is not None:
                 rec["sums"][dst] += float(v)
                 rec["counts"][dst] += 1
+        # Joint-component accumulation for advanced ratios (Unknown != 0; Q2-05)
+        if row_vals["fgm"] is not None and row_vals["tpm"] is not None and row_vals["fga"] is not None:
+            rec["efg_fgm"] += row_vals["fgm"]
+            rec["efg_tpm"] += row_vals["tpm"]
+            rec["efg_fga"] += row_vals["fga"]
+            rec["efg_n"] += 1
+        if row_vals["points"] is not None and row_vals["fga"] is not None and row_vals["fta"] is not None:
+            rec["ts_pts"] += row_vals["points"]
+            rec["ts_fga"] += row_vals["fga"]
+            rec["ts_fta"] += row_vals["fta"]
+            rec["ts_n"] += 1
 
     leaders: List[Dict[str, Any]] = []
     for uid, rec in agg.items():
@@ -713,17 +832,15 @@ def compute_team_leaders(
         def _tot_int(k: str) -> Optional[int]:
             return int(round(sums[k])) if cnts[k] > 0 else None
 
-        fga = sums["fga"] if cnts["fga"] > 0 else 0.0
-        fta = sums["fta"] if cnts["fta"] > 0 else 0.0
-        ts_den = 2.0 * (fga + 0.44 * fta)
         efg_pct = (
-            round((sums["fgm"] + 0.5 * sums["tpm"]) / fga, 3)
-            if cnts["fga"] > 0 and cnts["fgm"] > 0 and fga > 0
+            round((rec["efg_fgm"] + 0.5 * rec["efg_tpm"]) / rec["efg_fga"], 3)
+            if rec["efg_n"] > 0 and rec["efg_fga"] > 0
             else None
         )
+        ts_den = 2.0 * (rec["ts_fga"] + 0.44 * rec["ts_fta"])
         ts_pct = (
-            round(sums["points"] / ts_den, 3)
-            if cnts["points"] > 0 and (cnts["fga"] > 0 or cnts["fta"] > 0) and ts_den > 0
+            round(rec["ts_pts"] / ts_den, 3)
+            if rec["ts_n"] > 0 and ts_den > 0
             else None
         )
         leaders.append({
@@ -759,7 +876,8 @@ def compute_team_leaders(
         })
 
     leaders.sort(key=lambda r: _leader_sort_key(r, sort_key))
-    leaders = leaders[:eff_limit]
+    if eff_limit is not None:
+        leaders = leaders[:eff_limit]
     for idx, r in enumerate(leaders, start=1):
         r["rank"] = idx
 

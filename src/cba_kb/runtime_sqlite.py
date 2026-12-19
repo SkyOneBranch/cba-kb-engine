@@ -84,9 +84,10 @@ def build_runtime_sqlite_index(
     _cleanup_sqlite_sidecars(tmp_path)
 
     use_fts5 = _has_sqlite_fts5()
-    conn = sqlite3.connect(str(tmp_path))
-    build_ok = False
+    conn: Optional[sqlite3.Connection] = None
+    replaced = False
     try:
+        conn = sqlite3.connect(str(tmp_path))
         conn.execute("PRAGMA journal_mode=MEMORY;")
         conn.execute("PRAGMA synchronous=OFF;")
         conn.execute("PRAGMA temp_store=MEMORY;")
@@ -472,21 +473,29 @@ def build_runtime_sqlite_index(
         conn.execute("PRAGMA synchronous=FULL;")
         conn.execute("VACUUM;")
         conn.commit()
-        build_ok = True
-    finally:
+        integrity_rows = conn.execute("PRAGMA integrity_check;").fetchall()
+        if integrity_rows != [("ok",)]:
+            raise RuntimeError(f"RUNTIME_SQLITE_INTEGRITY_CHECK_FAILED: {integrity_rows!r}")
         conn.close()
-        if not build_ok:
+        conn = None
+        _cleanup_sqlite_sidecars(tmp_path)
+        sha256_hex = _sha256_file(tmp_path)
+        os.replace(str(tmp_path), str(db_path))
+        replaced = True
+        _cleanup_sqlite_sidecars(db_path)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if not replaced:
             if tmp_path.exists() or tmp_path.is_symlink():
                 try:
                     tmp_path.unlink()
                 except OSError:
                     pass
             _cleanup_sqlite_sidecars(tmp_path)
-
-    _cleanup_sqlite_sidecars(tmp_path)
-    sha256_hex = _sha256_file(tmp_path)
-    os.replace(str(tmp_path), str(db_path))
-    _cleanup_sqlite_sidecars(db_path)
     return {
         "filename": RUNTIME_SQLITE_FILENAME,
         "runtime_index_sha256": sha256_hex,

@@ -825,36 +825,39 @@ def compute_game_news_value_signals(
                 })
 
     if hs is not None and aws is not None:
+        e_keys = idx["extreme_keys_by_season"].get(m_season) or ()
+        e_vals = idx["extreme_vals_by_season"].get(m_season) or ()
+        pos_e = bisect_right(e_keys, causal_tuple) if e_keys else 0
         ext_hit = idx["extreme_by_game"].get((m_season, gid))
         if ext_hit is not None and (not t_date or ext_hit[0] == t_date):
             c_cnt, min_sc, max_sc, max_margin = ext_hit[1], ext_hit[2], ext_hit[3], ext_hit[4]
+        elif pos_e > 0:
+            c_cnt, min_sc, max_sc, max_margin = e_vals[pos_e - 1]
         else:
-            e_keys = idx["extreme_keys_by_season"].get(m_season) or ()
-            pos_e = bisect_right(e_keys, causal_tuple) if e_keys else 0
-            if pos_e > 0:
-                c_cnt, min_sc, max_sc, max_margin = idx["extreme_vals_by_season"][m_season][pos_e - 1]
-            else:
-                c_cnt, min_sc, max_sc, max_margin = 0, hs, aws, abs(hs - aws)
+            c_cnt, min_sc, max_sc, max_margin = 0, hs, aws, abs(hs - aws)
+        prev_min_sc = e_vals[pos_e - 2][1] if pos_e >= 2 and len(e_vals) >= pos_e else None
+        prev_max_sc = e_vals[pos_e - 2][2] if pos_e >= 2 and len(e_vals) >= pos_e else None
+        prev_max_margin = e_vals[pos_e - 2][3] if pos_e >= 2 and len(e_vals) >= pos_e else None
         if c_cnt >= 2:
             for side_oid, side_nm, sc in ((h_oid, h_disp, hs), (a_oid, a_disp, aws)):
                 if sc == min_sc and sc <= 75:
                     signals.append({
                         "code": "SEASON_RECORD_EXTREME", "weight": 30, "entity_ids": [side_oid] if side_oid else [],
                         "summary_zh": f"{side_nm}全场仅得{sc}分，创{m_season}赛季全联盟单场最低得分纪录",
-                        "details": {"extreme_kind": "TEAM_SEASON_LOW_SCORE", "value": sc, "season": m_season},
+                        "details": {"extreme_kind": "TEAM_SEASON_LOW_SCORE", "value": sc, "previous_extreme": prev_min_sc, "season": m_season},
                     })
                 elif sc == max_sc and sc >= 130:
                     signals.append({
                         "code": "SEASON_RECORD_EXTREME", "weight": 26, "entity_ids": [side_oid] if side_oid else [],
                         "summary_zh": f"{side_nm}全场轰下{sc}分，创{m_season}赛季全联盟单场最高得分纪录",
-                        "details": {"extreme_kind": "TEAM_SEASON_HIGH_SCORE", "value": sc, "season": m_season},
+                        "details": {"extreme_kind": "TEAM_SEASON_HIGH_SCORE", "value": sc, "previous_extreme": prev_max_sc, "season": m_season},
                     })
             if abs(hs - aws) == max_margin and abs(hs - aws) >= 30:
                 w_oid, w_nm = (h_oid, h_disp) if hs > aws else (a_oid, a_disp)
                 signals.append({
                     "code": "SEASON_RECORD_EXTREME", "weight": 24, "entity_ids": [w_oid] if w_oid else [],
                     "summary_zh": f"{w_nm}单场净胜{abs(hs - aws)}分，创{m_season}赛季全联盟最大分差纪录",
-                    "details": {"extreme_kind": "SEASON_MAX_MARGIN", "value": abs(hs - aws), "season": m_season},
+                    "details": {"extreme_kind": "SEASON_MAX_MARGIN", "value": abs(hs - aws), "previous_extreme": prev_max_margin, "season": m_season},
                 })
 
     if hs is not None and aws is not None and hs != aws:

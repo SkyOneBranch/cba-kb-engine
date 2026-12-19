@@ -94,6 +94,7 @@ def mint_rebound_pair_and_signal_afus(
                 })
         elif scode == "SEASON_RECORD_EXTREME":
             val = _exact_int_or_none(det.get("value"))
+            prev_ext = _exact_int_or_none(det.get("previous_extreme"))
             extreme_kind = str(det.get("extreme_kind") or "").strip().upper()
             season_s = str(det.get("season") or "").strip()
             eids = sig.get("entity_ids") if isinstance(sig.get("entity_ids"), list) else []
@@ -103,7 +104,7 @@ def mint_rebound_pair_and_signal_afus(
                 ename = h_name if eid == h_oid else (a_name if eid == a_oid else eid)
                 if extreme_kind == "SEASON_MAX_MARGIN":
                     m_fam = "season_record_extreme_margin"
-                    unit_zh = "分差"
+                    unit_zh: Optional[str] = "分差"
                     canon = summ or f"{ename}单场净胜{val}分，创{season_s}赛季最大分差纪录"
                     variants = [v for v in (summ, f"{ename}净胜{val}分", f"分差{val}分", f"最大分差{val}分") if v]
                 elif extreme_kind == "TEAM_SEASON_HIGH_SCORE":
@@ -118,9 +119,9 @@ def mint_rebound_pair_and_signal_afus(
                     variants = [v for v in (summ, f"{ename}仅得{val}分", f"全联盟单场最低{val}分") if v]
                 else:
                     m_fam = f"season_record_extreme_{extreme_kind.lower()}" if extreme_kind else "season_record_extreme"
-                    unit_zh = "分"
-                    canon = summ or f"{ename}创赛季纪录{val}{unit_zh}"
-                    variants = [v for v in (summ, f"{ename}{val}{unit_zh}") if v]
+                    unit_zh = None
+                    canon = summ or f"{ename}创赛季纪录({val})"
+                    variants = [v for v in (summ,) if v] or [canon]
                 units.append({
                     "entity_id": eid,
                     "entity_name": ename,
@@ -128,6 +129,7 @@ def mint_rebound_pair_and_signal_afus(
                     "extreme_kind": extreme_kind or None,
                     "season": season_s or None,
                     "unit_zh": unit_zh,
+                    "previous_extreme": prev_ext,
                     "canonical_phrase_zh": canon,
                     "accepted_variants_zh": list(dict.fromkeys(variants)),
                     "numbers": [val],
@@ -145,11 +147,13 @@ def collect_active_roster_uids_for_side(
     if not m_season or dataset is None:
         return None
     s_uids: Set[str] = set()
+    _inactive_st = frozenset({"CANCELLED", "CANCELED", "DELETED", "TERMINATED", "WAIVED", "RELEASED", "INACTIVE", "EXPIRED"})
     for mr_r in getattr(dataset, "master_rows", ()) or ():
         if (
             isinstance(mr_r, Mapping)
             and str(mr_r.get("organization_id") or "").strip() == side_oid
             and str(mr_r.get("season") or "").strip() == m_season
+            and str(mr_r.get("status_code") or mr_r.get("registration_status") or "").strip().upper() not in _inactive_st
         ):
             u_m = str(mr_r.get("person_uid") or "").strip()
             if u_m:
@@ -159,6 +163,7 @@ def collect_active_roster_uids_for_side(
             isinstance(fr_r, Mapping)
             and str(fr_r.get("organization_id") or "").strip() == side_oid
             and str(fr_r.get("season") or "").strip() == m_season
+            and str(fr_r.get("status_code") or fr_r.get("registration_status") or "").strip().upper() not in _inactive_st
         ):
             u_f = str(fr_r.get("person_uid") or "").strip()
             if u_f:
@@ -178,7 +183,7 @@ def is_active_player_for_injury_signal(
     """Return True iff person_uid is an active roster player (excluding coaches & retired players)."""
     if not pu:
         return True
-    if pu.startswith("PERS-HIST-"):
+    if pu.upper().startswith(("PERS-HIST-", "PERS-GRASS-", "PERS-COACH-", "PERS-STAFF-")):
         return False
     prec = p_by_uid.get(pu)
     if isinstance(prec, Mapping):

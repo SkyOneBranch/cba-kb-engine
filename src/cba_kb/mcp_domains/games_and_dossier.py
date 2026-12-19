@@ -61,20 +61,24 @@ class _GamesAndDossierMixin:
         if mode == "daily_slate":
             from .thick_query_views import compute_daily_slate
 
-            as_of_arg = str(arguments.get("as_of") or "").strip() or None
-            as_of_game_arg = str(arguments.get("as_of_game") or "").strip() or None
+            as_of_raw = arguments.get("as_of")
+            as_of_game_raw = arguments.get("as_of_game")
             return compute_daily_slate(
                 self,
-                active_on_date=active_on_date,
-                date_from=str(arguments.get("date_from") or "").strip() or None,
-                date_to=str(arguments.get("date_to") or "").strip() or None,
+                active_on_date=arguments.get("active_on_date"),
+                date_from=arguments.get("date_from"),
+                date_to=arguments.get("date_to"),
                 club=str(arguments.get("club") or "").strip() or None,
                 season=str(arguments.get("season") or "").strip() or None,
-                as_of=as_of_arg,
-                as_of_game=as_of_game_arg,
+                as_of=as_of_raw,
+                as_of_game=as_of_game_raw,
                 tier=tier,
                 standings_by_org_season=standings_by_org_season,
-                bypass_materialized=bool(getattr(self, "_cutoff", None) is not None or as_of_arg or as_of_game_arg),
+                bypass_materialized=bool(
+                    getattr(self, "_cutoff", None) is not None
+                    or as_of_raw is not None
+                    or as_of_game_raw is not None
+                ),
             )
 
         if mode == "team_leaders":
@@ -85,8 +89,6 @@ class _GamesAndDossierMixin:
                 aro = True
             elif isinstance(aro_raw, bool):
                 aro = aro_raw
-            elif isinstance(aro_raw, str) and aro_raw.strip().lower() in ("true", "false"):
-                aro = aro_raw.strip().lower() == "true"
             else:
                 raise ValueError(f"Invalid active_roster_only for team_leaders: {aro_raw!r}")
             mg_raw = arguments.get("min_games")
@@ -99,12 +101,12 @@ class _GamesAndDossierMixin:
             lim_raw = arguments.get("limit")
             if lim_raw is None:
                 lim = 10
-            elif isinstance(lim_raw, int) and not isinstance(lim_raw, bool) and lim_raw >= 1:
+            elif isinstance(lim_raw, int) and not isinstance(lim_raw, bool) and 1 <= lim_raw <= 200:
                 lim = int(lim_raw)
             else:
-                raise ValueError(f"Invalid limit for team_leaders: {lim_raw!r}")
-            as_of_arg = str(arguments.get("as_of") or "").strip() or None
-            as_of_game_arg = str(arguments.get("as_of_game") or "").strip() or None
+                raise ValueError(f"Invalid limit for team_leaders (must be 1..200): {lim_raw!r}")
+            as_of_raw = arguments.get("as_of")
+            as_of_game_raw = arguments.get("as_of_game")
             return compute_team_leaders(
                 self,
                 club=str(arguments.get("club") or "").strip(),
@@ -113,10 +115,14 @@ class _GamesAndDossierMixin:
                 min_games=mg,
                 active_roster_only=aro,
                 limit=lim,
-                as_of=as_of_arg,
-                as_of_game=as_of_game_arg,
+                as_of=as_of_raw,
+                as_of_game=as_of_game_raw,
                 tier=tier,
-                bypass_materialized=bool(getattr(self, "_cutoff", None) is not None or as_of_arg or as_of_game_arg),
+                bypass_materialized=bool(
+                    getattr(self, "_cutoff", None) is not None
+                    or as_of_raw is not None
+                    or as_of_game_raw is not None
+                ),
             )
 
         if mode == "standings":

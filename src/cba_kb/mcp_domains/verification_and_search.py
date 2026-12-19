@@ -432,7 +432,10 @@ class _VerificationAndSearchMixin:
                 )
             ),
             "verify_statement": set(),
-        }[tool]
+            "get_team_profile": {"match_results", "game_logs", "roster_change_events", "injury_availability_events"},
+            "get_player_form": {"match_results", "game_logs", "injury_availability_events"},
+            "get_research_pack": {"match_results", "game_logs", "injury_availability_events", "roster_change_events"},
+        }.get(tool, set())
         if tool == "get_person_dossier":
             section_sources = {
                 "summary": ("role_tenures",), "bio": ("bio_profiles",),
@@ -723,7 +726,7 @@ class _VerificationAndSearchMixin:
         for sr in getattr(self, "club_season_standings", ()) or ():
             if not isinstance(sr, Mapping) or not standings_visible_to_tier(sr, tier):
                 continue
-            kt_sr = sr.get("known_time") or sr.get("published_at") or sr.get("captured_at")
+            kt_sr = sr.get("known_time") or sr.get("published_at") or sr.get("captured_at") or sr.get("as_of_date") or sr.get("observed_until")
             if kt_sr is None or not str(kt_sr).strip():
                 if allows_gap(sr, "club_season_standings"):
                     gaps += 1
@@ -737,19 +740,18 @@ class _VerificationAndSearchMixin:
                 continue
             hist_standings.append(dict(sr))
         view.club_season_standings = hist_standings
+        from .causal_views import row_within_historical_cutoff
+
         cutoff_ymd = str(getattr(cutoff, "label", "") or "")[:10]
-        if len(cutoff_ymd) == 10 and cutoff_ymd[4:5] == "-" and cutoff_ymd[7:8] == "-":
-            view.injury_availability_events = [
-                dict(ev)
-                for ev in (getattr(self, "injury_availability_events", ()) or ())
-                if isinstance(ev, Mapping) and (not ev.get("event_date") or str(ev.get("event_date"))[:10] <= cutoff_ymd)
-            ]
-            view.roster_change_events = [
-                dict(ev)
-                for ev in (getattr(self, "roster_change_events", ()) or ())
-                if isinstance(ev, Mapping) and (not ev.get("event_date") or str(ev.get("event_date"))[:10] <= cutoff_ymd)
-            ]
+        for _ev_attr in ("injury_availability_events", "raw_injury_availability_events", "roster_change_events"):
+            setattr(view, _ev_attr, [
+                dict(ev) for ev in (getattr(self, _ev_attr, ()) or ())
+                if isinstance(ev, Mapping) and row_within_historical_cutoff(ev, cutoff, cutoff_ymd)
+            ])
         view.by_person_uid = MappingProxyType(view._person_by_uid)
+        view.by_org_id = MappingProxyType({
+            str(o.get("organization_id")): o for o in view.organizations if isinstance(o, Mapping) and o.get("organization_id")
+        })
         view.by_org_season = view._build_org_season_index()
         return view, gaps
 

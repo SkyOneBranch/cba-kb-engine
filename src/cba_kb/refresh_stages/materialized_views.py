@@ -25,43 +25,78 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r3"
 
-_FINGERPRINT_INPUT_FILES = (
-    "match_results.jsonl",
-    "game_logs.jsonl",
-    "season_stats.jsonl",
-    "career_stats.jsonl",
-    "club_season_standings.jsonl",
-    "injury_availability_events.jsonl",
-    "foreign_rows.jsonl",
-    "master_rows.jsonl",
-    "roster_change_events.jsonl",
-    "roster_ledger.jsonl",
-    "registration_time_slices.jsonl",
-    "role_tenures.jsonl",
-    "official_events.jsonl",
-    "club_contexts.jsonl",
-    "organization_profiles.json",
-    "person_registry.json",
-    "operational_checkpoint.json",
-)
+_FINGERPRINT_SKIP_DIRS = frozenset({"shards", "public_site", "__pycache__"})
+_FINGERPRINT_SKIP_FILES = frozenset({
+    MATERIALIZED_VIEWS_FILENAME,
+    "runtime_index.sqlite3",
+    "runtime_index.sqlite3-wal",
+    "runtime_index.sqlite3-shm",
+    "runtime_index.sqlite3-journal",
+    ".identity-links.lock",
+})
+_FINGERPRINT_DATA_EXTS = frozenset({".json", ".jsonl", ".csv"})
+
+
+def _parse_iso_ymd_opt(raw: Any) -> Optional[_date]:
+    s = str(raw or "").strip()[:10]
+    if len(s) != 10:
+        return None
+    try:
+        return _date.fromisoformat(s)
+    except ValueError:
+        return None
 
 
 def compute_materialized_views_fingerprint(staging_dir: Path) -> str:
-    """Compute deterministic SHA-256 fingerprint over materialized-view input files in staging_dir."""
+    """Compute deterministic SHA-256 fingerprint over ALL dataset input files recursively in staging_dir."""
+    root = Path(staging_dir)
     h = hashlib.sha256()
-    h.update(b"materialized_analytics_v1\n")
-    for fname in _FINGERPRINT_INPUT_FILES:
-        p = staging_dir / fname
-        if p.is_file():
-            h.update(fname.encode("utf-8"))
-            h.update(b":")
-            h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii"))
-            h.update(b"\n")
-        else:
-            h.update(fname.encode("utf-8"))
-            h.update(b":MISSING\n")
+    h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}\n".encode("utf-8"))
+    entries: List[Tuple[str, Path]] = []
+    if root.is_dir():
+        for p in root.rglob("*"):
+            if p.is_symlink() or not p.is_file():
+                continue
+            rel = p.relative_to(root)
+            if any(part in _FINGERPRINT_SKIP_DIRS for part in rel.parts[:-1]):
+                continue
+            if p.name in _FINGERPRINT_SKIP_FILES or p.name.startswith(".") or ".tmp." in p.name:
+                continue
+            if p.suffix.lower() not in _FINGERPRINT_DATA_EXTS:
+                continue
+            entries.append((rel.as_posix(), p))
+    for rel_posix, p in sorted(entries, key=lambda x: x[0]):
+        h.update(rel_posix.encode("utf-8"))
+        h.update(b":")
+        h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode("ascii"))
+        h.update(b"\n")
     return h.hexdigest()
+
+
+def _is_valid_reusable_materialized_payload(parsed_prev: Any, expected_fp: str) -> bool:
+    """Strictly validate cached materialized payload before reuse (fail-closed -> rebuild)."""
+    if not isinstance(parsed_prev, Mapping):
+        return False
+    if parsed_prev.get("schema") != MATERIALIZED_VIEWS_SCHEMA:
+        return False
+    if parsed_prev.get("visibility") != "public_safe":
+        return False
+    if parsed_prev.get("impl_version") != MATERIALIZED_VIEWS_IMPL_VERSION:
+        return False
+    if parsed_prev.get("input_fingerprint") != expected_fp or parsed_prev.get("fingerprint") != expected_fp:
+        return False
+    for req_key in ("team_profile", "player_form", "team_leaders", "daily_slate"):
+        if not isinstance(parsed_prev.get(req_key), Mapping):
+            return False
+    obs_d = _parse_iso_ymd_opt(parsed_prev.get("observed_until"))
+    if obs_d is not None:
+        slates = parsed_prev["daily_slate"]
+        for delta in range(-3, 4):
+            if (obs_d + _timedelta(days=delta)).isoformat() not in slates:
+                return False
+    return True
 
 
 def build_materialized_analytics(
@@ -78,33 +113,30 @@ def build_materialized_analytics(
     fp = compute_materialized_views_fingerprint(staging_dir)
     out_path = staging_dir / MATERIALIZED_VIEWS_FILENAME
 
-    # Fast reuse if fingerprint unchanged and previous file is valid
+    # Fast reuse if fingerprint unchanged and previous file passes strict structural validation
     if (
         previous_fingerprint
         and previous_fingerprint == fp
         and previous_mat_path is not None
         and previous_mat_path.is_file()
+        and not previous_mat_path.is_symlink()
     ):
         try:
             raw_prev = previous_mat_path.read_bytes()
             parsed_prev = json.loads(raw_prev.decode("utf-8"))
-            if (
-                isinstance(parsed_prev, Mapping)
-                and parsed_prev.get("schema") == MATERIALIZED_VIEWS_SCHEMA
-                and parsed_prev.get("input_fingerprint") == fp
-            ):
-                atomic(out_path, raw_prev)
-                return {
-                    "schema": MATERIALIZED_VIEWS_SCHEMA,
-                    "input_fingerprint": fp,
-                    "reused": True,
-                    "team_profile_count": len(parsed_prev.get("team_profile") or {}),
-                    "player_form_count": len(parsed_prev.get("player_form") or {}),
-                    "team_leaders_count": len(parsed_prev.get("team_leaders") or {}),
-                    "daily_slate_count": len(parsed_prev.get("daily_slate") or {}),
-                }, True
-        except Exception:
-            pass
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            parsed_prev = None
+        if _is_valid_reusable_materialized_payload(parsed_prev, fp):
+            atomic(out_path, raw_prev)
+            return {
+                "schema": MATERIALIZED_VIEWS_SCHEMA,
+                "input_fingerprint": fp,
+                "reused": True,
+                "team_profile_count": len(parsed_prev["team_profile"]),
+                "player_form_count": len(parsed_prev["player_form"]),
+                "team_leaders_count": len(parsed_prev["team_leaders"]),
+                "daily_slate_count": len(parsed_prev["daily_slate"]),
+            }, True
 
     ds = KnowledgeDataset.from_data_dir(staging_dir)
     # Ensure live compute (never self-read stale cache)
@@ -167,29 +199,34 @@ def build_materialized_analytics(
                 sort_by="minutes",
                 min_games=None,
                 active_roster_only=True,
-                limit=200,
+                limit=None,
                 as_of=None,
                 as_of_game=None,
                 tier="public",
                 bypass_materialized=True,
+                _unbounded_materialization=True,
             )
             team_leaders[f"{oid}|{target_season}"] = _sanitize_value_for_tier(tl, "public")
 
     # Precompute daily_slate for observed_until +/- 3 calendar days (all 7 days incl. empty days)
-    # plus up to max_slate_dates latest distinct game dates.
+    # plus up to max_slate_dates latest distinct game dates (deterministic fallback if observed_until invalid).
     all_dates = sorted({
-        str(m.get("game_date") or "").strip()[:10]
+        _d.isoformat()
         for m in (ds.match_results or ())
-        if isinstance(m, Mapping) and len(str(m.get("game_date") or "").strip()[:10]) == 10
+        if isinstance(m, Mapping) and (_d := _parse_iso_ymd_opt(m.get("game_date"))) is not None
     })
+    obs_d = _parse_iso_ymd_opt(observed_until)
+    if obs_d is None and all_dates:
+        obs_d = _parse_iso_ymd_opt(all_dates[-1])
+        observed_until = all_dates[-1]
+    elif obs_d is not None:
+        observed_until = obs_d.isoformat()
+    else:
+        observed_until = ""
     slate_dates = list(all_dates[-max_slate_dates:]) if len(all_dates) > max_slate_dates else list(all_dates)
-    if observed_until and len(observed_until) == 10:
-        try:
-            obs_d = _date.fromisoformat(observed_until)
-            for delta in range(-3, 4):
-                slate_dates.append((obs_d + _timedelta(days=delta)).isoformat())
-        except ValueError:
-            slate_dates.append(observed_until)
+    if obs_d is not None:
+        for delta in range(-3, 4):
+            slate_dates.append((obs_d + _timedelta(days=delta)).isoformat())
     slate_dates = sorted(set(slate_dates))
 
     daily_slates: Dict[str, Any] = {}
@@ -208,6 +245,7 @@ def build_materialized_analytics(
     payload: Dict[str, Any] = {
         "schema": MATERIALIZED_VIEWS_SCHEMA,
         "visibility": "public_safe",
+        "impl_version": MATERIALIZED_VIEWS_IMPL_VERSION,
         "fingerprint": fp,
         "input_fingerprint": fp,
         "target_season": target_season,

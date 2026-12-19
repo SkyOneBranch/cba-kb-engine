@@ -14,6 +14,7 @@ from ..game_analytics import (
 )
 from ..game_stats import build_team_org_resolver, resolve_team_org_id
 from ..kc_visibility import project_public_bio
+from ..known_time import parse_as_of
 from ..mcp_auth import AuthContext, tier_allows_internal
 from .availability_and_injuries import (
     AVAILABILITY_CLAIM_METRICS,
@@ -86,9 +87,11 @@ class _AnalyticsAndPacksMixin:
         return [g for g in self.game_logs if stat_visible_to_tier(g, tier)]
 
     def _resolve_as_of_game(self, as_of_game_arg: Any) -> Optional[Tuple[str, str]]:
-        if not as_of_game_arg or not str(as_of_game_arg).strip():
+        if as_of_game_arg is None:
             return None
-        gid = str(as_of_game_arg).strip()
+        if not isinstance(as_of_game_arg, str) or not as_of_game_arg.strip():
+            raise ValueError(f"INVALID_AS_OF_GAME: {as_of_game_arg!r}")
+        gid = as_of_game_arg.strip()
         for mr in self.match_results or ():
             if isinstance(mr, Mapping) and str(mr.get("game_id") or "").strip() == gid:
                 gd = _parse_iso_ymd(mr.get("game_date"))
@@ -245,6 +248,10 @@ class _AnalyticsAndPacksMixin:
         as_of_game = self._resolve_as_of_game(args.get("as_of_game"))
         season = args.get("season")
         as_of = args.get("as_of")
+        if as_of is not None:
+            if not isinstance(as_of, str) or not as_of.strip():
+                raise ValueError(f"INVALID_AS_OF: {as_of!r}")
+            parse_as_of(as_of)
         window_games = int(args.get("window_games") or 5)
         vis_logs = self._visible_game_logs(tier)
 
@@ -310,6 +317,10 @@ class _AnalyticsAndPacksMixin:
         tier = auth_context.effective_tier
         season = args.get("season")
         as_of = args.get("as_of")
+        if as_of is not None:
+            if not isinstance(as_of, str) or not as_of.strip():
+                raise ValueError(f"INVALID_AS_OF: {as_of!r}")
+            parse_as_of(as_of)
         as_of_game = self._resolve_as_of_game(args.get("as_of_game"))
         if getattr(self, "_cutoff", None) is None and as_of is None and as_of_game is None and tier == "public":
             mat_tp = (getattr(self, "materialized_analytics", None) or {}).get("team_profile")
@@ -330,6 +341,15 @@ class _AnalyticsAndPacksMixin:
         ).strip()
 
         season_s = str(season or "").strip()
+        eff_cutoff_dates = [
+            d for d in (
+                str(as_of).strip()[:10] if isinstance(as_of, str) and len(str(as_of).strip()) >= 10 else None,
+                as_of_game[0] if as_of_game else None,
+                str(getattr(getattr(self, "_cutoff", None), "label", "") or "")[:10] or None,
+            )
+            if d and len(d) == 10
+        ]
+        eff_rce_cutoff = min(eff_cutoff_dates) if eff_cutoff_dates else None
         rce_list = getattr(self, "roster_change_events", []) or []
         matched_rce = sorted(
             [
@@ -337,6 +357,13 @@ class _AnalyticsAndPacksMixin:
                 if isinstance(ev, Mapping)
                 and str(ev.get("organization_id") or "").strip() == oid
                 and (not season_s or not ev.get("season") or str(ev.get("season")).strip() == season_s)
+                and (
+                    eff_rce_cutoff is None
+                    or (
+                        (not ev.get("event_date") or str(ev.get("event_date")).strip()[:10] <= eff_rce_cutoff)
+                        and (not ev.get("known_time") or str(ev.get("known_time")).strip()[:10] <= eff_rce_cutoff)
+                    )
+                )
             ],
             key=lambda e: str(e.get("event_date") or ""),
             reverse=True,

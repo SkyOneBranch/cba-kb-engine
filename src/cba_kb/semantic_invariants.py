@@ -375,22 +375,13 @@ def run_semantic_invariants(
 
     ppv = json.loads(ppv_path.read_text(encoding="utf-8"))
     _shared_tar_cache: Dict[Path, Dict[str, bytes]] = {}
-    if (shards_dir / "shard_manifest.json").is_file():
-        from .club_sharding import _is_attested, _load_manifest_members, _local_manifest, _parse_manifest
-
-        manifest = _parse_manifest(_local_manifest(shards_dir))
-        if attestation_key is not None and not _is_attested(manifest, attestation_key):
-            raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
-        files = _load_manifest_members(
+    try:
+        ds = KnowledgeDataset.from_sharded_dir(
             shards_dir,
-            manifest,
-            None,
             attestation_key=attestation_key,
-            load_internal_overlay=False,
-            archive_cache=_shared_tar_cache,
+            _archive_cache=_shared_tar_cache,
         )
-        ds = KnowledgeDataset._from_file_map(files, audited_shards=True)
-    else:
+    except TypeError:
         ds = KnowledgeDataset.from_sharded_dir(
             shards_dir,
             attestation_key=attestation_key,
@@ -1635,28 +1626,49 @@ def run_semantic_invariants(
             "wingspan_cm", "body_fat_pct", "standing_reach_cm", "internal_combine",
             "physical_combine_metrics", "combine_metrics", "vertical_leap_cm",
             "sprint_3_4_sec", "bench_press_kg", "hand_length_cm", "hand_width_cm",
-            "id_card", "national_id", "resident_id",
+            "id_card", "national_id", "resident_id", "phone", "mobile_phone", "home_address",
         })
-        _mat_forbidden_vis = frozenset({"internal_full", "INTERNAL_ONLY", "RESTRICTED_INTERNAL", "DO_NOT_EXPORT"})
+        _mat_forbidden_vis_low = frozenset({
+            "internal_full", "internal_only", "restricted_internal", "do_not_export",
+            "club_media", "private", "confidential",
+        })
+        _mat_meta_keys = frozenset({
+            "visibility", "usage_rights_stage", "epistemic_status",
+            "public_export_allowed", "rights", "sensitivity_domain",
+            "person_uid", "person_uids",
+        })
         _mat_id_card_re = re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?!\d)")
 
         def _scan_materialized_recursive(node: Any, tar_name: str, path_hint: str) -> None:
             if isinstance(node, Mapping):
+                if any(_mk in node for _mk in _mat_meta_keys):
+                    _check_obj = dict(node)
+                    if "visibility" not in _check_obj:
+                        _check_obj["visibility"] = "public_safe"
+                    _mat_reason = _inv17_row_leak_reason(_check_obj, "materialized_analytics_v1.json")
+                    if _mat_reason is not None:
+                        _add_violation("INV-17", f"materialized_analytics_policy_leak:{tar_name}:{path_hint}:{_mat_reason}")
+                        if "grassroots" in _mat_reason:
+                            _add_violation("INV-18", f"materialized_analytics_policy_leak:{tar_name}:{path_hint}:{_mat_reason}")
                 for _k, _v in node.items():
                     _ks = str(_k or "").strip()
-                    if _ks.lower() in _mat_forbidden_keys:
+                    _ks_low = _ks.lower()
+                    if _ks_low in _mat_forbidden_keys:
                         _add_violation("INV-17", f"materialized_analytics_forbidden_key:{tar_name}:{path_hint}.{_ks}")
-                    if _ks in ("visibility", "usage_rights_stage", "effective_tier") and str(_v or "").strip() in _mat_forbidden_vis:
-                        _add_violation("INV-17", f"materialized_analytics_restricted_visibility:{tar_name}:{path_hint}.{_ks}={_v}")
+                    if _ks_low in ("visibility", "usage_rights_stage", "effective_tier", "sensitivity_domain"):
+                        _v_low = str(_v or "").strip().lower()
+                        if _v_low in _mat_forbidden_vis_low or (_ks_low == "effective_tier" and _v_low and _v_low != "public"):
+                            _add_violation("INV-17", f"materialized_analytics_restricted_visibility:{tar_name}:{path_hint}.{_ks}={_v}")
                     _scan_materialized_recursive(_v, tar_name, f"{path_hint}.{_ks}")
             elif isinstance(node, list):
                 for _i, _el in enumerate(node):
                     _scan_materialized_recursive(_el, tar_name, f"{path_hint}[{_i}]")
-            elif isinstance(node, str):
-                if "PERS-GRASS-" in node.upper():
+            elif isinstance(node, (str, int)):
+                _s_val = str(node)
+                if "PERS-GRASS-" in _s_val.upper():
                     _add_violation("INV-17", f"materialized_analytics_grassroots_leak:{tar_name}:{path_hint}")
                     _add_violation("INV-18", f"materialized_analytics_grassroots_leak:{tar_name}:{path_hint}")
-                if _mat_id_card_re.search(node):
+                if _mat_id_card_re.search(_s_val):
                     _add_violation("INV-18", f"materialized_analytics_id_card_leak:{tar_name}:{path_hint}")
 
         for _pub_tar in _inv17_public_tars:

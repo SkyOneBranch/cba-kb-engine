@@ -683,6 +683,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         load_internal_overlay: bool = True,
         include_internal_overlay: Optional[bool] = None,
         attestation_key: Optional[bytes] = None,
+        _archive_cache: Optional[Dict[Path, Dict[str, bytes]]] = None,
     ) -> "KnowledgeDataset":
         from ..club_sharding import _load_manifest_members, _local_manifest, _parse_manifest
         eff_overlay = load_internal_overlay if include_internal_overlay is None else bool(include_internal_overlay)
@@ -690,7 +691,12 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         blob = _local_manifest(root)
         manifest = _parse_manifest(blob)
         files = _load_manifest_members(
-            root, manifest, clubs, attestation_key=attestation_key, load_internal_overlay=eff_overlay
+            root,
+            manifest,
+            clubs,
+            attestation_key=attestation_key,
+            load_internal_overlay=eff_overlay,
+            archive_cache=_archive_cache,
         )
         if _local_manifest(root) != blob:
             raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
@@ -896,11 +902,26 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
 
         call_args = {k: v for k, v in arguments.items() if k != "expected_generation_id"}
 
-        if "as_of" in call_args and tool_name in _HISTORICAL_TOOLS:
-            cutoff = parse_as_of(call_args["as_of"])
-            view, gaps = self._historical_view(cutoff, tool_name, call_args, auth_context.effective_tier)
-            result = getattr(view, handler.__name__)(call_args, auth_context)
-            out = self._attach_mcp_envelope({**result, "effective_as_of": cutoff.label, "gap_count": gaps}, tool_name)
+        from .causal_views import build_causal_analytics_view, resolve_call_tool_cutoffs
+
+        eff_cutoff, as_of_cutoff, as_of_game_tuple = resolve_call_tool_cutoffs(self, call_args)
+        eff_call_args = {k: v for k, v in call_args.items() if k != "as_of_game"} if (eff_cutoff is not None and as_of_game_tuple is None) else call_args
+        _ANALYTICS_CAUSAL_TOOLS = frozenset({"get_team_profile", "get_player_form", "get_research_pack"})
+        if eff_cutoff is not None and tool_name in _HISTORICAL_TOOLS:
+            if as_of_cutoff is not None:
+                view, gaps = self._historical_view(eff_cutoff, tool_name, eff_call_args, auth_context.effective_tier)
+                if as_of_game_tuple is not None:
+                    view = build_causal_analytics_view(view, eff_cutoff, as_of_game_tuple, auth_context.effective_tier)
+                result = getattr(view, handler.__name__)(eff_call_args, auth_context)
+                out = self._attach_mcp_envelope({**result, "effective_as_of": eff_cutoff.label, "gap_count": gaps}, tool_name)
+            else:
+                view = build_causal_analytics_view(self, eff_cutoff, as_of_game_tuple, auth_context.effective_tier)
+                result = getattr(view, handler.__name__)(eff_call_args, auth_context)
+                out = self._attach_mcp_envelope(result, tool_name)
+        elif eff_cutoff is not None and tool_name in _ANALYTICS_CAUSAL_TOOLS:
+            view = build_causal_analytics_view(self, eff_cutoff, as_of_game_tuple, auth_context.effective_tier)
+            result = getattr(view, handler.__name__)(eff_call_args, auth_context)
+            out = self._attach_mcp_envelope(result, tool_name)
         else:
             out = self._attach_mcp_envelope(handler(call_args, auth_context), tool_name)
         if not self.public_rights_current():
