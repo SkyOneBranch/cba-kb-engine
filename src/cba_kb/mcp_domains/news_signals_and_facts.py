@@ -658,7 +658,7 @@ def compute_game_news_value_signals(
                 as_of_ymd=t_date or None, match_results=all_matches, tier=tier,
             )
             active_uids_side = collect_active_roster_uids_for_side(dataset, idx, side_oid, m_season)
-            p_by_uid = getattr(dataset, "persons_by_uid", None) or {}
+            p_by_uid = getattr(dataset, "by_person_uid", None) or getattr(dataset, "_person_by_uid", None) or {}
             for ev in org_injs:
                 if str(ev.get("resolution_status") or "ACTIVE").upper() != "ACTIVE" or str(ev.get("availability_code") or "").upper() == "RETURNED_TO_PLAY":
                     continue

@@ -61,24 +61,50 @@ class _GamesAndDossierMixin:
         if mode == "daily_slate":
             from .thick_query_views import compute_daily_slate
 
+            as_of_arg = str(arguments.get("as_of") or "").strip() or None
+            as_of_game_arg = str(arguments.get("as_of_game") or "").strip() or None
             return compute_daily_slate(
                 self,
                 active_on_date=active_on_date,
+                date_from=str(arguments.get("date_from") or "").strip() or None,
+                date_to=str(arguments.get("date_to") or "").strip() or None,
                 club=str(arguments.get("club") or "").strip() or None,
                 season=str(arguments.get("season") or "").strip() or None,
+                as_of=as_of_arg,
+                as_of_game=as_of_game_arg,
                 tier=tier,
                 standings_by_org_season=standings_by_org_season,
+                bypass_materialized=bool(getattr(self, "_cutoff", None) is not None or as_of_arg or as_of_game_arg),
             )
 
         if mode == "team_leaders":
             from .thick_query_views import compute_team_leaders
 
             aro_raw = arguments.get("active_roster_only")
-            aro = True if aro_raw is None else bool(aro_raw)
+            if aro_raw is None:
+                aro = True
+            elif isinstance(aro_raw, bool):
+                aro = aro_raw
+            elif isinstance(aro_raw, str) and aro_raw.strip().lower() in ("true", "false"):
+                aro = aro_raw.strip().lower() == "true"
+            else:
+                raise ValueError(f"Invalid active_roster_only for team_leaders: {aro_raw!r}")
             mg_raw = arguments.get("min_games")
-            mg = int(mg_raw) if isinstance(mg_raw, int) and not isinstance(mg_raw, bool) else None
+            if mg_raw is None:
+                mg = None
+            elif isinstance(mg_raw, int) and not isinstance(mg_raw, bool) and mg_raw >= 1:
+                mg = int(mg_raw)
+            else:
+                raise ValueError(f"Invalid min_games for team_leaders: {mg_raw!r}")
             lim_raw = arguments.get("limit")
-            lim = int(lim_raw) if isinstance(lim_raw, int) and not isinstance(lim_raw, bool) else None
+            if lim_raw is None:
+                lim = 10
+            elif isinstance(lim_raw, int) and not isinstance(lim_raw, bool) and lim_raw >= 1:
+                lim = int(lim_raw)
+            else:
+                raise ValueError(f"Invalid limit for team_leaders: {lim_raw!r}")
+            as_of_arg = str(arguments.get("as_of") or "").strip() or None
+            as_of_game_arg = str(arguments.get("as_of_game") or "").strip() or None
             return compute_team_leaders(
                 self,
                 club=str(arguments.get("club") or "").strip(),
@@ -87,9 +113,10 @@ class _GamesAndDossierMixin:
                 min_games=mg,
                 active_roster_only=aro,
                 limit=lim,
-                as_of=str(arguments.get("as_of") or "").strip() or None,
-                as_of_game=str(arguments.get("as_of_game") or "").strip() or None,
+                as_of=as_of_arg,
+                as_of_game=as_of_game_arg,
                 tier=tier,
+                bypass_materialized=bool(getattr(self, "_cutoff", None) is not None or as_of_arg or as_of_game_arg),
             )
 
         if mode == "standings":
@@ -182,12 +209,19 @@ class _GamesAndDossierMixin:
             season_q = str(arguments.get("season") or "").strip()
             match_type_q = str(arguments.get("match_type") or "").strip()
             status_q = str(arguments.get("status") or "").strip().upper()
+            _upcoming_statuses = frozenset({"SCHEDULED", "UPCOMING", "PREGAME", "NOT_STARTED"})
             scope_q = str(arguments.get("scope") or "").strip().lower()
             if scope_q and scope_q not in ("all", "upcoming", "completed"):
                 raise ValueError(f"Invalid scope for matches: {scope_q!r}")
+            if scope_q == "completed" and status_q and status_q != "FINAL":
+                raise ValueError(f"Conflicting scope={scope_q!r} and status={status_q!r}")
+            if scope_q == "upcoming" and status_q and status_q not in _upcoming_statuses:
+                raise ValueError(f"Conflicting scope={scope_q!r} and status={status_q!r}")
             date_from = str(arguments.get("date_from") or "").strip()
             date_to = str(arguments.get("date_to") or "").strip()
             limit = arguments.get("limit")
+            if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+                raise ValueError(f"Invalid limit for matches: {limit!r}")
             logs_by_gid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
             for g in self.game_logs:
                 if stat_visible_to_tier(g, tier):
@@ -210,7 +244,7 @@ class _GamesAndDossierMixin:
                     continue
                 if scope_q == "completed" and mr_status != "FINAL":
                     continue
-                if scope_q == "upcoming" and mr_status == "FINAL":
+                if scope_q == "upcoming" and mr_status not in _upcoming_statuses:
                     continue
                 gdate = str(mr.get("game_date") or "").strip()
                 if date_from and gdate < date_from:
@@ -257,9 +291,9 @@ class _GamesAndDossierMixin:
             summary_m = {
                 "total_games": len(matched),
                 "completed_games": sum(1 for r in matched if str(r.get("status") or "").strip().upper() == "FINAL"),
-                "upcoming_games": sum(1 for r in matched if str(r.get("status") or "").strip().upper() != "FINAL"),
+                "upcoming_games": sum(1 for r in matched if str(r.get("status") or "").strip().upper() in _upcoming_statuses),
             }
-            sort_desc = not (scope_q == "upcoming" or (not scope_q and status_q == "SCHEDULED"))
+            sort_desc = not (scope_q == "upcoming" or status_q in _upcoming_statuses)
             matched.sort(
                 key=lambda r: (str(r.get("game_date") or ""), str(r.get("game_id") or "")),
                 reverse=sort_desc,

@@ -374,16 +374,21 @@ def run_semantic_invariants(
         raise ValueError(f"SEMANTIC_INVARIANT_MISSING_SITE:{site_dir}")
 
     ppv = json.loads(ppv_path.read_text(encoding="utf-8"))
-    if attestation_key is not None:
-        from .club_sharding import _is_attested, _load_manifest_members, _local_manifest, _parse_manifest
+    _shared_tar_cache: Dict[Path, Dict[str, bytes]] = {}
+    from .club_sharding import _is_attested, _load_manifest_members, _local_manifest, _parse_manifest
 
-        manifest = _parse_manifest(_local_manifest(shards_dir))
-        if not _is_attested(manifest, attestation_key):
-            raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
-        files = _load_manifest_members(shards_dir, manifest, None, attestation_key=attestation_key)
-        ds = KnowledgeDataset._from_file_map(files, audited_shards=True)
-    else:
-        ds = KnowledgeDataset.from_sharded_dir(shards_dir, load_internal_overlay=False)
+    manifest = _parse_manifest(_local_manifest(shards_dir))
+    if attestation_key is not None and not _is_attested(manifest, attestation_key):
+        raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
+    files = _load_manifest_members(
+        shards_dir,
+        manifest,
+        None,
+        attestation_key=attestation_key,
+        load_internal_overlay=False,
+        archive_cache=_shared_tar_cache,
+    )
+    ds = KnowledgeDataset._from_file_map(files, audited_shards=True)
 
     auth = AuthContext("public", "semantic-invariant-gate", "gate:public", True)
     registry = ClubRegistry(organizations=ds.organizations)
@@ -1620,31 +1625,56 @@ def run_semantic_invariants(
                     return "envelope_not_public_allowed"
             return None
 
-        _shared_tar_cache: Dict[Path, Dict[str, bytes]] = {}
+        _mat_forbidden_keys = frozenset({
+            "wingspan_cm", "body_fat_pct", "standing_reach_cm", "internal_combine",
+            "physical_combine_metrics", "combine_metrics", "vertical_leap_cm",
+            "sprint_3_4_sec", "bench_press_kg", "hand_length_cm", "hand_width_cm",
+            "id_card", "national_id", "resident_id",
+        })
+        _mat_forbidden_vis = frozenset({"internal_full", "INTERNAL_ONLY", "RESTRICTED_INTERNAL", "DO_NOT_EXPORT"})
+        _mat_id_card_re = re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?!\d)")
+
+        def _scan_materialized_recursive(node: Any, tar_name: str, path_hint: str) -> None:
+            if isinstance(node, Mapping):
+                for _k, _v in node.items():
+                    _ks = str(_k or "").strip()
+                    if _ks.lower() in _mat_forbidden_keys:
+                        _add_violation("INV-17", f"materialized_analytics_forbidden_key:{tar_name}:{path_hint}.{_ks}")
+                    if _ks in ("visibility", "usage_rights_stage", "effective_tier") and str(_v or "").strip() in _mat_forbidden_vis:
+                        _add_violation("INV-17", f"materialized_analytics_restricted_visibility:{tar_name}:{path_hint}.{_ks}={_v}")
+                    _scan_materialized_recursive(_v, tar_name, f"{path_hint}.{_ks}")
+            elif isinstance(node, list):
+                for _i, _el in enumerate(node):
+                    _scan_materialized_recursive(_el, tar_name, f"{path_hint}[{_i}]")
+            elif isinstance(node, str):
+                if "PERS-GRASS-" in node.upper():
+                    _add_violation("INV-17", f"materialized_analytics_grassroots_leak:{tar_name}:{path_hint}")
+                    _add_violation("INV-18", f"materialized_analytics_grassroots_leak:{tar_name}:{path_hint}")
+                if _mat_id_card_re.search(node):
+                    _add_violation("INV-18", f"materialized_analytics_id_card_leak:{tar_name}:{path_hint}")
+
         for _pub_tar in _inv17_public_tars:
-            _members_map = _shared_tar_cache.get(_pub_tar)
+            _members_map = _shared_tar_cache.get(_pub_tar.resolve()) or _shared_tar_cache.get(_pub_tar)
             if _members_map is None:
                 _members_map = {}
                 with _tarfile.open(_pub_tar, "r:gz") as _pub_tf:
                     for _m in _pub_tf.getmembers():
                         if not _m.isfile():
                             continue
-                        _m_base_i = Path(_m.name).name.lower()
-                        if _m_base_i in _inv17_combine_files or _m_base_i in _inv17_split_jsonl or _m_base_i == "materialized_analytics_v1.json":
-                            _ef = _pub_tf.extractfile(_m)
-                            _members_map[_m.name] = _ef.read() if _ef is not None else b""
-                        else:
-                            _members_map[_m.name] = b""
-                _shared_tar_cache[_pub_tar] = _members_map
+                        _ef = _pub_tf.extractfile(_m)
+                        _members_map[_m.name] = _ef.read() if _ef is not None else b""
+                _shared_tar_cache[_pub_tar.resolve()] = _members_map
             for _m_name, _raw_blob in _members_map.items():
                 _m_base = Path(_m_name).name.lower()
                 if _m_base in _inv17_combine_files:
                     _add_violation("INV-17", f"public_archive_combine_file_leak:{_pub_tar.name}:{_m_name}")
                 elif _m_base == "materialized_analytics_v1.json":
-                    _mat_s = _raw_blob.decode("utf-8", errors="ignore")
-                    for _ck in ("wingspan_cm", "body_fat_pct", "standing_reach_cm", "internal_combine"):
-                        if _ck in _mat_s:
-                            _add_violation("INV-17", f"materialized_analytics_combine_leak:{_pub_tar.name}:{_ck}")
+                    try:
+                        _mat_parsed = json.loads(_raw_blob.decode("utf-8"))
+                    except Exception:
+                        _add_violation("INV-17", f"materialized_analytics_invalid_json:{_pub_tar.name}")
+                    else:
+                        _scan_materialized_recursive(_mat_parsed, _pub_tar.name, "$")
                 elif _m_base in _inv17_split_jsonl:
                     for _lno, _raw_ln in enumerate(_raw_blob.splitlines(), 1):
                         _st = _raw_ln.strip()

@@ -398,6 +398,7 @@ class _VerificationAndSearchMixin:
         view._cutoff = cutoff
         view.demand_ledger_path = None
         view.published_projection_view = {}
+        view.materialized_analytics = None
         gaps = 0
 
         person_uid = args.get("person_uid") or args.get("person_hint")
@@ -418,7 +419,15 @@ class _VerificationAndSearchMixin:
                     else (
                         {"club_season_standings"}
                         if mode == "standings"
-                        else {"game_logs"}
+                        else (
+                            {"match_results", "club_season_standings", "game_logs", "season_stats"}
+                            if mode == "daily_slate"
+                            else (
+                                {"match_results", "game_logs", "master_rows", "foreign_rows"}
+                                if mode == "team_leaders"
+                                else {"game_logs"}
+                            )
+                        )
                     )
                 )
             ),

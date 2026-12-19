@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -77,12 +78,14 @@ def build_runtime_sqlite_index(
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     db_path = out / RUNTIME_SQLITE_FILENAME
-    if db_path.exists() or db_path.is_symlink():
-        db_path.unlink()
-    _cleanup_sqlite_sidecars(db_path)
+    tmp_path = out / f".{RUNTIME_SQLITE_FILENAME}.tmp.{os.getpid()}"
+    if tmp_path.exists() or tmp_path.is_symlink():
+        tmp_path.unlink()
+    _cleanup_sqlite_sidecars(tmp_path)
 
     use_fts5 = _has_sqlite_fts5()
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(tmp_path))
+    build_ok = False
     try:
         conn.execute("PRAGMA journal_mode=MEMORY;")
         conn.execute("PRAGMA synchronous=OFF;")
@@ -469,11 +472,21 @@ def build_runtime_sqlite_index(
         conn.execute("PRAGMA synchronous=FULL;")
         conn.execute("VACUUM;")
         conn.commit()
+        build_ok = True
     finally:
         conn.close()
+        if not build_ok:
+            if tmp_path.exists() or tmp_path.is_symlink():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            _cleanup_sqlite_sidecars(tmp_path)
 
+    _cleanup_sqlite_sidecars(tmp_path)
+    sha256_hex = _sha256_file(tmp_path)
+    os.replace(str(tmp_path), str(db_path))
     _cleanup_sqlite_sidecars(db_path)
-    sha256_hex = _sha256_file(db_path)
     return {
         "filename": RUNTIME_SQLITE_FILENAME,
         "runtime_index_sha256": sha256_hex,

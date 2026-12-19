@@ -791,9 +791,13 @@ def _load_manifest_members(
     *,
     attestation_key: bytes | None = None,
     load_internal_overlay: bool = True,
+    archive_cache: Optional[Dict[Path, Dict[str, bytes]]] = None,
 ) -> dict[str, bytes]:
     _verify_manifest_ppv(root, manifest)
-    files = _verified_manifest_member(root, manifest.get("shared_core"))
+    sc_meta = manifest.get("shared_core")
+    files = _verified_manifest_member(root, sc_meta)
+    if archive_cache is not None and isinstance(sc_meta, Mapping) and sc_meta.get("file"):
+        archive_cache[(root / str(sc_meta["file"])).resolve()] = dict(files)
 
     shards_meta = manifest.get("shards") or {}
     if not isinstance(shards_meta, dict):
@@ -803,6 +807,8 @@ def _load_manifest_members(
         if cid not in shards_meta:
             raise ValueError(f"CLUB_SHARD_NOT_FOUND:{cid}")
         shard_files = _verified_manifest_member(root, shards_meta[cid])
+        if archive_cache is not None and isinstance(shards_meta[cid], Mapping) and shards_meta[cid].get("file"):
+            archive_cache[(root / str(shards_meta[cid]["file"])).resolve()] = dict(shard_files)
         if files.keys() & shard_files.keys():
             raise ValueError("DUPLICATE_MEMBER_ACROSS_SHARDS")
         files.update(shard_files)

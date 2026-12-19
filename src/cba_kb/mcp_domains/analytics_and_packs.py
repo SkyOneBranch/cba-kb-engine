@@ -254,7 +254,7 @@ class _AnalyticsAndPacksMixin:
             oid = self._resolve_org_id_for_analytics(str(club_arg))
             if not oid:
                 raise ValueError("ORGANIZATION_NOT_FOUND")
-            if as_of is None and as_of_game is None and window_games == 5 and tier == "public":
+            if getattr(self, "_cutoff", None) is None and as_of is None and as_of_game is None and window_games == 5 and tier == "public":
                 mat_pf = (getattr(self, "materialized_analytics", None) or {}).get("player_form")
                 if isinstance(mat_pf, Mapping):
                     pf_key = f"{oid}|{str(season or '').strip()}"
@@ -311,7 +311,7 @@ class _AnalyticsAndPacksMixin:
         season = args.get("season")
         as_of = args.get("as_of")
         as_of_game = self._resolve_as_of_game(args.get("as_of_game"))
-        if as_of is None and as_of_game is None and tier == "public":
+        if getattr(self, "_cutoff", None) is None and as_of is None and as_of_game is None and tier == "public":
             mat_tp = (getattr(self, "materialized_analytics", None) or {}).get("team_profile")
             if isinstance(mat_tp, Mapping):
                 tp_key = f"{oid}|{str(season or '').strip()}"

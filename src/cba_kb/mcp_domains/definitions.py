@@ -241,11 +241,15 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "enum": ["game_date", "season", "minutes", "points", "rebounds", "assists", "steals", "blocks", "tpm", "ts_pct", "efg_pct"],
                     "description": "排序字段。",
                 },
+                "as_of_game": {
+                    "type": "string",
+                    "description": "按指定比赛 game_id 截断因果视野（team_leaders / daily_slate 模式，未知场次将拒绝）。",
+                },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 200,
-                    "description": "最大返回条数。",
+                    "description": "最大返回条数（team_leaders 默认 10）。",
                 },
             },
             "required": ["mode"],

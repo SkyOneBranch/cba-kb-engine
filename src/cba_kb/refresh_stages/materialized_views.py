@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from datetime import date as _date, timedelta as _timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -35,6 +36,11 @@ _FINGERPRINT_INPUT_FILES = (
     "foreign_rows.jsonl",
     "master_rows.jsonl",
     "roster_change_events.jsonl",
+    "roster_ledger.jsonl",
+    "registration_time_slices.jsonl",
+    "role_tenures.jsonl",
+    "official_events.jsonl",
+    "club_contexts.jsonl",
     "organization_profiles.json",
     "person_registry.json",
     "operational_checkpoint.json",
@@ -149,61 +155,55 @@ def build_materialized_analytics(
     for oid in club_oids:
         for s_val in season_variants:
             k = f"{oid}|{s_val or ''}"
-            try:
-                tp = ds.tool_get_team_profile({"club": oid, **({"season": s_val} if s_val else {})}, pub_auth)
-                team_profiles[k] = _sanitize_value_for_tier(tp, "public")
-            except Exception:
-                pass
-            try:
-                pf = ds.tool_get_player_form({"club": oid, **({"season": s_val} if s_val else {})}, pub_auth)
-                player_forms[k] = _sanitize_value_for_tier(pf, "public")
-            except Exception:
-                pass
+            tp = ds.tool_get_team_profile({"club": oid, **({"season": s_val} if s_val else {})}, pub_auth)
+            team_profiles[k] = _sanitize_value_for_tier(tp, "public")
+            pf = ds.tool_get_player_form({"club": oid, **({"season": s_val} if s_val else {})}, pub_auth)
+            player_forms[k] = _sanitize_value_for_tier(pf, "public")
         if target_season:
-            try:
-                tl = compute_team_leaders(
-                    ds,
-                    club=oid,
-                    season=target_season,
-                    sort_by="minutes",
-                    min_games=None,
-                    active_roster_only=True,
-                    limit=None,
-                    as_of=None,
-                    as_of_game=None,
-                    tier="public",
-                    bypass_materialized=True,
-                )
-                team_leaders[f"{oid}|{target_season}"] = _sanitize_value_for_tier(tl, "public")
-            except Exception:
-                pass
+            tl = compute_team_leaders(
+                ds,
+                club=oid,
+                season=target_season,
+                sort_by="minutes",
+                min_games=None,
+                active_roster_only=True,
+                limit=200,
+                as_of=None,
+                as_of_game=None,
+                tier="public",
+                bypass_materialized=True,
+            )
+            team_leaders[f"{oid}|{target_season}"] = _sanitize_value_for_tier(tl, "public")
 
-    # Precompute daily_slate for up to max_slate_dates latest distinct dates (+ observed_until)
+    # Precompute daily_slate for observed_until +/- 3 calendar days (all 7 days incl. empty days)
+    # plus up to max_slate_dates latest distinct game dates.
     all_dates = sorted({
         str(m.get("game_date") or "").strip()[:10]
         for m in (ds.match_results or ())
         if isinstance(m, Mapping) and len(str(m.get("game_date") or "").strip()[:10]) == 10
     })
     slate_dates = list(all_dates[-max_slate_dates:]) if len(all_dates) > max_slate_dates else list(all_dates)
-    if observed_until and len(observed_until) == 10 and observed_until not in slate_dates:
-        slate_dates.append(observed_until)
+    if observed_until and len(observed_until) == 10:
+        try:
+            obs_d = _date.fromisoformat(observed_until)
+            for delta in range(-3, 4):
+                slate_dates.append((obs_d + _timedelta(days=delta)).isoformat())
+        except ValueError:
+            slate_dates.append(observed_until)
     slate_dates = sorted(set(slate_dates))
 
     daily_slates: Dict[str, Any] = {}
     for d in slate_dates:
-        try:
-            sl = compute_daily_slate(
-                ds,
-                active_on_date=d,
-                club=None,
-                season=None,
-                tier="public",
-                standings_by_org_season=standings_by_org_season,
-                bypass_materialized=True,
-            )
-            daily_slates[d] = _sanitize_value_for_tier(sl, "public")
-        except Exception:
-            pass
+        sl = compute_daily_slate(
+            ds,
+            active_on_date=d,
+            club=None,
+            season=None,
+            tier="public",
+            standings_by_org_season=standings_by_org_season,
+            bypass_materialized=True,
+        )
+        daily_slates[d] = _sanitize_value_for_tier(sl, "public")
 
     payload: Dict[str, Any] = {
         "schema": MATERIALIZED_VIEWS_SCHEMA,
