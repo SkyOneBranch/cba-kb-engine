@@ -74,6 +74,7 @@ _FINGERPRINT_EXACT_NAMES = frozenset({
     "identity_unmerge_ledger.jsonl",
     "canonical_facts.json",
     "operational_checkpoint.json",
+    "coverage_ledger.json",
 })
 _CHECKPOINT_SEMANTIC_KEYS = (
     "target_season",
@@ -82,6 +83,7 @@ _CHECKPOINT_SEMANTIC_KEYS = (
     "official_events_enabled",
     "has_v33_injury_extension",
 )
+_COVERAGE_LEDGER_SEMANTIC_KEYS = ("observed_until",)
 
 
 def _is_materialized_dependency(rel_parts: Tuple[str, ...]) -> bool:
@@ -141,6 +143,13 @@ def compute_materialized_views_fingerprint(staging_dir: Path) -> str:
                     raw = canonical_json_bytes({k: cp_obj.get(k) for k in _CHECKPOINT_SEMANTIC_KEYS})
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 pass
+        elif p.name.lower() == "coverage_ledger.json":
+            try:
+                cov_obj = json.loads(raw.decode("utf-8"))
+                if isinstance(cov_obj, Mapping):
+                    raw = canonical_json_bytes({k: cov_obj.get(k) for k in _COVERAGE_LEDGER_SEMANTIC_KEYS})
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                pass
         h.update(hashlib.sha256(raw).hexdigest().encode("ascii"))
         h.update(b"\n")
     return h.hexdigest()
@@ -161,8 +170,12 @@ def _is_valid_reusable_materialized_payload(parsed_prev: Any, expected_fp: str) 
     for req_key in ("team_profile", "player_form", "team_leaders", "daily_slate"):
         if not isinstance(parsed_prev.get(req_key), Mapping):
             return False
-    obs_d = _parse_iso_ymd_opt(parsed_prev.get("observed_until"))
-    if obs_d is not None:
+    raw_obs = parsed_prev.get("observed_until")
+    obs_s = str(raw_obs).strip() if raw_obs is not None else ""
+    if obs_s and obs_s.lower() != "unknown":
+        obs_d = _parse_iso_ymd_opt(obs_s)
+        if obs_d is None:
+            return False
         slates = parsed_prev["daily_slate"]
         for delta in range(-3, 4):
             if (obs_d + _timedelta(days=delta)).isoformat() not in slates:

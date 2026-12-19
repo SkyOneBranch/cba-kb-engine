@@ -7,10 +7,38 @@ across all analytics & thick-query domains.
 from __future__ import annotations
 
 import copy
+from datetime import timedelta
 from types import MappingProxyType
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from ..known_time import HistoricalCutoff, known_instant, parse_as_of
+
+_TIMESTAMP_KEYS = ("known_time", "published_at", "captured_at")
+_DEFAULT_DATE_KEYS = (
+    "event_date",
+    "effective_date",
+    "effective_from",
+    "valid_from",
+    "start_date",
+    "as_of_date",
+    "published_date",
+)
+
+
+def cutoff_inclusive_ymd(cutoff: HistoricalCutoff) -> str:
+    """Return the inclusive YYYY-MM-DD calendar date represented by HistoricalCutoff."""
+    inst = getattr(cutoff, "instant", None)
+    if inst is not None:
+        if (
+            getattr(cutoff, "inclusive", True) is False
+            and inst.hour == 0
+            and inst.minute == 0
+            and inst.second == 0
+            and inst.microsecond == 0
+        ):
+            return (inst - timedelta(days=1)).date().isoformat()
+        return inst.date().isoformat()
+    return str(getattr(cutoff, "label", "") or "")[:10]
 
 
 def resolve_call_tool_cutoffs(
@@ -35,7 +63,7 @@ def resolve_call_tool_cutoffs(
     eff_cutoff: Optional[HistoricalCutoff] = None
     if as_of_cutoff is not None and game_cutoff is not None:
         eff_cutoff = as_of_cutoff if as_of_cutoff.instant <= game_cutoff.instant else game_cutoff
-        if as_of_game_tuple is not None and as_of_cutoff.label[:10] < as_of_game_tuple[0]:
+        if as_of_game_tuple is not None and cutoff_inclusive_ymd(as_of_cutoff) < as_of_game_tuple[0]:
             as_of_game_tuple = None
     elif as_of_cutoff is not None:
         eff_cutoff = as_of_cutoff
@@ -45,20 +73,28 @@ def resolve_call_tool_cutoffs(
     return eff_cutoff, as_of_cutoff, as_of_game_tuple
 
 
+def _row_has_temporal_anchor(row: Mapping[str, Any], date_keys: Tuple[str, ...]) -> bool:
+    for k in (*_TIMESTAMP_KEYS, *date_keys):
+        v = row.get(k)
+        if v is not None and str(v).strip():
+            return True
+    return False
+
+
 def row_within_historical_cutoff(
     row: Mapping[str, Any],
     cutoff: HistoricalCutoff,
     cutoff_ymd: str,
-    date_keys: Tuple[str, ...] = ("event_date", "effective_date", "effective_from", "as_of_date"),
+    date_keys: Tuple[str, ...] = _DEFAULT_DATE_KEYS,
 ) -> bool:
-    """Return False if any known/published timestamp or event date exceeds cutoff."""
-    for ts_k in ("known_time", "published_at", "captured_at"):
+    """Return False if any known/published timestamp or event date exceeds cutoff (fail-closed on bad ts)."""
+    for ts_k in _TIMESTAMP_KEYS:
         ts_v = row.get(ts_k)
         if ts_v is not None and str(ts_v).strip():
             ts_s = str(ts_v).strip()
             if len(ts_s) == 10 and ts_s[4:5] == "-":
                 ts_s = f"{ts_s}T00:00:00Z"
-            if known_instant(ts_s) is not None and not cutoff.includes(ts_s):
+            if known_instant(ts_s) is None or not cutoff.includes(ts_s):
                 return False
     if len(cutoff_ymd) == 10 and cutoff_ymd[4:5] == "-" and cutoff_ymd[7:8] == "-":
         for dk in date_keys:
@@ -66,6 +102,16 @@ def row_within_historical_cutoff(
             if dv is not None and len(str(dv).strip()) >= 10 and str(dv).strip()[:10] > cutoff_ymd:
                 return False
     return True
+
+
+def _clamp_date_map(src: Any, cutoff_ymd: str, keys: Tuple[str, ...]) -> Dict[str, Any]:
+    out = dict(src) if isinstance(src, Mapping) else {}
+    if len(cutoff_ymd) == 10 and cutoff_ymd[4:5] == "-" and cutoff_ymd[7:8] == "-":
+        for k in keys:
+            v = out.get(k)
+            if v is not None and len(str(v).strip()) >= 10 and str(v).strip()[:10] > cutoff_ymd:
+                out[k] = cutoff_ymd
+    return out
 
 
 def build_causal_analytics_view(
@@ -81,11 +127,22 @@ def build_causal_analytics_view(
     view.materialized_analytics = None
     view.published_projection_view = {}
 
-    cutoff_ymd = str(getattr(cutoff, "label", "") or "")[:10]
+    cutoff_ymd = cutoff_inclusive_ymd(cutoff)
     cutoff_tuple: Tuple[str, str] = (
         (cutoff_ymd, as_of_game[1])
         if (as_of_game is not None and as_of_game[0] == cutoff_ymd)
-        else (cutoff_ymd, "\uffff")
+        else (cutoff_ymd, "￿")
+    )
+
+    view.operational_checkpoint = _clamp_date_map(
+        getattr(dataset, "operational_checkpoint", None),
+        cutoff_ymd,
+        ("observed_until", "data_as_of_date"),
+    )
+    view.coverage_ledger = _clamp_date_map(
+        getattr(dataset, "coverage_ledger", None),
+        cutoff_ymd,
+        ("observed_until", "data_as_of_date"),
     )
 
     def _game_not_future(row: Mapping[str, Any]) -> bool:
@@ -97,21 +154,47 @@ def build_causal_analytics_view(
             return False
         return True
 
-    view.match_results = [
-        mr for mr in (getattr(dataset, "match_results", ()) or ())
-        if isinstance(mr, Mapping) and _game_not_future(mr)
-    ]
-    view.game_logs = [
-        gl for gl in (getattr(dataset, "game_logs", ()) or ())
-        if isinstance(gl, Mapping) and _game_not_future(gl)
-    ]
+    seasons_with_future_games: Set[str] = set()
+    kept_matches: List[Dict[str, Any]] = []
+    for mr in (getattr(dataset, "match_results", ()) or ()):
+        if not isinstance(mr, Mapping):
+            continue
+        if _game_not_future(mr):
+            kept_matches.append(mr)
+        else:
+            sea = str(mr.get("season") or "").strip()
+            if sea:
+                seasons_with_future_games.add(sea)
+    view.match_results = kept_matches
+
+    kept_logs: List[Dict[str, Any]] = []
+    for gl in (getattr(dataset, "game_logs", ()) or ()):
+        if not isinstance(gl, Mapping):
+            continue
+        if _game_not_future(gl):
+            kept_logs.append(gl)
+        else:
+            sea = str(gl.get("season") or "").strip()
+            if sea:
+                seasons_with_future_games.add(sea)
+    view.game_logs = kept_logs
+
+    def _aggregate_within_cutoff(row: Mapping[str, Any]) -> bool:
+        agg_keys = ("as_of_date", "observed_until")
+        if not row_within_historical_cutoff(row, cutoff, cutoff_ymd, agg_keys):
+            return False
+        sea = str(row.get("season") or "").strip()
+        if sea and sea in seasons_with_future_games and not _row_has_temporal_anchor(row, agg_keys):
+            return False
+        return True
+
     view.season_stats = [
         sr for sr in (getattr(dataset, "season_stats", ()) or ())
-        if isinstance(sr, Mapping) and row_within_historical_cutoff(sr, cutoff, cutoff_ymd, ("as_of_date", "observed_until"))
+        if isinstance(sr, Mapping) and _aggregate_within_cutoff(sr)
     ]
     view.club_season_standings = [
         st for st in (getattr(dataset, "club_season_standings", ()) or ())
-        if isinstance(st, Mapping) and row_within_historical_cutoff(st, cutoff, cutoff_ymd, ("as_of_date", "observed_until"))
+        if isinstance(st, Mapping) and _aggregate_within_cutoff(st)
     ]
     view.roster_change_events = [
         dict(ev) for ev in (getattr(dataset, "roster_change_events", ()) or ())
@@ -125,10 +208,16 @@ def build_causal_analytics_view(
         dict(ev) for ev in (getattr(dataset, "raw_injury_availability_events", ()) or ())
         if isinstance(ev, Mapping) and row_within_historical_cutoff(ev, cutoff, cutoff_ymd, ("event_date", "effective_from"))
     ]
+    for opt_ev_attr in ("official_events", "news_articles", "stories", "career_stats"):
+        if hasattr(dataset, opt_ev_attr) and isinstance(getattr(dataset, opt_ev_attr, None), list):
+            setattr(view, opt_ev_attr, [
+                r for r in (getattr(dataset, opt_ev_attr) or ())
+                if isinstance(r, Mapping) and row_within_historical_cutoff(r, cutoff, cutoff_ymd)
+            ])
     for attr in ("master_rows", "foreign_rows", "roster_ledger", "registration_time_slices"):
         setattr(view, attr, [
             r for r in (getattr(dataset, attr, ()) or ())
-            if isinstance(r, Mapping) and row_within_historical_cutoff(r, cutoff, cutoff_ymd, ("effective_from", "effective_at", "as_of_date"))
+            if isinstance(r, Mapping) and row_within_historical_cutoff(r, cutoff, cutoff_ymd, ("effective_from", "effective_at", "valid_from", "as_of_date"))
         ])
 
     filt_persons: List[Dict[str, Any]] = []
@@ -139,7 +228,7 @@ def build_causal_analytics_view(
         if isinstance(p.get("role_tenures"), list):
             p_copy["role_tenures"] = [
                 rt for rt in p["role_tenures"]
-                if isinstance(rt, Mapping) and row_within_historical_cutoff(rt, cutoff, cutoff_ymd, ("effective_from", "start_date"))
+                if isinstance(rt, Mapping) and row_within_historical_cutoff(rt, cutoff, cutoff_ymd, ("effective_from", "valid_from", "start_date"))
             ]
         filt_persons.append(p_copy)
     view.persons = filt_persons

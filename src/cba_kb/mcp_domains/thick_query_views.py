@@ -178,7 +178,8 @@ def _resolve_strict_cutoff_tuple(
     if as_of is not None:
         if not isinstance(as_of, str) or not as_of.strip():
             raise ValueError(f"INVALID_AS_OF: {as_of!r}")
-        as_of_ymd = parse_as_of(as_of).label[:10]
+        from .causal_views import cutoff_inclusive_ymd
+        as_of_ymd = cutoff_inclusive_ymd(parse_as_of(as_of))
 
     game_tuple: Optional[Tuple[str, str]] = None
     if as_of_game is not None:
@@ -196,7 +197,8 @@ def _resolve_strict_cutoff_tuple(
                 raise ValueError(f"AS_OF_GAME_NOT_FOUND: {gid}")
 
     ds_cutoff = getattr(dataset, "_cutoff", None)
-    ds_ymd = str(getattr(ds_cutoff, "label", "") or "")[:10] if ds_cutoff is not None else None
+    from .causal_views import cutoff_inclusive_ymd as _c_ymd
+    ds_ymd = _c_ymd(ds_cutoff) if ds_cutoff is not None else None
     ds_game = getattr(dataset, "_as_of_game_cutoff", None)
 
     cands: List[Tuple[str, str]] = []
@@ -211,20 +213,6 @@ def _resolve_strict_cutoff_tuple(
     return min(cands) if cands else None
 
 
-def _row_within_validity_window(row: Mapping[str, Any], ref_date: Optional[str]) -> bool:
-    st = str(row.get("status_code") or row.get("registration_status") or row.get("status") or "").strip().upper()
-    if st in _INACTIVE_ROSTER_STATUSES:
-        return False
-    if ref_date and len(ref_date) == 10:
-        ef = str(row.get("effective_from") or row.get("effective_at") or "").strip()[:10]
-        et = str(row.get("effective_to") or row.get("valid_to") or "").strip()[:10]
-        if ef and len(ef) == 10 and ef > ref_date:
-            return False
-        if et and len(et) == 10 and et < ref_date:
-            return False
-    return True
-
-
 def _active_roster_player_uids(
     dataset: Any,
     org_id: str,
@@ -234,74 +222,17 @@ def _active_roster_player_uids(
     *,
     ref_date: Optional[str] = None,
 ) -> Set[str]:
-    """Return active current-season player UIDs for (org_id, season), excluding coaches, retired & expired."""
-    p_by_uid = getattr(dataset, "by_person_uid", None) or getattr(dataset, "_person_by_uid", None) or {}
-    uids: Set[str] = set()
+    """Delegate to unified active-roster & role-validity resolver."""
+    from .fact_unit_helpers import resolve_active_roster_player_uids
 
-    def _is_player(uid: str) -> bool:
-        if not uid:
-            return False
-        u_up = uid.upper()
-        if u_up.startswith(("PERS-HIST-", "PERS-GRASS-", "PERS-COACH-", "PERS-STAFF-")):
-            return False
-        prec = p_by_uid.get(uid)
-        if isinstance(prec, Mapping):
-            pstatus = str(prec.get("career_status") or prec.get("status") or "").strip().upper()
-            if prec.get("is_retired") is True or pstatus in ("RETIRED", "INACTIVE_HISTORICAL"):
-                return False
-            prole = str(prec.get("primary_role") or prec.get("role") or "").strip().upper()
-            proles = {str(r).strip().upper() for r in (prec.get("roles") or ()) if str(r).strip()}
-            if prole in _NON_PLAYER_ROLES:
-                return False
-            if proles and "PLAYER" not in proles:
-                return False
-            tenures = prec.get("role_tenures")
-            if isinstance(tenures, list) and tenures and season:
-                season_roles = {
-                    str(rt.get("role") or "").strip().upper()
-                    for rt in tenures
-                    if isinstance(rt, Mapping)
-                    and str(rt.get("season") or "").strip() == season
-                    and _row_within_validity_window(rt, ref_date)
-                }
-                if season_roles and "PLAYER" not in season_roles and season_roles & _NON_PLAYER_ROLES:
-                    return False
-        return True
-
-    for mr in getattr(dataset, "master_rows", ()) or ():
-        if not isinstance(mr, Mapping) or not _row_within_validity_window(mr, ref_date):
-            continue
-        if str(mr.get("organization_id") or "").strip().upper() == org_id and (
-            not season or str(mr.get("season") or "").strip() == season
-        ):
-            u = str(mr.get("person_uid") or "").strip()
-            if _is_player(u):
-                uids.add(u)
-
-    for fr in getattr(dataset, "foreign_rows", ()) or ():
-        if not isinstance(fr, Mapping) or not _row_within_validity_window(fr, ref_date):
-            continue
-        f_oid = resolve_team_org_id(
-            fr.get("organization_id"), fr.get("club"), fr.get("team"), resolver=team_lookup
-        ) or str(fr.get("organization_id") or "").strip().upper()
-        if f_oid.upper() == org_id and (not season or str(fr.get("season") or "").strip() == season):
-            u = str(fr.get("person_uid") or "").strip()
-            if _is_player(u):
-                uids.add(u)
-
-    for gl in visible_logs:
-        if season and str(gl.get("season") or "").strip() != season:
-            continue
-        gl_oid = resolve_team_org_id(
-            gl.get("team_id"), gl.get("organization_id"), gl.get("club"), resolver=team_lookup
-        ) or str(gl.get("team_id") or "").strip().upper()
-        if gl_oid.upper() == org_id:
-            u = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
-            if _is_player(u):
-                uids.add(u)
-
-    return uids
-
+    return resolve_active_roster_player_uids(
+        dataset,
+        org_id,
+        season,
+        visible_logs=visible_logs,
+        team_lookup=team_lookup,
+        ref_date=ref_date,
+    )
 
 def compute_daily_slate(
     dataset: Any,

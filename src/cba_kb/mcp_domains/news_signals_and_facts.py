@@ -657,13 +657,13 @@ def compute_game_news_value_signals(
                 dataset, organization_id=side_oid, season=m_season or None,
                 as_of_ymd=t_date or None, match_results=all_matches, tier=tier,
             )
-            active_uids_side = collect_active_roster_uids_for_side(dataset, idx, side_oid, m_season)
+            active_uids_side = collect_active_roster_uids_for_side(dataset, idx, side_oid, m_season, ref_date=t_date or None)
             p_by_uid = getattr(dataset, "by_person_uid", None) or getattr(dataset, "_person_by_uid", None) or {}
             for ev in org_injs:
                 if str(ev.get("resolution_status") or "ACTIVE").upper() != "ACTIVE" or str(ev.get("availability_code") or "").upper() == "RETURNED_TO_PLAY":
                     continue
                 pu = str(ev.get("person_uid") or "").strip()
-                if not is_active_player_for_injury_signal(pu, p_by_uid, active_uids_side):
+                if not is_active_player_for_injury_signal(pu, p_by_uid, active_uids_side, season=m_season, ref_date=t_date or None):
                     continue
                 pnm = str(ev.get("player_name") or (dataset._person_display_name(pu) if pu and hasattr(dataset, "_person_display_name") else pu)).strip()
                 if pu and pu not in inj_eids:
@@ -674,7 +674,7 @@ def compute_game_news_value_signals(
                 })
             if hasattr(dataset, "_club_roster_uids") and hasattr(dataset, "_compute_person_form_and_injuries"):
                 for r_uid in dataset._club_roster_uids(side_oid, m_season or None):
-                    if not r_uid or not is_active_player_for_injury_signal(str(r_uid), p_by_uid, active_uids_side):
+                    if not r_uid or not is_active_player_for_injury_signal(str(r_uid), p_by_uid, active_uids_side, season=m_season, ref_date=t_date or None):
                         continue
                     p_only_logs = [gl for _, _, gl in idx["logs_by_uid_season"].get((r_uid, m_season), ())]
                     raw_f, _ = dataset._compute_person_form_and_injuries(

@@ -137,65 +137,184 @@ def mint_rebound_pair_and_signal_afus(
     return units
 
 
+_INACTIVE_ROSTER_STATUSES = frozenset({
+    "CANCELLED", "CANCELED", "DELETED", "TERMINATED", "WAIVED",
+    "RELEASED", "INACTIVE", "EXPIRED", "RETIRED", "DEREGISTERED",
+})
+
+
+def effective_roster_ref_date(dataset: Any, ref_date: Optional[str] = None) -> Optional[str]:
+    from .causal_views import cutoff_inclusive_ymd
+    """Return a deterministic YYYY-MM-DD reference date from explicit ref_date, dataset._cutoff, or observed_until."""
+    for cand in (
+        ref_date,
+        (cutoff_inclusive_ymd(getattr(dataset, "_cutoff", None)) if getattr(dataset, "_cutoff", None) is not None else None),
+        getattr(dataset, "observed_until", None),
+    ):
+        s = str(cand or "").strip()[:10]
+        if len(s) == 10 and s[4:5] == "-" and s[7:8] == "-":
+            return s
+    return None
+
+
+def row_within_validity_window(row: Mapping[str, Any], ref_date: Optional[str]) -> bool:
+    st = str(row.get("status_code") or row.get("registration_status") or row.get("status") or "").strip().upper()
+    if st in _INACTIVE_ROSTER_STATUSES:
+        return False
+    if ref_date and len(ref_date) == 10:
+        ef = str(row.get("effective_from") or row.get("effective_at") or row.get("valid_from") or row.get("start_date") or "").strip()[:10]
+        et = str(row.get("effective_to") or row.get("valid_to") or row.get("end_date") or "").strip()[:10]
+        if ef and len(ef) == 10 and ef > ref_date:
+            return False
+        if et and len(et) == 10 and et < ref_date:
+            return False
+    return True
+
+
+def is_active_player_record(
+    pu: str,
+    p_by_uid: Mapping[str, Any],
+    *,
+    season: str = "",
+    ref_date: Optional[str] = None,
+) -> bool:
+    """Return True iff person_uid is an active player (not coach/staff/retired/historical)."""
+    if not pu:
+        return False
+    u_up = pu.upper()
+    if u_up.startswith(("PERS-HIST-", "PERS-GRASS-", "PERS-COACH-", "PERS-STAFF-")):
+        return False
+    prec = p_by_uid.get(pu)
+    if isinstance(prec, Mapping):
+        pstatus = str(prec.get("career_status") or prec.get("status") or "").strip().upper()
+        if prec.get("is_retired") is True or pstatus in ("RETIRED", "INACTIVE_HISTORICAL"):
+            return False
+        prole = str(prec.get("primary_role") or prec.get("role") or "").strip().upper()
+        proles = {str(r).strip().upper() for r in (prec.get("roles") or ()) if str(r).strip()}
+        if prole in _NON_PLAYER_ROLES:
+            return False
+        if proles and "PLAYER" not in proles:
+            return False
+        tenures = prec.get("role_tenures")
+        if isinstance(tenures, list) and tenures and season:
+            season_roles = {
+                str(rt.get("role") or "").strip().upper()
+                for rt in tenures
+                if isinstance(rt, Mapping)
+                and str(rt.get("season") or "").strip() == season
+                and row_within_validity_window(rt, ref_date)
+            }
+            if season_roles and "PLAYER" not in season_roles and season_roles & _NON_PLAYER_ROLES:
+                return False
+    return True
+
+
+def resolve_active_roster_player_uids(
+    dataset: Any,
+    org_id: str,
+    season: str,
+    *,
+    visible_logs: Sequence[Mapping[str, Any]] = (),
+    team_lookup: Optional[Mapping[str, str]] = None,
+    ref_date: Optional[str] = None,
+) -> Set[str]:
+    """Return active current-season player UIDs for (org_id, season).
+
+    Prefers authoritative roster/registration records when present for (org_id, season) so waived,
+    transferred, or expired players who appeared in earlier games are not re-admitted from game logs.
+    """
+    from ..game_stats import resolve_team_org_id
+
+    target_oid = str(org_id or "").strip().upper()
+    if not target_oid or dataset is None:
+        return set()
+    p_by_uid = getattr(dataset, "by_person_uid", None) or getattr(dataset, "_person_by_uid", None) or {}
+    eff_ref = effective_roster_ref_date(dataset, ref_date)
+    active_uids: Set[str] = set()
+    seen_auth_uids: Set[str] = set()
+    has_auth_roster = False
+
+    def _row_org(r: Mapping[str, Any]) -> str:
+        raw_oid = str(r.get("organization_id") or r.get("team_id") or "").strip()
+        if team_lookup is not None:
+            resolved = resolve_team_org_id(
+                raw_oid, r.get("club"), r.get("team"), resolver=team_lookup
+            )
+            if resolved:
+                return str(resolved).strip().upper()
+        return raw_oid.upper()
+
+    for attr in ("master_rows", "foreign_rows", "roster_ledger", "registration_time_slices"):
+        for r in getattr(dataset, attr, ()) or ():
+            if not isinstance(r, Mapping):
+                continue
+            if _row_org(r) != target_oid:
+                continue
+            if season and str(r.get("season") or "").strip() != season:
+                continue
+            u = str(r.get("person_uid") or r.get("player_uid") or "").strip()
+            if not u:
+                continue
+            has_auth_roster = True
+            seen_auth_uids.add(u)
+            if row_within_validity_window(r, eff_ref) and is_active_player_record(
+                u, p_by_uid, season=season, ref_date=eff_ref
+            ):
+                active_uids.add(u)
+
+    if not has_auth_roster:
+        for gl in visible_logs:
+            if not isinstance(gl, Mapping):
+                continue
+            if season and str(gl.get("season") or "").strip() != season:
+                continue
+            gl_oid = _row_org(gl)
+            if gl_oid == target_oid:
+                u = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
+                if u and u not in seen_auth_uids and is_active_player_record(
+                    u, p_by_uid, season=season, ref_date=eff_ref
+                ):
+                    active_uids.add(u)
+
+    return active_uids
+
+
 def collect_active_roster_uids_for_side(
     dataset: Any,
     idx: Mapping[str, Any],
     side_oid: str,
     m_season: str,
+    *,
+    ref_date: Optional[str] = None,
 ) -> Optional[Set[str]]:
     """Collect active current-season player UIDs for (side_oid, m_season) or None if unavailable."""
     if not m_season or dataset is None:
         return None
-    s_uids: Set[str] = set()
-    _inactive_st = frozenset({"CANCELLED", "CANCELED", "DELETED", "TERMINATED", "WAIVED", "RELEASED", "INACTIVE", "EXPIRED"})
-    for mr_r in getattr(dataset, "master_rows", ()) or ():
-        if (
-            isinstance(mr_r, Mapping)
-            and str(mr_r.get("organization_id") or "").strip() == side_oid
-            and str(mr_r.get("season") or "").strip() == m_season
-            and str(mr_r.get("status_code") or mr_r.get("registration_status") or "").strip().upper() not in _inactive_st
-        ):
-            u_m = str(mr_r.get("person_uid") or "").strip()
-            if u_m:
-                s_uids.add(u_m)
-    for fr_r in getattr(dataset, "foreign_rows", ()) or ():
-        if (
-            isinstance(fr_r, Mapping)
-            and str(fr_r.get("organization_id") or "").strip() == side_oid
-            and str(fr_r.get("season") or "").strip() == m_season
-            and str(fr_r.get("status_code") or fr_r.get("registration_status") or "").strip().upper() not in _inactive_st
-        ):
-            u_f = str(fr_r.get("person_uid") or "").strip()
-            if u_f:
-                s_uids.add(u_f)
-    for (u_l, s_l), gl_list in (idx.get("logs_by_uid_season") or {}).items():
+    side_logs: List[Mapping[str, Any]] = []
+    for (_, s_l), gl_list in (idx.get("logs_by_uid_season") or {}).items():
         if s_l == m_season and gl_list:
-            if any(str(g.get("team_id") or "").strip() == side_oid for _, _, g in gl_list):
-                s_uids.add(u_l)
-    return s_uids or None
+            for _, _, g in gl_list:
+                if isinstance(g, Mapping):
+                    side_logs.append(g)
+    uids = resolve_active_roster_player_uids(
+        dataset, side_oid, m_season, visible_logs=side_logs, ref_date=ref_date
+    )
+    return uids or None
 
 
 def is_active_player_for_injury_signal(
     pu: str,
     p_by_uid: Mapping[str, Any],
     active_uids_side: Optional[Set[str]],
+    *,
+    season: str = "",
+    ref_date: Optional[str] = None,
 ) -> bool:
     """Return True iff person_uid is an active roster player (excluding coaches & retired players)."""
     if not pu:
         return True
-    if pu.upper().startswith(("PERS-HIST-", "PERS-GRASS-", "PERS-COACH-", "PERS-STAFF-")):
+    if not is_active_player_record(pu, p_by_uid, season=season, ref_date=ref_date):
         return False
-    prec = p_by_uid.get(pu)
-    if isinstance(prec, Mapping):
-        prole = str(prec.get("primary_role") or prec.get("role") or "").strip().upper()
-        proles = {str(r).strip().upper() for r in (prec.get("roles") or ()) if str(r).strip()}
-        pstatus = str(prec.get("career_status") or prec.get("status") or "").strip().upper()
-        if prec.get("is_retired") is True or pstatus in ("RETIRED", "INACTIVE_HISTORICAL"):
-            return False
-        if prole in _NON_PLAYER_ROLES:
-            return False
-        if proles and "PLAYER" not in proles:
-            return False
     if active_uids_side is not None and pu not in active_uids_side:
         return False
     return True

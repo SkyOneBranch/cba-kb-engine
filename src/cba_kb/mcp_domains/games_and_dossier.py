@@ -223,8 +223,12 @@ class _GamesAndDossierMixin:
                 raise ValueError(f"Conflicting scope={scope_q!r} and status={status_q!r}")
             if scope_q == "upcoming" and status_q and status_q not in _upcoming_statuses:
                 raise ValueError(f"Conflicting scope={scope_q!r} and status={status_q!r}")
-            date_from = str(arguments.get("date_from") or "").strip()
-            date_to = str(arguments.get("date_to") or "").strip()
+            from .thick_query_views import _validate_iso_date_arg
+
+            date_from = _validate_iso_date_arg(arguments.get("date_from"), "date_from")
+            date_to = _validate_iso_date_arg(arguments.get("date_to"), "date_to")
+            if date_from and date_to and date_from > date_to:
+                raise ValueError(f"Invalid date range for matches: date_from={date_from!r} > date_to={date_to!r}")
             limit = arguments.get("limit")
             if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
                 raise ValueError(f"Invalid limit for matches: {limit!r}")
@@ -252,7 +256,7 @@ class _GamesAndDossierMixin:
                     continue
                 if scope_q == "upcoming" and mr_status not in _upcoming_statuses:
                     continue
-                gdate = str(mr.get("game_date") or "").strip()
+                gdate = str(mr.get("game_date") or "").strip()[:10]
                 if date_from and gdate < date_from:
                     continue
                 if date_to and gdate > date_to:
