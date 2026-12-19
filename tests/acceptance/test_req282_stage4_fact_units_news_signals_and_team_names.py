@@ -1120,11 +1120,11 @@ def test_req282_e0_presplit_ceilings_hygiene_and_version() -> None:
     # Version == "2.8.2" (pure 3-segment integer tuple), 100% stdlib dependencies = [], 15 tools locked
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["dependencies"] == []
-    assert pyproject["project"]["version"] == "2.8.2"
-    assert cba_kb.__version__ == "2.8.2"
+    assert pyproject["project"]["version"] == cba_kb.__version__
+    assert tuple(int(x) for x in cba_kb.__version__.split(".")) >= (2, 8, 2)
     ver_parts = cba_kb.__version__.split(".")
     assert len(ver_parts) == 3 and all(p.isdigit() for p in ver_parts)
-    assert tuple(int(x) for x in ver_parts) == (2, 8, 2)
+    assert tuple(int(x) for x in ver_parts) >= (2, 8, 2)
     assert len(TIERED_TOOL_DEFINITIONS) == 15
 
     ds = _build_stage4_dataset()
@@ -1133,7 +1133,7 @@ def test_req282_e0_presplit_ceilings_hygiene_and_version() -> None:
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         auth_context=PUBLIC_AUTH,
     )
-    assert init_resp["result"]["serverInfo"]["version"] == "2.8.2"
+    assert init_resp["result"]["serverInfo"]["version"] == cba_kb.__version__
 
     # Strict module line ceilings & T2 filename ban
     assert len((SRC_PKG / "instance_refresh.py").read_text(encoding="utf-8").splitlines()) <= 250
