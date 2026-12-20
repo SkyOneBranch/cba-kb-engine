@@ -276,7 +276,7 @@ class _AnalyticsAndPacksMixin:
                 and as_of_game is None
                 and window_games == 5
                 and can_reuse_public_materialized_for_tier(
-                    self, tier, domains=("game_logs", "season_stats", "injury_availability_events")
+                    self, tier, domains=("game_logs", "match_results", "season_stats", "injury_availability_events")
                 )
             ):
                 mat_pf = (getattr(self, "materialized_analytics", None) or {}).get("player_form")
@@ -312,13 +312,13 @@ class _AnalyticsAndPacksMixin:
                 )
                 players.append(pf)
                 all_flags.extend(pf.get("form_inflection_flags") or ())
-            return {
+            return _sanitize_value_for_tier({
                 "club": oid,
                 "season": season,
                 "team_names": build_team_names_context(self, oid, season=season),
                 "players": players,
                 "form_inflection_flags": all_flags,
-            }
+            }, tier)
 
         club_hint = args.get("club_hint") or (args.get("club") if has_person_arg else None)
         uid, res_meta = resolve_analytics_person_with_meta(
@@ -360,7 +360,7 @@ class _AnalyticsAndPacksMixin:
             and as_of is None
             and as_of_game is None
             and can_reuse_public_materialized_for_tier(
-                self, tier, domains=("game_logs", "match_results", "season_stats", "injury_availability_events")
+                self, tier, domains=("game_logs", "match_results", "season_stats", "injury_availability_events", "roster_change_events")
             )
         ):
             mat_tp = (getattr(self, "materialized_analytics", None) or {}).get("team_profile")
@@ -451,7 +451,7 @@ class _AnalyticsAndPacksMixin:
         profile["team_names"] = build_team_names_context(self, oid, season=season)
         profile["roster_change_events"] = matched_rce
         profile["form_inflection_flags"] = team_flags
-        return profile
+        return _sanitize_value_for_tier(profile, tier)
 
     def _build_orthogonal_evidence_pack(
         self, *, person_uid: Optional[str], organization_id: Optional[str], tier: str,

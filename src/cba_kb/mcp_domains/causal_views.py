@@ -240,22 +240,91 @@ def build_causal_analytics_view(
     return view
 
 
+_MAT_SANITIZE_EXACT_KEYS = frozenset({
+    "internal_verbatim_or_note",
+    "internal_clue",
+    "needs_source_note",
+    "attribute_provenance",
+    "provenance",
+    "source_file",
+    "raw_full_text",
+    "_linking_excerpt",
+    "quote_anchors",
+    "quote_span",
+})
+
+
+def _value_has_public_sanitize_sensitivity(
+    val: Any,
+    *,
+    file_ext_re: Any,
+    marker_substrings: Tuple[str, ...],
+    public_excerpt_max: int,
+) -> bool:
+    """Fast check for any key/value/status that `_sanitize_value_for_tier(..., 'public')` could alter."""
+    if isinstance(val, Mapping):
+        st = str(val.get("status") or val.get("verification_status") or "").strip().upper()
+        if st in ("NEEDS_SOURCE", "INTERNAL_CLUE"):
+            return True
+        for k, v in val.items():
+            kl = k.lower() if type(k) is str else str(k).lower()
+            if kl in _MAT_SANITIZE_EXACT_KEYS or "internal" in kl or "needs_source" in kl:
+                return True
+            if kl == "short_excerpt" and isinstance(v, str) and len(v) > public_excerpt_max:
+                return True
+            if v is not None and type(v) is not int and type(v) is not float and type(v) is not bool:
+                if _value_has_public_sanitize_sensitivity(
+                    v,
+                    file_ext_re=file_ext_re,
+                    marker_substrings=marker_substrings,
+                    public_excerpt_max=public_excerpt_max,
+                ):
+                    return True
+        return False
+    if isinstance(val, list):
+        for el in val:
+            if el is not None and type(el) is not int and type(el) is not float and type(el) is not bool:
+                if _value_has_public_sanitize_sensitivity(
+                    el,
+                    file_ext_re=file_ext_re,
+                    marker_substrings=marker_substrings,
+                    public_excerpt_max=public_excerpt_max,
+                ):
+                    return True
+        return False
+    if type(val) is str:
+        if file_ext_re.search(val):
+            return True
+        for m in marker_substrings:
+            if m in val:
+                return True
+    return False
+
+
 def can_reuse_public_materialized_for_tier(
     dataset: Any,
     tier: str,
     domains: Tuple[str, ...] = ("game_logs", "match_results", "season_stats"),
 ) -> bool:
-    """Return True when `tier` sees identical rows/projections as `public` across `domains`.
+    """Return True when `materialized_analytics` is epoch-fresh and output-equivalent for `tier`.
 
-    Cached O(1) per (tier, domains) on `dataset._mat_public_equiv_cache` so non-public tiers
-    (`club_media`, `club_scout`, `owner`) hit `materialized_analytics` with 100% parity and
-    INV-17 == 0, while automatically falling back to live compute whenever restricted rows exist.
+    Checks (1) dataset `_mutation_epoch()` freshness against `_materialized_analytics_epoch`
+    for ALL tiers (including `public`), (2) epoch-keyed equivalence cache, and (3) both row
+    visibility AND final `_sanitize_value_for_tier` / injury projection equality across all
+    consumed domains (conservatively returning False on any divergence or unknown domain).
     """
+    epoch_fn = getattr(dataset, "_mutation_epoch", None)
+    cur_epoch = epoch_fn() if callable(epoch_fn) else None
+    mat_epoch = getattr(dataset, "_materialized_analytics_epoch", None)
+    if cur_epoch is not None and mat_epoch is not None and cur_epoch != mat_epoch:
+        return False
+
     t = str(tier or "public").strip().lower()
     if t == "public":
         return True
     if t not in ("club_media", "club_scout", "owner"):
         return False
+
     cache = getattr(dataset, "_mat_public_equiv_cache", None)
     if not isinstance(cache, dict):
         cache = {}
@@ -263,23 +332,49 @@ def can_reuse_public_materialized_for_tier(
             setattr(dataset, "_mat_public_equiv_cache", cache)
         except Exception:
             pass
-    cache_key = (t, tuple(domains))
+    cache_key = (cur_epoch, t, tuple(domains))
     if cache_key in cache:
         return bool(cache[cache_key])
 
-    from .tier_guardrails import standings_visible_to_tier, stat_visible_to_tier
+    from .tier_guardrails import (
+        PUBLIC_EXCERPT_MAX_CHARS,
+        _INTERNAL_FILE_EXT_RE,
+        _INTERNAL_MARKER_SUBSTRINGS,
+        _sanitize_value_for_tier,
+        standings_visible_to_tier,
+        stat_visible_to_tier,
+    )
+
+    def _row_proj_differs(row: Mapping[str, Any]) -> bool:
+        if not _value_has_public_sanitize_sensitivity(
+            row,
+            file_ext_re=_INTERNAL_FILE_EXT_RE,
+            marker_substrings=_INTERNAL_MARKER_SUBSTRINGS,
+            public_excerpt_max=PUBLIC_EXCERPT_MAX_CHARS,
+        ):
+            return False
+        raw_d = dict(row)
+        return _sanitize_value_for_tier(raw_d, t) != _sanitize_value_for_tier(raw_d, "public")
 
     equiv = True
     for dom in domains:
         rows = getattr(dataset, dom, ()) or ()
         if dom in ("game_logs", "match_results", "season_stats"):
             for r in rows:
-                if isinstance(r, Mapping) and stat_visible_to_tier(r, t) != stat_visible_to_tier(r, "public"):
+                if not isinstance(r, Mapping):
+                    continue
+                v_t = stat_visible_to_tier(r, t)
+                v_p = stat_visible_to_tier(r, "public")
+                if v_t != v_p or (v_t and _row_proj_differs(r)):
                     equiv = False
                     break
         elif dom == "club_season_standings":
             for r in rows:
-                if isinstance(r, Mapping) and standings_visible_to_tier(r, t) != standings_visible_to_tier(r, "public"):
+                if not isinstance(r, Mapping):
+                    continue
+                v_t = standings_visible_to_tier(r, t)
+                v_p = standings_visible_to_tier(r, "public")
+                if v_t != v_p or (v_t and _row_proj_differs(r)):
                     equiv = False
                     break
         elif dom == "injury_availability_events":
@@ -292,9 +387,19 @@ def can_reuse_public_materialized_for_tier(
                 if v_t != v_p:
                     equiv = False
                     break
-                if v_t and project_injury_event_for_tier(r, t) != project_injury_event_for_tier(r, "public"):
+                if v_t:
+                    proj_t = project_injury_event_for_tier(r, t)
+                    proj_p = project_injury_event_for_tier(r, "public")
+                    if proj_t != proj_p or _row_proj_differs(proj_t):
+                        equiv = False
+                        break
+        elif dom == "roster_change_events":
+            for r in rows:
+                if isinstance(r, Mapping) and _row_proj_differs(r):
                     equiv = False
                     break
+        else:
+            equiv = False
         if not equiv:
             break
     cache[cache_key] = equiv

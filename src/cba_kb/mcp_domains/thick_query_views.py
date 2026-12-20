@@ -303,7 +303,7 @@ def compute_daily_slate(
         and eff_from == target_date
         and eff_to == target_date
         and can_reuse_public_materialized_for_tier(
-            dataset, tier, domains=("match_results", "game_logs", "season_stats", "club_season_standings")
+            dataset, tier, domains=("match_results", "game_logs", "season_stats", "club_season_standings", "injury_availability_events")
         )
     )
     if can_hit_mat:

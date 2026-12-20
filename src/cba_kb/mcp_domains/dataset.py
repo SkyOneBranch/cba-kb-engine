@@ -341,6 +341,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                             rev_chs.append("mcp_public")
                         doc["revoked_channels"] = rev_chs
         self._by_org_season_epoch = self._mutation_epoch()
+        self._materialized_analytics_epoch = self._mutation_epoch()
 
     def _mutation_epoch(self) -> int:
         cell = self.__dict__.get("_epoch_cell")
@@ -356,6 +357,10 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             value = wrap_tracked_container(value, cell)
             self.__dict__.pop("_dossier_tier_cache_map", None)
             self.__dict__.pop("_req282_signals_cache", None)
+            self.__dict__.pop("_mat_public_equiv_cache", None)
+        elif name == "materialized_analytics":
+            object.__setattr__(self, "_materialized_analytics_epoch", self._mutation_epoch())
+            self.__dict__.pop("_mat_public_equiv_cache", None)
         object.__setattr__(self, name, value)
 
     def _build_person_pinyin_indexes(self) -> None:

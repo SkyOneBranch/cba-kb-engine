@@ -290,6 +290,7 @@ TRACKED_DATASET_ATTRS = frozenset({
     "content_envelopes", "social_posts", "news_articles", "roster_ledger",
     "raw_injury_availability_events", "injury_availability_events", "official_events",
     "stories", "club_honors", "operational_checkpoint", "coverage_ledger", "changes_ledger",
+    "roster_change_events", "registration_time_slices",
 })
 
 
