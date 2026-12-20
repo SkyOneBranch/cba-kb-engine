@@ -91,7 +91,13 @@ def validate_cross_repo_contract_v3_6(contract: Mapping[str, Any]) -> List[str]:
             "approved_snapshot_count",
         ]:
             errors.append("envelope_reconciliation_v3_6_schema.required_counts mismatch")
-        if not isinstance(er.get("invariant"), str) or "approved_snapshot_count" not in er["invariant"]:
+        expected_invariant = (
+            "raw_ingested_count + inherited_historical_count "
+            "- deduplicated_dropped_count "
+            "- quality_or_dead_source_quarantined_count "
+            "- revoked_or_expired_count == approved_snapshot_count"
+        )
+        if er.get("invariant") != expected_invariant:
             errors.append("envelope_reconciliation_v3_6_schema.invariant mismatch")
 
     ec = contract.get("engine_mcp_contract_v3_6")

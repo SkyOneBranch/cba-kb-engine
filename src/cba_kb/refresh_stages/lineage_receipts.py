@@ -823,6 +823,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "materialized_views_reused_clubs": int(_mat_summary.get("reused_clubs") or 0),
         "materialized_views_fingerprint": _mat_summary["input_fingerprint"],
         "quarantined_games_count": len(_staged_quarantined_games),
+        "quarantined_games": list(_staged_quarantined_games),
         "stage_timings_ms": {
             **_lr_timings,
             "materialized_views_ms": _materialized_views_ms,

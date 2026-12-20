@@ -109,7 +109,7 @@ class _EntityAndRosterMixin:
     # Tool 2: resolve_entity
     # ------------------------------------------------------------------
     def tool_resolve_entity(self, arguments: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
-        from .resolve_param_guard import match_candidate_disambiguation, parse_resolve_entity_arguments
+        from .resolve_param_guard import apply_strict_disambiguation, parse_resolve_entity_arguments
 
         parsed_args, param_err = parse_resolve_entity_arguments(arguments)
         if param_err is not None:
@@ -118,6 +118,7 @@ class _EntityAndRosterMixin:
         query = parsed_args["query"]
         entity_kind = parsed_args["entity_kind"]
         club_hint = parsed_args["club_hint"]
+        all_club_filters = parsed_args["all_club_filters"]
         season_filter = parsed_args["season"]
         strict_disamb = parsed_args["strict_disambiguation"]
         system, separator, external = query.partition(":")
@@ -127,7 +128,15 @@ class _EntityAndRosterMixin:
                 for uid in sorted(self.identity_links.lookup(system, external, self._cutoff))
                 if uid in self._person_by_uid
             ]
-            return self._resolve_response(matches, query, club_hint)
+            matches, mismatch_resp = apply_strict_disambiguation(
+                self, matches, query=query, club_hint=club_hint,
+                club_filters=all_club_filters, season_filter=season_filter, strict_disamb=strict_disamb,
+            )
+            if mismatch_resp is not None:
+                return mismatch_resp
+            ext_resp = self._resolve_response(matches, query, club_hint)
+            ext_resp["matched"] = ext_resp.get("status") == "RESOLVED"
+            return ext_resp
         q_cf = _normalize_text(query)
 
         exact_id_matches: List[Dict[str, Any]] = []
@@ -275,32 +284,12 @@ class _EntityAndRosterMixin:
                 person_ed1_matched = True
                 matched_mode = "CLUB_SCOPED_EDIT_DISTANCE_1"
 
-        if matches and (club_hint or season_filter):
-            narrowed = [
-                m for m in matches
-                if match_candidate_disambiguation(
-                    self, m, club_filter=club_hint, season_filter=season_filter
-                )
-            ]
-            if narrowed:
-                matches = narrowed
-            elif strict_disamb:
-                return {
-                    "status": "DISAMBIGUATION_MISMATCH",
-                    "matched": False,
-                    "matches": [],
-                    "candidates": list(matches),
-                    "clarification_needed": True,
-                    "resolution_meta": {
-                        "mode": "DISAMBIGUATION_MISMATCH",
-                        "queried_name": query,
-                        "requested_club": club_hint or None,
-                        "requested_season": season_filter or None,
-                        "resolved_person_uid": None,
-                        "resolved_name": None,
-                        "candidates": list(matches),
-                    },
-                }
+        matches, mismatch_resp = apply_strict_disambiguation(
+            self, matches, query=query, club_hint=club_hint,
+            club_filters=all_club_filters, season_filter=season_filter, strict_disamb=strict_disamb,
+        )
+        if mismatch_resp is not None:
+            return mismatch_resp
 
         resp = self._resolve_response(matches, query, club_hint)
         resp["matched"] = resp.get("status") == "RESOLVED"
