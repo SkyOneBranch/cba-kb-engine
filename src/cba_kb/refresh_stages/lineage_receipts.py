@@ -503,24 +503,51 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
 
     atomic(staging / "public_rights_revocations.jsonl", jsonl_bytes(revocations or ()))
     atomic(staging / "source_deletions.jsonl", jsonl_bytes(deletions or ()))
+    from .materialized_views import MATERIALIZED_VIEWS_FILENAME, build_materialized_analytics
+
+    _t_mat_start = _time_lr.monotonic()
+    _prev_dirty_hashes = ctx.get("_prev_dirty_hashes") or {}
+    _prev_mat_fp = _prev_dirty_hashes.get("_materialized_views_fingerprint") if isinstance(_prev_dirty_hashes, Mapping) else None
+    _prev_mat_sha = _prev_dirty_hashes.get("_materialized_views_content_sha256") if isinstance(_prev_dirty_hashes, Mapping) else None
+    _prev_mat_path: Optional[Path] = None
+    for _cand_prev in (previous, ledger_previous):
+        if _cand_prev is not None and _cand_prev.is_dir():
+            _cand_mat = _cand_prev / "staging" / MATERIALIZED_VIEWS_FILENAME
+            if _cand_mat.is_file():
+                _prev_mat_path = _cand_mat
+                break
+    _mat_summary, _mat_reused = build_materialized_analytics(
+        staging,
+        previous_mat_path=_prev_mat_path,
+        previous_fingerprint=str(_prev_mat_fp) if _prev_mat_fp else None,
+        previous_content_sha256=str(_prev_mat_sha) if _prev_mat_sha else None,
+    )
+    _cur_dirty_hashes["_materialized_views_fingerprint"] = _mat_summary["input_fingerprint"]
+    _cur_dirty_hashes["_materialized_views_content_sha256"] = _mat_summary["content_sha256"]
+    _materialized_views_ms = max(0, int(round((_time_lr.monotonic() - _t_mat_start) * 1000)))
+
     shards_dir = out / "shards"
+    _t_shards_start = _time_lr.monotonic()
     build_sharded_bundle(
         staging, shards_dir, reject_synthetic_stubs=reject_synthetic_stubs, attestation_key=attestation_key,
         public_rights_generation=public_rights_generation,
         public_projection_view=projection_view,
     )
+    _shards_pack_ms = max(0, int(round((_time_lr.monotonic() - _t_shards_start) * 1000)))
     save_dirty_hashes(out, _cur_dirty_hashes)
     _ext_rows_for_sq = []
     if (staging / "external_entity_ids.jsonl").is_file():
         for _ln in (staging / "external_entity_ids.jsonl").read_text(encoding="utf-8").splitlines():
             if _ln.strip():
                 _ext_rows_for_sq.append(json.loads(_ln))
+    _t_sqlite_start = _time_lr.monotonic()
     _runtime_sq_meta = finalize_runtime_sqlite_and_manifest(
         out, shards_dir, attestation_key=attestation_key,
         evidence_docs=_evidence_docs, game_logs=norm_games, roster_events=_rce_rows,
         season_stats=norm_season, external_entity_ids=_ext_rows_for_sq,
         injury_events=_inj_rows,
     )
+    _sqlite_build_ms = max(0, int(round((_time_lr.monotonic() - _t_sqlite_start) * 1000)))
     single_sha: Optional[str] = None
     if build_single_bundle:
         single_sha = _write_single_bundle_tarball(staging, out / "instance_bundle.tar.gz")
@@ -683,6 +710,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
             if _vk not in _seen_credit_keys:
                 _seen_credit_keys.add(_vk)
                 verified_unmerge_credit_rows.append(dict(_vrev))
+    _t_inv_start = _time_lr.monotonic()
     invariant_report = run_semantic_invariants(
         out,
         counter_baselines=_auto_baselines,
@@ -698,6 +726,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         prior_stat_orgs=prior_stat_orgs,
         blocked_unmerge_targets=blocked_ten_year_targets,
     )
+    _invariants_ms = max(0, int(round((_time_lr.monotonic() - _t_inv_start) * 1000)))
 
     import_stages = {
         "SAVED_RAW": {
@@ -769,8 +798,14 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "identity_resolution_metrics": dict(_id_res_metrics),
         "runtime_index_sha256": _runtime_sq_meta["runtime_index_sha256"],
         "dirty_cache_reused_persons": _dirty_cache_reused_persons,
+        "materialized_views_reused": bool(_mat_reused),
+        "materialized_views_fingerprint": _mat_summary["input_fingerprint"],
         "stage_timings_ms": {
             **_lr_timings,
+            "materialized_views_ms": _materialized_views_ms,
+            "shards_pack_ms": _shards_pack_ms,
+            "sqlite_build_ms": _sqlite_build_ms,
+            "invariants_ms": _invariants_ms,
             "shards_sqlite_and_invariants_ms": max(0, int(round((_time_lr.monotonic() - _now_lr) * 1000))),
             "total_ms": max(0, int(round((_time_lr.monotonic() - _t_lr_start) * 1000))),
         },

@@ -336,6 +336,16 @@ def query_dataset_injury_events(
     )
     eff_tier = str(tier or "public").strip().lower()
     eff_matches = match_results if match_results is not None else getattr(dataset, "match_results", None)
+    ds_cutoff = getattr(dataset, "_cutoff", None)
+    ds_cutoff_ymd = ""
+    _row_in_cutoff = None
+    if ds_cutoff is not None:
+        from .causal_views import cutoff_inclusive_ymd, row_within_historical_cutoff
+
+        ds_cutoff_ymd = cutoff_inclusive_ymd(ds_cutoff)
+        _row_in_cutoff = row_within_historical_cutoff
+        if ds_cutoff_ymd and (not eff_ymd or ds_cutoff_ymd < eff_ymd):
+            eff_ymd = ds_cutoff_ymd
 
     sq_path = getattr(dataset, "_runtime_sqlite_path", None)
     if eff_tier == "public" and sq_path is not None and Path(sq_path).is_file():
@@ -352,12 +362,15 @@ def query_dataset_injury_events(
             project_injury_event_for_tier(r, eff_tier)
             for r in raw_candidates
             if injury_event_visible_to_tier(r, eff_tier)
+            and (_row_in_cutoff is None or _row_in_cutoff(r, ds_cutoff, ds_cutoff_ymd, ("event_date", "effective_from")))
         ]
     else:
         mem_rows = getattr(dataset, "injury_availability_events", ()) or ()
         base_rows = []
         for raw in mem_rows:
             if not isinstance(raw, Mapping) or not injury_event_visible_to_tier(raw, eff_tier):
+                continue
+            if _row_in_cutoff is not None and not _row_in_cutoff(raw, ds_cutoff, ds_cutoff_ymd, ("event_date", "effective_from")):
                 continue
             r_uid = str(raw.get("person_uid") or "").strip()
             r_oid = str(raw.get("organization_id") or "").strip()

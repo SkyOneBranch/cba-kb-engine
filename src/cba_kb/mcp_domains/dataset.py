@@ -111,6 +111,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         raw_injury_availability_events: Optional[List[Dict[str, Any]]] = None,
         _has_v33_injury_extension: bool = False,
         _from_disk_cache: bool = False,
+        materialized_analytics: Optional[Dict[str, Any]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -218,6 +219,9 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         self.roster_change_events: List[Dict[str, Any]] = [dict(r) for r in (roster_change_events or ()) if isinstance(r, Mapping)]
         self._runtime_sqlite_path: Optional[Path] = None
         self._runtime_sqlite_sha256: Optional[str] = None
+        self.materialized_analytics: Optional[Dict[str, Any]] = (
+            dict(materialized_analytics) if isinstance(materialized_analytics, Mapping) else None
+        )
         self.club_season_standings = list(club_season_standings or [])
         self.club_honors = dict(club_honors or {})
         if demand_ledger_path is not None:
@@ -337,6 +341,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                             rev_chs.append("mcp_public")
                         doc["revoked_channels"] = rev_chs
         self._by_org_season_epoch = self._mutation_epoch()
+        self._materialized_analytics_epoch = self._mutation_epoch()
 
     def _mutation_epoch(self) -> int:
         cell = self.__dict__.get("_epoch_cell")
@@ -352,6 +357,10 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             value = wrap_tracked_container(value, cell)
             self.__dict__.pop("_dossier_tier_cache_map", None)
             self.__dict__.pop("_req282_signals_cache", None)
+            self.__dict__.pop("_mat_public_equiv_cache", None)
+        elif name == "materialized_analytics":
+            object.__setattr__(self, "_materialized_analytics_epoch", self._mutation_epoch())
+            self.__dict__.pop("_mat_public_equiv_cache", None)
         object.__setattr__(self, name, value)
 
     def _build_person_pinyin_indexes(self) -> None:
@@ -624,6 +633,11 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 if "canonical_facts.json" in files
                 else None
             ),
+            materialized_analytics=(
+                json.loads(files["materialized_analytics_v1.json"].decode("utf-8"))
+                if "materialized_analytics_v1.json" in files
+                else None
+            ),
         )
 
         dataset.audited_shards = bool(audited_shards)
@@ -674,6 +688,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         load_internal_overlay: bool = True,
         include_internal_overlay: Optional[bool] = None,
         attestation_key: Optional[bytes] = None,
+        _archive_cache: Optional[Dict[Path, Dict[str, bytes]]] = None,
     ) -> "KnowledgeDataset":
         from ..club_sharding import _load_manifest_members, _local_manifest, _parse_manifest
         eff_overlay = load_internal_overlay if include_internal_overlay is None else bool(include_internal_overlay)
@@ -681,7 +696,12 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         blob = _local_manifest(root)
         manifest = _parse_manifest(blob)
         files = _load_manifest_members(
-            root, manifest, clubs, attestation_key=attestation_key, load_internal_overlay=eff_overlay
+            root,
+            manifest,
+            clubs,
+            attestation_key=attestation_key,
+            load_internal_overlay=eff_overlay,
+            archive_cache=_archive_cache,
         )
         if _local_manifest(root) != blob:
             raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
@@ -887,11 +907,26 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
 
         call_args = {k: v for k, v in arguments.items() if k != "expected_generation_id"}
 
-        if "as_of" in call_args and tool_name in _HISTORICAL_TOOLS:
-            cutoff = parse_as_of(call_args["as_of"])
-            view, gaps = self._historical_view(cutoff, tool_name, call_args, auth_context.effective_tier)
-            result = getattr(view, handler.__name__)(call_args, auth_context)
-            out = self._attach_mcp_envelope({**result, "effective_as_of": cutoff.label, "gap_count": gaps}, tool_name)
+        from .causal_views import build_causal_analytics_view, resolve_call_tool_cutoffs
+
+        eff_cutoff, as_of_cutoff, as_of_game_tuple = resolve_call_tool_cutoffs(self, call_args)
+        eff_call_args = {k: v for k, v in call_args.items() if k != "as_of_game"} if (eff_cutoff is not None and as_of_game_tuple is None) else call_args
+        _ANALYTICS_CAUSAL_TOOLS = frozenset({"get_team_profile", "get_player_form", "get_research_pack"})
+        if eff_cutoff is not None and tool_name in _HISTORICAL_TOOLS:
+            if as_of_cutoff is not None:
+                view, gaps = self._historical_view(eff_cutoff, tool_name, eff_call_args, auth_context.effective_tier)
+                if as_of_game_tuple is not None:
+                    view = build_causal_analytics_view(view, eff_cutoff, as_of_game_tuple, auth_context.effective_tier)
+                result = getattr(view, handler.__name__)(eff_call_args, auth_context)
+                out = self._attach_mcp_envelope({**result, "effective_as_of": eff_cutoff.label, "gap_count": gaps}, tool_name)
+            else:
+                view = build_causal_analytics_view(self, eff_cutoff, as_of_game_tuple, auth_context.effective_tier)
+                result = getattr(view, handler.__name__)(eff_call_args, auth_context)
+                out = self._attach_mcp_envelope(result, tool_name)
+        elif eff_cutoff is not None and tool_name in _ANALYTICS_CAUSAL_TOOLS:
+            view = build_causal_analytics_view(self, eff_cutoff, as_of_game_tuple, auth_context.effective_tier)
+            result = getattr(view, handler.__name__)(eff_call_args, auth_context)
+            out = self._attach_mcp_envelope(result, tool_name)
         else:
             out = self._attach_mcp_envelope(handler(call_args, auth_context), tool_name)
         if not self.public_rights_current():

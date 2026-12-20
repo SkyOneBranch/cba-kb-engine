@@ -317,7 +317,7 @@ def _is_forbidden_shard_member(rel_path: str) -> bool:
 
 def _write_deterministic_tar_gz(dest_path: Path, members: Sequence[Tuple[str, bytes]]) -> str:
     buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
             for rel, data in sorted(members, key=lambda x: x[0]):
                 ti = tarfile.TarInfo(name=rel)
@@ -791,9 +791,15 @@ def _load_manifest_members(
     *,
     attestation_key: bytes | None = None,
     load_internal_overlay: bool = True,
+    archive_cache: Optional[Dict[Path, Dict[str, bytes]]] = None,
 ) -> dict[str, bytes]:
     _verify_manifest_ppv(root, manifest)
-    files = _verified_manifest_member(root, manifest.get("shared_core"))
+    sc_meta = manifest.get("shared_core")
+    files = _verified_manifest_member(root, sc_meta)
+    if archive_cache is not None and isinstance(sc_meta, Mapping):
+        sc_rel = sc_meta.get("path") or sc_meta.get("file")
+        if isinstance(sc_rel, str) and sc_rel.strip():
+            archive_cache[(root / sc_rel).resolve()] = dict(files)
 
     shards_meta = manifest.get("shards") or {}
     if not isinstance(shards_meta, dict):
@@ -803,6 +809,10 @@ def _load_manifest_members(
         if cid not in shards_meta:
             raise ValueError(f"CLUB_SHARD_NOT_FOUND:{cid}")
         shard_files = _verified_manifest_member(root, shards_meta[cid])
+        if archive_cache is not None and isinstance(shards_meta[cid], Mapping):
+            sh_rel = shards_meta[cid].get("path") or shards_meta[cid].get("file")
+            if isinstance(sh_rel, str) and sh_rel.strip():
+                archive_cache[(root / sh_rel).resolve()] = dict(shard_files)
         if files.keys() & shard_files.keys():
             raise ValueError("DUPLICATE_MEMBER_ACROSS_SHARDS")
         files.update(shard_files)

@@ -14,6 +14,7 @@ from ..game_analytics import (
 )
 from ..game_stats import build_team_org_resolver, resolve_team_org_id
 from ..kc_visibility import project_public_bio
+from ..known_time import parse_as_of
 from ..mcp_auth import AuthContext, tier_allows_internal
 from .availability_and_injuries import (
     AVAILABILITY_CLAIM_METRICS,
@@ -38,6 +39,7 @@ from .news_signals_and_facts import (
     resolve_analytics_person_with_meta,
     resolve_assertions_for_dataset,
 )
+from .causal_views import can_reuse_public_materialized_for_tier
 from .rulesets_and_slo import build_active_rulesets_summary
 from .tier_guardrails import _sanitize_value_for_tier, stat_visible_to_tier
 
@@ -86,9 +88,11 @@ class _AnalyticsAndPacksMixin:
         return [g for g in self.game_logs if stat_visible_to_tier(g, tier)]
 
     def _resolve_as_of_game(self, as_of_game_arg: Any) -> Optional[Tuple[str, str]]:
-        if not as_of_game_arg or not str(as_of_game_arg).strip():
+        if as_of_game_arg is None:
             return None
-        gid = str(as_of_game_arg).strip()
+        if not isinstance(as_of_game_arg, str) or not as_of_game_arg.strip():
+            raise ValueError(f"INVALID_AS_OF_GAME: {as_of_game_arg!r}")
+        gid = as_of_game_arg.strip()
         for mr in self.match_results or ():
             if isinstance(mr, Mapping) and str(mr.get("game_id") or "").strip() == gid:
                 gd = _parse_iso_ymd(mr.get("game_date"))
@@ -120,6 +124,7 @@ class _AnalyticsAndPacksMixin:
         window_games: int = 5,
         explicit_club_id: Optional[str] = None,
         tier: str = "public",
+        p_logs_override: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """Compute player form + availability_status + annotated injury_events from homologous dataset."""
         cp_doc = getattr(self, "operational_checkpoint", None)
@@ -135,10 +140,13 @@ class _AnalyticsAndPacksMixin:
             explicit_club_id=explicit_club_id,
             as_of_ymd=_parse_iso_ymd(eff_horizon),
         )
-        p_logs = [
-            gl for gl in vis_logs
-            if isinstance(gl, Mapping) and str(gl.get("person_uid") or gl.get("player_uid") or "").strip() == uid
-        ]
+        if p_logs_override is not None:
+            p_logs = p_logs_override
+        else:
+            p_logs = [
+                gl for gl in vis_logs
+                if isinstance(gl, Mapping) and str(gl.get("person_uid") or gl.get("player_uid") or "").strip() == uid
+            ]
         inj_events = query_dataset_injury_events(
             self,
             person_uid=uid,
@@ -179,6 +187,7 @@ class _AnalyticsAndPacksMixin:
         tier: str = "public",
         explicit_season: Optional[str] = None,
         as_of: Any = None,
+        preindexed_season_stats: Optional[List[Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Attach wire v3.1..v3.4 aliases & tier-aligned shot_zone_profile onto player form."""
         out = dict(form)
@@ -200,10 +209,13 @@ class _AnalyticsAndPacksMixin:
             fcopy["claims"] = dec_claims
             dec_flags.append(fcopy)
         out["form_inflection_flags"] = dec_flags
-        vis_season_stats = [
-            s for s in (getattr(self, "season_stats", ()) or ())
-            if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, tier)
-        ]
+        if preindexed_season_stats is not None:
+            vis_season_stats = preindexed_season_stats
+        else:
+            vis_season_stats = [
+                s for s in (getattr(self, "season_stats", ()) or ())
+                if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, tier)
+            ]
         has_exp_s = explicit_season is not None and str(explicit_season).strip() != ""
         out["shot_zone_profile"] = select_primary_shot_zone_profile(
             vis_season_stats,
@@ -245,6 +257,10 @@ class _AnalyticsAndPacksMixin:
         as_of_game = self._resolve_as_of_game(args.get("as_of_game"))
         season = args.get("season")
         as_of = args.get("as_of")
+        if as_of is not None:
+            if not isinstance(as_of, str) or not as_of.strip():
+                raise ValueError(f"INVALID_AS_OF: {as_of!r}")
+            parse_as_of(as_of)
         window_games = int(args.get("window_games") or 5)
         vis_logs = self._visible_game_logs(tier)
 
@@ -254,25 +270,55 @@ class _AnalyticsAndPacksMixin:
             oid = self._resolve_org_id_for_analytics(str(club_arg))
             if not oid:
                 raise ValueError("ORGANIZATION_NOT_FOUND")
+            if (
+                getattr(self, "_cutoff", None) is None
+                and as_of is None
+                and as_of_game is None
+                and window_games == 5
+                and can_reuse_public_materialized_for_tier(
+                    self, tier, domains=("game_logs", "match_results", "season_stats", "injury_availability_events")
+                )
+            ):
+                mat_pf = (getattr(self, "materialized_analytics", None) or {}).get("player_form")
+                if isinstance(mat_pf, Mapping):
+                    pf_key = f"{oid}|{str(season or '').strip()}"
+                    if pf_key in mat_pf:
+                        return copy.deepcopy(mat_pf[pf_key])
             players: List[Dict[str, Any]] = []
             all_flags: List[Dict[str, Any]] = []
             eff_as_of = as_of or (as_of_game[0] if as_of_game else None)
+            logs_by_uid: Dict[str, List[Dict[str, Any]]] = {}
+            for gl in vis_logs:
+                if isinstance(gl, Mapping):
+                    g_uid = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
+                    if g_uid:
+                        logs_by_uid.setdefault(g_uid, []).append(gl)
+            ss_by_uid: Dict[str, List[Mapping[str, Any]]] = {}
+            for s in (getattr(self, "season_stats", ()) or ()):
+                if isinstance(s, Mapping) and stat_visible_to_tier(s, tier):
+                    s_uid = str(s.get("person_uid") or "").strip()
+                    if s_uid:
+                        ss_by_uid.setdefault(s_uid, []).append(s)
             for uid in self._club_roster_uids(oid, season):
                 raw_form, _ = self._compute_person_form_and_injuries(
                     uid, vis_logs=vis_logs, season=season, as_of=as_of,
                     as_of_game=as_of_game, window_games=window_games,
                     explicit_club_id=oid, tier=tier,
+                    p_logs_override=logs_by_uid.get(uid, []),
                 )
-                pf = self._decorate_player_form(uid, raw_form, tier=tier, explicit_season=season, as_of=eff_as_of)
+                pf = self._decorate_player_form(
+                    uid, raw_form, tier=tier, explicit_season=season, as_of=eff_as_of,
+                    preindexed_season_stats=ss_by_uid.get(uid, []),
+                )
                 players.append(pf)
                 all_flags.extend(pf.get("form_inflection_flags") or ())
-            return {
+            return _sanitize_value_for_tier({
                 "club": oid,
                 "season": season,
                 "team_names": build_team_names_context(self, oid, season=season),
                 "players": players,
                 "form_inflection_flags": all_flags,
-            }
+            }, tier)
 
         club_hint = args.get("club_hint") or (args.get("club") if has_person_arg else None)
         uid, res_meta = resolve_analytics_person_with_meta(
@@ -304,7 +350,24 @@ class _AnalyticsAndPacksMixin:
         tier = auth_context.effective_tier
         season = args.get("season")
         as_of = args.get("as_of")
+        if as_of is not None:
+            if not isinstance(as_of, str) or not as_of.strip():
+                raise ValueError(f"INVALID_AS_OF: {as_of!r}")
+            parse_as_of(as_of)
         as_of_game = self._resolve_as_of_game(args.get("as_of_game"))
+        if (
+            getattr(self, "_cutoff", None) is None
+            and as_of is None
+            and as_of_game is None
+            and can_reuse_public_materialized_for_tier(
+                self, tier, domains=("game_logs", "match_results", "season_stats", "injury_availability_events", "roster_change_events")
+            )
+        ):
+            mat_tp = (getattr(self, "materialized_analytics", None) or {}).get("team_profile")
+            if isinstance(mat_tp, Mapping):
+                tp_key = f"{oid}|{str(season or '').strip()}"
+                if tp_key in mat_tp:
+                    return copy.deepcopy(mat_tp[tp_key])
         vis_logs = self._visible_game_logs(tier)
 
         profile = compute_team_profile(
@@ -318,6 +381,15 @@ class _AnalyticsAndPacksMixin:
         ).strip()
 
         season_s = str(season or "").strip()
+        eff_cutoff_dates = [
+            d for d in (
+                str(as_of).strip()[:10] if isinstance(as_of, str) and len(str(as_of).strip()) >= 10 else None,
+                as_of_game[0] if as_of_game else None,
+                str(getattr(getattr(self, "_cutoff", None), "label", "") or "")[:10] or None,
+            )
+            if d and len(d) == 10
+        ]
+        eff_rce_cutoff = min(eff_cutoff_dates) if eff_cutoff_dates else None
         rce_list = getattr(self, "roster_change_events", []) or []
         matched_rce = sorted(
             [
@@ -325,6 +397,13 @@ class _AnalyticsAndPacksMixin:
                 if isinstance(ev, Mapping)
                 and str(ev.get("organization_id") or "").strip() == oid
                 and (not season_s or not ev.get("season") or str(ev.get("season")).strip() == season_s)
+                and (
+                    eff_rce_cutoff is None
+                    or (
+                        (not ev.get("event_date") or str(ev.get("event_date")).strip()[:10] <= eff_rce_cutoff)
+                        and (not ev.get("known_time") or str(ev.get("known_time")).strip()[:10] <= eff_rce_cutoff)
+                    )
+                )
             ],
             key=lambda e: str(e.get("event_date") or ""),
             reverse=True,
@@ -332,12 +411,28 @@ class _AnalyticsAndPacksMixin:
 
         team_flags: List[Dict[str, Any]] = []
         eff_as_of = as_of or (as_of_game[0] if as_of_game else None)
+        logs_by_uid: Dict[str, List[Dict[str, Any]]] = {}
+        for gl in vis_logs:
+            if isinstance(gl, Mapping):
+                g_uid = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
+                if g_uid:
+                    logs_by_uid.setdefault(g_uid, []).append(gl)
+        ss_by_uid: Dict[str, List[Mapping[str, Any]]] = {}
+        for s in (getattr(self, "season_stats", ()) or ()):
+            if isinstance(s, Mapping) and stat_visible_to_tier(s, tier):
+                s_uid = str(s.get("person_uid") or "").strip()
+                if s_uid:
+                    ss_by_uid.setdefault(s_uid, []).append(s)
         for uid in self._club_roster_uids(oid, season):
             raw_form, _ = self._compute_person_form_and_injuries(
                 uid, vis_logs=vis_logs, season=season, as_of=as_of,
-                as_of_game=as_of_game, window_games=5, explicit_club_id=oid,
+                as_of_game=as_of_game, window_games=5, explicit_club_id=oid, tier=tier,
+                p_logs_override=logs_by_uid.get(uid, []),
             )
-            pf = self._decorate_player_form(uid, raw_form, tier=tier, explicit_season=season, as_of=eff_as_of)
+            pf = self._decorate_player_form(
+                uid, raw_form, tier=tier, explicit_season=season, as_of=eff_as_of,
+                preindexed_season_stats=ss_by_uid.get(uid, []),
+            )
             team_flags.extend(pf.get("form_inflection_flags") or ())
 
         profile.setdefault(
@@ -349,12 +444,14 @@ class _AnalyticsAndPacksMixin:
                 "net_rtg_est": profile.get("net_rtg_est"),
             },
         )
+        if isinstance(profile.get("record"), Mapping) and "games_played" in profile["record"]:
+            profile.setdefault("games_played", profile["record"]["games_played"])
         profile["club"] = oid
         profile["team_name"] = team_name
         profile["team_names"] = build_team_names_context(self, oid, season=season)
         profile["roster_change_events"] = matched_rce
         profile["form_inflection_flags"] = team_flags
-        return profile
+        return _sanitize_value_for_tier(profile, tier)
 
     def _build_orthogonal_evidence_pack(
         self, *, person_uid: Optional[str], organization_id: Optional[str], tier: str,

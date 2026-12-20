@@ -398,6 +398,9 @@ class _VerificationAndSearchMixin:
         view._cutoff = cutoff
         view.demand_ledger_path = None
         view.published_projection_view = {}
+        view.materialized_analytics = None
+        view._runtime_sqlite_path = None
+        view._runtime_sqlite_sha256 = None
         gaps = 0
 
         person_uid = args.get("person_uid") or args.get("person_hint")
@@ -418,12 +421,23 @@ class _VerificationAndSearchMixin:
                     else (
                         {"club_season_standings"}
                         if mode == "standings"
-                        else {"game_logs"}
+                        else (
+                            {"match_results", "club_season_standings", "game_logs", "season_stats"}
+                            if mode == "daily_slate"
+                            else (
+                                {"match_results", "game_logs", "master_rows", "foreign_rows"}
+                                if mode == "team_leaders"
+                                else {"game_logs"}
+                            )
+                        )
                     )
                 )
             ),
             "verify_statement": set(),
-        }[tool]
+            "get_team_profile": {"match_results", "game_logs", "roster_change_events", "injury_availability_events"},
+            "get_player_form": {"match_results", "game_logs", "injury_availability_events"},
+            "get_research_pack": {"match_results", "game_logs", "injury_availability_events", "roster_change_events"},
+        }.get(tool, set())
         if tool == "get_person_dossier":
             section_sources = {
                 "summary": ("role_tenures",), "bio": ("bio_profiles",),
@@ -714,7 +728,7 @@ class _VerificationAndSearchMixin:
         for sr in getattr(self, "club_season_standings", ()) or ():
             if not isinstance(sr, Mapping) or not standings_visible_to_tier(sr, tier):
                 continue
-            kt_sr = sr.get("known_time") or sr.get("published_at") or sr.get("captured_at")
+            kt_sr = sr.get("known_time") or sr.get("published_at") or sr.get("captured_at") or sr.get("as_of_date") or sr.get("observed_until")
             if kt_sr is None or not str(kt_sr).strip():
                 if allows_gap(sr, "club_season_standings"):
                     gaps += 1
@@ -728,19 +742,18 @@ class _VerificationAndSearchMixin:
                 continue
             hist_standings.append(dict(sr))
         view.club_season_standings = hist_standings
-        cutoff_ymd = str(getattr(cutoff, "label", "") or "")[:10]
-        if len(cutoff_ymd) == 10 and cutoff_ymd[4:5] == "-" and cutoff_ymd[7:8] == "-":
-            view.injury_availability_events = [
-                dict(ev)
-                for ev in (getattr(self, "injury_availability_events", ()) or ())
-                if isinstance(ev, Mapping) and (not ev.get("event_date") or str(ev.get("event_date"))[:10] <= cutoff_ymd)
-            ]
-            view.roster_change_events = [
-                dict(ev)
-                for ev in (getattr(self, "roster_change_events", ()) or ())
-                if isinstance(ev, Mapping) and (not ev.get("event_date") or str(ev.get("event_date"))[:10] <= cutoff_ymd)
-            ]
+        from .causal_views import cutoff_inclusive_ymd, row_within_historical_cutoff
+
+        cutoff_ymd = cutoff_inclusive_ymd(cutoff)
+        for _ev_attr in ("injury_availability_events", "raw_injury_availability_events", "roster_change_events"):
+            setattr(view, _ev_attr, [
+                dict(ev) for ev in (getattr(self, _ev_attr, ()) or ())
+                if isinstance(ev, Mapping) and row_within_historical_cutoff(ev, cutoff, cutoff_ymd)
+            ])
         view.by_person_uid = MappingProxyType(view._person_by_uid)
+        view.by_org_id = MappingProxyType({
+            str(o.get("organization_id")): o for o in view.organizations if isinstance(o, Mapping) and o.get("organization_id")
+        })
         view.by_org_season = view._build_org_season_index()
         return view, gaps
 

@@ -1,0 +1,92 @@
+{
+  "schema": "cba-kb.cross-repo-contract.v3.5",
+  "contract_version": "3.5.0",
+  "backward_compatible_with": [
+    "3.4.0",
+    "3.3.0",
+    "3.2.0",
+    "3.1.0",
+    "3.0.0"
+  ],
+  "transport": "immutable_snapshot_and_one_way_jsonl",
+  "min_versions": {
+    "cba-kb-collector": "1.3.0",
+    "cba-kb-engine": "2.9.0",
+    "cba-kb-research-agent": "0.7.0"
+  },
+  "official_pbp_status": "UNAVAILABLE_404_SEALED",
+  "collector_v3_5_guarantees": {
+    "career_season_totals_resumable_backfill": true,
+    "career_season_totals_fields": [
+      "points_total",
+      "rebounds_total",
+      "assists_total",
+      "steals_total",
+      "blocks_total",
+      "fgm_total",
+      "fga_total",
+      "tpm_total",
+      "tpa_total",
+      "ftm_total",
+      "fta_total"
+    ],
+    "persistent_unresolved_debut_queue": true,
+    "source_health_exposes_unresolved_debut_uids": true,
+    "dead_rsshub_weibo_isolated": true,
+    "attributed_quotes_extraction_hardened": true,
+    "boxscore_team_score_conservation_checked": true,
+    "instance_state_index_isolation": true
+  },
+  "engine_mcp_contract_v3_5": {
+    "mcp_tools_count": 15,
+    "server_info_matches_package_version": true,
+    "query_stats_and_games_modes": [
+      "season_stats",
+      "game_logs",
+      "matches",
+      "standings",
+      "daily_slate",
+      "team_leaders"
+    ],
+    "matches_schedule_scopes": [
+      "all",
+      "upcoming",
+      "completed"
+    ],
+    "team_leaders_active_roster_only_default": true,
+    "materialized_hot_views": [
+      "team_profile",
+      "player_form",
+      "team_leaders",
+      "daily_slate"
+    ],
+    "game_dossier_team_totals_rebound_splits": [
+      "oreb",
+      "dreb"
+    ],
+    "pregame_baseline_atomic_fact_units": true,
+    "sqlite_and_invariants_substage_timings": [
+      "shards_pack_ms",
+      "sqlite_build_ms",
+      "invariants_ms"
+    ]
+  },
+  "agent_mcp_contract_v1_3": {
+    "agent_mcp_tools_count": 5,
+    "dual_briefing_consumers": [
+      "hosted_research_agent",
+      "muse_client"
+    ],
+    "dingtalk_ws_keepalive_mode": "IN_PLACE_RFC6455_PING_WITH_WRITE_LOCK",
+    "dingtalk_nl_qa_execution": "ASYNC_BOUNDED_THREADPOOL_WITH_MSGID_DEDUP",
+    "non_whitelisted_group_notice_cooldown_hours": 24,
+    "nl_qa_routing_mode": "CONTROLLED_15_TOOL_CALLING_MAX_5_HOPS",
+    "nl_qa_golden_eval_min_cases": 25,
+    "completeness_gate_checks_finish_reason": true,
+    "audit_outbox_media_quote_timestamp_exempt": true,
+    "anti_self_ingestion_markers": [
+      "DERIVED_BRIEFING_DO_NOT_INGEST",
+      "cba_kb_generated_briefing"
+    ]
+  }
+}

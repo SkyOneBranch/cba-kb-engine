@@ -374,16 +374,33 @@ def run_semantic_invariants(
         raise ValueError(f"SEMANTIC_INVARIANT_MISSING_SITE:{site_dir}")
 
     ppv = json.loads(ppv_path.read_text(encoding="utf-8"))
+    _shared_tar_cache: Dict[Path, Dict[str, bytes]] = {}
     if attestation_key is not None:
         from .club_sharding import _is_attested, _load_manifest_members, _local_manifest, _parse_manifest
 
-        manifest = _parse_manifest(_local_manifest(shards_dir))
+        blob = _local_manifest(shards_dir)
+        manifest = _parse_manifest(blob)
         if not _is_attested(manifest, attestation_key):
             raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
-        files = _load_manifest_members(shards_dir, manifest, None, attestation_key=attestation_key)
-        ds = KnowledgeDataset._from_file_map(files, audited_shards=True)
+        files = _load_manifest_members(
+            shards_dir,
+            manifest,
+            None,
+            attestation_key=attestation_key,
+            archive_cache=_shared_tar_cache,
+        )
+        if _local_manifest(shards_dir) != blob:
+            raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
+        ds = KnowledgeDataset._from_file_map(files, audited_shards=True, from_engine_shard=True)
     else:
-        ds = KnowledgeDataset.from_sharded_dir(shards_dir, load_internal_overlay=False)
+        try:
+            ds = KnowledgeDataset.from_sharded_dir(
+                shards_dir,
+                load_internal_overlay=False,
+                _archive_cache=_shared_tar_cache,
+            )
+        except TypeError:
+            ds = KnowledgeDataset.from_sharded_dir(shards_dir, load_internal_overlay=False)
 
     auth = AuthContext("public", "semantic-invariant-gate", "gate:public", True)
     registry = ClubRegistry(organizations=ds.organizations)
@@ -1620,28 +1637,129 @@ def run_semantic_invariants(
                     return "envelope_not_public_allowed"
             return None
 
+        _mat_forbidden_keys = frozenset({
+            "wingspan_cm", "body_fat_pct", "standing_reach_cm", "internal_combine",
+            "physical_combine_metrics", "combine_metrics", "vertical_leap_cm",
+            "sprint_3_4_sec", "bench_press_kg", "hand_length_cm", "hand_width_cm",
+            "id_card", "national_id", "resident_id", "phone", "mobile_phone", "home_address",
+        })
+        _mat_forbidden_vis_low = frozenset({
+            "internal_full", "internal_only", "restricted_internal", "do_not_export",
+            "club_media", "private", "confidential",
+        })
+        _mat_meta_keys = frozenset({
+            "visibility", "usage_rights_stage", "epistemic_status",
+            "public_export_allowed", "rights", "sensitivity_domain",
+            "person_uid", "person_uids",
+        })
+        _mat_id_card_re = re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?!\d)")
+
+        _mat_vis_check_keys = frozenset({"visibility", "usage_rights_stage", "effective_tier", "sensitivity_domain"})
+        _mat_blob_scan_cache: Dict[str, List[Tuple[str, str]]] = {}
+
+        def _fmt_mat_path(parts: List[Any]) -> str:
+            out = ["$"]
+            for _seg in parts:
+                if isinstance(_seg, int):
+                    out.append(f"[{_seg}]")
+                else:
+                    out.append(f".{_seg}")
+            return "".join(out)
+
+        def _scan_materialized_blob_once(root_node: Any) -> List[Tuple[str, str]]:
+            found: List[Tuple[str, str]] = []
+            parts: List[Any] = []
+
+            def _walk(node: Any) -> None:
+                if type(node) is dict or isinstance(node, Mapping):
+                    for _mk in _mat_meta_keys:
+                        if _mk in node:
+                            if "visibility" in node:
+                                _check_obj: Any = node
+                            else:
+                                _check_obj = dict(node)
+                                _check_obj["visibility"] = "public_safe"
+                            _mat_reason = _inv17_row_leak_reason(_check_obj, "materialized_analytics_v1.json")
+                            if _mat_reason is not None:
+                                _ph = _fmt_mat_path(parts)
+                                found.append(("INV-17", f"materialized_analytics_policy_leak:{{tar}}:{_ph}:{_mat_reason}"))
+                                if "grassroots" in _mat_reason:
+                                    found.append(("INV-18", f"materialized_analytics_policy_leak:{{tar}}:{_ph}:{_mat_reason}"))
+                            break
+                    for _k, _v in node.items():
+                        _ks = _k.strip() if type(_k) is str else str(_k or "").strip()
+                        _ks_low = _ks.lower()
+                        if _ks_low in _mat_forbidden_keys:
+                            found.append(("INV-17", f"materialized_analytics_forbidden_key:{{tar}}:{_fmt_mat_path(parts)}.{_ks}"))
+                        if _ks_low in _mat_vis_check_keys:
+                            _v_low = _v.strip().lower() if type(_v) is str else str(_v or "").strip().lower()
+                            if _v_low in _mat_forbidden_vis_low or (_ks_low == "effective_tier" and _v_low and _v_low != "public"):
+                                found.append(("INV-17", f"materialized_analytics_restricted_visibility:{{tar}}:{_fmt_mat_path(parts)}.{_ks}={_v}"))
+                        if _v is not None and type(_v) is not float and type(_v) is not bool:
+                            parts.append(_ks)
+                            _walk(_v)
+                            parts.pop()
+                elif type(node) is list:
+                    for _i, _el in enumerate(node):
+                        if _el is not None and type(_el) is not float and type(_el) is not bool:
+                            parts.append(_i)
+                            _walk(_el)
+                            parts.pop()
+                elif type(node) is str:
+                    _nlen = len(node)
+                    if _nlen >= 11 and "-" in node and "PERS-GRASS-" in node.upper():
+                        _ph = _fmt_mat_path(parts)
+                        found.append(("INV-17", f"materialized_analytics_grassroots_leak:{{tar}}:{_ph}"))
+                        found.append(("INV-18", f"materialized_analytics_grassroots_leak:{{tar}}:{_ph}"))
+                    if _nlen >= 18 and _mat_id_card_re.search(node):
+                        found.append(("INV-18", f"materialized_analytics_id_card_leak:{{tar}}:{_fmt_mat_path(parts)}"))
+                elif type(node) is int and (node >= 10**17 or node <= -(10**17)):
+                    if _mat_id_card_re.search(str(node)):
+                        found.append(("INV-18", f"materialized_analytics_id_card_leak:{{tar}}:{_fmt_mat_path(parts)}"))
+
+            _walk(root_node)
+            return found
+
         for _pub_tar in _inv17_public_tars:
-            with _tarfile.open(_pub_tar, "r:gz") as _pub_tf:
-                for _m in _pub_tf.getmembers():
-                    if not _m.isfile():
-                        continue
-                    _m_base = Path(_m.name).name.lower()
-                    if _m_base in _inv17_combine_files:
-                        _add_violation("INV-17", f"public_archive_combine_file_leak:{_pub_tar.name}:{_m.name}")
-                    elif _m_base in _inv17_split_jsonl:
+            _members_map = _shared_tar_cache.get(_pub_tar.resolve()) or _shared_tar_cache.get(_pub_tar)
+            if _members_map is None:
+                _members_map = {}
+                with _tarfile.open(_pub_tar, "r:gz") as _pub_tf:
+                    for _m in _pub_tf.getmembers():
+                        if not _m.isfile():
+                            continue
                         _ef = _pub_tf.extractfile(_m)
-                        _raw_blob = _ef.read() if _ef is not None else b""
-                        for _lno, _raw_ln in enumerate(_raw_blob.splitlines(), 1):
-                            _st = _raw_ln.strip()
-                            if not _st:
-                                continue
-                            try:
-                                _row_obj = json.loads(_st.decode("utf-8"))
-                            except Exception:
-                                _row_obj = None
-                            _reason = _inv17_row_leak_reason(_row_obj, _m_base)
-                            if _reason is not None:
-                                _add_violation("INV-17", f"public_archive_restricted_row_leak:{_pub_tar.name}:{_m.name}:{_lno}:{_reason}")
+                        _members_map[_m.name] = _ef.read() if _ef is not None else b""
+                _shared_tar_cache[_pub_tar.resolve()] = _members_map
+            for _m_name, _raw_blob in _members_map.items():
+                _m_base = Path(_m_name).name.lower()
+                if _m_base in _inv17_combine_files:
+                    _add_violation("INV-17", f"public_archive_combine_file_leak:{_pub_tar.name}:{_m_name}")
+                elif _m_base == "materialized_analytics_v1.json":
+                    _blob_sha = hashlib.sha256(_raw_blob).hexdigest()
+                    _cached_findings = _mat_blob_scan_cache.get(_blob_sha)
+                    if _cached_findings is None:
+                        try:
+                            _mat_parsed = json.loads(_raw_blob.decode("utf-8"))
+                        except Exception:
+                            _cached_findings = [("INV-17", "materialized_analytics_invalid_json:{tar}")]
+                        else:
+                            _cached_findings = _scan_materialized_blob_once(_mat_parsed)
+                        _mat_blob_scan_cache[_blob_sha] = _cached_findings
+                    for _inv_c, _msg_tpl in _cached_findings:
+                        _add_violation(_inv_c, _msg_tpl.replace("{tar}", _pub_tar.name, 1))
+                elif _m_base in _inv17_split_jsonl:
+                    for _lno, _raw_ln in enumerate(_raw_blob.splitlines(), 1):
+                        _st = _raw_ln.strip()
+                        if not _st:
+                            continue
+                        try:
+                            _row_obj = json.loads(_st.decode("utf-8"))
+                        except Exception:
+                            _row_obj = None
+                        _reason = _inv17_row_leak_reason(_row_obj, _m_base)
+                        if _reason is not None:
+                            _add_violation("INV-17", f"public_archive_restricted_row_leak:{_pub_tar.name}:{_m_name}:{_lno}:{_reason}")
     def _combine_num_re(val: float) -> re.Pattern[str]:
         if val == int(val):
             return re.compile(rf"(?<![0-9.]){re.escape(str(int(val)))}(?:\.0+)?(?![0-9.])")
