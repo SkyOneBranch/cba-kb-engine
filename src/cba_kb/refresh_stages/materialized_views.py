@@ -25,9 +25,9 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r6"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r7"
 
-_FINGERPRINT_SKIP_DIRS = frozenset({"shards", "public_site", "__pycache__"})
+_FINGERPRINT_SKIP_DIRS = frozenset({"__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({
     "person_registry.json",
     "person_bio_profiles.json",
@@ -120,11 +120,12 @@ def _parse_iso_ymd_opt(raw: Any) -> Optional[_date]:
 
 
 def _is_allowed_staging_member(rel_posix: str) -> bool:
-    from ..club_sharding import _is_forbidden_shard_member
+    from ..club_sharding import _is_excluded_bundle_source_rel, _is_forbidden_shard_member
     from ..mcp_domains.dataset import _is_forbidden_bundle_path
 
     return (
         rel_posix not in ("manifest.json", ".identity-links.lock")
+        and not _is_excluded_bundle_source_rel(rel_posix)
         and not _is_forbidden_bundle_path(rel_posix)
         and not _is_forbidden_shard_member(rel_posix)
     )
@@ -132,7 +133,7 @@ def _is_allowed_staging_member(rel_posix: str) -> bool:
 
 def compute_materialized_views_fingerprint(staging_dir: Path) -> str:
     """Compute deterministic SHA-256 fingerprint over all allowed dataset dependency files in staging_dir."""
-    from ..file_handoff import pin_snapshot, read_member, snapshot_paths
+    from ..file_handoff import pin_snapshot, read_member, snapshot_paths, verified_snapshot
 
     root = Path(staging_dir)
     h = hashlib.sha256()
@@ -140,6 +141,11 @@ def compute_materialized_views_fingerprint(staging_dir: Path) -> str:
     if root.is_dir() or root.is_symlink():
         pinned = pin_snapshot(root)
         paths = sorted(snapshot_paths(pinned))
+        if (pinned / "manifest.json").is_file():
+            verified_snapshot(pinned, paths)
+            h.update(b"manifest.json:")
+            h.update(hashlib.sha256(read_member(pinned, "manifest.json")).hexdigest().encode("ascii"))
+            h.update(b"\n")
         for rel_posix in paths:
             if not _is_allowed_staging_member(rel_posix):
                 continue
