@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r4"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r5"
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"shards", "public_site", "__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({
@@ -222,7 +222,24 @@ def build_materialized_analytics(
                 "daily_slate_count": len(parsed_prev["daily_slate"]),
             }, True
 
-    ds = KnowledgeDataset.from_data_dir(staging_dir)
+    if (staging_dir / "manifest.json").is_file():
+        ds = KnowledgeDataset.from_data_dir(staging_dir)
+    else:
+        from ..file_handoff import pin_snapshot, read_member, snapshot_paths
+        from ..mcp_domains.dataset import _is_forbidden_bundle_path
+
+        _root = pin_snapshot(staging_dir)
+        _paths = sorted(snapshot_paths(_root))
+        _files: Dict[str, bytes] = {
+            rel: read_member(_root, rel)
+            for rel in _paths
+            if rel not in ("manifest.json", ".identity-links.lock") and not _is_forbidden_bundle_path(rel)
+        }
+        ds = KnowledgeDataset._from_file_map(
+            _files,
+            audited_shards=True,
+            from_engine_shard=True,
+        )
     # Ensure live compute (never self-read stale cache)
     ds.materialized_analytics = None
     pub_auth = AuthContext(
@@ -267,7 +284,7 @@ def build_materialized_analytics(
     player_forms: Dict[str, Any] = {}
     team_leaders: Dict[str, Any] = {}
 
-    season_variants: List[Optional[str]] = [target_season] if target_season else [None]
+    season_variants: List[Optional[str]] = [target_season, None] if target_season else [None]
     for oid in club_oids:
         for s_val in season_variants:
             k = f"{oid}|{s_val or ''}"

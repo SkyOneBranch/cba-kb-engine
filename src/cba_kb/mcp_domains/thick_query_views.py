@@ -379,8 +379,10 @@ def compute_daily_slate(
         }
         st_h_raw = standings_by_org_season.get((h_oid, m_sea)) if h_oid else None
         st_a_raw = standings_by_org_season.get((a_oid, m_sea)) if a_oid else None
-        st_h = extract_standing_fields(st_h_raw) if st_h_raw else None
-        st_a = extract_standing_fields(st_a_raw) if st_a_raw else None
+        st_h_f = extract_standing_fields(st_h_raw) if st_h_raw else None
+        st_a_f = extract_standing_fields(st_a_raw) if st_a_raw else None
+        st_h = list(st_h_f) if isinstance(st_h_f, tuple) else st_h_f
+        st_a = list(st_a_f) if isinstance(st_a_f, tuple) else st_a_f
         if isinstance(st_h, dict):
             st_h["brief"] = format_standing_brief(st_h_raw)
         if isinstance(st_a, dict):

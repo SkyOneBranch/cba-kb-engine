@@ -359,15 +359,18 @@ def can_reuse_public_materialized_for_tier(
         stat_visible_to_tier,
     )
 
-    def _row_proj_differs(row: Mapping[str, Any]) -> bool:
+    def _row_proj_differs(row: Mapping[str, Any], *, ignore_top_provenance: bool = False) -> bool:
+        target: Mapping[str, Any] = row
+        if ignore_top_provenance and "provenance" in row:
+            target = {k: v for k, v in row.items() if k != "provenance"}
         if not _value_has_public_sanitize_sensitivity(
-            row,
+            target,
             file_ext_re=_INTERNAL_FILE_EXT_RE,
             marker_substrings=_INTERNAL_MARKER_SUBSTRINGS,
             public_excerpt_max=PUBLIC_EXCERPT_MAX_CHARS,
         ):
             return False
-        raw_d = dict(row)
+        raw_d = dict(target)
         return _sanitize_value_for_tier(raw_d, t) != _sanitize_value_for_tier(raw_d, "public")
 
     equiv = True
@@ -379,7 +382,7 @@ def can_reuse_public_materialized_for_tier(
                     continue
                 v_t = stat_visible_to_tier(r, t)
                 v_p = stat_visible_to_tier(r, "public")
-                if v_t != v_p or (v_t and _row_proj_differs(r)):
+                if v_t != v_p or (v_t and _row_proj_differs(r, ignore_top_provenance=True)):
                     equiv = False
                     break
         elif dom == "club_season_standings":
@@ -388,7 +391,7 @@ def can_reuse_public_materialized_for_tier(
                     continue
                 v_t = standings_visible_to_tier(r, t)
                 v_p = standings_visible_to_tier(r, "public")
-                if v_t != v_p or (v_t and _row_proj_differs(r)):
+                if v_t != v_p or (v_t and _row_proj_differs(r, ignore_top_provenance=True)):
                     equiv = False
                     break
         elif dom == "injury_availability_events":

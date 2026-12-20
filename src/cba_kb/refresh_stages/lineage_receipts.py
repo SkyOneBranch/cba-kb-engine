@@ -508,7 +508,13 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
     _t_mat_start = _time_lr.monotonic()
     _prev_dirty_hashes = ctx.get("_prev_dirty_hashes") or {}
     _prev_mat_fp = _prev_dirty_hashes.get("_materialized_views_fingerprint") if isinstance(_prev_dirty_hashes, Mapping) else None
-    _prev_mat_path = (previous / "staging" / MATERIALIZED_VIEWS_FILENAME) if previous.is_dir() else None
+    _prev_mat_path: Optional[Path] = None
+    for _cand_prev in (previous, ledger_previous):
+        if _cand_prev is not None and _cand_prev.is_dir():
+            _cand_mat = _cand_prev / "staging" / MATERIALIZED_VIEWS_FILENAME
+            if _cand_mat.is_file():
+                _prev_mat_path = _cand_mat
+                break
     _mat_summary, _mat_reused = build_materialized_analytics(
         staging,
         previous_mat_path=_prev_mat_path,
