@@ -1,0 +1,115 @@
+{
+  "schema": "cba-kb.cross-repo-contract.v3.6",
+  "contract_version": "3.6.0",
+  "backward_compatible_with": [
+    "3.5.0",
+    "3.4.0",
+    "3.3.0",
+    "3.2.0",
+    "3.1.0",
+    "3.0.0"
+  ],
+  "transport": "immutable_snapshot_and_one_way_jsonl",
+  "min_versions": {
+    "cba-kb-collector": "1.3.2",
+    "cba-kb-engine": "2.9.1",
+    "cba-kb-research-agent": "0.7.1"
+  },
+  "official_pbp_status": "UNAVAILABLE_404_SEALED",
+  "domain_freshness_v3_6_schema": {
+    "required_domains": [
+      "match_results",
+      "game_logs",
+      "domestic_registration",
+      "foreign_registration",
+      "official_announcements",
+      "content_envelopes",
+      "career_stats",
+      "injury_availability_events"
+    ],
+    "domain_entry_required_keys": [
+      "status",
+      "observed_until",
+      "last_succeeded_batch_id",
+      "source_provider",
+      "degraded_reason"
+    ],
+    "allowed_statuses": [
+      "HEALTHY",
+      "DEGRADED_STALE",
+      "FAILED",
+      "PENDING_BACKFILL"
+    ],
+    "allowed_source_providers": [
+      "cbaleague_official",
+      "sina_cba_db",
+      "tier_ab_media",
+      "mixed_verified"
+    ],
+    "forbid_false_global_healthy_on_partial_5xx": true
+  },
+  "envelope_reconciliation_v3_6_schema": {
+    "filename": "envelope_reconciliation.json",
+    "required_counts": [
+      "raw_ingested_count",
+      "inherited_historical_count",
+      "deduplicated_dropped_count",
+      "quality_or_dead_source_quarantined_count",
+      "revoked_or_expired_count",
+      "approved_snapshot_count"
+    ],
+    "invariant": "raw_ingested_count + inherited_historical_count - deduplicated_dropped_count - quality_or_dead_source_quarantined_count - revoked_or_expired_count == approved_snapshot_count"
+  },
+  "engine_mcp_contract_v3_6": {
+    "mcp_tools_count": 15,
+    "server_info_matches_package_version": true,
+    "resolve_entity_param_governance": {
+      "alias_keys_to_query": [
+        "name",
+        "person_name",
+        "player_name",
+        "club_name",
+        "team_name"
+      ],
+      "preserved_disambiguation_keys": [
+        "club",
+        "team",
+        "organization_id",
+        "season"
+      ],
+      "unknown_filter_behavior": "STRUCTURED_UNSUPPORTED_PARAMETER_ERROR",
+      "forbid_silent_disambiguation_drop": true
+    },
+    "unanchored_player_isolation_granularity": "PER_GAME_QUARANTINE_PRESERVING_INV_CONSERVATION",
+    "refresh_slo_ceiling_seconds": 240
+  },
+  "agent_mcp_contract_v1_3": {
+    "agent_mcp_tools_count": 5,
+    "supported_audiences": [
+      "owner",
+      "club_scout",
+      "club_media",
+      "public"
+    ],
+    "entrypoints": [
+      "cli",
+      "agent_mcp",
+      "dingtalk_stream"
+    ],
+    "briefing_generation_readiness_gate": true,
+    "per_domain_cutoff_watermark_required": true,
+    "delivery_lifecycle_stages": [
+      "SHOULD_BRIEF",
+      "DATA_READY",
+      "DRAFT_BUILT",
+      "VERIFIED",
+      "SUBMITTED",
+      "CHANNEL_ACKED",
+      "ADOPTED"
+    ],
+    "anti_self_ingestion_markers": [
+      "DERIVED_BRIEFING_DO_NOT_INGEST",
+      "cba_kb_generated_briefing"
+    ]
+  }
+}

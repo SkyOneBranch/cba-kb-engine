@@ -310,6 +310,8 @@ def probe_upstream_collector_health(
         "is_degraded": False,
         "domain_slo": None,
         "collector_version": None,
+        "domain_freshness": None,
+        "has_partial_domain_degradation": False,
     }
 
     candidates = _iter_upstream_health_candidate_dirs(
@@ -435,7 +437,16 @@ def probe_upstream_collector_health(
     if not cf_invalid and last_status == "SUCCEEDED" and consecutive_failures == 0:
         is_degraded = False
 
+    from .domain_freshness import normalize_domain_freshness
     from .rulesets_and_slo import extract_desensitized_domain_slo
+
+    domain_freshness, has_partial_domain_degradation = normalize_domain_freshness(
+        health_doc,
+        global_is_degraded=is_degraded,
+        sanitize_fn=_sanitize_upstream_error_token,
+    )
+    if has_partial_domain_degradation:
+        is_degraded = True
 
     domain_slo = extract_desensitized_domain_slo(health_doc, _sanitize_upstream_error_token)
     collector_version = _parse_safe_semver(health_doc.get("collector_version"))
@@ -466,6 +477,8 @@ def probe_upstream_collector_health(
         "is_degraded": is_degraded,
         "domain_slo": domain_slo,
         "collector_version": collector_version,
+        "domain_freshness": domain_freshness,
+        "has_partial_domain_degradation": has_partial_domain_degradation,
     }
     if consecutive_failures_truncated:
         out["consecutive_failures_truncated"] = True

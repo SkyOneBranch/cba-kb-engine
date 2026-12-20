@@ -540,12 +540,33 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         for _ln in (staging / "external_entity_ids.jsonl").read_text(encoding="utf-8").splitlines():
             if _ln.strip():
                 _ext_rows_for_sq.append(json.loads(_ln))
+    from ..mcp_domains.domain_freshness import normalize_domain_freshness
+    from ..mcp_domains.upstream_health import _sanitize_upstream_error_token
+
+    _staged_quarantined_games: List[Dict[str, Any]] = []
+    if (staging / "quarantined_games.jsonl").is_file():
+        for _qln in (staging / "quarantined_games.jsonl").read_text(encoding="utf-8").splitlines():
+            if _qln.strip():
+                _staged_quarantined_games.append(json.loads(_qln))
+    _staged_sh_doc = _read_json_if_exists(staging / "source_health.json", None)
+    _sq_domain_freshness, _sq_has_partial_deg = normalize_domain_freshness(
+        _staged_sh_doc if isinstance(_staged_sh_doc, Mapping) else None,
+        default_observed_until=observed_until,
+        default_batch_id=getattr(source, "batch_id", None),
+        global_is_degraded=bool(isinstance(_staged_sh_doc, Mapping) and _staged_sh_doc.get("is_degraded") is True),
+        sanitize_fn=_sanitize_upstream_error_token,
+    )
     _t_sqlite_start = _time_lr.monotonic()
     _runtime_sq_meta = finalize_runtime_sqlite_and_manifest(
         out, shards_dir, attestation_key=attestation_key,
         evidence_docs=_evidence_docs, game_logs=norm_games, roster_events=_rce_rows,
         season_stats=norm_season, external_entity_ids=_ext_rows_for_sq,
         injury_events=_inj_rows,
+        runtime_meta={
+            "domain_freshness": _sq_domain_freshness,
+            "has_partial_domain_degradation": _sq_has_partial_deg,
+            "quarantined_games": _staged_quarantined_games,
+        },
     )
     _sqlite_build_ms = max(0, int(round((_time_lr.monotonic() - _t_sqlite_start) * 1000)))
     single_sha: Optional[str] = None
@@ -799,7 +820,9 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "runtime_index_sha256": _runtime_sq_meta["runtime_index_sha256"],
         "dirty_cache_reused_persons": _dirty_cache_reused_persons,
         "materialized_views_reused": bool(_mat_reused),
+        "materialized_views_reused_clubs": int(_mat_summary.get("reused_clubs") or 0),
         "materialized_views_fingerprint": _mat_summary["input_fingerprint"],
+        "quarantined_games_count": len(_staged_quarantined_games),
         "stage_timings_ms": {
             **_lr_timings,
             "materialized_views_ms": _materialized_views_ms,
