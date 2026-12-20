@@ -240,6 +240,15 @@ def build_causal_analytics_view(
     return view
 
 
+_KNOWN_MAT_EQUIV_DOMAINS = frozenset({
+    "game_logs",
+    "match_results",
+    "season_stats",
+    "club_season_standings",
+    "injury_availability_events",
+    "roster_change_events",
+})
+
 _MAT_SANITIZE_EXACT_KEYS = frozenset({
     "internal_verbatim_or_note",
     "internal_clue",
@@ -283,7 +292,9 @@ def _value_has_public_sanitize_sensitivity(
         return False
     if isinstance(val, list):
         for el in val:
-            if el is not None and type(el) is not int and type(el) is not float and type(el) is not bool:
+            if el is None:
+                return True
+            if type(el) is not int and type(el) is not float and type(el) is not bool:
                 if _value_has_public_sanitize_sensitivity(
                     el,
                     file_ext_re=file_ext_re,
@@ -292,7 +303,7 @@ def _value_has_public_sanitize_sensitivity(
                 ):
                     return True
         return False
-    if type(val) is str:
+    if isinstance(val, str):
         if file_ext_re.search(val):
             return True
         for m in marker_substrings:
@@ -313,6 +324,9 @@ def can_reuse_public_materialized_for_tier(
     visibility AND final `_sanitize_value_for_tier` / injury projection equality across all
     consumed domains (conservatively returning False on any divergence or unknown domain).
     """
+    if not domains or any(d not in _KNOWN_MAT_EQUIV_DOMAINS for d in domains):
+        return False
+
     epoch_fn = getattr(dataset, "_mutation_epoch", None)
     cur_epoch = epoch_fn() if callable(epoch_fn) else None
     mat_epoch = getattr(dataset, "_materialized_analytics_epoch", None)
