@@ -386,12 +386,20 @@ def can_reuse_public_materialized_for_tier(
                     equiv = False
                     break
         elif dom == "club_season_standings":
+            from ..evidence_search import extract_standing_fields
+
             for r in rows:
                 if not isinstance(r, Mapping):
                     continue
                 v_t = standings_visible_to_tier(r, t)
                 v_p = standings_visible_to_tier(r, "public")
-                if v_t != v_p or (v_t and _row_proj_differs(r, ignore_top_provenance=True)):
+                if v_t != v_p or (
+                    v_t
+                    and (
+                        _row_proj_differs(r, ignore_top_provenance=True)
+                        or any(x is None for x in extract_standing_fields(r))
+                    )
+                ):
                     equiv = False
                     break
         elif dom == "injury_availability_events":

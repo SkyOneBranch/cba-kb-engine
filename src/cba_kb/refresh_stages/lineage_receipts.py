@@ -508,6 +508,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
     _t_mat_start = _time_lr.monotonic()
     _prev_dirty_hashes = ctx.get("_prev_dirty_hashes") or {}
     _prev_mat_fp = _prev_dirty_hashes.get("_materialized_views_fingerprint") if isinstance(_prev_dirty_hashes, Mapping) else None
+    _prev_mat_sha = _prev_dirty_hashes.get("_materialized_views_content_sha256") if isinstance(_prev_dirty_hashes, Mapping) else None
     _prev_mat_path: Optional[Path] = None
     for _cand_prev in (previous, ledger_previous):
         if _cand_prev is not None and _cand_prev.is_dir():
@@ -519,8 +520,10 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         staging,
         previous_mat_path=_prev_mat_path,
         previous_fingerprint=str(_prev_mat_fp) if _prev_mat_fp else None,
+        previous_content_sha256=str(_prev_mat_sha) if _prev_mat_sha else None,
     )
     _cur_dirty_hashes["_materialized_views_fingerprint"] = _mat_summary["input_fingerprint"]
+    _cur_dirty_hashes["_materialized_views_content_sha256"] = _mat_summary["content_sha256"]
     _materialized_views_ms = max(0, int(round((_time_lr.monotonic() - _t_mat_start) * 1000)))
 
     shards_dir = out / "shards"

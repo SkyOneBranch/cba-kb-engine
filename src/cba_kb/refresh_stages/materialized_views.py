@@ -14,7 +14,7 @@ import copy
 import hashlib
 import json
 from datetime import date as _date, timedelta as _timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ..common import atomic, canonical_json_bytes
@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r5"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r6"
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"shards", "public_site", "__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({
@@ -119,44 +119,58 @@ def _parse_iso_ymd_opt(raw: Any) -> Optional[_date]:
         return None
 
 
+def _is_allowed_staging_member(rel_posix: str) -> bool:
+    from ..club_sharding import _is_forbidden_shard_member
+    from ..mcp_domains.dataset import _is_forbidden_bundle_path
+
+    return (
+        rel_posix not in ("manifest.json", ".identity-links.lock")
+        and not _is_forbidden_bundle_path(rel_posix)
+        and not _is_forbidden_shard_member(rel_posix)
+    )
+
+
 def compute_materialized_views_fingerprint(staging_dir: Path) -> str:
-    """Compute deterministic SHA-256 fingerprint over all dataset dependency files recursively in staging_dir."""
+    """Compute deterministic SHA-256 fingerprint over all allowed dataset dependency files in staging_dir."""
+    from ..file_handoff import pin_snapshot, read_member, snapshot_paths
+
     root = Path(staging_dir)
     h = hashlib.sha256()
     h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}\n".encode("utf-8"))
-    entries: List[Tuple[str, Path]] = []
-    if root.is_dir():
-        for p in root.rglob("*"):
-            if p.is_symlink() or not p.is_file():
+    if root.is_dir() or root.is_symlink():
+        pinned = pin_snapshot(root)
+        paths = sorted(snapshot_paths(pinned))
+        for rel_posix in paths:
+            if not _is_allowed_staging_member(rel_posix):
                 continue
-            rel = p.relative_to(root)
-            if _is_materialized_dependency(rel.parts):
-                entries.append((rel.as_posix(), p))
-    for rel_posix, p in sorted(entries, key=lambda x: x[0]):
-        h.update(rel_posix.encode("utf-8"))
-        h.update(b":")
-        raw = p.read_bytes()
-        if p.name.lower() == "operational_checkpoint.json":
-            try:
-                cp_obj = json.loads(raw.decode("utf-8"))
-                if isinstance(cp_obj, Mapping):
-                    raw = canonical_json_bytes({k: cp_obj.get(k) for k in _CHECKPOINT_SEMANTIC_KEYS})
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-                pass
-        elif p.name.lower() == "coverage_ledger.json":
-            try:
-                cov_obj = json.loads(raw.decode("utf-8"))
-                if isinstance(cov_obj, Mapping):
-                    raw = canonical_json_bytes({k: cov_obj.get(k) for k in _COVERAGE_LEDGER_SEMANTIC_KEYS})
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-                pass
-        h.update(hashlib.sha256(raw).hexdigest().encode("ascii"))
-        h.update(b"\n")
+            parts = PurePosixPath(rel_posix).parts
+            if not _is_materialized_dependency(parts):
+                continue
+            h.update(rel_posix.encode("utf-8"))
+            h.update(b":")
+            raw = read_member(pinned, rel_posix)
+            fname_low = parts[-1].lower() if parts else ""
+            if fname_low == "operational_checkpoint.json":
+                try:
+                    cp_obj = json.loads(raw.decode("utf-8"))
+                    if isinstance(cp_obj, Mapping):
+                        raw = canonical_json_bytes({k: cp_obj.get(k) for k in _CHECKPOINT_SEMANTIC_KEYS})
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    pass
+            elif fname_low == "coverage_ledger.json":
+                try:
+                    cov_obj = json.loads(raw.decode("utf-8"))
+                    if isinstance(cov_obj, Mapping):
+                        raw = canonical_json_bytes({k: cov_obj.get(k) for k in _COVERAGE_LEDGER_SEMANTIC_KEYS})
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    pass
+            h.update(hashlib.sha256(raw).hexdigest().encode("ascii"))
+            h.update(b"\n")
     return h.hexdigest()
 
 
 def _is_valid_reusable_materialized_payload(parsed_prev: Any, expected_fp: str) -> bool:
-    """Strictly validate cached materialized payload before reuse (fail-closed -> rebuild)."""
+    """Strictly validate cached materialized payload (outer + inner view schemas; fail-closed -> rebuild)."""
     if not isinstance(parsed_prev, Mapping):
         return False
     if parsed_prev.get("schema") != MATERIALIZED_VIEWS_SCHEMA:
@@ -169,6 +183,18 @@ def _is_valid_reusable_materialized_payload(parsed_prev: Any, expected_fp: str) 
         return False
     for req_key in ("team_profile", "player_form", "team_leaders", "daily_slate"):
         if not isinstance(parsed_prev.get(req_key), Mapping):
+            return False
+    for k, v in parsed_prev["team_profile"].items():
+        if not (isinstance(k, str) and "|" in k and isinstance(v, Mapping) and isinstance(v.get("organization_id"), str)):
+            return False
+    for k, v in parsed_prev["player_form"].items():
+        if not (isinstance(k, str) and "|" in k and isinstance(v, Mapping) and isinstance(v.get("players"), list)):
+            return False
+    for k, v in parsed_prev["team_leaders"].items():
+        if not (isinstance(k, str) and "|" in k and isinstance(v, Mapping) and v.get("mode") == "team_leaders" and isinstance(v.get("leaders"), list)):
+            return False
+    for k, v in parsed_prev["daily_slate"].items():
+        if not (_parse_iso_ymd_opt(k) is not None and isinstance(v, Mapping) and v.get("mode") == "daily_slate" and isinstance(v.get("games"), list)):
             return False
     raw_obs = parsed_prev.get("observed_until")
     obs_s = str(raw_obs).strip() if raw_obs is not None else ""
@@ -188,6 +214,7 @@ def build_materialized_analytics(
     *,
     previous_mat_path: Optional[Path] = None,
     previous_fingerprint: Optional[str] = None,
+    previous_content_sha256: Optional[str] = None,
     max_slate_dates: int = 30,
 ) -> Tuple[Dict[str, Any], bool]:
     """Build or reuse `materialized_analytics_v1.json` in `staging_dir`.
@@ -197,24 +224,30 @@ def build_materialized_analytics(
     fp = compute_materialized_views_fingerprint(staging_dir)
     out_path = staging_dir / MATERIALIZED_VIEWS_FILENAME
 
-    # Fast reuse if fingerprint unchanged and previous file passes strict structural validation
+    # Fast reuse only when fingerprint, trusted content_sha256, and strict inner schema all pass
     if (
         previous_fingerprint
         and previous_fingerprint == fp
+        and isinstance(previous_content_sha256, str)
+        and len(previous_content_sha256) == 64
         and previous_mat_path is not None
         and previous_mat_path.is_file()
         and not previous_mat_path.is_symlink()
     ):
+        raw_prev: Optional[bytes] = None
+        parsed_prev = None
         try:
             raw_prev = previous_mat_path.read_bytes()
-            parsed_prev = json.loads(raw_prev.decode("utf-8"))
+            if hashlib.sha256(raw_prev).hexdigest() == previous_content_sha256:
+                parsed_prev = json.loads(raw_prev.decode("utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             parsed_prev = None
-        if _is_valid_reusable_materialized_payload(parsed_prev, fp):
+        if raw_prev is not None and _is_valid_reusable_materialized_payload(parsed_prev, fp):
             atomic(out_path, raw_prev)
             return {
                 "schema": MATERIALIZED_VIEWS_SCHEMA,
                 "input_fingerprint": fp,
+                "content_sha256": previous_content_sha256,
                 "reused": True,
                 "team_profile_count": len(parsed_prev["team_profile"]),
                 "player_form_count": len(parsed_prev["player_form"]),
@@ -226,14 +259,13 @@ def build_materialized_analytics(
         ds = KnowledgeDataset.from_data_dir(staging_dir)
     else:
         from ..file_handoff import pin_snapshot, read_member, snapshot_paths
-        from ..mcp_domains.dataset import _is_forbidden_bundle_path
 
         _root = pin_snapshot(staging_dir)
         _paths = sorted(snapshot_paths(_root))
         _files: Dict[str, bytes] = {
             rel: read_member(_root, rel)
             for rel in _paths
-            if rel not in ("manifest.json", ".identity-links.lock") and not _is_forbidden_bundle_path(rel)
+            if _is_allowed_staging_member(rel)
         }
         ds = KnowledgeDataset._from_file_map(
             _files,
@@ -356,10 +388,13 @@ def build_materialized_analytics(
         "team_leaders": team_leaders,
         "daily_slate": daily_slates,
     }
-    atomic(out_path, canonical_json_bytes(payload))
+    payload_bytes = canonical_json_bytes(payload)
+    content_sha256 = hashlib.sha256(payload_bytes).hexdigest()
+    atomic(out_path, payload_bytes)
     return {
         "schema": MATERIALIZED_VIEWS_SCHEMA,
         "input_fingerprint": fp,
+        "content_sha256": content_sha256,
         "reused": False,
         "team_profile_count": len(team_profiles),
         "player_form_count": len(player_forms),
