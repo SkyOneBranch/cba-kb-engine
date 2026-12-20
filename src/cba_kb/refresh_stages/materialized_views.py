@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r7"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r8"
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({
@@ -91,7 +91,7 @@ def _is_materialized_dependency(rel_parts: Tuple[str, ...]) -> bool:
     if not rel_parts:
         return False
     fname_low = rel_parts[-1].lower()
-    if fname_low == MATERIALIZED_VIEWS_FILENAME or fname_low.startswith(".") or ".tmp." in fname_low:
+    if fname_low == MATERIALIZED_VIEWS_FILENAME:
         return False
     parent_names = {part.lower() for part in rel_parts[:-1]}
     if parent_names & _FINGERPRINT_SKIP_DIRS:
@@ -261,14 +261,35 @@ def build_materialized_analytics(
                 "daily_slate_count": len(parsed_prev["daily_slate"]),
             }, True
 
-    if (staging_dir / "manifest.json").is_file():
-        ds = KnowledgeDataset.from_data_dir(staging_dir)
-    else:
-        from ..file_handoff import pin_snapshot, read_member, snapshot_paths
+    from ..file_handoff import (
+        legacy_collector_digest,
+        pin_snapshot,
+        read_member,
+        snapshot_paths,
+        validate_originals,
+        verified_snapshot,
+    )
+    from ..mcp_domains.dataset import _is_forbidden_bundle_path
 
-        _root = pin_snapshot(staging_dir)
-        _paths = sorted(snapshot_paths(_root))
-        _files: Dict[str, bytes] = {
+    _root = pin_snapshot(staging_dir)
+    _paths = sorted(snapshot_paths(_root))
+    if (_root / "manifest.json").is_file():
+        _source_manifest, _verified = verified_snapshot(_root, _paths)
+        _all_files: Dict[str, bytes] = {
+            rel: _verified[rel] if _source_manifest else read_member(_root, rel)
+            for rel in _paths
+            if rel not in ("manifest.json", ".identity-links.lock") and not _is_forbidden_bundle_path(rel)
+        }
+        legacy_collector_digest(_all_files.get("collector_shard_manifest.json"))
+        validate_originals(_all_files, allow_legacy_txt_gap=_source_manifest is None)
+        _files = {rel: blob for rel, blob in _all_files.items() if _is_allowed_staging_member(rel)}
+        ds = KnowledgeDataset._from_file_map(
+            _files,
+            chunks_manifest_attested=bool(_source_manifest and "evidence_chunks.jsonl" in _verified),
+            from_engine_shard=False,
+        )
+    else:
+        _files = {
             rel: read_member(_root, rel)
             for rel in _paths
             if _is_allowed_staging_member(rel)
