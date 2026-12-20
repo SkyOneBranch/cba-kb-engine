@@ -31,6 +31,7 @@ from .news_signals_and_facts import (
     compute_game_news_value_signals,
 )
 from ..mcp_auth import tier_allows_internal
+from .causal_views import can_reuse_public_materialized_for_tier
 from .tier_guardrails import (
     _sanitize_value_for_tier,
     project_public_stat_row,
@@ -293,7 +294,7 @@ def compute_daily_slate(
         eff_from = target_date
         eff_to = target_date
 
-    # Materialized fast path (unfiltered single-day public slate, strictly non-historical)
+    # Materialized fast path (unfiltered single-day slate, strictly non-historical, tier-parity guarded)
     can_hit_mat = (
         not is_historical
         and not club_q
@@ -301,14 +302,18 @@ def compute_daily_slate(
         and bool(target_date)
         and eff_from == target_date
         and eff_to == target_date
-        and tier == "public"
+        and can_reuse_public_materialized_for_tier(
+            dataset, tier, domains=("match_results", "game_logs", "season_stats", "club_season_standings")
+        )
     )
     if can_hit_mat:
         mat = getattr(dataset, "materialized_analytics", None)
         if isinstance(mat, Mapping):
             slates = mat.get("daily_slate")
             if isinstance(slates, Mapping) and target_date in slates:
-                return copy.deepcopy(slates[target_date])
+                cached_slate = copy.deepcopy(slates[target_date])
+                cached_slate["effective_tier"] = tier
+                return cached_slate
 
     visible_logs = [
         g for g in (getattr(dataset, "game_logs", ()) or ())
@@ -382,6 +387,24 @@ def compute_daily_slate(
             st_a["brief"] = format_standing_brief(st_a_raw)
         standings_ctx = {"home": st_h, "away": st_a}
 
+        def _backfill_team_disp(primary: Any, alt: Any, ctx: Any) -> Optional[str]:
+            cands = [primary, alt]
+            if isinstance(ctx, Mapping):
+                cands.extend((
+                    ctx.get("display_competition_name"),
+                    ctx.get("competition_name"),
+                    ctx.get("canonical_name"),
+                    ctx.get("short_name"),
+                ))
+            for cand in cands:
+                s = str(cand or "").strip()
+                if s:
+                    return s
+            return None
+
+        home_disp_name = _backfill_team_disp(mr.get("home_team"), mr.get("home_team_name"), team_names_ctx.get("home"))
+        away_disp_name = _backfill_team_disp(mr.get("away_team"), mr.get("away_team_name"), team_names_ctx.get("away"))
+
         match_header = {
             "game_id": gid,
             "season": m_sea,
@@ -392,8 +415,8 @@ def compute_daily_slate(
             "status": status,
             "home_org_id": h_oid,
             "away_org_id": a_oid,
-            "home_team_name": mr.get("home_team_name") or mr.get("home_team"),
-            "away_team_name": mr.get("away_team_name") or mr.get("away_team"),
+            "home_team_name": mr.get("home_team_name") or home_disp_name,
+            "away_team_name": mr.get("away_team_name") or away_disp_name,
             "home_score": mr.get("home_score"),
             "away_score": mr.get("away_score"),
         }
@@ -447,8 +470,10 @@ def compute_daily_slate(
             "status": status,
             "home_org_id": h_oid,
             "away_org_id": a_oid,
-            "home_team": mr.get("home_team"),
-            "away_team": mr.get("away_team"),
+            "home_team": home_disp_name,
+            "away_team": away_disp_name,
+            "home_team_name": mr.get("home_team_name") or home_disp_name,
+            "away_team_name": mr.get("away_team_name") or away_disp_name,
             "home_score": mr.get("home_score"),
             "away_score": mr.get("away_score"),
             "team_names": team_names_ctx,
@@ -585,7 +610,9 @@ def compute_team_leaders(
         and target_season
         and active_roster_only is True
         and min_games is None
-        and tier == "public"
+        and can_reuse_public_materialized_for_tier(
+            dataset, tier, domains=("match_results", "game_logs", "season_stats")
+        )
     ):
         mat = getattr(dataset, "materialized_analytics", None)
         if isinstance(mat, Mapping):

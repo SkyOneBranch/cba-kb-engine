@@ -238,3 +238,64 @@ def build_causal_analytics_view(
     view.by_person_uid = MappingProxyType(view._person_by_uid)
     view.by_org_season = view._build_org_season_index()
     return view
+
+
+def can_reuse_public_materialized_for_tier(
+    dataset: Any,
+    tier: str,
+    domains: Tuple[str, ...] = ("game_logs", "match_results", "season_stats"),
+) -> bool:
+    """Return True when `tier` sees identical rows/projections as `public` across `domains`.
+
+    Cached O(1) per (tier, domains) on `dataset._mat_public_equiv_cache` so non-public tiers
+    (`club_media`, `club_scout`, `owner`) hit `materialized_analytics` with 100% parity and
+    INV-17 == 0, while automatically falling back to live compute whenever restricted rows exist.
+    """
+    t = str(tier or "public").strip().lower()
+    if t == "public":
+        return True
+    if t not in ("club_media", "club_scout", "owner"):
+        return False
+    cache = getattr(dataset, "_mat_public_equiv_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            setattr(dataset, "_mat_public_equiv_cache", cache)
+        except Exception:
+            pass
+    cache_key = (t, tuple(domains))
+    if cache_key in cache:
+        return bool(cache[cache_key])
+
+    from .tier_guardrails import standings_visible_to_tier, stat_visible_to_tier
+
+    equiv = True
+    for dom in domains:
+        rows = getattr(dataset, dom, ()) or ()
+        if dom in ("game_logs", "match_results", "season_stats"):
+            for r in rows:
+                if isinstance(r, Mapping) and stat_visible_to_tier(r, t) != stat_visible_to_tier(r, "public"):
+                    equiv = False
+                    break
+        elif dom == "club_season_standings":
+            for r in rows:
+                if isinstance(r, Mapping) and standings_visible_to_tier(r, t) != standings_visible_to_tier(r, "public"):
+                    equiv = False
+                    break
+        elif dom == "injury_availability_events":
+            from .availability_and_injuries import injury_event_visible_to_tier, project_injury_event_for_tier
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    continue
+                v_t = injury_event_visible_to_tier(r, t)
+                v_p = injury_event_visible_to_tier(r, "public")
+                if v_t != v_p:
+                    equiv = False
+                    break
+                if v_t and project_injury_event_for_tier(r, t) != project_injury_event_for_tier(r, "public"):
+                    equiv = False
+                    break
+        if not equiv:
+            break
+    cache[cache_key] = equiv
+    return equiv

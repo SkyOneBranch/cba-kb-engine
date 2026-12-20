@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r3"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r4"
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"shards", "public_site", "__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({
@@ -267,7 +267,7 @@ def build_materialized_analytics(
     player_forms: Dict[str, Any] = {}
     team_leaders: Dict[str, Any] = {}
 
-    season_variants: List[Optional[str]] = [target_season, None] if target_season else [None]
+    season_variants: List[Optional[str]] = [target_season] if target_season else [None]
     for oid in club_oids:
         for s_val in season_variants:
             k = f"{oid}|{s_val or ''}"

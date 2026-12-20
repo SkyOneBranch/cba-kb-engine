@@ -39,6 +39,7 @@ from .news_signals_and_facts import (
     resolve_analytics_person_with_meta,
     resolve_assertions_for_dataset,
 )
+from .causal_views import can_reuse_public_materialized_for_tier
 from .rulesets_and_slo import build_active_rulesets_summary
 from .tier_guardrails import _sanitize_value_for_tier, stat_visible_to_tier
 
@@ -123,6 +124,7 @@ class _AnalyticsAndPacksMixin:
         window_games: int = 5,
         explicit_club_id: Optional[str] = None,
         tier: str = "public",
+        p_logs_override: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """Compute player form + availability_status + annotated injury_events from homologous dataset."""
         cp_doc = getattr(self, "operational_checkpoint", None)
@@ -138,10 +140,13 @@ class _AnalyticsAndPacksMixin:
             explicit_club_id=explicit_club_id,
             as_of_ymd=_parse_iso_ymd(eff_horizon),
         )
-        p_logs = [
-            gl for gl in vis_logs
-            if isinstance(gl, Mapping) and str(gl.get("person_uid") or gl.get("player_uid") or "").strip() == uid
-        ]
+        if p_logs_override is not None:
+            p_logs = p_logs_override
+        else:
+            p_logs = [
+                gl for gl in vis_logs
+                if isinstance(gl, Mapping) and str(gl.get("person_uid") or gl.get("player_uid") or "").strip() == uid
+            ]
         inj_events = query_dataset_injury_events(
             self,
             person_uid=uid,
@@ -182,6 +187,7 @@ class _AnalyticsAndPacksMixin:
         tier: str = "public",
         explicit_season: Optional[str] = None,
         as_of: Any = None,
+        preindexed_season_stats: Optional[List[Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Attach wire v3.1..v3.4 aliases & tier-aligned shot_zone_profile onto player form."""
         out = dict(form)
@@ -203,10 +209,13 @@ class _AnalyticsAndPacksMixin:
             fcopy["claims"] = dec_claims
             dec_flags.append(fcopy)
         out["form_inflection_flags"] = dec_flags
-        vis_season_stats = [
-            s for s in (getattr(self, "season_stats", ()) or ())
-            if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, tier)
-        ]
+        if preindexed_season_stats is not None:
+            vis_season_stats = preindexed_season_stats
+        else:
+            vis_season_stats = [
+                s for s in (getattr(self, "season_stats", ()) or ())
+                if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, tier)
+            ]
         has_exp_s = explicit_season is not None and str(explicit_season).strip() != ""
         out["shot_zone_profile"] = select_primary_shot_zone_profile(
             vis_season_stats,
@@ -261,7 +270,15 @@ class _AnalyticsAndPacksMixin:
             oid = self._resolve_org_id_for_analytics(str(club_arg))
             if not oid:
                 raise ValueError("ORGANIZATION_NOT_FOUND")
-            if getattr(self, "_cutoff", None) is None and as_of is None and as_of_game is None and window_games == 5 and tier == "public":
+            if (
+                getattr(self, "_cutoff", None) is None
+                and as_of is None
+                and as_of_game is None
+                and window_games == 5
+                and can_reuse_public_materialized_for_tier(
+                    self, tier, domains=("game_logs", "season_stats", "injury_availability_events")
+                )
+            ):
                 mat_pf = (getattr(self, "materialized_analytics", None) or {}).get("player_form")
                 if isinstance(mat_pf, Mapping):
                     pf_key = f"{oid}|{str(season or '').strip()}"
@@ -270,13 +287,29 @@ class _AnalyticsAndPacksMixin:
             players: List[Dict[str, Any]] = []
             all_flags: List[Dict[str, Any]] = []
             eff_as_of = as_of or (as_of_game[0] if as_of_game else None)
+            logs_by_uid: Dict[str, List[Dict[str, Any]]] = {}
+            for gl in vis_logs:
+                if isinstance(gl, Mapping):
+                    g_uid = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
+                    if g_uid:
+                        logs_by_uid.setdefault(g_uid, []).append(gl)
+            ss_by_uid: Dict[str, List[Mapping[str, Any]]] = {}
+            for s in (getattr(self, "season_stats", ()) or ()):
+                if isinstance(s, Mapping) and stat_visible_to_tier(s, tier):
+                    s_uid = str(s.get("person_uid") or "").strip()
+                    if s_uid:
+                        ss_by_uid.setdefault(s_uid, []).append(s)
             for uid in self._club_roster_uids(oid, season):
                 raw_form, _ = self._compute_person_form_and_injuries(
                     uid, vis_logs=vis_logs, season=season, as_of=as_of,
                     as_of_game=as_of_game, window_games=window_games,
                     explicit_club_id=oid, tier=tier,
+                    p_logs_override=logs_by_uid.get(uid, []),
                 )
-                pf = self._decorate_player_form(uid, raw_form, tier=tier, explicit_season=season, as_of=eff_as_of)
+                pf = self._decorate_player_form(
+                    uid, raw_form, tier=tier, explicit_season=season, as_of=eff_as_of,
+                    preindexed_season_stats=ss_by_uid.get(uid, []),
+                )
                 players.append(pf)
                 all_flags.extend(pf.get("form_inflection_flags") or ())
             return {
@@ -322,7 +355,14 @@ class _AnalyticsAndPacksMixin:
                 raise ValueError(f"INVALID_AS_OF: {as_of!r}")
             parse_as_of(as_of)
         as_of_game = self._resolve_as_of_game(args.get("as_of_game"))
-        if getattr(self, "_cutoff", None) is None and as_of is None and as_of_game is None and tier == "public":
+        if (
+            getattr(self, "_cutoff", None) is None
+            and as_of is None
+            and as_of_game is None
+            and can_reuse_public_materialized_for_tier(
+                self, tier, domains=("game_logs", "match_results", "season_stats", "injury_availability_events")
+            )
+        ):
             mat_tp = (getattr(self, "materialized_analytics", None) or {}).get("team_profile")
             if isinstance(mat_tp, Mapping):
                 tp_key = f"{oid}|{str(season or '').strip()}"
@@ -371,12 +411,28 @@ class _AnalyticsAndPacksMixin:
 
         team_flags: List[Dict[str, Any]] = []
         eff_as_of = as_of or (as_of_game[0] if as_of_game else None)
+        logs_by_uid: Dict[str, List[Dict[str, Any]]] = {}
+        for gl in vis_logs:
+            if isinstance(gl, Mapping):
+                g_uid = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
+                if g_uid:
+                    logs_by_uid.setdefault(g_uid, []).append(gl)
+        ss_by_uid: Dict[str, List[Mapping[str, Any]]] = {}
+        for s in (getattr(self, "season_stats", ()) or ()):
+            if isinstance(s, Mapping) and stat_visible_to_tier(s, tier):
+                s_uid = str(s.get("person_uid") or "").strip()
+                if s_uid:
+                    ss_by_uid.setdefault(s_uid, []).append(s)
         for uid in self._club_roster_uids(oid, season):
             raw_form, _ = self._compute_person_form_and_injuries(
                 uid, vis_logs=vis_logs, season=season, as_of=as_of,
-                as_of_game=as_of_game, window_games=5, explicit_club_id=oid,
+                as_of_game=as_of_game, window_games=5, explicit_club_id=oid, tier=tier,
+                p_logs_override=logs_by_uid.get(uid, []),
             )
-            pf = self._decorate_player_form(uid, raw_form, tier=tier, explicit_season=season, as_of=eff_as_of)
+            pf = self._decorate_player_form(
+                uid, raw_form, tier=tier, explicit_season=season, as_of=eff_as_of,
+                preindexed_season_stats=ss_by_uid.get(uid, []),
+            )
             team_flags.extend(pf.get("form_inflection_flags") or ())
 
         profile.setdefault(

@@ -1654,37 +1654,71 @@ def run_semantic_invariants(
         })
         _mat_id_card_re = re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx](?!\d)")
 
-        def _scan_materialized_recursive(node: Any, tar_name: str, path_hint: str) -> None:
-            if isinstance(node, Mapping):
-                if any(_mk in node for _mk in _mat_meta_keys):
-                    _check_obj = dict(node)
-                    if "visibility" not in _check_obj:
-                        _check_obj["visibility"] = "public_safe"
-                    _mat_reason = _inv17_row_leak_reason(_check_obj, "materialized_analytics_v1.json")
-                    if _mat_reason is not None:
-                        _add_violation("INV-17", f"materialized_analytics_policy_leak:{tar_name}:{path_hint}:{_mat_reason}")
-                        if "grassroots" in _mat_reason:
-                            _add_violation("INV-18", f"materialized_analytics_policy_leak:{tar_name}:{path_hint}:{_mat_reason}")
-                for _k, _v in node.items():
-                    _ks = str(_k or "").strip()
-                    _ks_low = _ks.lower()
-                    if _ks_low in _mat_forbidden_keys:
-                        _add_violation("INV-17", f"materialized_analytics_forbidden_key:{tar_name}:{path_hint}.{_ks}")
-                    if _ks_low in ("visibility", "usage_rights_stage", "effective_tier", "sensitivity_domain"):
-                        _v_low = str(_v or "").strip().lower()
-                        if _v_low in _mat_forbidden_vis_low or (_ks_low == "effective_tier" and _v_low and _v_low != "public"):
-                            _add_violation("INV-17", f"materialized_analytics_restricted_visibility:{tar_name}:{path_hint}.{_ks}={_v}")
-                    _scan_materialized_recursive(_v, tar_name, f"{path_hint}.{_ks}")
-            elif isinstance(node, list):
-                for _i, _el in enumerate(node):
-                    _scan_materialized_recursive(_el, tar_name, f"{path_hint}[{_i}]")
-            elif isinstance(node, (str, int)):
-                _s_val = str(node)
-                if "PERS-GRASS-" in _s_val.upper():
-                    _add_violation("INV-17", f"materialized_analytics_grassroots_leak:{tar_name}:{path_hint}")
-                    _add_violation("INV-18", f"materialized_analytics_grassroots_leak:{tar_name}:{path_hint}")
-                if _mat_id_card_re.search(_s_val):
-                    _add_violation("INV-18", f"materialized_analytics_id_card_leak:{tar_name}:{path_hint}")
+        _mat_vis_check_keys = frozenset({"visibility", "usage_rights_stage", "effective_tier", "sensitivity_domain"})
+        _mat_blob_scan_cache: Dict[str, List[Tuple[str, str]]] = {}
+
+        def _fmt_mat_path(parts: List[Any]) -> str:
+            out = ["$"]
+            for _seg in parts:
+                if isinstance(_seg, int):
+                    out.append(f"[{_seg}]")
+                else:
+                    out.append(f".{_seg}")
+            return "".join(out)
+
+        def _scan_materialized_blob_once(root_node: Any) -> List[Tuple[str, str]]:
+            found: List[Tuple[str, str]] = []
+            parts: List[Any] = []
+
+            def _walk(node: Any) -> None:
+                if type(node) is dict or isinstance(node, Mapping):
+                    for _mk in _mat_meta_keys:
+                        if _mk in node:
+                            if "visibility" in node:
+                                _check_obj: Any = node
+                            else:
+                                _check_obj = dict(node)
+                                _check_obj["visibility"] = "public_safe"
+                            _mat_reason = _inv17_row_leak_reason(_check_obj, "materialized_analytics_v1.json")
+                            if _mat_reason is not None:
+                                _ph = _fmt_mat_path(parts)
+                                found.append(("INV-17", f"materialized_analytics_policy_leak:{{tar}}:{_ph}:{_mat_reason}"))
+                                if "grassroots" in _mat_reason:
+                                    found.append(("INV-18", f"materialized_analytics_policy_leak:{{tar}}:{_ph}:{_mat_reason}"))
+                            break
+                    for _k, _v in node.items():
+                        _ks = _k.strip() if type(_k) is str else str(_k or "").strip()
+                        _ks_low = _ks.lower()
+                        if _ks_low in _mat_forbidden_keys:
+                            found.append(("INV-17", f"materialized_analytics_forbidden_key:{{tar}}:{_fmt_mat_path(parts)}.{_ks}"))
+                        if _ks_low in _mat_vis_check_keys:
+                            _v_low = _v.strip().lower() if type(_v) is str else str(_v or "").strip().lower()
+                            if _v_low in _mat_forbidden_vis_low or (_ks_low == "effective_tier" and _v_low and _v_low != "public"):
+                                found.append(("INV-17", f"materialized_analytics_restricted_visibility:{{tar}}:{_fmt_mat_path(parts)}.{_ks}={_v}"))
+                        if _v is not None and type(_v) is not float and type(_v) is not bool:
+                            parts.append(_ks)
+                            _walk(_v)
+                            parts.pop()
+                elif type(node) is list:
+                    for _i, _el in enumerate(node):
+                        if _el is not None and type(_el) is not float and type(_el) is not bool:
+                            parts.append(_i)
+                            _walk(_el)
+                            parts.pop()
+                elif type(node) is str:
+                    _nlen = len(node)
+                    if _nlen >= 11 and "-" in node and "PERS-GRASS-" in node.upper():
+                        _ph = _fmt_mat_path(parts)
+                        found.append(("INV-17", f"materialized_analytics_grassroots_leak:{{tar}}:{_ph}"))
+                        found.append(("INV-18", f"materialized_analytics_grassroots_leak:{{tar}}:{_ph}"))
+                    if _nlen >= 18 and _mat_id_card_re.search(node):
+                        found.append(("INV-18", f"materialized_analytics_id_card_leak:{{tar}}:{_fmt_mat_path(parts)}"))
+                elif type(node) is int and (node >= 10**17 or node <= -(10**17)):
+                    if _mat_id_card_re.search(str(node)):
+                        found.append(("INV-18", f"materialized_analytics_id_card_leak:{{tar}}:{_fmt_mat_path(parts)}"))
+
+            _walk(root_node)
+            return found
 
         for _pub_tar in _inv17_public_tars:
             _members_map = _shared_tar_cache.get(_pub_tar.resolve()) or _shared_tar_cache.get(_pub_tar)
@@ -1702,12 +1736,18 @@ def run_semantic_invariants(
                 if _m_base in _inv17_combine_files:
                     _add_violation("INV-17", f"public_archive_combine_file_leak:{_pub_tar.name}:{_m_name}")
                 elif _m_base == "materialized_analytics_v1.json":
-                    try:
-                        _mat_parsed = json.loads(_raw_blob.decode("utf-8"))
-                    except Exception:
-                        _add_violation("INV-17", f"materialized_analytics_invalid_json:{_pub_tar.name}")
-                    else:
-                        _scan_materialized_recursive(_mat_parsed, _pub_tar.name, "$")
+                    _blob_sha = hashlib.sha256(_raw_blob).hexdigest()
+                    _cached_findings = _mat_blob_scan_cache.get(_blob_sha)
+                    if _cached_findings is None:
+                        try:
+                            _mat_parsed = json.loads(_raw_blob.decode("utf-8"))
+                        except Exception:
+                            _cached_findings = [("INV-17", "materialized_analytics_invalid_json:{tar}")]
+                        else:
+                            _cached_findings = _scan_materialized_blob_once(_mat_parsed)
+                        _mat_blob_scan_cache[_blob_sha] = _cached_findings
+                    for _inv_c, _msg_tpl in _cached_findings:
+                        _add_violation(_inv_c, _msg_tpl.replace("{tar}", _pub_tar.name, 1))
                 elif _m_base in _inv17_split_jsonl:
                     for _lno, _raw_ln in enumerate(_raw_blob.splitlines(), 1):
                         _st = _raw_ln.strip()
