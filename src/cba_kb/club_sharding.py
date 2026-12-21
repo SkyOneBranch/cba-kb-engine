@@ -917,7 +917,9 @@ class ShardedHotReloadManager:
             publish_directory(staging, self.cache_dir)
             return dataset
 
-    def _build_dataset(self, files: dict, manifest: dict, blob: bytes, *, local_output: Path | None) -> Any:
+    def _build_dataset(
+        self, files: dict, manifest: dict, blob: bytes, *, local_output: Path | None, shard_dir: Path | None = None
+    ) -> Any:
         from .mcp_tools import KnowledgeDataset
 
         if self.reject_synthetic_stubs:
@@ -926,9 +928,11 @@ class ShardedHotReloadManager:
             for rel_path, content in files.items():
                 if rel_path.lower().endswith((".json", ".jsonl", ".csv", ".md", ".html", ".txt")):
                     assert_no_synthetic_stubs(content, label=rel_path)
+        eff_shard_dir = shard_dir if shard_dir is not None else self.shard_dir
+        resolved_shard_dir = Path(eff_shard_dir).resolve() if eff_shard_dir is not None else None
         return KnowledgeDataset._from_shard_snapshot(
             files, manifest, blob, local_output=local_output,
-            demand_ledger_path=self.demand_ledger_path, clubs=self.clubs,
+            demand_ledger_path=self.demand_ledger_path, clubs=self.clubs, shard_dir=resolved_shard_dir,
         )
 
     def _load_dataset_from_source(self) -> Tuple[Any, str, int]:
@@ -939,7 +943,7 @@ class ShardedHotReloadManager:
         else:
             root = self.shard_dir
             files = _load_manifest_members(root, manifest, self.clubs)
-            dataset = self._build_dataset(files, manifest, manifest_bytes, local_output=root.parent if root.name == "shards" else None)
+            dataset = self._build_dataset(files, manifest, manifest_bytes, local_output=root.parent if root.name == "shards" else None, shard_dir=root)
             if self._read_remote_or_local_manifest_bytes() != manifest_bytes:
                 raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
         return dataset, dataset.shard_manifest_sha256, dataset.shard_club_count

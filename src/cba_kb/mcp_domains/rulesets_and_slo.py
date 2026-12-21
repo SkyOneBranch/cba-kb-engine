@@ -365,9 +365,10 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
     _shard_dir = getattr(dataset, "_shard_dir", None)
     upstream_health = probe_upstream_collector_health(shard_dir=_shard_dir)
     cp = getattr(dataset, "operational_checkpoint", None)
+    _ds_sh = getattr(dataset, "source_health", None)
     _explicit_col_ver = probe_explicit_collector_version(shard_dir=_shard_dir) or (
-        _parse_safe_semver(cp.get("collector_version")) if isinstance(cp, Mapping) else None
-    )
+        _parse_safe_semver(_ds_sh.get("collector_version")) if isinstance(_ds_sh, Mapping) else None
+    ) or (_parse_safe_semver(cp.get("collector_version")) if isinstance(cp, Mapping) else None)
     _has_v32_dataset = bool(getattr(dataset, "external_entity_ids", None)) or any(
         isinstance(s, Mapping)
         and (

@@ -765,7 +765,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             dataset.audited_shards = True
         dataset.shard_manifest_sha256 = hashlib.sha256(blob).hexdigest()
         dataset._publication_rights_root = local_output
-        dataset._shard_dir = Path(shard_dir) if shard_dir is not None else None
+        dataset._shard_dir = Path(shard_dir).resolve() if shard_dir is not None else None
         dataset._publication_rights_generation = manifest.get("public_rights_generation")
         if not dataset.public_rights_current():
             raise ValueError("PUBLIC_SCOPE_BLOCKED")

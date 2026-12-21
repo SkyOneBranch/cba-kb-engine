@@ -565,7 +565,7 @@ def _build_refresh_output(
     from ..mcp_domains.domain_freshness import stage_per_game_quarantine_and_health
     match_results_list, norm_games, quarantined_games_list = stage_per_game_quarantine_and_health(
         staging, files, match_results_list, norm_games,
-        load_table_rows=_load_table_rows, parse_rows=_parse_json_or_jsonl_bytes, atomic_write=atomic, to_jsonl=jsonl_bytes,
+        load_table_rows=_load_table_rows, parse_rows=_parse_json_or_jsonl_bytes, atomic_write=atomic, to_jsonl=jsonl_bytes, source_root=getattr(source, "path", None) or getattr(source, "root", None),
     )
     _kp_by_gid_pipe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for _g_kp in norm_games:

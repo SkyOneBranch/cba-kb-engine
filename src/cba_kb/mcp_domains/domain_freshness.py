@@ -299,6 +299,37 @@ def extract_health_and_quarantined_from_files(
     return sh, qg
 
 
+def _read_sibling_source_health_bytes(source_root: Any) -> Optional[bytes]:
+    if source_root is None:
+        return None
+    from pathlib import Path
+    import json
+
+    sr = Path(source_root)
+    cands = [sr, sr.parent]
+    try:
+        sr_res = sr.resolve()
+        cands.extend([sr_res, sr_res.parent])
+    except OSError:
+        pass
+    seen = set()
+    for cand in cands:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        p = cand / "source_health.json"
+        try:
+            if p.is_file() and not p.is_symlink() and p.stat().st_size <= 262144:
+                raw = p.read_bytes()
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, Mapping):
+                    return raw
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def stage_per_game_quarantine_and_health(
     staging: Any,
     files: Mapping[str, bytes],
@@ -309,6 +340,7 @@ def stage_per_game_quarantine_and_health(
     parse_rows: Callable[[bytes], List[Dict[str, Any]]],
     atomic_write: Callable[[Any, bytes], Any],
     to_jsonl: Callable[[Sequence[Mapping[str, Any]]], bytes],
+    source_root: Any = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Run per-game quarantine over sidecar + unanchored raw game logs and stage health/quarantine files."""
     raw_sidecar = load_table_rows(staging, ("quarantined_games.jsonl", "quarantined_games.json"), ())
@@ -342,8 +374,10 @@ def stage_per_game_quarantine_and_health(
     )
     if quarantined_list or (staging / "quarantined_games.jsonl").is_file():
         atomic_write(staging / "quarantined_games.jsonl", to_jsonl(quarantined_list))
-    if "source_health.json" in files and not (staging / "source_health.json").is_file():
-        atomic_write(staging / "source_health.json", files["source_health.json"])
+    if not (staging / "source_health.json").is_file():
+        sh_raw = files.get("source_health.json") or _read_sibling_source_health_bytes(source_root)
+        if sh_raw is not None:
+            atomic_write(staging / "source_health.json", sh_raw)
     return active_matches, active_games, quarantined_list
 
 
@@ -353,14 +387,23 @@ def resolve_dataset_domain_freshness(
     upstream_health: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], bool, Dict[str, Any]]:
     """Compute tri-surface consistent 8-domain domain_freshness and has_partial_domain_degradation."""
-    from .upstream_health import _sanitize_upstream_error_token, probe_upstream_collector_health
+    import os
+    from .upstream_health import _parse_safe_semver, _sanitize_upstream_error_token, probe_upstream_collector_health
 
     uh = dict(upstream_health) if isinstance(upstream_health, Mapping) else dict(
         probe_upstream_collector_health(shard_dir=getattr(dataset, "_shard_dir", None))
     )
     ds_sh = getattr(dataset, "source_health", None)
     obs_until = getattr(dataset, "observed_until", None)
-    if isinstance(ds_sh, Mapping) and ds_sh:
+    env_override = bool(os.environ.get("CBA_KB_APPROVED_RUNTIME_DIR", "").strip())
+    if env_override and isinstance(uh.get("domain_freshness"), Mapping):
+        df, has_part = normalize_domain_freshness(
+            {"domain_freshness": uh["domain_freshness"]},
+            default_observed_until=obs_until,
+            global_is_degraded=bool(uh.get("is_degraded") is True),
+            sanitize_fn=_sanitize_upstream_error_token,
+        )
+    elif isinstance(ds_sh, Mapping) and ds_sh:
         df, has_part = normalize_domain_freshness(
             ds_sh,
             default_observed_until=obs_until,
@@ -381,6 +424,17 @@ def resolve_dataset_domain_freshness(
             global_is_degraded=bool(uh.get("is_degraded") is True),
             sanitize_fn=_sanitize_upstream_error_token,
         )
+    if isinstance(ds_sh, Mapping):
+        if uh.get("collector_version") is None:
+            ds_ver = _parse_safe_semver(ds_sh.get("collector_version"))
+            if ds_ver is not None:
+                uh["collector_version"] = ds_ver
+        if uh.get("last_status") in (None, "UNKNOWN") and ds_sh.get("last_status"):
+            uh["last_status"] = str(ds_sh.get("last_status")).strip().upper()
+            if isinstance(ds_sh.get("consecutive_failures"), int) and not isinstance(ds_sh.get("consecutive_failures"), bool):
+                uh["consecutive_failures"] = ds_sh["consecutive_failures"]
+            if ds_sh.get("is_degraded") is True:
+                uh["is_degraded"] = True
     uh["domain_freshness"] = df
     uh["has_partial_domain_degradation"] = has_part
     if has_part:

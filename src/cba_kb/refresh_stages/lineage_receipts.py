@@ -541,7 +541,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
             if _ln.strip():
                 _ext_rows_for_sq.append(json.loads(_ln))
     from ..mcp_domains.domain_freshness import normalize_domain_freshness
-    from ..mcp_domains.upstream_health import _sanitize_upstream_error_token
+    from ..mcp_domains.upstream_health import _parse_safe_semver, _sanitize_upstream_error_token
 
     _staged_quarantined_games: List[Dict[str, Any]] = []
     if (staging / "quarantined_games.jsonl").is_file():
@@ -549,6 +549,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
             if _qln.strip():
                 _staged_quarantined_games.append(json.loads(_qln))
     _staged_sh_doc = _read_json_if_exists(staging / "source_health.json", None)
+    _sq_collector_version = _parse_safe_semver(_staged_sh_doc.get("collector_version")) if isinstance(_staged_sh_doc, Mapping) else None
     _sq_domain_freshness, _sq_has_partial_deg = normalize_domain_freshness(
         _staged_sh_doc if isinstance(_staged_sh_doc, Mapping) else None,
         default_observed_until=observed_until,
@@ -563,6 +564,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         season_stats=norm_season, external_entity_ids=_ext_rows_for_sq,
         injury_events=_inj_rows,
         runtime_meta={
+            "collector_version": _sq_collector_version,
             "domain_freshness": _sq_domain_freshness,
             "has_partial_domain_degradation": _sq_has_partial_deg,
             "quarantined_games": list(_staged_quarantined_games),
@@ -823,6 +825,9 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "materialized_views_reused": bool(_mat_reused),
         "materialized_views_reused_clubs": int(_mat_summary.get("reused_clubs") or 0),
         "materialized_views_fingerprint": _mat_summary["input_fingerprint"],
+        "collector_version": _sq_collector_version,
+        "domain_freshness": _sq_domain_freshness,
+        "has_partial_domain_degradation": _sq_has_partial_deg,
         "quarantined_games_count": len(_staged_quarantined_games),
         "quarantined_games": list(_staged_quarantined_games),
         "stage_timings_ms": {
