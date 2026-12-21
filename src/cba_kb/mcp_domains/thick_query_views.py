@@ -246,10 +246,18 @@ def compute_daily_slate(
     as_of: Optional[str] = None,
     as_of_game: Optional[str] = None,
     tier: str,
-    standings_by_org_season: Mapping[Tuple[str, str], Mapping[str, Any]],
+    standings_by_org_season: Optional[Mapping[Tuple[str, str], Mapping[str, Any]]] = None,
     bypass_materialized: bool = False,
 ) -> Dict[str, Any]:
     """Build daily_slate view for a date or inclusive [date_from, date_to] range."""
+    if standings_by_org_season is None:
+        from .tier_guardrails import standings_visible_to_tier
+        standings_by_org_season = {
+            (str(sr.get("organization_id") or "").strip().upper(), str(sr.get("season") or "").strip()): sr
+            for sr in (getattr(dataset, "club_season_standings", ()) or ())
+            if isinstance(sr, Mapping) and standings_visible_to_tier(sr, tier)
+            and str(sr.get("organization_id") or "").strip() and str(sr.get("season") or "").strip()
+        }
     visible_matches = [
         mr for mr in (getattr(dataset, "match_results", ()) or ())
         if isinstance(mr, Mapping) and stat_visible_to_tier(mr, tier)
@@ -398,23 +406,23 @@ def compute_daily_slate(
             st_a["brief"] = format_standing_brief(st_a_raw)
         standings_ctx = {"home": st_h, "away": st_a}
 
-        def _backfill_team_disp(primary: Any, alt: Any, ctx: Any) -> Optional[str]:
-            cands = [primary, alt]
-            if isinstance(ctx, Mapping):
-                cands.extend((
-                    ctx.get("display_competition_name"),
-                    ctx.get("competition_name"),
-                    ctx.get("canonical_name"),
-                    ctx.get("short_name"),
-                ))
-            for cand in cands:
-                s = str(cand or "").strip()
-                if s:
-                    return s
-            return None
-
-        home_disp_name = _backfill_team_disp(mr.get("home_team"), mr.get("home_team_name"), team_names_ctx.get("home"))
-        away_disp_name = _backfill_team_disp(mr.get("away_team"), mr.get("away_team_name"), team_names_ctx.get("away"))
+        from .postgame_recap_and_injury_quality import (
+            build_key_stat_diffs_and_afus,
+            build_slate_team_totals,
+            enrich_quarter_scores_with_flow,
+            resolve_canonical_season_team_display,
+        )
+        home_disp_name = resolve_canonical_season_team_display(
+            dataset, h_oid, team_names_ctx.get("home"),
+            fallback_primary=mr.get("home_team"), fallback_alt=mr.get("home_team_name"),
+        )
+        away_disp_name = resolve_canonical_season_team_display(
+            dataset, a_oid, team_names_ctx.get("away"),
+            fallback_primary=mr.get("away_team"), fallback_alt=mr.get("away_team_name"),
+        )
+        sched_time = str(mr.get("schedule_time") or "").strip() or None
+        prov_m = mr.get("provenance") if isinstance(mr.get("provenance"), Mapping) else {}
+        cap_at = str(mr.get("captured_at") or prov_m.get("captured_at") or "").strip() or None
 
         match_header = {
             "game_id": gid,
@@ -426,8 +434,8 @@ def compute_daily_slate(
             "status": status,
             "home_org_id": h_oid,
             "away_org_id": a_oid,
-            "home_team_name": mr.get("home_team_name") or home_disp_name,
-            "away_team_name": mr.get("away_team_name") or away_disp_name,
+            "home_team_name": home_disp_name or mr.get("home_team_name"),
+            "away_team_name": away_disp_name or mr.get("away_team_name"),
             "home_score": mr.get("home_score"),
             "away_score": mr.get("away_score"),
         }
@@ -436,6 +444,10 @@ def compute_daily_slate(
         boxscore = None
         team_totals = None
         key_players = None
+        slate_qs = None
+        slate_tt = None
+        key_stat_diffs: List[Dict[str, Any]] = []
+        diff_afus: List[Dict[str, Any]] = []
         if status == "FINAL":
             norm_qs, _ = normalize_quarter_scores(
                 mr.get("quarter_scores"),
@@ -451,6 +463,13 @@ def compute_daily_slate(
             )
             key_players = compute_match_key_players(
                 mr, g_logs, organizations=dataset.organizations, resolver=team_lookup,
+            )
+            slate_qs = enrich_quarter_scores_with_flow(norm_qs)
+            slate_tt = build_slate_team_totals(team_totals, boxscore)
+            key_stat_diffs, diff_afus = build_key_stat_diffs_and_afus(
+                h_oid=h_oid, a_oid=a_oid,
+                h_name=home_disp_name or h_oid, a_name=away_disp_name or a_oid,
+                team_totals=slate_tt, quarter_scores=slate_qs,
             )
 
         nv_score, nv_signals, _ = compute_game_news_value_signals(
@@ -470,12 +489,15 @@ def compute_daily_slate(
             match_header, norm_qs, team_totals, boxscore, team_names_ctx,
             news_value_signals=nv_signals,
         )
+        game_afus.extend(diff_afus)
         all_afus.extend(game_afus)
 
         games_out.append({
             "game_id": gid,
             "season": m_sea,
             "game_date": gdate,
+            "schedule_time": sched_time,
+            "captured_at": cap_at,
             "round": mr.get("round"),
             "match_type": mr.get("match_type"),
             "status": status,
@@ -483,10 +505,13 @@ def compute_daily_slate(
             "away_org_id": a_oid,
             "home_team": home_disp_name,
             "away_team": away_disp_name,
-            "home_team_name": mr.get("home_team_name") or home_disp_name,
-            "away_team_name": mr.get("away_team_name") or away_disp_name,
+            "home_team_name": home_disp_name or mr.get("home_team_name"),
+            "away_team_name": away_disp_name or mr.get("away_team_name"),
             "home_score": mr.get("home_score"),
             "away_score": mr.get("away_score"),
+            "quarter_scores": slate_qs,
+            "team_totals": slate_tt,
+            "key_stat_diffs": key_stat_diffs,
             "team_names": team_names_ctx,
             "home_standing": st_h,
             "away_standing": st_a,

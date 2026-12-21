@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.1-r1"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.2-r1"
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({
@@ -529,3 +529,56 @@ def build_materialized_analytics(
         "team_leaders_count": len(team_leaders),
         "daily_slate_count": len(daily_slates),
     }, False
+
+
+INCREMENTAL_REFRESH_SLO_CEILING_SECONDS = 240
+
+
+def classify_refresh_kind(
+    prev_dir: Optional[Path],
+    *,
+    current_engine_version: str,
+    total_ms: int,
+    slo_ceiling_seconds: int = INCREMENTAL_REFRESH_SLO_CEILING_SECONDS,
+) -> Dict[str, Any]:
+    """Classify refresh as 'incremental_same_version' vs 'cold_or_cross_version' with SLO check."""
+    is_same_ver = False
+    if prev_dir is not None and prev_dir.is_dir():
+        prev_mat_impl: Optional[str] = None
+        prev_mat_p = prev_dir / "staging" / MATERIALIZED_VIEWS_FILENAME
+        if prev_mat_p.is_file() and not prev_mat_p.is_symlink():
+            try:
+                pm_doc = json.loads(prev_mat_p.read_text(encoding="utf-8"))
+                if isinstance(pm_doc, Mapping) and isinstance(pm_doc.get("impl_version"), str):
+                    prev_mat_impl = pm_doc["impl_version"].strip()
+            except (OSError, ValueError):
+                prev_mat_impl = None
+        prev_eng_ver: Optional[str] = None
+        prev_rec_p = prev_dir / "refresh_receipt.json"
+        if prev_rec_p.is_file() and not prev_rec_p.is_symlink():
+            try:
+                pr_doc = json.loads(prev_rec_p.read_text(encoding="utf-8"))
+                if isinstance(pr_doc, Mapping):
+                    if isinstance(pr_doc.get("engine_version"), str) and pr_doc["engine_version"].strip():
+                        prev_eng_ver = pr_doc["engine_version"].strip()
+                    elif isinstance(pr_doc.get("release_id"), str) and pr_doc["release_id"].strip().startswith("v"):
+                        cand_v = pr_doc["release_id"].strip()[1:]
+                        if len(cand_v.split(".")) == 3 and all(p.isdigit() for p in cand_v.split(".")):
+                            prev_eng_ver = cand_v
+                    if prev_mat_impl is None and isinstance(pr_doc.get("materialized_views_impl_version"), str):
+                        prev_mat_impl = pr_doc["materialized_views_impl_version"].strip()
+            except (OSError, ValueError):
+                prev_eng_ver = None
+        if prev_mat_impl == MATERIALIZED_VIEWS_IMPL_VERSION and (
+            prev_eng_ver is None or prev_eng_ver == str(current_engine_version).strip()
+        ):
+            is_same_ver = True
+    kind = "incremental_same_version" if is_same_ver else "cold_or_cross_version"
+    slo_met = bool(int(total_ms) <= int(slo_ceiling_seconds) * 1000) if is_same_ver else None
+    return {
+        "engine_version": str(current_engine_version).strip(),
+        "materialized_views_impl_version": MATERIALIZED_VIEWS_IMPL_VERSION,
+        "refresh_kind": kind,
+        "incremental_slo_ceiling_seconds": int(slo_ceiling_seconds),
+        "incremental_slo_met": slo_met,
+    }

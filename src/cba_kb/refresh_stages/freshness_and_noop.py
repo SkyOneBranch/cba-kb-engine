@@ -821,9 +821,15 @@ def _apply_noop_heartbeat_short_circuit(
     }
     from .. import __version__ as _pkg_ver_noop
 
+    from .materialized_views import classify_refresh_kind
+
     _raw_noop_rel = str(cp_doc.get("release_id") or prior_receipt.get("release_id") or "").strip()
     _eff_noop_rel = _raw_noop_rel if (_raw_noop_rel and _raw_noop_rel.lower() != "unknown") else f"v{_pkg_ver_noop}"
+    _noop_kind_meta = classify_refresh_kind(
+        previous if previous.is_dir() else None, current_engine_version=_pkg_ver_noop, total_ms=_noop_ms,
+    )
     receipt = {
+        **_noop_kind_meta,
         "release_id": _eff_noop_rel,
         "observed_until": effective_as_of,
         "copied_files": int(prior_receipt.get("copied_files") or 0),

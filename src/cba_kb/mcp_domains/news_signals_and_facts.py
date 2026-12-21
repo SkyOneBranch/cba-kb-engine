@@ -4,7 +4,8 @@ Pre-split from ``analytics_and_packs.py`` (ENG-282-E0) and re-exports multi-cont
 4-tier entity resolution, and ``resolve_assertions_for_dataset`` from ``team_names_and_resolution``.
 """
 from __future__ import annotations
-from .fact_unit_helpers import collect_active_roster_uids_for_side, is_active_player_for_injury_signal, mint_rebound_pair_and_signal_afus
+from .fact_unit_helpers import mint_rebound_pair_and_signal_afus
+from .postgame_recap_and_injury_quality import build_key_injury_matchup_signal, resolve_canonical_season_team_display
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
@@ -643,78 +644,19 @@ def compute_game_news_value_signals(
     a_oid = str(match_header.get("away_org_id") or "").strip()
     tn_h = team_names.get("home") if isinstance(team_names.get("home"), Mapping) else {}
     tn_a = team_names.get("away") if isinstance(team_names.get("away"), Mapping) else {}
-    h_disp = str(tn_h.get("display_competition_name") or match_header.get("home_team_name") or h_oid)
-    a_disp = str(tn_a.get("display_competition_name") or match_header.get("away_team_name") or a_oid)
+    h_disp = str(resolve_canonical_season_team_display(dataset, h_oid, tn_h, fallback_primary=match_header.get("home_team_name")) or h_oid)
+    a_disp = str(resolve_canonical_season_team_display(dataset, a_oid, tn_a, fallback_primary=match_header.get("away_team_name")) or a_oid)
 
     signals: List[Dict[str, Any]] = []
     q_inflections = compute_quarter_inflections(match_header, quarter_scores, team_names)
 
     if status != "FINAL" and h_oid and a_oid and dataset is not None:
-        inj_items: List[Dict[str, Any]] = []
-        inj_eids: List[str] = [h_oid, a_oid]
-        for side_oid, side_nm in ((h_oid, h_disp), (a_oid, a_disp)):
-            org_injs = query_dataset_injury_events(
-                dataset, organization_id=side_oid, season=m_season or None,
-                as_of_ymd=t_date or None, match_results=all_matches, tier=tier,
-            )
-            active_uids_side = collect_active_roster_uids_for_side(dataset, idx, side_oid, m_season, ref_date=t_date or None)
-            p_by_uid = getattr(dataset, "by_person_uid", None) or getattr(dataset, "_person_by_uid", None) or {}
-            for ev in org_injs:
-                if str(ev.get("resolution_status") or "ACTIVE").upper() != "ACTIVE" or str(ev.get("availability_code") or "").upper() == "RETURNED_TO_PLAY":
-                    continue
-                pu = str(ev.get("person_uid") or "").strip()
-                if not is_active_player_for_injury_signal(pu, p_by_uid, active_uids_side, season=m_season, ref_date=t_date or None):
-                    continue
-                pnm = str(ev.get("player_name") or (dataset._person_display_name(pu) if pu and hasattr(dataset, "_person_display_name") else pu)).strip()
-                if pu and pu not in inj_eids:
-                    inj_eids.append(pu)
-                inj_items.append({
-                    "organization_id": side_oid, "team_name": side_nm, "person_uid": pu or None,
-                    "player_name": pnm, "availability_code": ev.get("availability_code"), "summary_zh": ev.get("summary_zh"),
-                })
-            if hasattr(dataset, "_club_roster_uids") and hasattr(dataset, "_compute_person_form_and_injuries"):
-                for r_uid in dataset._club_roster_uids(side_oid, m_season or None):
-                    if not r_uid or not is_active_player_for_injury_signal(str(r_uid), p_by_uid, active_uids_side, season=m_season, ref_date=t_date or None):
-                        continue
-                    p_only_logs = [gl for _, _, gl in idx["logs_by_uid_season"].get((r_uid, m_season), ())]
-                    raw_f, _ = dataset._compute_person_form_and_injuries(
-                        r_uid, vis_logs=p_only_logs, season=m_season or None,
-                        as_of=t_date or None, explicit_club_id=side_oid, tier=tier,
-                    )
-                    av = raw_f.get("availability_status") or {}
-                    missed = int(av.get("consecutive_team_games_missed") or 0)
-                    if missed >= 3:
-                        pnm = dataset._person_display_name(r_uid)
-                        if r_uid not in inj_eids:
-                            inj_eids.append(r_uid)
-                        existing = next((x for x in inj_items if x.get("person_uid") == r_uid), None)
-                        if existing is not None:
-                            existing["consecutive_team_games_missed"] = missed
-                        else:
-                            inj_items.append({
-                                "organization_id": side_oid, "team_name": side_nm, "person_uid": r_uid,
-                                "player_name": pnm, "availability_code": av.get("active_injury_status") or "LONG_ABSENCE_WARNING",
-                                "consecutive_team_games_missed": missed, "summary_zh": f"连续缺席{missed}场",
-                            })
-        pair_h2h = idx["h2h_by_pair"].get((m_season, min(h_oid, a_oid), max(h_oid, a_oid)), ())
-        prior_h2h = [g for g in pair_h2h if not t_date or g["game_date"] <= t_date]
-        if inj_items:
-            p_desc = "；".join(
-                f"{x['team_name']}·{x['player_name']}（{x.get('summary_zh') or x.get('availability_code') or '伤停'}"
-                + (f"，连缺{x['consecutive_team_games_missed']}场" if x.get("consecutive_team_games_missed") else "") + "）"
-                for x in inj_items[:6]
-            )
-            h2h_desc = ""
-            if prior_h2h:
-                last_h = prior_h2h[-1]
-                lh_nm = h_disp if last_h["home_org_id"] == h_oid else a_disp
-                la_nm = a_disp if last_h["away_org_id"] == a_oid else h_disp
-                h2h_desc = f"；本季前序交手{lh_nm}{last_h['home_score']}比{last_h['away_score']}{la_nm}"
-            signals.append({
-                "code": "KEY_INJURY_MATCHUP", "weight": 22, "entity_ids": inj_eids,
-                "summary_zh": f"赛前伤停对位：{p_desc}{h2h_desc}",
-                "details": {"injuries_and_absences": inj_items, "prior_h2h_games": prior_h2h},
-            })
+        inj_sig = build_key_injury_matchup_signal(
+            dataset, idx, h_oid=h_oid, a_oid=a_oid, h_disp=h_disp, a_disp=a_disp,
+            m_season=m_season, t_date=t_date, all_matches=all_matches, tier=tier,
+        )
+        if inj_sig is not None:
+            signals.append(inj_sig)
         return min(100, 15 + sum(int(s["weight"]) for s in signals)), signals, q_inflections
 
     hs, aws = _exact_int_or_none(match_header.get("home_score")), _exact_int_or_none(match_header.get("away_score"))

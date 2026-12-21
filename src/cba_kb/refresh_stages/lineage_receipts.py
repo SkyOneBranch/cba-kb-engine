@@ -782,10 +782,18 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
 
     from .. import __version__ as _pkg_ver_rec
 
+    from .materialized_views import classify_refresh_kind
+
     _raw_rec_rel = str(checkpoint.get("release_id") or "").strip()
     _eff_rec_rel = _raw_rec_rel if (_raw_rec_rel and _raw_rec_rel.lower() != "unknown") else f"v{_pkg_ver_rec}"
+    _total_ms_final = max(0, int(round((_time_lr.monotonic() - _t_lr_start) * 1000)))
+    _eff_prev_for_kind = previous if previous.is_dir() else (ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else None)
+    _refresh_kind_meta = classify_refresh_kind(
+        _eff_prev_for_kind, current_engine_version=_pkg_ver_rec, total_ms=_total_ms_final,
+    )
     # 8. Redacted refresh receipt
     receipt = {
+        **_refresh_kind_meta,
         "release_id": _eff_rec_rel,
         "observed_until": observed_until,
         "copied_files": copied_files,
