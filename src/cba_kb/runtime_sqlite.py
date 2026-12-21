@@ -73,6 +73,7 @@ def build_runtime_sqlite_index(
     season_stats: Sequence[Mapping[str, Any]] = (),
     external_entity_ids: Sequence[Mapping[str, Any]] = (),
     injury_events: Sequence[Mapping[str, Any]] = (),
+    runtime_meta: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build immutable runtime_index.sqlite3 in DELETE journal mode, VACUUM, and return metadata."""
     out = Path(output_dir)
@@ -467,6 +468,25 @@ def build_runtime_sqlite_index(
                 ),
             )
             inj_count += 1
+
+        conn.execute(
+            """
+            CREATE TABLE runtime_meta (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            )
+            """
+        )
+        if isinstance(runtime_meta, Mapping):
+            meta_rows = [
+                (str(k), json.dumps(v, ensure_ascii=False, sort_keys=True))
+                for k, v in sorted(runtime_meta.items())
+            ]
+            if meta_rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO runtime_meta (key, value_json) VALUES (?, ?)",
+                    meta_rows,
+                )
 
         conn.commit()
         conn.execute("PRAGMA journal_mode=DELETE;")

@@ -112,6 +112,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         _has_v33_injury_extension: bool = False,
         _from_disk_cache: bool = False,
         materialized_analytics: Optional[Dict[str, Any]] = None,
+        source_health: Optional[Mapping[str, Any]] = None,
+        quarantined_games: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         # Deduplicate persons by person_uid so cross-club shards never split lifetime PERS-*
         dedup_persons: List[Dict[str, Any]] = []
@@ -222,6 +224,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         self.materialized_analytics: Optional[Dict[str, Any]] = (
             dict(materialized_analytics) if isinstance(materialized_analytics, Mapping) else None
         )
+        self.source_health: Optional[Dict[str, Any]] = copy.deepcopy(dict(source_health)) if isinstance(source_health, Mapping) else None
+        self.quarantined_games: List[Dict[str, Any]] = [copy.deepcopy(dict(q)) for q in (quarantined_games or ()) if isinstance(q, Mapping)]
         self.club_season_standings = list(club_season_standings or [])
         self.club_honors = dict(club_honors or {})
         if demand_ledger_path is not None:
@@ -555,6 +559,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
         _off_ev_obj = OfficialEvents(files, verified)
         _opt = extract_optional_domain_rows(files, official_events=_off_ev_obj)
         game_logs = deduplicate_game_log_rows(game_logs, _opt["cross_season_game_logs"])
+        from .domain_freshness import extract_health_and_quarantined_from_files
+        _sh_doc, _qg_rows = extract_health_and_quarantined_from_files(files, jsonl_parser=jsonl_rows)
         dataset = cls(
             persons=persons,
             bio_profiles=bio_profiles,
@@ -638,6 +644,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                 if "materialized_analytics_v1.json" in files
                 else None
             ),
+            source_health=_sh_doc,
+            quarantined_games=_qg_rows,
         )
 
         dataset.audited_shards = bool(audited_shards)
@@ -757,7 +765,7 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             dataset.audited_shards = True
         dataset.shard_manifest_sha256 = hashlib.sha256(blob).hexdigest()
         dataset._publication_rights_root = local_output
-        dataset._shard_dir = Path(shard_dir) if shard_dir is not None else None
+        dataset._shard_dir = Path(shard_dir).resolve() if shard_dir is not None else None
         dataset._publication_rights_generation = manifest.get("public_rights_generation")
         if not dataset.public_rights_current():
             raise ValueError("PUBLIC_SCOPE_BLOCKED")
@@ -882,11 +890,13 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
             raise KeyError(f"Unknown tool: {tool_name}")
 
         # Enforce additionalProperties: false from TIERED_TOOL_DEFINITIONS
-        tool_def = next(t for t in TIERED_TOOL_DEFINITIONS if t["name"] == tool_name)
-        allowed_keys = set(tool_def["inputSchema"].get("properties", {}).keys())
-        extra_keys = set(arguments.keys()) - allowed_keys
-        if extra_keys:
-            raise ValueError(f"Unexpected arguments for {tool_name}: {sorted(extra_keys)}")
+        # (resolve_entity implements 4-tier structured parameter governance in tool_resolve_entity)
+        if tool_name != "resolve_entity":
+            tool_def = next(t for t in TIERED_TOOL_DEFINITIONS if t["name"] == tool_name)
+            allowed_keys = set(tool_def["inputSchema"].get("properties", {}).keys())
+            extra_keys = set(arguments.keys()) - allowed_keys
+            if extra_keys:
+                raise ValueError(f"Unexpected arguments for {tool_name}: {sorted(extra_keys)}")
 
         # Unconditional revocation check: never allow stale Dataset generation bypass even when expected_generation_id matches (F7)
         if not self.public_rights_current():

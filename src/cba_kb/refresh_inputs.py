@@ -254,7 +254,25 @@ CONSUMABLE_DOMAIN_CONTRACTS: dict[str, dict[str, Any]] = {
     "source_health.json": {
         "contract_family": "3.1",
         "required_fields": (),
-        "optional_fields": ("schema", "collector_version", "observed_until", "domain_slo"),
+        "optional_fields": ("schema", "collector_version", "observed_until", "domain_slo", "domain_freshness"),
+        "historical": False,
+    },
+    "quarantined_games.jsonl": {
+        "contract_family": "3.6",
+        "required_fields": (),
+        "optional_fields": (
+            "game_id",
+            "season",
+            "game_date",
+            "home_org_id",
+            "away_org_id",
+            "home_team",
+            "away_team",
+            "quarantine_reason",
+            "source_provider",
+        ),
+        "merge_strategy": "replace",
+        "key_field": "game_id",
         "historical": False,
     },
     "game_logs_by_season": {

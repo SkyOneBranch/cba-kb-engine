@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.0-r8"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.1-r1"
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({
@@ -75,6 +75,9 @@ _FINGERPRINT_EXACT_NAMES = frozenset({
     "canonical_facts.json",
     "operational_checkpoint.json",
     "coverage_ledger.json",
+    "source_health.json",
+    "quarantined_games.jsonl",
+    "quarantined_games.json",
 })
 _CHECKPOINT_SEMANTIC_KEYS = (
     "target_season",
@@ -255,6 +258,7 @@ def build_materialized_analytics(
                 "input_fingerprint": fp,
                 "content_sha256": previous_content_sha256,
                 "reused": True,
+                "reused_clubs": len({k.split("|", 1)[0] for k in parsed_prev["team_profile"]}),
                 "team_profile_count": len(parsed_prev["team_profile"]),
                 "player_form_count": len(parsed_prev["player_form"]),
                 "team_leaders_count": len(parsed_prev["team_leaders"]),
@@ -339,12 +343,107 @@ def build_materialized_analytics(
             if o_s and s_s:
                 standings_by_org_season[(o_s, s_s)] = sr
 
+    # Load previous materialized payload for per-club reuse on localized updates (ENG-291-E1)
+    prev_mat_doc: Optional[Mapping[str, Any]] = None
+    if previous_mat_path is not None and previous_mat_path.is_file() and not previous_mat_path.is_symlink():
+        try:
+            _raw_pm = previous_mat_path.read_bytes()
+            if (
+                not previous_content_sha256
+                or hashlib.sha256(_raw_pm).hexdigest() == previous_content_sha256
+            ):
+                _parsed_pm = json.loads(_raw_pm.decode("utf-8"))
+                if (
+                    isinstance(_parsed_pm, Mapping)
+                    and _parsed_pm.get("schema") == MATERIALIZED_VIEWS_SCHEMA
+                    and _parsed_pm.get("impl_version") == MATERIALIZED_VIEWS_IMPL_VERSION
+                    and isinstance(_parsed_pm.get("club_fingerprints"), Mapping)
+                ):
+                    prev_mat_doc = _parsed_pm
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            prev_mat_doc = None
+
+    def _compute_club_fp(oid_c: str) -> str:
+        c_matches = [
+            m for m in (ds.match_results or ())
+            if isinstance(m, Mapping)
+            and (str(m.get("home_org_id") or "").strip().upper() == oid_c or str(m.get("away_org_id") or "").strip().upper() == oid_c)
+        ]
+        c_logs = [
+            g for g in (ds.game_logs or ())
+            if isinstance(g, Mapping)
+            and str(g.get("organization_id") or g.get("team_id") or "").strip().upper() == oid_c
+        ]
+        c_stats = [
+            s for s in (ds.season_stats or ())
+            if isinstance(s, Mapping)
+            and str(s.get("organization_id") or s.get("team_id") or "").strip().upper() == oid_c
+        ]
+        c_roster = [
+            r for r in (ds.roster_ledger or ())
+            if isinstance(r, Mapping)
+            and str(r.get("organization_id") or "").strip().upper() == oid_c
+        ]
+        c_inj = [
+            e for e in (getattr(ds, "injury_availability_events", ()) or ())
+            if isinstance(e, Mapping)
+            and str(e.get("organization_id") or "").strip().upper() == oid_c
+        ]
+        c_rce = [
+            e for e in (getattr(ds, "roster_change_events", ()) or ())
+            if isinstance(e, Mapping)
+            and str(e.get("organization_id") or "").strip().upper() == oid_c
+        ]
+        c_st = [
+            sr for (o_k, _), sr in sorted(standings_by_org_season.items())
+            if o_k == oid_c
+        ]
+        c_payload = {
+            "impl": MATERIALIZED_VIEWS_IMPL_VERSION,
+            "oid": oid_c,
+            "target_season": target_season,
+            "observed_until": observed_until,
+            "org": ds.by_org_id.get(oid_c) if isinstance(ds.by_org_id, Mapping) else None,
+            "matches": c_matches,
+            "logs": c_logs,
+            "stats": c_stats,
+            "roster": c_roster,
+            "inj": c_inj,
+            "rce": c_rce,
+            "standings": c_st,
+        }
+        return hashlib.sha256(canonical_json_bytes(c_payload)).hexdigest()
+
+    club_fingerprints: Dict[str, str] = {}
+    reused_clubs = 0
+    prev_club_fps = prev_mat_doc.get("club_fingerprints", {}) if isinstance(prev_mat_doc, Mapping) else {}
+    prev_tp_map = prev_mat_doc.get("team_profile", {}) if isinstance(prev_mat_doc, Mapping) else {}
+    prev_pf_map = prev_mat_doc.get("player_form", {}) if isinstance(prev_mat_doc, Mapping) else {}
+    prev_tl_map = prev_mat_doc.get("team_leaders", {}) if isinstance(prev_mat_doc, Mapping) else {}
+
     team_profiles: Dict[str, Any] = {}
     player_forms: Dict[str, Any] = {}
     team_leaders: Dict[str, Any] = {}
 
     season_variants: List[Optional[str]] = [target_season, None] if target_season else [None]
     for oid in club_oids:
+        cfp = _compute_club_fp(oid)
+        club_fingerprints[oid] = cfp
+        can_reuse_club = (
+            isinstance(prev_club_fps, Mapping)
+            and prev_club_fps.get(oid) == cfp
+            and all(f"{oid}|{s_val or ''}" in prev_tp_map and f"{oid}|{s_val or ''}" in prev_pf_map for s_val in season_variants)
+            and (not target_season or f"{oid}|{target_season}" in prev_tl_map)
+        )
+        if can_reuse_club:
+            for s_val in season_variants:
+                k = f"{oid}|{s_val or ''}"
+                team_profiles[k] = prev_tp_map[k]
+                player_forms[k] = prev_pf_map[k]
+            if target_season:
+                team_leaders[f"{oid}|{target_season}"] = prev_tl_map[f"{oid}|{target_season}"]
+            reused_clubs += 1
+            continue
         for s_val in season_variants:
             k = f"{oid}|{s_val or ''}"
             tp = ds.tool_get_team_profile({"club": oid, **({"season": s_val} if s_val else {})}, pub_auth)
@@ -408,6 +507,7 @@ def build_materialized_analytics(
         "impl_version": MATERIALIZED_VIEWS_IMPL_VERSION,
         "fingerprint": fp,
         "input_fingerprint": fp,
+        "club_fingerprints": club_fingerprints,
         "target_season": target_season,
         "observed_until": observed_until,
         "team_profile": team_profiles,
@@ -423,6 +523,7 @@ def build_materialized_analytics(
         "input_fingerprint": fp,
         "content_sha256": content_sha256,
         "reused": False,
+        "reused_clubs": reused_clubs,
         "team_profile_count": len(team_profiles),
         "player_form_count": len(player_forms),
         "team_leaders_count": len(team_leaders),

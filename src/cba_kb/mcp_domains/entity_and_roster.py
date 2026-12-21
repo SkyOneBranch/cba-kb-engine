@@ -109,11 +109,18 @@ class _EntityAndRosterMixin:
     # Tool 2: resolve_entity
     # ------------------------------------------------------------------
     def tool_resolve_entity(self, arguments: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
-        query = str(arguments.get("query") or "").strip()
-        if not query:
-            raise ValueError("Missing required argument: query")
-        entity_kind = str(arguments.get("entity_kind") or "any").strip()
-        club_hint = str(arguments.get("club_hint") or "").strip()
+        from .resolve_param_guard import apply_strict_disambiguation, parse_resolve_entity_arguments
+
+        parsed_args, param_err = parse_resolve_entity_arguments(arguments)
+        if param_err is not None:
+            return param_err
+        assert parsed_args is not None
+        query = parsed_args["query"]
+        entity_kind = parsed_args["entity_kind"]
+        club_hint = parsed_args["club_hint"]
+        all_club_filters = parsed_args["all_club_filters"]
+        season_filter = parsed_args["season"]
+        strict_disamb = parsed_args["strict_disambiguation"]
         system, separator, external = query.partition(":")
         if self.identity_links is not None and separator and system in SYSTEMS and entity_kind in ("any", "person"):
             matches = [
@@ -121,7 +128,15 @@ class _EntityAndRosterMixin:
                 for uid in sorted(self.identity_links.lookup(system, external, self._cutoff))
                 if uid in self._person_by_uid
             ]
-            return self._resolve_response(matches, query, club_hint)
+            matches, mismatch_resp = apply_strict_disambiguation(
+                self, matches, query=query, club_hint=club_hint,
+                club_filters=all_club_filters, season_filter=season_filter, strict_disamb=strict_disamb,
+            )
+            if mismatch_resp is not None:
+                return mismatch_resp
+            ext_resp = self._resolve_response(matches, query, club_hint)
+            ext_resp["matched"] = ext_resp.get("status") == "RESOLVED"
+            return ext_resp
         q_cf = _normalize_text(query)
 
         exact_id_matches: List[Dict[str, Any]] = []
@@ -269,32 +284,19 @@ class _EntityAndRosterMixin:
                 person_ed1_matched = True
                 matched_mode = "CLUB_SCOPED_EDIT_DISTANCE_1"
 
-        if club_hint and len(matches) > 1:
-            def _match_club_hint(m: Mapping[str, Any]) -> bool:
-                if self._club_matches(m.get("club"), club_hint):
-                    return True
-                eid = str(m.get("entity_id") or "").strip()
-                p_obj = self._person_by_uid.get(eid) if eid else None
-                if isinstance(p_obj, Mapping):
-                    for c_val in (
-                        p_obj.get("last_registered_club"),
-                        p_obj.get("primary_club"),
-                        p_obj.get("current_organization_id"),
-                    ):
-                        if c_val and self._club_matches(c_val, club_hint):
-                            return True
-                    for t_row in p_obj.get("role_tenures") or ():
-                        if isinstance(t_row, Mapping):
-                            for tk in (t_row.get("organization_name"), t_row.get("club"), t_row.get("organization_id")):
-                                if tk and self._club_matches(tk, club_hint):
-                                    return True
-                return False
-
-            narrowed = [m for m in matches if _match_club_hint(m)]
-            if narrowed:
-                matches = narrowed
+        matches, mismatch_resp = apply_strict_disambiguation(
+            self, matches, query=query, club_hint=club_hint,
+            club_filters=all_club_filters, season_filter=season_filter, strict_disamb=strict_disamb,
+        )
+        if mismatch_resp is not None:
+            return mismatch_resp
 
         resp = self._resolve_response(matches, query, club_hint)
+        resp["matched"] = resp.get("status") == "RESOLVED"
+        if resp.get("status") == "AMBIGUOUS":
+            resp["candidates"] = list(matches)
+        elif resp.get("status") == "NOT_FOUND":
+            resp["candidates"] = []
         if person_pinyin_matched and resp.get("status") == "RESOLVED" and matches:
             target_nm = matches[0].get("canonical_name") or matches[0].get("entity_id")
             correction_notice = f"已为您按拼音/同音匹配「{target_nm}」（输入词「{query}」）"

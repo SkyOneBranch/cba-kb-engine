@@ -622,6 +622,7 @@ def finalize_runtime_sqlite_and_manifest(
     season_stats: Sequence[Mapping[str, Any]] = (),
     external_entity_ids: Sequence[Mapping[str, Any]] = (),
     injury_events: Sequence[Mapping[str, Any]] = (),
+    runtime_meta: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build immutable runtime_index.sqlite3 in out_dir and record its SHA-256 in shard_manifest.json."""
     from ..club_sharding import _attestation
@@ -636,6 +637,7 @@ def finalize_runtime_sqlite_and_manifest(
         season_stats=season_stats,
         external_entity_ids=external_entity_ids,
         injury_events=injury_events,
+        runtime_meta=runtime_meta,
     )
     manifest_path = shards_dir / "shard_manifest.json"
     if manifest_path.is_file():

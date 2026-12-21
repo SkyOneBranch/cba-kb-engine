@@ -294,11 +294,14 @@ def compute_daily_slate(
         eff_from = target_date
         eff_to = target_date
 
-    # Materialized fast path (unfiltered single-day slate, strictly non-historical, tier-parity guarded)
+    # Materialized fast path (single-day slate, unfiltered or explicit active season, strictly non-historical)
+    mat = getattr(dataset, "materialized_analytics", None)
+    mat_target_season = str(mat.get("target_season") or "").strip() if isinstance(mat, Mapping) else ""
+    season_matches_mat = (not season_q) or (bool(mat_target_season) and season_q == mat_target_season)
     can_hit_mat = (
         not is_historical
         and not club_q
-        and not season_q
+        and season_matches_mat
         and bool(target_date)
         and eff_from == target_date
         and eff_to == target_date
@@ -306,12 +309,18 @@ def compute_daily_slate(
             dataset, tier, domains=("match_results", "game_logs", "season_stats", "club_season_standings", "injury_availability_events")
         )
     )
-    if can_hit_mat:
-        mat = getattr(dataset, "materialized_analytics", None)
-        if isinstance(mat, Mapping):
-            slates = mat.get("daily_slate")
-            if isinstance(slates, Mapping) and target_date in slates:
-                cached_slate = copy.deepcopy(slates[target_date])
+    if can_hit_mat and isinstance(mat, Mapping):
+        slates = mat.get("daily_slate")
+        if isinstance(slates, Mapping) and target_date in slates:
+            raw_cached = slates[target_date]
+            cached_games = raw_cached.get("games") or []
+            if (
+                not season_q
+                or all(str(g.get("season") or "").strip() == season_q for g in cached_games if isinstance(g, Mapping))
+            ):
+                cached_slate = copy.deepcopy(raw_cached)
+                if season_q:
+                    cached_slate["season"] = season_q
                 cached_slate["effective_tier"] = tier
                 return cached_slate
 
@@ -492,6 +501,16 @@ def compute_daily_slate(
 
     games_out.sort(key=lambda g: (-int(g.get("news_value_score") or 0), g["status"] != "FINAL", g["game_id"]))
     default_sea = season_q or (games_out[0]["season"] if games_out else _default_target_season(dataset, visible_matches))
+    from .domain_freshness import filter_quarantined_games_for_slate
+
+    q_games = filter_quarantined_games_for_slate(
+        getattr(dataset, "quarantined_games", ()) or (),
+        eff_from=eff_from,
+        eff_to=eff_to,
+        season_q=season_q,
+        club_q=club_q,
+        club_matcher=getattr(dataset, "_club_matches", None),
+    )
     res = {
         "status": "FOUND" if games_out else "NOT_FOUND",
         "mode": "daily_slate",
@@ -505,6 +524,8 @@ def compute_daily_slate(
         "upcoming_count": sum(1 for g in games_out if g["status"] in _UPCOMING_STATUSES),
         "games": games_out,
         "records": games_out,
+        "quarantined_games_count": len(q_games),
+        "quarantined_games": q_games,
         "atomic_fact_units": all_afus,
         "effective_tier": tier,
     }

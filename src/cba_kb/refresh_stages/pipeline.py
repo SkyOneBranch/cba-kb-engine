@@ -562,6 +562,11 @@ def _build_refresh_output(
     withheld_anomalies_all: List[Dict[str, Any]] = list(_stats_anomalies)
     if (staging / "physical_combine_metrics.jsonl").is_file() or clean_combine_rows:
         atomic(staging / "physical_combine_metrics.jsonl", jsonl_bytes(clean_combine_rows))
+    from ..mcp_domains.domain_freshness import stage_per_game_quarantine_and_health
+    match_results_list, norm_games, quarantined_games_list = stage_per_game_quarantine_and_health(
+        staging, files, match_results_list, norm_games,
+        load_table_rows=_load_table_rows, parse_rows=_parse_json_or_jsonl_bytes, atomic_write=atomic, to_jsonl=jsonl_bytes, source_root=getattr(source, "path", None) or getattr(source, "root", None),
+    )
     _kp_by_gid_pipe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for _g_kp in norm_games:
         if stat_visible_to_tier(_g_kp, "public"):

@@ -104,8 +104,13 @@ def handle_mcp_http_request(
         club_count = getattr(dataset, "shard_club_count", None)
         if club_count is None:
             club_count = len(getattr(dataset, "club_contexts", {}) or {})
+        from .mcp_domains.rulesets_and_slo import resolve_dataset_domain_freshness
+
         upstream_health = probe_upstream_collector_health(
             shard_dir=getattr(dataset, "_shard_dir", None),
+        )
+        domain_freshness, has_partial_domain_degradation, upstream_health = resolve_dataset_domain_freshness(
+            dataset, upstream_health=upstream_health
         )
         health_payload = {
             "status": "ok",
@@ -116,6 +121,8 @@ def handle_mcp_http_request(
             "club_count": club_count,
             "upstream_collector_health": upstream_health,
             "domain_slo": upstream_health.get("domain_slo"),
+            "domain_freshness": domain_freshness,
+            "has_partial_domain_degradation": has_partial_domain_degradation,
         }
         return (
             200,

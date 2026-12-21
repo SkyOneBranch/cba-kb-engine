@@ -365,9 +365,10 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
     _shard_dir = getattr(dataset, "_shard_dir", None)
     upstream_health = probe_upstream_collector_health(shard_dir=_shard_dir)
     cp = getattr(dataset, "operational_checkpoint", None)
+    _ds_sh = getattr(dataset, "source_health", None)
     _explicit_col_ver = probe_explicit_collector_version(shard_dir=_shard_dir) or (
-        _parse_safe_semver(cp.get("collector_version")) if isinstance(cp, Mapping) else None
-    )
+        _parse_safe_semver(_ds_sh.get("collector_version")) if isinstance(_ds_sh, Mapping) else None
+    ) or (_parse_safe_semver(cp.get("collector_version")) if isinstance(cp, Mapping) else None)
     _has_v32_dataset = bool(getattr(dataset, "external_entity_ids", None)) or any(
         isinstance(s, Mapping)
         and (
@@ -404,6 +405,10 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
             upstream_health = {**upstream_health, "collector_version": "1.1.0"}
     else:
         collector_version = _parse_safe_semver(upstream_health.get("collector_version")) or _inferred_col_ver
+    domain_freshness, has_partial_domain_degradation, upstream_health = resolve_dataset_domain_freshness(
+        dataset, upstream_health=upstream_health
+    )
+    quarantined_games = list(getattr(dataset, "quarantined_games", ()) or ())
     payload: Dict[str, Any] = {
         "engine_version": _engine_version,
         "collector_version": collector_version,
@@ -414,6 +419,10 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
         "freshness": freshness,
         "upstream_collector_health": upstream_health,
         "domain_slo": upstream_health.get("domain_slo"),
+        "domain_freshness": domain_freshness,
+        "has_partial_domain_degradation": has_partial_domain_degradation,
+        "quarantined_games_count": len(quarantined_games),
+        "quarantined_games": quarantined_games,
         "identity_resolution_metrics": _identity_resolution_metrics_for_status(dataset),
         "entity_counts": {
             "persons": len(dataset.persons),
@@ -924,4 +933,8 @@ def validate_cross_repo_contract_v3_4(contract: Any) -> List[str]:
             errors.append("anti_self_ingestion_markers mismatch")
     return errors
 
+
+
+from .domain_freshness import resolve_dataset_domain_freshness  # noqa: E402,F401
 from .contract_v35_validator import validate_cross_repo_contract_v3_5  # noqa: E402,F401
+from .contract_v36_validator import validate_cross_repo_contract_v3_6  # noqa: E402,F401

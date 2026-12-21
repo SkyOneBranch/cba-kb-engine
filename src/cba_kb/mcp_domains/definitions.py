@@ -77,6 +77,22 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "可选俱乐部提示，用于在重名候选间辅助消歧。",
                 },
+                "club": {
+                    "type": "string",
+                    "description": "可选俱乐部名称/简称/ORG-ID，用于严格消歧（绝不静默丢弃）。",
+                },
+                "team": {
+                    "type": "string",
+                    "description": "可选球队名称/简称，用于严格消歧（与 club 等价）。",
+                },
+                "organization_id": {
+                    "type": "string",
+                    "description": "可选标准俱乐部 ID（如 ORG-CBA-QINGDAO），用于严格消歧。",
+                },
+                "season": {
+                    "type": "string",
+                    "description": "可选赛季（如 2026-2027），用于按赛季注册/履历严格消歧。",
+                },
             },
             "required": ["query"],
             "additionalProperties": False,
