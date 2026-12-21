@@ -622,6 +622,28 @@ def _can_short_circuit_noop(
     if bool(prior_receipt.get("local_archive_viewer", True)) != bool(local_archive_viewer):
         return False
 
+    from .. import __version__ as _cur_eng_noop
+    from .materialized_views import (
+        MATERIALIZED_VIEWS_FILENAME as _MV_FNAME,
+        MATERIALIZED_VIEWS_IMPL_VERSION as _MV_IMPL,
+        MATERIALIZED_VIEWS_SCHEMA as _MV_SCHEMA,
+    )
+
+    if str(prior_receipt.get("engine_version") or "").strip() != str(_cur_eng_noop).strip():
+        return False
+    if str(prior_receipt.get("materialized_views_impl_version") or "").strip() != _MV_IMPL:
+        return False
+    prev_mv_p = previous / "staging" / _MV_FNAME
+    if not (prev_mv_p.is_file() and not prev_mv_p.is_symlink()):
+        return False
+    prev_mv_doc = _read_json_if_exists(prev_mv_p, {})
+    if (
+        not isinstance(prev_mv_doc, Mapping)
+        or str(prev_mv_doc.get("schema") or "").strip() != _MV_SCHEMA
+        or str(prev_mv_doc.get("impl_version") or "").strip() != _MV_IMPL
+    ):
+        return False
+
     # Security non-bypass: never short-circuit if source OR history carries control/unmerge files (at any path).
     blocking_ctrl = {"public_rights_revocations.jsonl", "source_deletions.jsonl", "identity_unmerge_ledger.jsonl"}
     for item in [*history, source]:
@@ -776,9 +798,6 @@ def _apply_noop_heartbeat_short_circuit(
         single_sha = _write_single_bundle_tarball(staging, out / "instance_bundle.tar.gz")
 
     tier_checks = _audit_shard_projections(shards_dir, attestation_key)
-    _noop_ms = max(0, int(round((_time_noop.monotonic() - _t0_noop) * 1000)))
-    cp_doc["stage_timings_ms"] = {"noop_short_circuit_ms": _noop_ms, "total_ms": _noop_ms}
-    write_json(staging / "operational_checkpoint.json", cp_doc)
     dispositions_doc = _read_json_if_exists(out / "content_diff.json", {})
     dispositions = list(dispositions_doc.get("records") or ()) if isinstance(dispositions_doc, Mapping) else []
 
@@ -793,6 +812,10 @@ def _apply_noop_heartbeat_short_circuit(
                 os.chmod(p, 0o755)
             elif p.is_file():
                 os.chmod(p, 0o644)
+
+    _noop_ms = max(0, int(round((_time_noop.monotonic() - _t0_noop) * 1000)))
+    cp_doc["stage_timings_ms"] = {"noop_short_circuit_ms": _noop_ms, "total_ms": _noop_ms}
+    write_json(staging / "operational_checkpoint.json", cp_doc)
 
     import_stages = {
         "SAVED_RAW": {
@@ -813,6 +836,8 @@ def _apply_noop_heartbeat_short_circuit(
             "semantic_invariants_passed": bool(prior_receipt.get("semantic_invariants_passed", True)),
             "total_violations": int(prior_receipt.get("semantic_invariant_violations") or 0),
             "noop_business_short_circuit": True,
+        "materialized_views_reused": True,
+        "stage_timings_ms": {"noop_short_circuit_ms": _noop_ms, "total_ms": _noop_ms},
         },
         "ACTIVATED": {
             "status": "PENDING",

@@ -322,9 +322,10 @@ def compute_daily_slate(
         if isinstance(slates, Mapping) and target_date in slates:
             raw_cached = slates[target_date]
             cached_games = raw_cached.get("games") or []
+            _req_k = ("schedule_time", "captured_at", "quarter_scores", "team_totals", "key_stat_diffs")
             if (
-                not season_q
-                or all(str(g.get("season") or "").strip() == season_q for g in cached_games if isinstance(g, Mapping))
+                all(isinstance(g, Mapping) and all(k in g for k in _req_k) for g in cached_games)
+                and (not season_q or all(str(g.get("season") or "").strip() == season_q for g in cached_games if isinstance(g, Mapping)))
             ):
                 cached_slate = copy.deepcopy(raw_cached)
                 if season_q:
@@ -413,11 +414,11 @@ def compute_daily_slate(
             resolve_canonical_season_team_display,
         )
         home_disp_name = resolve_canonical_season_team_display(
-            dataset, h_oid, team_names_ctx.get("home"),
+            dataset, h_oid, team_names_ctx.get("home"), season=m_sea,
             fallback_primary=mr.get("home_team"), fallback_alt=mr.get("home_team_name"),
         )
         away_disp_name = resolve_canonical_season_team_display(
-            dataset, a_oid, team_names_ctx.get("away"),
+            dataset, a_oid, team_names_ctx.get("away"), season=m_sea,
             fallback_primary=mr.get("away_team"), fallback_alt=mr.get("away_team_name"),
         )
         sched_time = str(mr.get("schedule_time") or "").strip() or None
@@ -469,7 +470,7 @@ def compute_daily_slate(
             key_stat_diffs, diff_afus = build_key_stat_diffs_and_afus(
                 h_oid=h_oid, a_oid=a_oid,
                 h_name=home_disp_name or h_oid, a_name=away_disp_name or a_oid,
-                team_totals=slate_tt, quarter_scores=slate_qs,
+                team_totals=slate_tt, quarter_scores=slate_qs, game_id=gid,
             )
 
         nv_score, nv_signals, _ = compute_game_news_value_signals(

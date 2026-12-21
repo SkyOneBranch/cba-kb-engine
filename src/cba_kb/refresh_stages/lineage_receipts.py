@@ -786,6 +786,9 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
 
     _raw_rec_rel = str(checkpoint.get("release_id") or "").strip()
     _eff_rec_rel = _raw_rec_rel if (_raw_rec_rel and _raw_rec_rel.lower() != "unknown") else f"v{_pkg_ver_rec}"
+    tier_checks = _audit_shard_projections(shards_dir, attestation_key)
+    from .veteran_bridges import apply_output_dir_permissions
+    apply_output_dir_permissions(out, staging, shards_dir, cards_dir, public_site_root)
     _total_ms_final = max(0, int(round((_time_lr.monotonic() - _t_lr_start) * 1000)))
     _eff_prev_for_kind = previous if previous.is_dir() else (ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else None)
     _refresh_kind_meta = classify_refresh_kind(
@@ -845,7 +848,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
             "sqlite_build_ms": _sqlite_build_ms,
             "invariants_ms": _invariants_ms,
             "shards_sqlite_and_invariants_ms": max(0, int(round((_time_lr.monotonic() - _now_lr) * 1000))),
-            "total_ms": max(0, int(round((_time_lr.monotonic() - _t_lr_start) * 1000))),
+            "total_ms": _total_ms_final,
         },
     }
     if source_manifest is not None:
@@ -856,13 +859,10 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         receipt["collector_manifest_sha256"] = collector_manifest
     if source_quarantine:
         receipt["input_rows_quarantined"] = dict(source_quarantine)
-    tier_checks = _audit_shard_projections(shards_dir, attestation_key)
     _cp_lr_path = staging / "operational_checkpoint.json"
     if _cp_lr_path.is_file():
         _cp_lr_doc = _read_json_if_exists(_cp_lr_path, {})
         if isinstance(_cp_lr_doc, dict):
             _cp_lr_doc["stage_timings_ms"] = dict(receipt["stage_timings_ms"])
             write_json(_cp_lr_path, _cp_lr_doc)
-    from .veteran_bridges import apply_output_dir_permissions
-    apply_output_dir_permissions(out, staging, shards_dir, cards_dir, public_site_root)
     return receipt, dispositions, tier_checks

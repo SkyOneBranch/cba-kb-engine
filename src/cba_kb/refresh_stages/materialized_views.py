@@ -541,19 +541,24 @@ def classify_refresh_kind(
     total_ms: int,
     slo_ceiling_seconds: int = INCREMENTAL_REFRESH_SLO_CEILING_SECONDS,
 ) -> Dict[str, Any]:
-    """Classify refresh as 'incremental_same_version' vs 'cold_or_cross_version' with SLO check."""
+    """Classify refresh as 'incremental_same_version' vs 'cold_or_cross_version' with strict fail-closed evidence."""
+    cur_eng = str(current_engine_version).strip()
     is_same_ver = False
     if prev_dir is not None and prev_dir.is_dir():
-        prev_mat_impl: Optional[str] = None
+        mv_ok = False
         prev_mat_p = prev_dir / "staging" / MATERIALIZED_VIEWS_FILENAME
         if prev_mat_p.is_file() and not prev_mat_p.is_symlink():
             try:
                 pm_doc = json.loads(prev_mat_p.read_text(encoding="utf-8"))
-                if isinstance(pm_doc, Mapping) and isinstance(pm_doc.get("impl_version"), str):
-                    prev_mat_impl = pm_doc["impl_version"].strip()
+                mv_ok = (
+                    isinstance(pm_doc, Mapping)
+                    and str(pm_doc.get("schema") or "").strip() == MATERIALIZED_VIEWS_SCHEMA
+                    and str(pm_doc.get("impl_version") or "").strip() == MATERIALIZED_VIEWS_IMPL_VERSION
+                )
             except (OSError, ValueError):
-                prev_mat_impl = None
+                mv_ok = False
         prev_eng_ver: Optional[str] = None
+        rec_mv_contradicts = False
         prev_rec_p = prev_dir / "refresh_receipt.json"
         if prev_rec_p.is_file() and not prev_rec_p.is_symlink():
             try:
@@ -565,18 +570,17 @@ def classify_refresh_kind(
                         cand_v = pr_doc["release_id"].strip()[1:]
                         if len(cand_v.split(".")) == 3 and all(p.isdigit() for p in cand_v.split(".")):
                             prev_eng_ver = cand_v
-                    if prev_mat_impl is None and isinstance(pr_doc.get("materialized_views_impl_version"), str):
-                        prev_mat_impl = pr_doc["materialized_views_impl_version"].strip()
+                    rec_mv = pr_doc.get("materialized_views_impl_version")
+                    if isinstance(rec_mv, str) and rec_mv.strip() and rec_mv.strip() != MATERIALIZED_VIEWS_IMPL_VERSION:
+                        rec_mv_contradicts = True
             except (OSError, ValueError):
                 prev_eng_ver = None
-        if prev_mat_impl == MATERIALIZED_VIEWS_IMPL_VERSION and (
-            prev_eng_ver is None or prev_eng_ver == str(current_engine_version).strip()
-        ):
+        if mv_ok and not rec_mv_contradicts and prev_eng_ver is not None and prev_eng_ver == cur_eng:
             is_same_ver = True
     kind = "incremental_same_version" if is_same_ver else "cold_or_cross_version"
     slo_met = bool(int(total_ms) <= int(slo_ceiling_seconds) * 1000) if is_same_ver else None
     return {
-        "engine_version": str(current_engine_version).strip(),
+        "engine_version": cur_eng,
         "materialized_views_impl_version": MATERIALIZED_VIEWS_IMPL_VERSION,
         "refresh_kind": kind,
         "incremental_slo_ceiling_seconds": int(slo_ceiling_seconds),

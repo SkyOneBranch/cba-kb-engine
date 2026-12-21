@@ -644,8 +644,8 @@ def compute_game_news_value_signals(
     a_oid = str(match_header.get("away_org_id") or "").strip()
     tn_h = team_names.get("home") if isinstance(team_names.get("home"), Mapping) else {}
     tn_a = team_names.get("away") if isinstance(team_names.get("away"), Mapping) else {}
-    h_disp = str(resolve_canonical_season_team_display(dataset, h_oid, tn_h, fallback_primary=match_header.get("home_team_name")) or h_oid)
-    a_disp = str(resolve_canonical_season_team_display(dataset, a_oid, tn_a, fallback_primary=match_header.get("away_team_name")) or a_oid)
+    h_disp = str(resolve_canonical_season_team_display(dataset, h_oid, tn_h, season=m_season, fallback_primary=match_header.get("home_team_name")) or h_oid)
+    a_disp = str(resolve_canonical_season_team_display(dataset, a_oid, tn_a, season=m_season, fallback_primary=match_header.get("away_team_name")) or a_oid)
 
     signals: List[Dict[str, Any]] = []
     q_inflections = compute_quarter_inflections(match_header, quarter_scores, team_names)
@@ -653,7 +653,7 @@ def compute_game_news_value_signals(
     if status != "FINAL" and h_oid and a_oid and dataset is not None:
         inj_sig = build_key_injury_matchup_signal(
             dataset, idx, h_oid=h_oid, a_oid=a_oid, h_disp=h_disp, a_disp=a_disp,
-            m_season=m_season, t_date=t_date, all_matches=all_matches, tier=tier,
+            m_season=m_season, t_date=t_date, all_matches=all_matches, tier=tier, target_game_id=gid,
         )
         if inj_sig is not None:
             signals.append(inj_sig)
