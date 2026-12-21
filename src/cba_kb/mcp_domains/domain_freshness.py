@@ -307,9 +307,13 @@ def _read_sibling_source_health_bytes(source_root: Any) -> Optional[bytes]:
 
     sr = Path(source_root)
     cands = [sr, sr.parent]
+    if sr.parent.name == "snapshots":
+        cands.append(sr.parent.parent)
     try:
         sr_res = sr.resolve()
         cands.extend([sr_res, sr_res.parent])
+        if sr_res.parent.name == "snapshots":
+            cands.append(sr_res.parent.parent)
     except OSError:
         pass
     seen = set()
