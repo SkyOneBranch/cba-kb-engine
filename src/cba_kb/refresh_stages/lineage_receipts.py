@@ -565,7 +565,8 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         runtime_meta={
             "domain_freshness": _sq_domain_freshness,
             "has_partial_domain_degradation": _sq_has_partial_deg,
-            "quarantined_games": _staged_quarantined_games,
+            "quarantined_games": list(_staged_quarantined_games),
+            "quarantined_games_count": len(_staged_quarantined_games),
         },
     )
     _sqlite_build_ms = max(0, int(round((_time_lr.monotonic() - _t_sqlite_start) * 1000)))
