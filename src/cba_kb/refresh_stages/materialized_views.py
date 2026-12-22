@@ -558,24 +558,21 @@ def classify_refresh_kind(
             except (OSError, ValueError):
                 mv_ok = False
         prev_eng_ver: Optional[str] = None
-        rec_mv_contradicts = False
+        rec_mv_ok = False
         prev_rec_p = prev_dir / "refresh_receipt.json"
         if prev_rec_p.is_file() and not prev_rec_p.is_symlink():
             try:
                 pr_doc = json.loads(prev_rec_p.read_text(encoding="utf-8"))
                 if isinstance(pr_doc, Mapping):
-                    if isinstance(pr_doc.get("engine_version"), str) and pr_doc["engine_version"].strip():
-                        prev_eng_ver = pr_doc["engine_version"].strip()
-                    elif isinstance(pr_doc.get("release_id"), str) and pr_doc["release_id"].strip().startswith("v"):
-                        cand_v = pr_doc["release_id"].strip()[1:]
-                        if len(cand_v.split(".")) == 3 and all(p.isdigit() for p in cand_v.split(".")):
-                            prev_eng_ver = cand_v
-                    rec_mv = pr_doc.get("materialized_views_impl_version")
-                    if isinstance(rec_mv, str) and rec_mv.strip() and rec_mv.strip() != MATERIALIZED_VIEWS_IMPL_VERSION:
-                        rec_mv_contradicts = True
+                    raw_ev = pr_doc.get("engine_version")
+                    if isinstance(raw_ev, str) and raw_ev.strip():
+                        prev_eng_ver = raw_ev.strip()
+                    raw_mv = pr_doc.get("materialized_views_impl_version")
+                    rec_mv_ok = isinstance(raw_mv, str) and raw_mv.strip() == MATERIALIZED_VIEWS_IMPL_VERSION
             except (OSError, ValueError):
                 prev_eng_ver = None
-        if mv_ok and not rec_mv_contradicts and prev_eng_ver is not None and prev_eng_ver == cur_eng:
+                rec_mv_ok = False
+        if mv_ok and rec_mv_ok and prev_eng_ver is not None and prev_eng_ver == cur_eng:
             is_same_ver = True
     kind = "incremental_same_version" if is_same_ver else "cold_or_cross_version"
     slo_met = bool(int(total_ms) <= int(slo_ceiling_seconds) * 1000) if is_same_ver else None

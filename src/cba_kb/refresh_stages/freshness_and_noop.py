@@ -604,7 +604,10 @@ def _can_short_circuit_noop(
     """Return True iff only upstream freshness heartbeat advanced while business/control/admission unchanged."""
     if not previous.is_dir() or not has_upstream_freshness:
         return False
-    prior_receipt = _read_json_if_exists(previous / RECEIPT, {})
+    try:
+        prior_receipt = _read_json_if_exists(previous / RECEIPT, {})
+    except (OSError, ValueError):
+        return False
     if not isinstance(prior_receipt, Mapping):
         return False
     if (prior_receipt.get("replacement") or {}).get("stage") != "CONFIRMED":
@@ -636,7 +639,10 @@ def _can_short_circuit_noop(
     prev_mv_p = previous / "staging" / _MV_FNAME
     if not (prev_mv_p.is_file() and not prev_mv_p.is_symlink()):
         return False
-    prev_mv_doc = _read_json_if_exists(prev_mv_p, {})
+    try:
+        prev_mv_doc = _read_json_if_exists(prev_mv_p, {})
+    except (OSError, ValueError):
+        return False
     if (
         not isinstance(prev_mv_doc, Mapping)
         or str(prev_mv_doc.get("schema") or "").strip() != _MV_SCHEMA
@@ -722,6 +728,7 @@ def _apply_noop_heartbeat_short_circuit(
     control_digest: str,
     admission_digest: str,
     operational_freshness_digest: str,
+    refresh_start_monotonic: Optional[float] = None,
 ) -> tuple[dict, list, dict]:
     """Reuse verified HTML/projection outputs while advancing operational freshness & checkpoint."""
     import time as _time_noop
@@ -813,8 +820,12 @@ def _apply_noop_heartbeat_short_circuit(
             elif p.is_file():
                 os.chmod(p, 0o644)
 
-    _noop_ms = max(0, int(round((_time_noop.monotonic() - _t0_noop) * 1000)))
-    cp_doc["stage_timings_ms"] = {"noop_short_circuit_ms": _noop_ms, "total_ms": _noop_ms}
+    _now_noop = _time_noop.monotonic()
+    _noop_ms = max(0, int(round((_now_noop - _t0_noop) * 1000)))
+    _t0_total = refresh_start_monotonic if refresh_start_monotonic is not None else _t0_noop
+    _total_noop_ms = max(_noop_ms, int(round((_now_noop - _t0_total) * 1000)))
+    _noop_timings = {"noop_short_circuit_ms": _noop_ms, "total_ms": _total_noop_ms}
+    cp_doc["stage_timings_ms"] = dict(_noop_timings)
     write_json(staging / "operational_checkpoint.json", cp_doc)
 
     import_stages = {
@@ -836,8 +847,8 @@ def _apply_noop_heartbeat_short_circuit(
             "semantic_invariants_passed": bool(prior_receipt.get("semantic_invariants_passed", True)),
             "total_violations": int(prior_receipt.get("semantic_invariant_violations") or 0),
             "noop_business_short_circuit": True,
-        "materialized_views_reused": True,
-        "stage_timings_ms": {"noop_short_circuit_ms": _noop_ms, "total_ms": _noop_ms},
+            "materialized_views_reused": True,
+            "stage_timings_ms": dict(_noop_timings),
         },
         "ACTIVATED": {
             "status": "PENDING",
@@ -851,7 +862,7 @@ def _apply_noop_heartbeat_short_circuit(
     _raw_noop_rel = str(cp_doc.get("release_id") or prior_receipt.get("release_id") or "").strip()
     _eff_noop_rel = _raw_noop_rel if (_raw_noop_rel and _raw_noop_rel.lower() != "unknown") else f"v{_pkg_ver_noop}"
     _noop_kind_meta = classify_refresh_kind(
-        previous if previous.is_dir() else None, current_engine_version=_pkg_ver_noop, total_ms=_noop_ms,
+        previous if previous.is_dir() else None, current_engine_version=_pkg_ver_noop, total_ms=_total_noop_ms,
     )
     receipt = {
         **_noop_kind_meta,
@@ -874,6 +885,8 @@ def _apply_noop_heartbeat_short_circuit(
         "enforce_production_floors": bool(prior_receipt.get("enforce_production_floors")),
         "reject_synthetic_stubs": bool(reject_synthetic_stubs),
         "noop_business_short_circuit": True,
+        "materialized_views_reused": True,
+        "stage_timings_ms": dict(_noop_timings),
         "business_content_digest": business_digest,
         "control_operations_digest": control_digest,
         "contract_admission_digest": admission_digest,

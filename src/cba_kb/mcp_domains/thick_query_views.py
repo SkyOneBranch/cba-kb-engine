@@ -321,11 +321,12 @@ def compute_daily_slate(
         slates = mat.get("daily_slate")
         if isinstance(slates, Mapping) and target_date in slates:
             raw_cached = slates[target_date]
-            cached_games = raw_cached.get("games") or []
+            cached_games = raw_cached.get("games") if isinstance(raw_cached, Mapping) else None
             _req_k = ("schedule_time", "captured_at", "quarter_scores", "team_totals", "key_stat_diffs")
             if (
-                all(isinstance(g, Mapping) and all(k in g for k in _req_k) for g in cached_games)
-                and (not season_q or all(str(g.get("season") or "").strip() == season_q for g in cached_games if isinstance(g, Mapping)))
+                isinstance(cached_games, list)
+                and all(isinstance(g, Mapping) and all(k in g for k in _req_k) for g in cached_games)
+                and (not season_q or all(str(g.get("season") or "").strip() == season_q for g in cached_games))
             ):
                 cached_slate = copy.deepcopy(raw_cached)
                 if season_q:

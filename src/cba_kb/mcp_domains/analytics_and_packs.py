@@ -125,6 +125,7 @@ class _AnalyticsAndPacksMixin:
         explicit_club_id: Optional[str] = None,
         tier: str = "public",
         p_logs_override: Optional[List[Dict[str, Any]]] = None,
+        match_results_override: Optional[Sequence[Mapping[str, Any]]] = None,
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """Compute player form + availability_status + annotated injury_events from homologous dataset."""
         cp_doc = getattr(self, "operational_checkpoint", None)
@@ -147,6 +148,7 @@ class _AnalyticsAndPacksMixin:
                 gl for gl in vis_logs
                 if isinstance(gl, Mapping) and str(gl.get("person_uid") or gl.get("player_uid") or "").strip() == uid
             ]
+        eff_matches = match_results_override if match_results_override is not None else self.match_results
         inj_events = query_dataset_injury_events(
             self,
             person_uid=uid,
@@ -154,13 +156,13 @@ class _AnalyticsAndPacksMixin:
             as_of_ymd=_parse_iso_ymd(eff_horizon),
             as_of_game=as_of_game,
             played_game_rows=p_logs,
-            match_results=self.match_results,
+            match_results=eff_matches,
             tier=tier,
         )
         raw_form = compute_player_form(
             uid,
             game_logs=p_logs,
-            match_results=self.match_results,
+            match_results=eff_matches,
             organizations=self.organizations,
             season=eff_season,
             as_of=eff_as_of,

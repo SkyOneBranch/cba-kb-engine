@@ -9,6 +9,7 @@ import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..game_analytics import _metric_of, normalize_competition_phase
+from .availability_calculators import _row_positive_minutes
 from .dataset_optional_domains import query_dataset_injury_events
 from .fact_unit_helpers import collect_active_roster_uids_for_side, is_active_player_for_injury_signal
 from .team_names_and_resolution import CORPORATE_NAME_BY_ORG, SHORT_TAG_BY_ORG
@@ -55,11 +56,12 @@ def resolve_canonical_season_team_display(
         for tbl in (CORPORATE_NAME_BY_ORG, SHORT_TAG_BY_ORG):
             if tbl.get(oid):
                 return tbl[oid]
-    if isinstance(team_names_side, Mapping):
-        for cand in (team_names_side.get("short_tag"), team_names_side.get("competition_name"), team_names_side.get("display_competition_name")):
-            s = str(cand or "").strip()
-            if s and not s.upper().startswith("ORG-"): return s
-    # Deterministic per-(org_id, season) fallback across dataset.match_results
+    if isinstance(team_names_side, Mapping) and sea:
+        hist_m = team_names_side.get("historical_names")
+        if isinstance(hist_m, Mapping):
+            hv = str(hist_m.get(sea) or "").strip()
+            if hv and not hv.upper().startswith("ORG-"): return hv
+    # Deterministic per-(org_id, season) majority vote across dataset.match_results before raw fallback tags
     if oid and sea and dataset is not None:
         counts: Dict[str, int] = {}
         for mr in getattr(dataset, "match_results", ()) or ():
@@ -74,6 +76,10 @@ def resolve_canonical_season_team_display(
                             break
         if counts:
             return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+    if isinstance(team_names_side, Mapping):
+        for cand in (team_names_side.get("short_tag"), team_names_side.get("competition_name"), team_names_side.get("display_competition_name")):
+            s = str(cand or "").strip()
+            if s and not s.upper().startswith("ORG-"): return s
     for cand in (fallback_primary, fallback_alt):
         s = str(cand or "").strip()
         if s and not s.upper().startswith("ORG-"):
@@ -263,7 +269,7 @@ def _compute_rotation_baseline(
             if ppg is None and gp > 0:
                 ptot = _finite_float_or_none(sr.get("points_total") if "points_total" in sr else sr.get("points"))
                 ppg = (ptot / gp) if ptot is not None else None
-            p_qual = gp >= 15 and ((mpg is not None and mpg >= 12.0) or (mpg is None and ppg is not None and ppg >= 8.0))
+            p_qual = gp >= 15 and ((mpg is not None and mpg >= 12.0) or (ppg is not None and ppg >= 8.0))
             prior_cands.append((gp, mpg if mpg is not None else -1.0, ppg if ppg is not None else -1.0, p_qual))
 
     if prior_cands:
@@ -285,9 +291,15 @@ def _format_injury_item_zh(item: Mapping[str, Any]) -> str:
     return f"{team_nm}·{pname}（{detail}）"
 
 
+def _is_strictly_prior(gd: str, gid: str, t_date: str, target_game_id: str) -> bool:
+    if not t_date or not gd: return False
+    return gd < t_date or (gd == t_date and bool(target_game_id) and bool(gid) and gid < target_game_id)
+
+
 def _causal_prior_entries(idx: Mapping[str, Any], uid: str, m_season: str, t_date: str, target_game_id: str) -> List[Tuple[str, str, Mapping[str, Any]]]:
+    if not t_date: return []
     raw = idx.get("logs_by_uid_season", {}).get((uid, m_season), ()) or ()
-    return list(raw) if not t_date else [(gd, gid, gl) for gd, gid, gl in raw if gd < t_date or (gd == t_date and target_game_id and gid < target_game_id)]
+    return [(gd, gid, gl) for gd, gid, gl in raw if _is_strictly_prior(gd, gid, t_date, target_game_id)]
 
 
 def build_key_injury_matchup_signal(
@@ -299,6 +311,8 @@ def build_key_injury_matchup_signal(
     if not (h_oid and a_oid and dataset is not None):
         return None
     p_by_uid = getattr(dataset, "by_person_uid", None) or getattr(dataset, "_person_by_uid", None) or {}
+    strict_prior_matches = [m for m in all_matches if isinstance(m, Mapping) and str(m.get("status") or "").strip().upper() == "FINAL" and _is_strictly_prior(str(m.get("game_date") or "").strip()[:10], str(m.get("game_id") or "").strip(), t_date, target_game_id)]
+    final_prior_gids = {str(m.get("game_id") or "").strip() for m in strict_prior_matches} | {str(g).strip() for g, d in (idx.get("final_date_by_gid") or {}).items() if _is_strictly_prior(str(d or "")[:10], str(g or "").strip(), t_date, target_game_id)}
     final_items: List[Dict[str, Any]] = []
     inj_eids: List[str] = [h_oid, a_oid]
 
@@ -306,7 +320,7 @@ def build_key_injury_matchup_signal(
         side_items: List[Tuple[int, float, float, int, str, Dict[str, Any]]] = []
         best_ev_by_key: Dict[str, Tuple[Tuple[str, str], Dict[str, Any]]] = {}
         active_uids_side = collect_active_roster_uids_for_side(dataset, idx, side_oid, m_season, ref_date=t_date or None)
-        org_injs = query_dataset_injury_events(dataset, organization_id=side_oid, season=m_season or None, as_of_ymd=t_date or None, match_results=all_matches, tier=tier)
+        org_injs = query_dataset_injury_events(dataset, organization_id=side_oid, season=m_season or None, as_of_ymd=t_date or None, match_results=strict_prior_matches, tier=tier)
         for ev in org_injs:
             if str(ev.get("resolution_status") or "ACTIVE").strip().upper() in _TERMINAL_INJURY_STATUSES or str(ev.get("availability_code") or "").strip().upper() in _TERMINAL_AVAIL_CODES:
                 continue
@@ -315,8 +329,9 @@ def build_key_injury_matchup_signal(
                 continue
             ev_date = str(ev.get("event_date") or "").strip()[:10]
             prior_e = _causal_prior_entries(idx, pu, m_season, t_date, target_game_id) if pu else []
-            if ev_date and any(ev_date < gd and (not t_date or gd < t_date) for gd, _, _ in prior_e):
-                continue  # Superseded by subsequent appearance before target game
+            has_midx = bool(all_matches or idx.get("final_date_by_gid"))
+            if ev_date and any(ev_date < gd < t_date and (gid in final_prior_gids if has_midx else str(gl.get("status") or gl.get("game_status") or "").strip().upper() in ("", "FINAL")) and _row_positive_minutes(gl) for gd, gid, gl in prior_e):
+                continue  # Superseded by prior-day FINAL appearance with positive minutes
             dedup_k = pu or str(ev.get("player_name") or "").strip()
             ev_rank = (ev_date, str(ev.get("event_id") or "").strip())
             if dedup_k not in best_ev_by_key or ev_rank > best_ev_by_key[dedup_k][0]:
@@ -341,7 +356,7 @@ def build_key_injury_matchup_signal(
                 if not r_uid or not is_active_player_for_injury_signal(str(r_uid), p_by_uid, active_uids_side, season=m_season, ref_date=t_date or None):
                     continue
                 p_logs = [gl for _, _, gl in _causal_prior_entries(idx, str(r_uid), m_season, t_date, target_game_id)]
-                raw_f, _ = dataset._compute_person_form_and_injuries(r_uid, vis_logs=p_logs, season=m_season or None, as_of=t_date or None, explicit_club_id=side_oid, tier=tier)
+                raw_f, _ = dataset._compute_person_form_and_injuries(r_uid, vis_logs=p_logs, match_results_override=strict_prior_matches, season=m_season or None, as_of=t_date or None, explicit_club_id=side_oid, tier=tier)
                 missed = int((raw_f.get("availability_status") or {}).get("consecutive_team_games_missed") or 0)
                 if r_uid in confirmed_by_uid:
                     if missed > 0:
@@ -368,7 +383,7 @@ def build_key_injury_matchup_signal(
     if not final_items:
         return None
     pair_h2h = idx["h2h_by_pair"].get((m_season, min(h_oid, a_oid), max(h_oid, a_oid)), ())
-    prior_h2h = [g for g in pair_h2h if not t_date or g["game_date"] <= t_date]
+    prior_h2h = [g for g in pair_h2h if _is_strictly_prior(str(g.get("game_date") or "")[:10], str(g.get("game_id") or "").strip(), t_date, target_game_id)]
     p_desc = "；".join(_format_injury_item_zh(x) for x in final_items[: max_per_team * 2])
     h2h_desc = ""
     if prior_h2h:

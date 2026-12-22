@@ -199,6 +199,7 @@ def _build_refresh_output(
             control_digest=control_digest,
             admission_digest=admission_digest,
             operational_freshness_digest=operational_freshness_digest,
+            refresh_start_monotonic=_t_refresh_start,
         )
     demand_name = "demand_receipts.jsonl"
     previous_demand = previous / "staging" / demand_name
