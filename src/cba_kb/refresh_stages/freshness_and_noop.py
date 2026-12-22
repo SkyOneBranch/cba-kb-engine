@@ -632,9 +632,9 @@ def _can_short_circuit_noop(
         MATERIALIZED_VIEWS_SCHEMA as _MV_SCHEMA,
     )
 
-    if str(prior_receipt.get("engine_version") or "").strip() != str(_cur_eng_noop).strip():
+    if not (isinstance(prior_receipt.get("engine_version"), str) and prior_receipt.get("engine_version") == _cur_eng_noop):
         return False
-    if str(prior_receipt.get("materialized_views_impl_version") or "").strip() != _MV_IMPL:
+    if not (isinstance(prior_receipt.get("materialized_views_impl_version"), str) and prior_receipt.get("materialized_views_impl_version") == _MV_IMPL):
         return False
     prev_mv_p = previous / "staging" / _MV_FNAME
     if not (prev_mv_p.is_file() and not prev_mv_p.is_symlink()):
@@ -645,8 +645,10 @@ def _can_short_circuit_noop(
         return False
     if (
         not isinstance(prev_mv_doc, Mapping)
-        or str(prev_mv_doc.get("schema") or "").strip() != _MV_SCHEMA
-        or str(prev_mv_doc.get("impl_version") or "").strip() != _MV_IMPL
+        or not isinstance(prev_mv_doc.get("schema"), str)
+        or prev_mv_doc.get("schema") != _MV_SCHEMA
+        or not isinstance(prev_mv_doc.get("impl_version"), str)
+        or prev_mv_doc.get("impl_version") != _MV_IMPL
     ):
         return False
 
@@ -825,6 +827,7 @@ def _apply_noop_heartbeat_short_circuit(
     _t0_total = refresh_start_monotonic if refresh_start_monotonic is not None else _t0_noop
     _total_noop_ms = max(_noop_ms, int(round((_now_noop - _t0_total) * 1000)))
     _noop_timings = {"noop_short_circuit_ms": _noop_ms, "total_ms": _total_noop_ms}
+    cp_doc["materialized_views_reused"] = True
     cp_doc["stage_timings_ms"] = dict(_noop_timings)
     write_json(staging / "operational_checkpoint.json", cp_doc)
 

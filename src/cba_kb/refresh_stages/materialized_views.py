@@ -542,7 +542,7 @@ def classify_refresh_kind(
     slo_ceiling_seconds: int = INCREMENTAL_REFRESH_SLO_CEILING_SECONDS,
 ) -> Dict[str, Any]:
     """Classify refresh as 'incremental_same_version' vs 'cold_or_cross_version' with strict fail-closed evidence."""
-    cur_eng = str(current_engine_version).strip()
+    cur_eng = current_engine_version if isinstance(current_engine_version, str) else str(current_engine_version)
     is_same_ver = False
     if prev_dir is not None and prev_dir.is_dir():
         mv_ok = False
@@ -552,8 +552,10 @@ def classify_refresh_kind(
                 pm_doc = json.loads(prev_mat_p.read_text(encoding="utf-8"))
                 mv_ok = (
                     isinstance(pm_doc, Mapping)
-                    and str(pm_doc.get("schema") or "").strip() == MATERIALIZED_VIEWS_SCHEMA
-                    and str(pm_doc.get("impl_version") or "").strip() == MATERIALIZED_VIEWS_IMPL_VERSION
+                    and isinstance(pm_doc.get("schema"), str)
+                    and pm_doc.get("schema") == MATERIALIZED_VIEWS_SCHEMA
+                    and isinstance(pm_doc.get("impl_version"), str)
+                    and pm_doc.get("impl_version") == MATERIALIZED_VIEWS_IMPL_VERSION
                 )
             except (OSError, ValueError):
                 mv_ok = False
@@ -565,10 +567,10 @@ def classify_refresh_kind(
                 pr_doc = json.loads(prev_rec_p.read_text(encoding="utf-8"))
                 if isinstance(pr_doc, Mapping):
                     raw_ev = pr_doc.get("engine_version")
-                    if isinstance(raw_ev, str) and raw_ev.strip():
-                        prev_eng_ver = raw_ev.strip()
+                    if isinstance(raw_ev, str) and raw_ev != "":
+                        prev_eng_ver = raw_ev
                     raw_mv = pr_doc.get("materialized_views_impl_version")
-                    rec_mv_ok = isinstance(raw_mv, str) and raw_mv.strip() == MATERIALIZED_VIEWS_IMPL_VERSION
+                    rec_mv_ok = isinstance(raw_mv, str) and raw_mv == MATERIALIZED_VIEWS_IMPL_VERSION
             except (OSError, ValueError):
                 prev_eng_ver = None
                 rec_mv_ok = False
