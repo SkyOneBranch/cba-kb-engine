@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.1-r1"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.2-r1"
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({
@@ -529,3 +529,59 @@ def build_materialized_analytics(
         "team_leaders_count": len(team_leaders),
         "daily_slate_count": len(daily_slates),
     }, False
+
+
+INCREMENTAL_REFRESH_SLO_CEILING_SECONDS = 240
+
+
+def classify_refresh_kind(
+    prev_dir: Optional[Path],
+    *,
+    current_engine_version: str,
+    total_ms: int,
+    slo_ceiling_seconds: int = INCREMENTAL_REFRESH_SLO_CEILING_SECONDS,
+) -> Dict[str, Any]:
+    """Classify refresh as 'incremental_same_version' vs 'cold_or_cross_version' with strict fail-closed evidence."""
+    cur_eng = current_engine_version if isinstance(current_engine_version, str) else str(current_engine_version)
+    is_same_ver = False
+    if prev_dir is not None and prev_dir.is_dir():
+        mv_ok = False
+        prev_mat_p = prev_dir / "staging" / MATERIALIZED_VIEWS_FILENAME
+        if prev_mat_p.is_file() and not prev_mat_p.is_symlink():
+            try:
+                pm_doc = json.loads(prev_mat_p.read_text(encoding="utf-8"))
+                mv_ok = (
+                    isinstance(pm_doc, Mapping)
+                    and isinstance(pm_doc.get("schema"), str)
+                    and pm_doc.get("schema") == MATERIALIZED_VIEWS_SCHEMA
+                    and isinstance(pm_doc.get("impl_version"), str)
+                    and pm_doc.get("impl_version") == MATERIALIZED_VIEWS_IMPL_VERSION
+                )
+            except (OSError, ValueError):
+                mv_ok = False
+        prev_eng_ver: Optional[str] = None
+        rec_mv_ok = False
+        prev_rec_p = prev_dir / "refresh_receipt.json"
+        if prev_rec_p.is_file() and not prev_rec_p.is_symlink():
+            try:
+                pr_doc = json.loads(prev_rec_p.read_text(encoding="utf-8"))
+                if isinstance(pr_doc, Mapping):
+                    raw_ev = pr_doc.get("engine_version")
+                    if isinstance(raw_ev, str) and raw_ev != "":
+                        prev_eng_ver = raw_ev
+                    raw_mv = pr_doc.get("materialized_views_impl_version")
+                    rec_mv_ok = isinstance(raw_mv, str) and raw_mv == MATERIALIZED_VIEWS_IMPL_VERSION
+            except (OSError, ValueError):
+                prev_eng_ver = None
+                rec_mv_ok = False
+        if mv_ok and rec_mv_ok and prev_eng_ver is not None and prev_eng_ver == cur_eng:
+            is_same_ver = True
+    kind = "incremental_same_version" if is_same_ver else "cold_or_cross_version"
+    slo_met = bool(int(total_ms) <= int(slo_ceiling_seconds) * 1000) if is_same_ver else None
+    return {
+        "engine_version": cur_eng,
+        "materialized_views_impl_version": MATERIALIZED_VIEWS_IMPL_VERSION,
+        "refresh_kind": kind,
+        "incremental_slo_ceiling_seconds": int(slo_ceiling_seconds),
+        "incremental_slo_met": slo_met,
+    }

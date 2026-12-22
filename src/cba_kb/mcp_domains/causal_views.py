@@ -327,6 +327,17 @@ def can_reuse_public_materialized_for_tier(
     if not domains or any(d not in _KNOWN_MAT_EQUIV_DOMAINS for d in domains):
         return False
 
+    mat_doc = getattr(dataset, "materialized_analytics", None)
+    if not isinstance(mat_doc, Mapping):
+        return False
+    from ..refresh_stages.materialized_views import MATERIALIZED_VIEWS_IMPL_VERSION, MATERIALIZED_VIEWS_SCHEMA
+
+    if (
+        str(mat_doc.get("schema") or "").strip() != MATERIALIZED_VIEWS_SCHEMA
+        or str(mat_doc.get("impl_version") or "").strip() != MATERIALIZED_VIEWS_IMPL_VERSION
+    ):
+        return False
+
     epoch_fn = getattr(dataset, "_mutation_epoch", None)
     cur_epoch = epoch_fn() if callable(epoch_fn) else None
     mat_epoch = getattr(dataset, "_materialized_analytics_epoch", None)
