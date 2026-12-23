@@ -427,12 +427,49 @@ def run_semantic_invariants(
     unique_evidence_urls: Set[str] = set()
 
     # 1. Scan HTML DOM first so per-person HTML state is available for INV-07 3-way parity
+    from . import __version__ as _inv_pkg_ver
+    from .refresh_stages.incremental_invariant_memo import (
+        compute_historical_season_digests,
+        count_reused_historical_seasons,
+        load_prior_invariant_memo,
+        lookup_reusable_html_entry,
+        save_invariant_memo,
+        sha256_bytes,
+    )
+
+    _prior_inv_memo = load_prior_invariant_memo(prior_dir, current_engine_version=_inv_pkg_ver)
+    _memo_html_entries: Dict[str, Dict[str, Any]] = {}
+    _memo_reused_html_pages = 0
+
     person_htmls = sorted((site_dir / "persons").glob("*.html")) if (site_dir / "persons").is_dir() else []
     club_htmls = sorted((site_dir / "clubs").glob("*/index.html")) if (site_dir / "clubs").is_dir() else []
     html_by_uid: Dict[str, Dict[str, Any]] = {}
 
     for html_path in [*person_htmls, *club_htmls]:
-        raw_html = html_path.read_text(encoding="utf-8")
+        _rel_html_key = str(html_path.relative_to(site_dir))
+        _raw_html_bytes = html_path.read_bytes()
+        is_person_page = html_path.parent.name == "persons"
+        _cached_html = lookup_reusable_html_entry(_prior_inv_memo, _rel_html_key, _raw_html_bytes)
+        if _cached_html is not None:
+            _memo_reused_html_pages += 1
+            total_club_hyperlinks += int(_cached_html.get("club_hyperlinks") or 0)
+            unique_evidence_urls.update(_cached_html.get("evidence_urls") or ())
+            if is_person_page:
+                if _cached_html.get("has_lead_stats"):
+                    pages_with_lead_stats_summary += 1
+                if _cached_html.get("has_stats_table"):
+                    html_career_stats_persons += 1
+                html_by_uid[html_path.stem.casefold()] = {
+                    "current_club": _cached_html.get("current_club"),
+                    "regular_seasons": set(_cached_html.get("regular_seasons") or ()),
+                    "has_stats_table": bool(_cached_html.get("has_stats_table")),
+                }
+            _memo_html_entries[_rel_html_key] = _cached_html
+            continue
+        _v_before = sum(b["violations"] for b in invariants.values())
+        _links_before = total_club_hyperlinks
+        _page_ev_urls: Set[str] = set()
+        raw_html = _raw_html_bytes.decode("utf-8")
         inspector = _DOMInspector()
         inspector.feed(raw_html)
         outside_text = "\n".join(inspector.text_outside_a)
@@ -468,6 +505,7 @@ def run_semantic_invariants(
                 clean_lbl = re.sub(r"<[^>]+>", "", lbl).strip()
                 if href.startswith("http"):
                     unique_evidence_urls.add(href)
+                    _page_ev_urls.add(href)
                 if (href, clean_lbl) in seen_fn:
                     _add_violation("INV-09", f"{html_path.name}:dup_footnote:{href}")
                 seen_fn.add((href, clean_lbl))
@@ -538,6 +576,21 @@ def run_semantic_invariants(
                 "regular_seasons": reg_seasons_in_html,
                 "has_stats_table": has_stats_table,
             }
+        _v_after = sum(b["violations"] for b in invariants.values())
+        _p_entry: Dict[str, Any] = {
+            "sha256": sha256_bytes(_raw_html_bytes),
+            "violations": _v_after - _v_before,
+            "club_hyperlinks": total_club_hyperlinks - _links_before,
+            "evidence_urls": sorted(_page_ev_urls),
+        }
+        if is_person_page:
+            _p_entry.update({
+                "has_lead_stats": "CBA常规赛累计出战" in raw_html,
+                "has_stats_table": bool(has_stats_table),
+                "current_club": html_cur_club,
+                "regular_seasons": sorted(reg_seasons_in_html),
+            })
+        _memo_html_entries[_rel_html_key] = _p_entry
 
     # 2. Active 2026-2027 roster from PPV club_cards_by_org
     active_by_uid_from_clubs: Dict[str, List[str]] = defaultdict(list)
@@ -2268,6 +2321,23 @@ def run_semantic_invariants(
 
     total_violations = sum(b["violations"] for b in invariants.values())
     passed = total_violations == 0 and not counter_lock_failures
+    _cp_inv = getattr(ds, "operational_checkpoint", None)
+    _target_sea_inv = str(_cp_inv.get("target_season") or "") if isinstance(_cp_inv, Mapping) else ""
+    _hist_digests = compute_historical_season_digests(
+        getattr(ds, "match_results", ()) or (),
+        getattr(ds, "game_logs", ()) or (),
+        target_season=_target_sea_inv,
+    )
+    _memo_reused_hist = count_reused_historical_seasons(_prior_inv_memo, _hist_digests)
+    if passed:
+        save_invariant_memo(
+            root,
+            engine_version=_inv_pkg_ver,
+            passed=passed,
+            total_violations=total_violations,
+            html_entries=_memo_html_entries,
+            historical_season_digests=_hist_digests,
+        )
     report: Dict[str, Any] = {
         "schema": INVARIANT_REPORT_SCHEMA,
         "passed": passed,
@@ -2276,6 +2346,9 @@ def run_semantic_invariants(
         "counter_metrics": counter_metrics,
         "counter_lock_failures": counter_lock_failures,
         "explainable_ratchet_ledger": explainable_ratchet_ledger,
+        "invariant_memo_used": bool(_prior_inv_memo is not None and (_memo_reused_html_pages > 0 or _memo_reused_hist > 0)),
+        "invariant_memo_reused_html_pages": _memo_reused_html_pages,
+        "invariant_memo_reused_historical_seasons": _memo_reused_hist,
     }
     report_path = root / "semantic_invariant_report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

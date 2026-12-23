@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import re
+
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from .stats_bridge import _normalize_text
@@ -293,3 +295,62 @@ def apply_strict_disambiguation(
             },
         }
     return matches, None
+
+
+_SEASON_4_4_RE = re.compile(r"^(\d{4})[-/](\d{4})$")
+_SEASON_4_2_RE = re.compile(r"^(\d{4})[-/](\d{2})$")
+_SEASON_2_2_RE = re.compile(r"^(\d{2})[-/](\d{2})$")
+_SEASON_SPAN_LIKE_RE = re.compile(r"^(\d{2,4})[-/](\d{2,4})$")
+
+
+def normalize_season_param(raw: Any) -> Any:
+    """Normalize shorthand CBA season strings (e.g. '2026-27', '2026/27', '26-27', '99-00') to 'YYYY-YYYY'.
+
+    Non-consecutive spans (e.g. '2026-29', '2026-26') are NOT normalized and returned verbatim.
+    """
+    if not isinstance(raw, str):
+        return raw
+    s = raw.strip()
+    if not s:
+        return raw
+    m44 = _SEASON_4_4_RE.match(s)
+    if m44:
+        y1, y2 = int(m44.group(1)), int(m44.group(2))
+        return f"{y1}-{y2}" if y2 == y1 + 1 else s
+    m42 = _SEASON_4_2_RE.match(s)
+    if m42:
+        y1, y2_short = int(m42.group(1)), int(m42.group(2))
+        return f"{y1}-{y1 + 1}" if (y1 + 1) % 100 == y2_short else s
+    m22 = _SEASON_2_2_RE.match(s)
+    if m22:
+        a, b = int(m22.group(1)), int(m22.group(2))
+        if (a + 1) % 100 == b:
+            y1 = (1900 + a) if a >= 90 else (2000 + a)
+            return f"{y1}-{y1 + 1}"
+        return s
+    return s
+
+
+def validate_and_normalize_season(raw: Any, *, field_name: str = "season") -> Any:
+    """Normalize shorthand seasons and fail-closed on invalid consecutive spans like '2026-29'."""
+    if not isinstance(raw, str):
+        return raw
+    s = raw.strip()
+    if not s:
+        return raw
+    norm = normalize_season_param(s)
+    if isinstance(norm, str) and _SEASON_SPAN_LIKE_RE.match(norm):
+        m44 = _SEASON_4_4_RE.match(norm)
+        if not (m44 and int(m44.group(2)) == int(m44.group(1)) + 1):
+            raise ValueError(f"INVALID_SEASON_SPAN: invalid {field_name}={raw!r}; expected consecutive season like '2026-2027'")
+    return norm
+
+
+def normalize_tool_season_arguments(args: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return shallow copy of MCP tool arguments with season/seasons normalized & span-validated."""
+    out = dict(args)
+    if "season" in out and out["season"] is not None:
+        out["season"] = validate_and_normalize_season(out["season"], field_name="season")
+    if "seasons" in out and isinstance(out["seasons"], list):
+        out["seasons"] = [validate_and_normalize_season(x, field_name="seasons") for x in out["seasons"]]
+    return out

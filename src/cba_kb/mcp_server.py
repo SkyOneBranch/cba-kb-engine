@@ -475,6 +475,19 @@ class TieredKnowledgeMCPServer:
         except KeyError as exc:
             is_error = True
             response = _jsonrpc_error(msg_id, -32602, str(exc))
+        except ValueError as exc:
+            is_error = True
+            if str(exc).startswith("INVALID_SEASON_SPAN"):
+                response = _jsonrpc_error(msg_id, -32602, str(exc))
+            else:
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps({"error": type(exc).__name__, "message": str(exc)}, ensure_ascii=False)}],
+                        "isError": True,
+                    },
+                }
         except Exception as exc:
             is_error = True
             response = {

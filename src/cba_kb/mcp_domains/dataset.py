@@ -915,7 +915,8 @@ class KnowledgeDataset(_EntityAndRosterMixin, _GamesAndDossierMixin, _Verificati
                     raise ValueError("GENERATION_REVOKED_RESTART_REQUIRED")
                 raise ValueError("GENERATION_MISMATCH_RELOAD_DETECTED")
 
-        call_args = {k: v for k, v in arguments.items() if k != "expected_generation_id"}
+        from .resolve_param_guard import normalize_tool_season_arguments
+        call_args = normalize_tool_season_arguments({k: v for k, v in arguments.items() if k != "expected_generation_id"})
 
         from .causal_views import build_causal_analytics_view, resolve_call_tool_cutoffs
 

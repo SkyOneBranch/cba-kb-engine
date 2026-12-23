@@ -315,6 +315,7 @@ def build_key_injury_matchup_signal(
     final_prior_gids = {str(m.get("game_id") or "").strip() for m in strict_prior_matches} | {str(g).strip() for g, d in (idx.get("final_date_by_gid") or {}).items() if _is_strictly_prior(str(d or "")[:10], str(g or "").strip(), t_date, target_game_id)}
     final_items: List[Dict[str, Any]] = []
     inj_eids: List[str] = [h_oid, a_oid]
+    folded_zero_gp_count = 0
 
     for side_oid, side_nm in ((h_oid, h_disp), (a_oid, a_disp)):
         side_items: List[Tuple[int, float, float, int, str, Dict[str, Any]]] = []
@@ -367,6 +368,9 @@ def build_key_injury_matchup_signal(
                 qualifies, r_mpg, r_ppg = _compute_rotation_baseline(idx, str(r_uid), m_season, p_logs)
                 if not qualifies:
                     continue
+                avail_st = raw_f.get("availability_status") or {}
+                if int(avail_st.get("team_completed_games") or 0) >= 10 and int(avail_st.get("player_games_played") or 0) == 0 and missed >= int(avail_st.get("team_completed_games") or 0):
+                    folded_zero_gp_count += 1; continue
                 rec = {
                     "organization_id": side_oid, "team_name": side_nm, "person_uid": r_uid, "player_name": dataset._person_display_name(r_uid),
                     "availability_code": "LONG_ABSENCE_WARNING", "consecutive_team_games_missed": missed,
@@ -391,8 +395,4 @@ def build_key_injury_matchup_signal(
         lh_nm = h_disp if last_h["home_org_id"] == h_oid else a_disp
         la_nm = a_disp if last_h["away_org_id"] == a_oid else h_disp
         h2h_desc = f"；本季前序交手{lh_nm}{last_h['home_score']}比{last_h['away_score']}{la_nm}"
-    return {
-        "code": "KEY_INJURY_MATCHUP", "weight": 22, "entity_ids": inj_eids,
-        "summary_zh": f"赛前伤停对位：{p_desc}{h2h_desc}",
-        "details": {"injuries_and_absences": final_items, "prior_h2h_games": prior_h2h},
-    }
+    return {"code": "KEY_INJURY_MATCHUP", "weight": 22, "entity_ids": inj_eids, "summary_zh": f"赛前伤停对位：{p_desc}{h2h_desc}", "details": {"injuries_and_absences": final_items, "prior_h2h_games": prior_h2h, "folded_season_zero_gp_inactive_count": folded_zero_gp_count}}

@@ -846,5 +846,10 @@ class _GamesAndDossierMixin:
             "linked_content": linked_items,
             "authoritative_claims_index": analytics["authoritative_claims_index"],
         }
+        from .four_factors_and_historical_context import enrich_game_with_stage61_context
+        enrich_game_with_stage61_context(
+            self, target_match, raw_dossier, target_date=t_date, season=m_season,
+            home_name=match_header["home_team_name"], away_name=match_header["away_team_name"],
+        )
         filtered = filter_by_recipient_tier(raw_dossier, effective_recipient_tier)
         return _sanitize_value_for_tier(filtered, "public" if effective_recipient_tier == "public" else auth_tier)
