@@ -410,13 +410,30 @@ def compute_historical_context_signals(
     game_logs = visible_logs if visible_logs is not None else _vis_filter(getattr(dataset, "game_logs", ()) or (), tier)
     all_matches = visible_matches if visible_matches is not None else _vis_filter(getattr(dataset, "match_results", ()) or (), tier)
     if status == "FINAL":
-        cur_logs = [gl for gl in game_logs if str(gl.get("game_id") or "").strip() == target_game_id]
+        logs_by_uid: Dict[str, List[Mapping[str, Any]]] = {}
+        cur_logs: List[Mapping[str, Any]] = []
+        for gl in game_logs:
+            if not isinstance(gl, Mapping):
+                continue
+            _u = _log_uid(gl)
+            if _u:
+                logs_by_uid.setdefault(_u, []).append(gl)
+            if str(gl.get("game_id") or "").strip() == target_game_id:
+                cur_logs.append(gl)
+        ss_by_uid: Dict[str, List[Mapping[str, Any]]] = {}
+        for ss_row in season_stats:
+            if isinstance(ss_row, Mapping):
+                _su = _log_uid(ss_row)
+                if _su:
+                    ss_by_uid.setdefault(_su, []).append(ss_row)
         for gl in cur_logs:
             uid = _log_uid(gl)
             if not uid:
                 continue
+            u_logs = logs_by_uid.get(uid, ())
+            u_ss = ss_by_uid.get(uid, ())
             pnm = str(gl.get("player_name") or (dataset._person_display_name(uid) if hasattr(dataset, "_person_display_name") else uid))
-            agg = aggregate_career_totals_dedup(season_stats, game_logs, person_uid=uid, target_season=season, cutoff_date=target_date, cutoff_game_id=target_game_id, match_type=mt_norm)
+            agg = aggregate_career_totals_dedup(u_ss, u_logs, person_uid=uid, target_season=season, cutoff_date=target_date, cutoff_game_id=target_game_id, match_type=mt_norm)
             if agg["career_totals_complete"]:
                 for metric, thresholds in _CAREER_MILESTONES.items():
                     b_val, a_val = agg["before_totals"][metric], agg["after_totals"][metric]
@@ -429,7 +446,7 @@ def compute_historical_context_signals(
                                 "summary_zh": f"{pnm}{m_zh}突破{thr}{unit}大关（赛前{b_val}→赛后{a_val}）",
                                 "details": {"person_uid": uid, "player_name": pnm, "metric": metric, "match_type": mt_norm, "before_total": b_val, "after_total": a_val, "threshold": thr, "career_totals_complete": True},
                             })
-            prior_p = [r for r in game_logs if _log_uid(r) == uid and str(r.get("season") or "").strip() == season and str(r.get("match_type") or "REGULAR").strip().upper() == mt_norm and _is_prior(str(r.get("game_date") or "")[:10], str(r.get("game_id") or "").strip(), target_date, target_game_id)]
+            prior_p = [r for r in u_logs if str(r.get("season") or "").strip() == season and str(r.get("match_type") or "REGULAR").strip().upper() == mt_norm and _is_prior(str(r.get("game_date") or "")[:10], str(r.get("game_id") or "").strip(), target_date, target_game_id)]
             if prior_p:
                 for m_key, floor_val, unit in (("points", 25, "分"), ("rebounds", 14, "篮板"), ("assists", 10, "助攻")):
                     cur_v = _log_num(gl, m_key)
@@ -522,6 +539,12 @@ def compute_team_season_advanced_factors(dataset: Any, org_id: str, season: Opti
     """Aggregate season-level Four Factors, Pace_40, and ORtg/DRtg/NetRtg for a club (tier-isolated)."""
     eff_logs = visible_logs if visible_logs is not None else _vis_filter(getattr(dataset, "game_logs", ()) or (), tier)
     eff_matches = visible_matches if visible_matches is not None else _vis_filter(getattr(dataset, "match_results", ()) or (), tier)
+    logs_by_gid: Dict[str, List[Mapping[str, Any]]] = {}
+    for _gl in eff_logs:
+        if isinstance(_gl, Mapping):
+            _gid = str(_gl.get("game_id") or "").strip()
+            if _gid:
+                logs_by_gid.setdefault(_gid, []).append(_gl)
     keys = ("pace_40", "ortg", "drtg", "net_rtg", "efg_pct", "tov_pct", "oreb_pct", "ft_rate")
     buckets: Dict[str, List[float]] = {k: [] for k in keys}
     sampled = 0
@@ -533,7 +556,8 @@ def compute_team_season_advanced_factors(dataset: Any, org_id: str, season: Opti
         h_oid, a_oid = str(m.get("home_org_id") or "").strip(), str(m.get("away_org_id") or "").strip()
         if org_id not in (h_oid, a_oid):
             continue
-        adv, _ = compute_advanced_team_factors(m, eff_logs)
+        m_gid = str(m.get("game_id") or "").strip()
+        adv, _ = compute_advanced_team_factors(m, logs_by_gid.get(m_gid, ()))
         if not adv:
             continue
         side = adv["home"] if h_oid == org_id else adv["away"]
