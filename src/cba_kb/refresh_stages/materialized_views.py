@@ -25,7 +25,45 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.3-r3"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.3-post1"
+
+_MATERIALIZED_PUBLIC_URS = frozenset({"PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED"})
+_MATERIALIZED_BLOCKED_EPISTEMIC = frozenset({
+    "INTERNAL_RECORD",
+    "INTERNAL_CLUE",
+    "REVOKED",
+    "DISPUTED_CONFLICT",
+    "RETRACTED",
+})
+
+
+def _is_public_materialized_envelope(row: Any) -> bool:
+    """Strict INV-17 public-core filter for envelopes embedded in materialized_analytics_v1.json."""
+    if not isinstance(row, Mapping):
+        return False
+    vis = str(row.get("visibility") or "").strip().lower()
+    if vis and vis != "public_safe":
+        return False
+    ep = str(row.get("epistemic_status") or "").strip().upper()
+    if ep in _MATERIALIZED_BLOCKED_EPISTEMIC:
+        return False
+    if row.get("public_export_allowed") is False:
+        return False
+    rts = row.get("rights")
+    if isinstance(rts, Mapping) and rts.get("public_export_allowed") is False:
+        return False
+    sd = str(row.get("sensitivity_domain") or "").strip().lower()
+    if sd and sd != "public":
+        return False
+    urs = str(row.get("usage_rights_stage") or "").strip().upper()
+    if urs and urs not in _MATERIALIZED_PUBLIC_URS:
+        return False
+    if str(row.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-"):
+        return False
+    puids = row.get("person_uids")
+    if isinstance(puids, list) and any(str(u or "").strip().upper().startswith("PERS-GRASS-") for u in puids):
+        return False
+    return True
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({
@@ -303,8 +341,14 @@ def build_materialized_analytics(
             audited_shards=True,
             from_engine_shard=True,
         )
-    # Ensure live compute (never self-read stale cache)
+    # Ensure live compute (never self-read stale cache) & strip non-public-core envelopes (INV-17)
     ds.materialized_analytics = None
+    for _env_attr in ("content_envelopes", "social_posts", "news_articles"):
+        _raw_env_rows = getattr(ds, _env_attr, None)
+        if isinstance(_raw_env_rows, list):
+            setattr(ds, _env_attr, [r for r in _raw_env_rows if _is_public_materialized_envelope(r)])
+        elif isinstance(_raw_env_rows, tuple):
+            setattr(ds, _env_attr, tuple(r for r in _raw_env_rows if _is_public_materialized_envelope(r)))
     pub_auth = AuthContext(
         effective_tier="public",
         client_kind="engine-materializer",
@@ -512,7 +556,12 @@ def build_materialized_analytics(
     game_dossiers: Dict[str, Any] = {}
     for gid_s in dossier_gids:
         gd_res = ds.tool_get_game_dossier({"game_id": gid_s, "bypass_materialized": True}, pub_auth)
-        game_dossiers[gid_s] = _sanitize_value_for_tier(gd_res, "public")
+        gd_san = _sanitize_value_for_tier(gd_res, "public")
+        if isinstance(gd_san, dict) and isinstance(gd_san.get("linked_content"), list):
+            gd_san["linked_content"] = [
+                it for it in gd_san["linked_content"] if _is_public_materialized_envelope(it)
+            ]
+        game_dossiers[gid_s] = gd_san
 
     payload: Dict[str, Any] = {
         "schema": MATERIALIZED_VIEWS_SCHEMA,
