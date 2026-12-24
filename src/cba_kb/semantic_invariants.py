@@ -361,6 +361,7 @@ def run_semantic_invariants(
     prior_person_orgs: Optional[Mapping[str, Set[str]]] = None,
     prior_stat_orgs: Optional[Mapping[str, Set[str]]] = None,
     blocked_unmerge_targets: Optional[Set[str]] = None,
+    allow_invariant_memo: bool = True,
 ) -> Dict[str, Any]:
     """Run INV-01..INV-10 full-corpus checks and Anti-Goodhart counter-metric locks."""
     root = Path(output_dir)
@@ -430,14 +431,16 @@ def run_semantic_invariants(
     from . import __version__ as _inv_pkg_ver
     from .refresh_stages.incremental_invariant_memo import (
         compute_historical_season_digests,
-        count_reused_historical_seasons,
+        extract_reusable_historical_seasons,
         load_prior_invariant_memo,
         lookup_reusable_html_entry,
         save_invariant_memo,
         sha256_bytes,
     )
 
-    _prior_inv_memo = load_prior_invariant_memo(prior_dir, current_engine_version=_inv_pkg_ver)
+    _prior_inv_memo = load_prior_invariant_memo(
+        prior_dir, current_engine_version=_inv_pkg_ver, allow_memo=allow_invariant_memo
+    )
     _memo_html_entries: Dict[str, Dict[str, Any]] = {}
     _memo_reused_html_pages = 0
 
@@ -1402,17 +1405,28 @@ def run_semantic_invariants(
             target_ss = final_seasons[-1]
         elif gl_seasons:
             target_ss = sorted(gl_seasons)[-1]
+    _hist_digests = compute_historical_season_digests(
+        getattr(ds, "match_results", ()) or (),
+        gl_rows_all,
+        target_season=target_ss,
+    )
+    _reusable_hist_seasons = extract_reusable_historical_seasons(_prior_inv_memo, _hist_digests)
+    _memo_skipped_historical_rows = 0
     for _gl_inv in gl_rows_all:
         _gl_uid = str(_gl_inv.get("person_uid") or "").strip()
         _gl_gid = str(_gl_inv.get("game_id") or "").strip()
+        _gl_sea = str(_gl_inv.get("season") or "").strip()
+        if _gl_uid and stat_visible_to_tier(_gl_inv, "public"):
+            mcp_public_gl_uids.add(_gl_uid)
+        if _gl_uid and target_ss and _gl_sea == target_ss:
+            active_season_gl_uids.add(_gl_uid)
+        if _gl_sea and _gl_sea in _reusable_hist_seasons:
+            _memo_skipped_historical_rows += 1
+            continue
         if _gl_uid and _gl_gid:
             if (_gl_uid, _gl_gid) in seen_gl_pairs:
                 _add_violation("INV-16", f"duplicate_game_log:{_gl_uid}:{_gl_gid}")
             seen_gl_pairs.add((_gl_uid, _gl_gid))
-        if _gl_uid and stat_visible_to_tier(_gl_inv, "public"):
-            mcp_public_gl_uids.add(_gl_uid)
-        if _gl_uid and target_ss and str(_gl_inv.get("season") or "").strip() == target_ss:
-            active_season_gl_uids.add(_gl_uid)
 
     mcp_gl_by_uid_gid: Dict[Tuple[str, str], Mapping[str, Any]] = {}
     mcp_gl_list_by_uid: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
@@ -2321,14 +2335,9 @@ def run_semantic_invariants(
 
     total_violations = sum(b["violations"] for b in invariants.values())
     passed = total_violations == 0 and not counter_lock_failures
+    _memo_reused_hist = len(_reusable_hist_seasons)
     _cp_inv = getattr(ds, "operational_checkpoint", None)
-    _target_sea_inv = str(_cp_inv.get("target_season") or "") if isinstance(_cp_inv, Mapping) else ""
-    _hist_digests = compute_historical_season_digests(
-        getattr(ds, "match_results", ()) or (),
-        getattr(ds, "game_logs", ()) or (),
-        target_season=_target_sea_inv,
-    )
-    _memo_reused_hist = count_reused_historical_seasons(_prior_inv_memo, _hist_digests)
+    _rel_id_inv = str(_cp_inv.get("release_id") or "") if isinstance(_cp_inv, Mapping) else ""
     if passed:
         save_invariant_memo(
             root,
@@ -2337,6 +2346,7 @@ def run_semantic_invariants(
             total_violations=total_violations,
             html_entries=_memo_html_entries,
             historical_season_digests=_hist_digests,
+            release_id=_rel_id_inv,
         )
     report: Dict[str, Any] = {
         "schema": INVARIANT_REPORT_SCHEMA,
@@ -2349,6 +2359,7 @@ def run_semantic_invariants(
         "invariant_memo_used": bool(_prior_inv_memo is not None and (_memo_reused_html_pages > 0 or _memo_reused_hist > 0)),
         "invariant_memo_reused_html_pages": _memo_reused_html_pages,
         "invariant_memo_reused_historical_seasons": _memo_reused_hist,
+        "invariant_memo_skipped_historical_rows": _memo_skipped_historical_rows,
     }
     report_path = root / "semantic_invariant_report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

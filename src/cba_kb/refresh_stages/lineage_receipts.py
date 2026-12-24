@@ -734,6 +734,13 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
             if _vk not in _seen_credit_keys:
                 _seen_credit_keys.add(_vk)
                 verified_unmerge_credit_rows.append(dict(_vrev))
+    from .. import __version__ as _pkg_ver_pre
+    from .materialized_views import classify_refresh_kind as _classify_rk_pre
+    _eff_prev_for_inv = previous if (previous.is_dir() and not previous.is_symlink()) else (
+        ledger_previous if (ledger_previous is not None and ledger_previous.is_dir() and not ledger_previous.is_symlink()) else None
+    )
+    _pre_rk = _classify_rk_pre(_eff_prev_for_inv, current_engine_version=_pkg_ver_pre, total_ms=0)
+    _allow_inv_memo = (_pre_rk.get("refresh_kind") == "incremental_same_version")
     _t_inv_start = _time_lr.monotonic()
     invariant_report = run_semantic_invariants(
         out,
@@ -744,11 +751,12 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         deletions=deletions,
         unmerge_rows=verified_unmerge_credit_rows,
         registration_transitions=registration_transitions,
-        prior_dir=previous if previous.is_dir() else (ledger_previous if (ledger_previous is not None and ledger_previous.is_dir()) else None),
+        prior_dir=_eff_prev_for_inv,
         prior_person_uids=set(prior_person_orgs) if prior_person_orgs else None,
         prior_person_orgs=prior_person_orgs,
         prior_stat_orgs=prior_stat_orgs,
         blocked_unmerge_targets=blocked_ten_year_targets,
+        allow_invariant_memo=_allow_inv_memo,
     )
     _invariants_ms = max(0, int(round((_time_lr.monotonic() - _t_inv_start) * 1000)))
 

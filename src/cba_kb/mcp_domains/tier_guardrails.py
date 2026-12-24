@@ -25,6 +25,9 @@ HARD_LOCKED_GUARDRAIL_KEYS = frozenset({
 def record_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
     """Apply declared rights while preserving older rows without a rights envelope."""
     visibility = row.get("visibility")
+    if visibility is None and row.get("visibility_tier") is not None:
+        _vt = str(row.get("visibility_tier") or "").strip()
+        visibility = "public_safe" if _vt == "public" else _vt
     if visibility not in (None, "public_safe", "club_media", "internal_full"):
         return False
     if tier_allows_internal(tier):
@@ -40,6 +43,9 @@ def record_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
 def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
     """Objective game/season stats are publicly projectable unless restricted or revoked."""
     visibility = row.get("visibility")
+    if visibility is None and row.get("visibility_tier") is not None:
+        _vt = str(row.get("visibility_tier") or "").strip()
+        visibility = "public_safe" if _vt == "public" else _vt
     if visibility not in (None, "public_safe", "club_media", "internal_full"):
         return False
     if tier_allows_internal(tier):

@@ -528,6 +528,7 @@ def compute_daily_slate(
         enrich_game_with_stage61_context(
             dataset, mr, game_row, target_date=gdate, season=m_sea,
             home_name=home_disp_name or h_oid, away_name=away_disp_name or a_oid,
+            visible_matches=visible_matches, visible_logs=visible_logs, visible_season_stats=visible_season_stats, tier=tier,
         )
         all_afus.extend(game_row["atomic_fact_units"])
         games_out.append(game_row)

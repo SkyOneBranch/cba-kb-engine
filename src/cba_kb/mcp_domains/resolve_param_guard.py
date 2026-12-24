@@ -300,13 +300,14 @@ def apply_strict_disambiguation(
 _SEASON_4_4_RE = re.compile(r"^(\d{4})[-/](\d{4})$")
 _SEASON_4_2_RE = re.compile(r"^(\d{4})[-/](\d{2})$")
 _SEASON_2_2_RE = re.compile(r"^(\d{2})[-/](\d{2})$")
-_SEASON_SPAN_LIKE_RE = re.compile(r"^(\d{2,4})[-/](\d{2,4})$")
+_MIN_CBA_SEASON_YEAR = 1995
+_MAX_CBA_SEASON_YEAR = 2098
 
 
 def normalize_season_param(raw: Any) -> Any:
-    """Normalize shorthand CBA season strings (e.g. '2026-27', '2026/27', '26-27', '99-00') to 'YYYY-YYYY'.
+    """Normalize shorthand CBA season strings (e.g. '2026-27', '2026/27', '26-27') to 'YYYY-YYYY'.
 
-    Non-consecutive spans (e.g. '2026-29', '2026-26') are NOT normalized and returned verbatim.
+    Non-consecutive spans or out-of-range years (outside 1995..2098) are NOT normalized and returned verbatim.
     """
     if not isinstance(raw, str):
         return raw
@@ -316,41 +317,50 @@ def normalize_season_param(raw: Any) -> Any:
     m44 = _SEASON_4_4_RE.match(s)
     if m44:
         y1, y2 = int(m44.group(1)), int(m44.group(2))
-        return f"{y1}-{y2}" if y2 == y1 + 1 else s
+        if _MIN_CBA_SEASON_YEAR <= y1 <= _MAX_CBA_SEASON_YEAR and y2 == y1 + 1:
+            return f"{y1}-{y2}"
+        return s
     m42 = _SEASON_4_2_RE.match(s)
     if m42:
         y1, y2_short = int(m42.group(1)), int(m42.group(2))
-        return f"{y1}-{y1 + 1}" if (y1 + 1) % 100 == y2_short else s
+        if _MIN_CBA_SEASON_YEAR <= y1 <= _MAX_CBA_SEASON_YEAR and (y1 + 1) % 100 == y2_short:
+            return f"{y1}-{y1 + 1}"
+        return s
     m22 = _SEASON_2_2_RE.match(s)
     if m22:
         a, b = int(m22.group(1)), int(m22.group(2))
         if (a + 1) % 100 == b:
             y1 = (1900 + a) if a >= 90 else (2000 + a)
-            return f"{y1}-{y1 + 1}"
+            if _MIN_CBA_SEASON_YEAR <= y1 <= _MAX_CBA_SEASON_YEAR:
+                return f"{y1}-{y1 + 1}"
         return s
     return s
 
 
 def validate_and_normalize_season(raw: Any, *, field_name: str = "season") -> Any:
-    """Normalize shorthand seasons and fail-closed on invalid consecutive spans like '2026-29'."""
+    """Normalize shorthand seasons and fail-closed on ANY invalid type, format, span, or year range."""
     if not isinstance(raw, str):
-        return raw
+        raise ValueError(f"INVALID_SEASON_SPAN: {field_name} must be a string, got {type(raw).__name__}")
     s = raw.strip()
     if not s:
         return raw
     norm = normalize_season_param(s)
-    if isinstance(norm, str) and _SEASON_SPAN_LIKE_RE.match(norm):
-        m44 = _SEASON_4_4_RE.match(norm)
-        if not (m44 and int(m44.group(2)) == int(m44.group(1)) + 1):
-            raise ValueError(f"INVALID_SEASON_SPAN: invalid {field_name}={raw!r}; expected consecutive season like '2026-2027'")
+    m44 = _SEASON_4_4_RE.match(norm) if isinstance(norm, str) else None
+    if not m44:
+        raise ValueError(f"INVALID_SEASON_SPAN: invalid {field_name}={raw!r}; expected consecutive CBA season like '2026-2027'")
+    y1, y2 = int(m44.group(1)), int(m44.group(2))
+    if not (_MIN_CBA_SEASON_YEAR <= y1 <= _MAX_CBA_SEASON_YEAR and y2 == y1 + 1):
+        raise ValueError(f"INVALID_SEASON_SPAN: out-of-range or non-consecutive {field_name}={raw!r}")
     return norm
 
 
 def normalize_tool_season_arguments(args: Mapping[str, Any]) -> Dict[str, Any]:
-    """Return shallow copy of MCP tool arguments with season/seasons normalized & span-validated."""
+    """Return shallow copy of MCP tool arguments with season/seasons strictly validated & normalized."""
     out = dict(args)
     if "season" in out and out["season"] is not None:
         out["season"] = validate_and_normalize_season(out["season"], field_name="season")
-    if "seasons" in out and isinstance(out["seasons"], list):
+    if "seasons" in out and out["seasons"] is not None:
+        if not isinstance(out["seasons"], list):
+            raise ValueError(f"INVALID_SEASON_SPAN: seasons must be a list of strings, got {type(out['seasons']).__name__}")
         out["seasons"] = [validate_and_normalize_season(x, field_name="seasons") for x in out["seasons"]]
     return out

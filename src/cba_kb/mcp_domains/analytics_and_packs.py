@@ -454,7 +454,7 @@ class _AnalyticsAndPacksMixin:
         profile["roster_change_events"] = matched_rce
         profile["form_inflection_flags"] = team_flags
         from .four_factors_and_historical_context import compute_team_season_advanced_factors
-        profile["advanced_team_factors"] = compute_team_season_advanced_factors(self, oid, season=season)
+        profile["advanced_team_factors"] = compute_team_season_advanced_factors(self, oid, season=season, visible_logs=vis_logs, tier=tier)
         return _sanitize_value_for_tier(profile, tier)
 
     def _build_orthogonal_evidence_pack(
