@@ -305,16 +305,16 @@ def _causal_prior_entries(idx: Mapping[str, Any], uid: str, m_season: str, t_dat
 def build_key_injury_matchup_signal(
     dataset: Any, idx: Mapping[str, Any], *, h_oid: str, a_oid: str, h_disp: str, a_disp: str,
     m_season: str, t_date: str, all_matches: Sequence[Mapping[str, Any]], tier: str = "public",
-    max_per_team: int = 3, target_game_id: str = "",
+    max_per_team: int = 3, target_game_id: str = "", out_diag: Optional[Dict[str, int]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build Tier-1/Tier-2 separated KEY_INJURY_MATCHUP signal with causal cutoff, per-player dedup & Top-3 cap."""
-    if not (h_oid and a_oid and dataset is not None):
-        return None
+    if not (h_oid and a_oid and dataset is not None): return None
     p_by_uid = getattr(dataset, "by_person_uid", None) or getattr(dataset, "_person_by_uid", None) or {}
     strict_prior_matches = [m for m in all_matches if isinstance(m, Mapping) and str(m.get("status") or "").strip().upper() == "FINAL" and _is_strictly_prior(str(m.get("game_date") or "").strip()[:10], str(m.get("game_id") or "").strip(), t_date, target_game_id)]
     final_prior_gids = {str(m.get("game_id") or "").strip() for m in strict_prior_matches} | {str(g).strip() for g, d in (idx.get("final_date_by_gid") or {}).items() if _is_strictly_prior(str(d or "")[:10], str(g or "").strip(), t_date, target_game_id)}
     final_items: List[Dict[str, Any]] = []
     inj_eids: List[str] = [h_oid, a_oid]
+    folded_zero_gp_count = 0
 
     for side_oid, side_nm in ((h_oid, h_disp), (a_oid, a_disp)):
         side_items: List[Tuple[int, float, float, int, str, Dict[str, Any]]] = []
@@ -349,7 +349,8 @@ def build_key_injury_matchup_signal(
             }
             if pu:
                 confirmed_by_uid[pu] = rec
-            side_items.append((0, -r_mpg, -r_ppg, 0, pu or pnm, rec))
+            _out_pri = 0 if str(ev.get("availability_code") or "").upper() == "OUT_INDEFINITE" else 1
+            side_items.append((0, _out_pri, -r_mpg, -r_ppg, pu or pnm, rec))
 
         if hasattr(dataset, "_club_roster_uids") and hasattr(dataset, "_compute_person_form_and_injuries"):
             for r_uid in dataset._club_roster_uids(side_oid, m_season or None):
@@ -362,17 +363,19 @@ def build_key_injury_matchup_signal(
                     if missed > 0:
                         confirmed_by_uid[r_uid]["consecutive_team_games_missed"] = missed
                     continue
-                if missed < 3:
-                    continue
+                if missed < 3: continue
                 qualifies, r_mpg, r_ppg = _compute_rotation_baseline(idx, str(r_uid), m_season, p_logs)
-                if not qualifies:
-                    continue
+                if not qualifies: continue
+                avail_st = raw_f.get("availability_status") or {}
+                _club_done = sum(1 for m in strict_prior_matches if (not m_season or str(m.get("season") or "").strip() == m_season) and side_oid in (str(m.get("home_org_id") or "").strip(), str(m.get("away_org_id") or "").strip()))
+                if max(_club_done, int(avail_st.get("team_completed_games") or 0)) >= 10 and int(avail_st.get("player_games_played") or 0) == 0:
+                    folded_zero_gp_count += 1; continue
                 rec = {
                     "organization_id": side_oid, "team_name": side_nm, "person_uid": r_uid, "player_name": dataset._person_display_name(r_uid),
                     "availability_code": "LONG_ABSENCE_WARNING", "consecutive_team_games_missed": missed,
                     "summary_zh": f"连续缺席{missed}场", "qualification_tier": "ROTATION_ABSENCE",
                 }
-                side_items.append((1, -r_mpg, -r_ppg, -missed, str(r_uid), rec))
+                side_items.append((1, 0, -r_mpg, -r_ppg, str(r_uid), rec))
 
         side_items.sort(key=lambda t: (t[0], t[1], t[2], t[3], t[4]))
         for _, _, _, _, _, rec in side_items[:max_per_team]:
@@ -380,8 +383,8 @@ def build_key_injury_matchup_signal(
             if rec.get("person_uid") and rec["person_uid"] not in inj_eids:
                 inj_eids.append(rec["person_uid"])
 
-    if not final_items:
-        return None
+    if out_diag is not None: out_diag["folded_season_zero_gp_inactive_count"] = folded_zero_gp_count
+    if not final_items: return None
     pair_h2h = idx["h2h_by_pair"].get((m_season, min(h_oid, a_oid), max(h_oid, a_oid)), ())
     prior_h2h = [g for g in pair_h2h if _is_strictly_prior(str(g.get("game_date") or "")[:10], str(g.get("game_id") or "").strip(), t_date, target_game_id)]
     p_desc = "；".join(_format_injury_item_zh(x) for x in final_items[: max_per_team * 2])
@@ -391,8 +394,4 @@ def build_key_injury_matchup_signal(
         lh_nm = h_disp if last_h["home_org_id"] == h_oid else a_disp
         la_nm = a_disp if last_h["away_org_id"] == a_oid else h_disp
         h2h_desc = f"；本季前序交手{lh_nm}{last_h['home_score']}比{last_h['away_score']}{la_nm}"
-    return {
-        "code": "KEY_INJURY_MATCHUP", "weight": 22, "entity_ids": inj_eids,
-        "summary_zh": f"赛前伤停对位：{p_desc}{h2h_desc}",
-        "details": {"injuries_and_absences": final_items, "prior_h2h_games": prior_h2h},
-    }
+    return {"code": "KEY_INJURY_MATCHUP", "weight": 22, "entity_ids": inj_eids, "summary_zh": f"赛前伤停对位：{p_desc}{h2h_desc}", "details": {"injuries_and_absences": final_items, "prior_h2h_games": prior_h2h, "folded_season_zero_gp_inactive_count": folded_zero_gp_count}}

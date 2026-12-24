@@ -158,6 +158,7 @@ def _is_valid_ledger_dir(candidate: Path, out_resolved: Path) -> Optional[tuple[
         "official_events.jsonl",
         "season_stats.jsonl",
         "career_stats.json",
+        "invariant_memo.json",
     ):
         opt_path = staging_res / opt_name
         if opt_path.exists() or opt_path.is_symlink():

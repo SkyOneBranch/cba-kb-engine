@@ -322,7 +322,7 @@ def compute_daily_slate(
         if isinstance(slates, Mapping) and target_date in slates:
             raw_cached = slates[target_date]
             cached_games = raw_cached.get("games") if isinstance(raw_cached, Mapping) else None
-            _req_k = ("schedule_time", "captured_at", "quarter_scores", "team_totals", "key_stat_diffs")
+            _req_k = ("schedule_time", "captured_at", "quarter_scores", "team_totals", "key_stat_diffs", "advanced_team_factors", "schedule_fatigue", "without_star_redistribution", "historical_context_signals")
             if (
                 isinstance(cached_games, list)
                 and all(isinstance(g, Mapping) and all(k in g for k in _req_k) for g in cached_games)
@@ -492,9 +492,8 @@ def compute_daily_slate(
             news_value_signals=nv_signals,
         )
         game_afus.extend(diff_afus)
-        all_afus.extend(game_afus)
 
-        games_out.append({
+        game_row: Dict[str, Any] = {
             "game_id": gid,
             "season": m_sea,
             "game_date": gdate,
@@ -524,7 +523,16 @@ def compute_daily_slate(
             "evidence_grade": "A",
             "source_badge": "[A·CBA官方数据]",
             "epistemic_status": "CANONICAL_FACT",
-        })
+        }
+        from .four_factors_and_historical_context import enrich_game_with_stage61_context
+        enrich_game_with_stage61_context(
+            dataset, mr, game_row, target_date=gdate, season=m_sea,
+            home_name=home_disp_name or h_oid, away_name=away_disp_name or a_oid,
+            visible_matches=visible_matches, visible_logs=visible_logs, visible_season_stats=visible_season_stats, tier=tier,
+        )
+        game_row["news_value_signals"] = list(game_row.get("news_value_signals") or [])[:3]
+        all_afus.extend(game_row["atomic_fact_units"])
+        games_out.append(game_row)
 
     games_out.sort(key=lambda g: (-int(g.get("news_value_score") or 0), g["status"] != "FINAL", g["game_id"]))
     default_sea = season_q or (games_out[0]["season"] if games_out else _default_target_season(dataset, visible_matches))

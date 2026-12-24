@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import re
+
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from .stats_bridge import _normalize_text
@@ -293,3 +295,72 @@ def apply_strict_disambiguation(
             },
         }
     return matches, None
+
+
+_SEASON_4_4_RE = re.compile(r"^(\d{4})[-/](\d{4})$")
+_SEASON_4_2_RE = re.compile(r"^(\d{4})[-/](\d{2})$")
+_SEASON_2_2_RE = re.compile(r"^(\d{2})[-/](\d{2})$")
+_MIN_CBA_SEASON_YEAR = 1995
+_MAX_CBA_SEASON_YEAR = 2098
+
+
+def normalize_season_param(raw: Any) -> Any:
+    """Normalize shorthand CBA season strings (e.g. '2026-27', '2026/27', '26-27') to 'YYYY-YYYY'.
+
+    Non-consecutive spans or out-of-range years (outside 1995..2098) are NOT normalized and returned verbatim.
+    """
+    if not isinstance(raw, str):
+        return raw
+    s = raw.strip()
+    if not s:
+        return raw
+    m44 = _SEASON_4_4_RE.match(s)
+    if m44:
+        y1, y2 = int(m44.group(1)), int(m44.group(2))
+        if _MIN_CBA_SEASON_YEAR <= y1 <= _MAX_CBA_SEASON_YEAR and y2 == y1 + 1:
+            return f"{y1}-{y2}"
+        return s
+    m42 = _SEASON_4_2_RE.match(s)
+    if m42:
+        y1, y2_short = int(m42.group(1)), int(m42.group(2))
+        if _MIN_CBA_SEASON_YEAR <= y1 <= _MAX_CBA_SEASON_YEAR and (y1 + 1) % 100 == y2_short:
+            return f"{y1}-{y1 + 1}"
+        return s
+    m22 = _SEASON_2_2_RE.match(s)
+    if m22:
+        a, b = int(m22.group(1)), int(m22.group(2))
+        if (a + 1) % 100 == b:
+            y1 = (1900 + a) if a >= 90 else (2000 + a)
+            if _MIN_CBA_SEASON_YEAR <= y1 <= _MAX_CBA_SEASON_YEAR:
+                return f"{y1}-{y1 + 1}"
+        return s
+    return s
+
+
+def validate_and_normalize_season(raw: Any, *, field_name: str = "season") -> Any:
+    """Normalize shorthand seasons and fail-closed on ANY invalid type, format, span, or year range."""
+    if not isinstance(raw, str):
+        raise ValueError(f"INVALID_SEASON_SPAN: {field_name} must be a string, got {type(raw).__name__}")
+    s = raw.strip()
+    if not s:
+        return raw
+    norm = normalize_season_param(s)
+    m44 = _SEASON_4_4_RE.match(norm) if isinstance(norm, str) else None
+    if not m44:
+        raise ValueError(f"INVALID_SEASON_SPAN: invalid {field_name}={raw!r}; expected consecutive CBA season like '2026-2027'")
+    y1, y2 = int(m44.group(1)), int(m44.group(2))
+    if not (_MIN_CBA_SEASON_YEAR <= y1 <= _MAX_CBA_SEASON_YEAR and y2 == y1 + 1):
+        raise ValueError(f"INVALID_SEASON_SPAN: out-of-range or non-consecutive {field_name}={raw!r}")
+    return norm
+
+
+def normalize_tool_season_arguments(args: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return shallow copy of MCP tool arguments with season/seasons strictly validated & normalized."""
+    out = dict(args)
+    if "season" in out and out["season"] is not None:
+        out["season"] = validate_and_normalize_season(out["season"], field_name="season")
+    if "seasons" in out and out["seasons"] is not None:
+        if not isinstance(out["seasons"], list):
+            raise ValueError(f"INVALID_SEASON_SPAN: seasons must be a list of strings, got {type(out['seasons']).__name__}")
+        out["seasons"] = [validate_and_normalize_season(x, field_name="seasons") for x in out["seasons"]]
+    return out

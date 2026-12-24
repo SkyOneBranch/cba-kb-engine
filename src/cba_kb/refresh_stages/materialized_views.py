@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.2-r1"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.3-r3"
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({
@@ -190,7 +190,7 @@ def _is_valid_reusable_materialized_payload(parsed_prev: Any, expected_fp: str) 
         return False
     if parsed_prev.get("input_fingerprint") != expected_fp or parsed_prev.get("fingerprint") != expected_fp:
         return False
-    for req_key in ("team_profile", "player_form", "team_leaders", "daily_slate"):
+    for req_key in ("team_profile", "player_form", "team_leaders", "daily_slate", "game_dossier"):
         if not isinstance(parsed_prev.get(req_key), Mapping):
             return False
     for k, v in parsed_prev["team_profile"].items():
@@ -489,6 +489,8 @@ def build_materialized_analytics(
     slate_dates = sorted(set(slate_dates))
 
     daily_slates: Dict[str, Any] = {}
+    dossier_gids: List[str] = []
+    seen_dgids: set[str] = set()
     for d in slate_dates:
         sl = compute_daily_slate(
             ds,
@@ -500,6 +502,17 @@ def build_materialized_analytics(
             bypass_materialized=True,
         )
         daily_slates[d] = _sanitize_value_for_tier(sl, "public")
+        for g_item in (sl.get("games") or ()):
+            if isinstance(g_item, Mapping):
+                gid_s = str(g_item.get("game_id") or "").strip()
+                if gid_s and gid_s not in seen_dgids:
+                    seen_dgids.add(gid_s)
+                    dossier_gids.append(gid_s)
+
+    game_dossiers: Dict[str, Any] = {}
+    for gid_s in dossier_gids:
+        gd_res = ds.tool_get_game_dossier({"game_id": gid_s, "bypass_materialized": True}, pub_auth)
+        game_dossiers[gid_s] = _sanitize_value_for_tier(gd_res, "public")
 
     payload: Dict[str, Any] = {
         "schema": MATERIALIZED_VIEWS_SCHEMA,
@@ -514,6 +527,7 @@ def build_materialized_analytics(
         "player_form": player_forms,
         "team_leaders": team_leaders,
         "daily_slate": daily_slates,
+        "game_dossier": game_dossiers,
     }
     payload_bytes = canonical_json_bytes(payload)
     content_sha256 = hashlib.sha256(payload_bytes).hexdigest()
@@ -532,6 +546,7 @@ def build_materialized_analytics(
 
 
 INCREMENTAL_REFRESH_SLO_CEILING_SECONDS = 240
+INCREMENTAL_REFRESH_TARGET_SECONDS = 180
 
 
 def classify_refresh_kind(
@@ -584,4 +599,6 @@ def classify_refresh_kind(
         "refresh_kind": kind,
         "incremental_slo_ceiling_seconds": int(slo_ceiling_seconds),
         "incremental_slo_met": slo_met,
+        "incremental_slo_target_seconds": INCREMENTAL_REFRESH_TARGET_SECONDS,
+        "incremental_target_met": (bool(int(total_ms) <= INCREMENTAL_REFRESH_TARGET_SECONDS * 1000) if is_same_ver else None),
     }
