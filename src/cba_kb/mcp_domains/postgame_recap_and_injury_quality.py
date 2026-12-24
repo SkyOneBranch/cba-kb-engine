@@ -305,7 +305,7 @@ def _causal_prior_entries(idx: Mapping[str, Any], uid: str, m_season: str, t_dat
 def build_key_injury_matchup_signal(
     dataset: Any, idx: Mapping[str, Any], *, h_oid: str, a_oid: str, h_disp: str, a_disp: str,
     m_season: str, t_date: str, all_matches: Sequence[Mapping[str, Any]], tier: str = "public",
-    max_per_team: int = 3, target_game_id: str = "",
+    max_per_team: int = 3, target_game_id: str = "", out_diag: Optional[Dict[str, int]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build Tier-1/Tier-2 separated KEY_INJURY_MATCHUP signal with causal cutoff, per-player dedup & Top-3 cap."""
     if not (h_oid and a_oid and dataset is not None): return None
@@ -383,8 +383,7 @@ def build_key_injury_matchup_signal(
             if rec.get("person_uid") and rec["person_uid"] not in inj_eids:
                 inj_eids.append(rec["person_uid"])
 
-    try: dataset._last_folded_zero_gp_count = folded_zero_gp_count
-    except Exception: pass
+    if out_diag is not None: out_diag["folded_season_zero_gp_inactive_count"] = folded_zero_gp_count
     if not final_items: return None
     pair_h2h = idx["h2h_by_pair"].get((m_season, min(h_oid, a_oid), max(h_oid, a_oid)), ())
     prior_h2h = [g for g in pair_h2h if _is_strictly_prior(str(g.get("game_date") or "")[:10], str(g.get("game_id") or "").strip(), t_date, target_game_id)]

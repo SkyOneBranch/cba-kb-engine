@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.3-r2"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.3-r3"
 
 _FINGERPRINT_SKIP_DIRS = frozenset({"__pycache__"})
 _FINGERPRINT_EXACT_NAMES = frozenset({

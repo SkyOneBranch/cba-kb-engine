@@ -18,7 +18,7 @@ _COUNTDOWN_WINDOWS = {"points": 25, "rebounds": 12, "assists": 10, "three_point_
 _METRIC_ZH = {"points": ("生涯总得分", "分"), "rebounds": ("生涯总篮板", "篮板"), "assists": ("生涯总助攻", "助攻"), "three_point_made": ("生涯三分命中数", "记三分"),}
 _SEASON_TOTAL_KEYS = {"points": ("points_total", "points"), "rebounds": ("rebounds_total", "rebounds"), "assists": ("assists_total", "assists"), "three_point_made": ("three_point_made_total", "three_point_made"),}
 _LOG_METRIC_KEYS = {"points": ("points",), "rebounds": ("rebounds",), "assists": ("assists",), "three_point_made": ("three_point_made", "fg3m"),}
-_BOX_FIELDS = {"pts": ("points"), "fgm": ("field_goals_made", "fgm"), "fga": ("field_goals_attempted", "fga"), "fg3m": ("three_point_made", "fg3m"), "fta": ("free_throws_attempted", "fta"), "oreb": ("offensive_rebounds", "oreb"), "dreb": ("defensive_rebounds", "dreb"), "tov": ("turnovers", "tov")}
+_BOX_FIELDS = {"pts": ("points",), "fgm": ("field_goals_made", "fgm"), "fga": ("field_goals_attempted", "fga"), "fg3m": ("three_point_made", "fg3m"), "fta": ("free_throws_attempted", "fta"), "oreb": ("offensive_rebounds", "oreb"), "dreb": ("defensive_rebounds", "dreb"), "tov": ("turnovers", "tov")}
 _HIST_WEIGHTS = {"CAREER_MILESTONE_REACHED": 18, "TEAM_HISTORICAL_EXTREME": 14, "CAREER_MILESTONE_COUNTDOWN": 12, "PLAYER_SEASON_HIGH": 10, "TEAM_SEASON_EXTREME": 8,}
 
 def _parse_ymd(val: Any) -> Optional[date]:
@@ -571,9 +571,17 @@ def enrich_game_with_stage61_context(
     game_row["schedule_fatigue"] = fatigue
     game_row["without_star_redistribution"] = redist
     game_row["historical_context_signals"] = hist_sigs
-    folded_diag = max(int(getattr(dataset, "_last_folded_zero_gp_count", 0) or 0), sum(int((s.get("details") or {}).get("folded_season_zero_gp_inactive_count") or 0) for s in (game_row.get("news_value_signals") or ()) if isinstance(s, Mapping)))
-    if folded_diag > 0:
-        game_row["folded_season_zero_gp_inactive_count"] = folded_diag
+    if str(match.get("status") or game_row.get("status") or "").strip().upper() != "FINAL":
+        nv_sigs = game_row.get("news_value_signals") or ()
+        folded_diag = sum(int((s.get("details") or {}).get("folded_season_zero_gp_inactive_count") or 0) for s in nv_sigs if isinstance(s, Mapping))
+        if folded_diag == 0 and h_oid and a_oid and dataset is not None and not any(isinstance(s, Mapping) and s.get("code") == "KEY_INJURY_MATCHUP" for s in nv_sigs):
+            from .news_signals_and_facts import _get_or_build_signals_index
+            from .postgame_recap_and_injury_quality import build_key_injury_matchup_signal
+            _diag: Dict[str, int] = {}
+            build_key_injury_matchup_signal(dataset, _get_or_build_signals_index(dataset, eff_matches, eff_logs, eff_ss, tier), h_oid=h_oid, a_oid=a_oid, h_disp=h_disp, a_disp=a_disp, m_season=season, t_date=target_date, all_matches=eff_matches, tier=tier, target_game_id=gid, out_diag=_diag)
+            folded_diag = int(_diag.get("folded_season_zero_gp_inactive_count") or 0)
+        if folded_diag > 0:
+            game_row["folded_season_zero_gp_inactive_count"] = folded_diag
     if hist_sigs:
         nv_list = list(game_row.get("news_value_signals") or [])
         existing_keys = {(s.get("code"), s.get("summary_zh")) for s in nv_list if isinstance(s, Mapping)}
