@@ -1,19 +1,8 @@
-"""Same-version incremental invariant memoization (REQ-293 ENG-293-E3).
+"""Same-version incremental invariant memoization (REQ-293/REQ-294).
 
-100% Python stdlib. Safely caches per-page HTML DOM inspection summaries and
-unchanged historical-season digests across same-version incremental refreshes
-in ``staging/invariant_memo.json``.
-
-Zero-false-negative invariant:
-- Memo reuse is ONLY allowed when ``prior_dir`` is a verified non-symlink
-  directory with a trusted ``refresh_receipt.json`` from the EXACT same
-  ``engine_version`` and ``materialized_views_impl_version``,
-  ``semantic_invariants_passed == True``, ``semantic_invariant_violations == 0``,
-  AND matching ``staging/invariant_memo.json`` (non-symlink, inside ``prior_dir``).
-- HTML normalization ONLY replaces the exact ``YYYY-MM-DD`` (or ISO timestamp)
-  value inside explicit ``dateModified`` / ``Observed until:`` / ``数据观察截止至``
-  metadata tokens — NEVER consuming arbitrary following prose or text.
-- Current-season data, touched entities, and cross-table invariants always run in full.
+100% Python stdlib. Safely caches per-page HTML DOM inspection summaries,
+unchanged historical-season digests, and historical game dossier summaries
+across same-version incremental refreshes in ``staging/invariant_memo.json``.
 """
 from __future__ import annotations
 
@@ -23,15 +12,24 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 
+from .same_batch_short_circuit import (
+    check_unchanged_batch_short_circuit,
+    compute_history_dirs_fingerprint,
+    compute_source_snapshot_fingerprint,
+)
+
 INVARIANT_MEMO_FILENAME = "invariant_memo.json"
 INVARIANT_MEMO_SCHEMA = "cba-kb.invariant-memo.v1"
-INVARIANT_MEMO_IMPL_VERSION = "v2.9.3-r2"
+INVARIANT_MEMO_IMPL_VERSION = "v2.9.4"
 
 __all__ = [
     "INVARIANT_MEMO_FILENAME",
     "INVARIANT_MEMO_IMPL_VERSION",
     "INVARIANT_MEMO_SCHEMA",
+    "check_unchanged_batch_short_circuit",
     "compute_historical_season_digests",
+    "compute_history_dirs_fingerprint",
+    "compute_source_snapshot_fingerprint",
     "count_reused_historical_seasons",
     "extract_reusable_historical_seasons",
     "load_prior_invariant_memo",
@@ -86,7 +84,6 @@ def load_prior_invariant_memo(
     except OSError:
         return None
 
-    # Require trusted refresh_receipt.json and same-version classification before trusting memo
     from .materialized_views import classify_refresh_kind
 
     rec_path = _safe_regular_file_inside(pdir_res / "refresh_receipt.json", pdir_res)
@@ -129,7 +126,6 @@ def load_prior_invariant_memo(
         return None
     if not isinstance(doc.get("html_pages"), dict) or not isinstance(doc.get("historical_seasons"), dict):
         return None
-    # Verify optional generation/release binding if both receipt and memo carry it
     rec_rel = str(rec_doc.get("release_id") or "").strip()
     memo_rel = str(doc.get("release_id") or "").strip()
     if rec_rel and memo_rel and rec_rel != memo_rel:
@@ -142,7 +138,7 @@ def lookup_reusable_html_entry(
     rel_key: str,
     raw_bytes: bytes,
 ) -> Optional[Dict[str, Any]]:
-    """Return cached 0-violation HTML inspection summary iff full-file SHA-256 matches."""
+    """Return cached 0-violation HTML inspection summary iff full-file or stamp-invariant SHA-256 matches."""
     if not prior_memo:
         return None
     pages = prior_memo.get("html_pages")
@@ -153,9 +149,16 @@ def lookup_reusable_html_entry(
         return None
     if int(entry.get("violations") or 0) != 0:
         return None
-    if str(entry.get("sha256") or "") != sha256_bytes(raw_bytes):
-        return None
-    return dict(entry)
+    raw_sha = sha256_bytes(raw_bytes)
+    if str(entry.get("sha256") or "") == raw_sha:
+        return dict(entry)
+    stamp_sha = str(entry.get("stamp_invariant_sha256") or "")
+    if stamp_sha:
+        from .incremental_card_html_reuse import compute_stamp_invariant_html_sha256
+
+        if stamp_sha == compute_stamp_invariant_html_sha256(raw_bytes):
+            return {**dict(entry), "sha256": raw_sha}
+    return None
 
 
 def compute_historical_season_digests(
@@ -229,12 +232,13 @@ def save_invariant_memo(
     html_entries: Mapping[str, Mapping[str, Any]],
     historical_season_digests: Mapping[str, str],
     release_id: str = "",
+    extra_sections: Optional[Mapping[str, Any]] = None,
 ) -> Path:
     """Persist staging/invariant_memo.json atomically for subsequent incremental refreshes."""
     staging_dir = Path(output_dir) / "staging"
     staging_dir.mkdir(parents=True, exist_ok=True)
     memo_path = staging_dir / INVARIANT_MEMO_FILENAME
-    doc = {
+    doc: Dict[str, Any] = {
         "schema": INVARIANT_MEMO_SCHEMA,
         "engine_version": str(engine_version),
         "impl_version": INVARIANT_MEMO_IMPL_VERSION,
@@ -244,5 +248,9 @@ def save_invariant_memo(
         "html_pages": dict(html_entries),
         "historical_seasons": dict(historical_season_digests),
     }
+    if extra_sections:
+        for k, v in extra_sections.items():
+            if k not in doc:
+                doc[k] = v
     memo_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return memo_path

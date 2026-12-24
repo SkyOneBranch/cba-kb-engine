@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.3-post1"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.4"
 
 _MATERIALIZED_PUBLIC_URS = frozenset({"PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED"})
 _MATERIALIZED_BLOCKED_EPISTEMIC = frozenset({
@@ -113,6 +113,7 @@ _FINGERPRINT_EXACT_NAMES = frozenset({
     "canonical_facts.json",
     "operational_checkpoint.json",
     "coverage_ledger.json",
+    "changes_ledger.json",
     "source_health.json",
     "quarantined_games.jsonl",
     "quarantined_games.json",
@@ -209,6 +210,15 @@ def compute_materialized_views_fingerprint(staging_dir: Path) -> str:
                     cov_obj = json.loads(raw.decode("utf-8"))
                     if isinstance(cov_obj, Mapping):
                         raw = canonical_json_bytes({k: cov_obj.get(k) for k in _COVERAGE_LEDGER_SEMANTIC_KEYS})
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    pass
+            elif fname_low == "changes_ledger.json":
+                try:
+                    cl_obj = json.loads(raw.decode("utf-8"))
+                    if isinstance(cl_obj, Mapping):
+                        raw = canonical_json_bytes({
+                            "stat_corrections_by_game_id": cl_obj.get("stat_corrections_by_game_id") or {},
+                        })
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     pass
             h.update(hashlib.sha256(raw).hexdigest().encode("ascii"))

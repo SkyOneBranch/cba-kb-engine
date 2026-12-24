@@ -25,15 +25,21 @@ ExecStart=/bin/bash -euo pipefail -c '\
   if [ -L "$$CURRENT_LINK" ]; then \
     OLD_TARGET="$$(readlink "$$CURRENT_LINK" || true)"; \
   fi; \
-  NEXT_NAME="engine_gen_$$(date -u +%%Y%%m%%dT%%H%%M%%SZ)"; \
-  NEXT_DIR="$${RUNTIME_DIR}/$${NEXT_NAME}"; \
   PREV_ARGS=(); \
+  PREV_DIR=""; \
   if [ -d "$$CURRENT_LINK" ]; then \
     PREV_DIR="$$(readlink -f "$$CURRENT_LINK")"; \
     if [ -n "$$PREV_DIR" ] && [ -d "$$PREV_DIR" ]; then \
       PREV_ARGS=(--previous-output-dir "$$PREV_DIR"); \
     fi; \
   fi; \
+  if [ -n "$$PREV_DIR" ] && [ "$${CBA_KB_FORCE_REBUILD:-0}" != "1" ] && [ "$${CBA_KB_FORCE_REBUILD:-0}" != "true" ]; then \
+    if /opt/cba-kb/cba-kb-engine/.venv/bin/python -c '\''import json, sys; from cba_kb import __version__; from cba_kb.refresh_stages.same_batch_short_circuit import check_unchanged_batch_short_circuit; r = check_unchanged_batch_short_circuit(sys.argv[1], sys.argv[2], current_engine_version=__version__, history_dirs=[sys.argv[3]], enforce_production_floors=True); print(json.dumps({"status": "SKIPPED_UNCHANGED_APPROVED_BATCH", "batch_id": r.get("batch_id"), "reused_generation_id": r.get("reused_generation_id"), "engine_version": r.get("engine_version")}, ensure_ascii=False)) if r else None; sys.exit(0 if r else 42)'\'' "$$SOURCE_DIR" "$$PREV_DIR" /opt/cba-kb/instance/seed_v260_history; then \
+      exit 0; \
+    fi; \
+  fi; \
+  NEXT_NAME="engine_gen_$$(date -u +%%Y%%m%%dT%%H%%M%%SZ)"; \
+  NEXT_DIR="$${RUNTIME_DIR}/$${NEXT_NAME}"; \
   /opt/cba-kb/cba-kb-engine/.venv/bin/python -m cba_kb.cli refresh-instance-shards \
     --instance-dir "$$SOURCE_DIR" \
     --history-dir /opt/cba-kb/instance/seed_v260_history \

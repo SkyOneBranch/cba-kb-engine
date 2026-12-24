@@ -429,6 +429,7 @@ def run_semantic_invariants(
 
     # 1. Scan HTML DOM first so per-person HTML state is available for INV-07 3-way parity
     from . import __version__ as _inv_pkg_ver
+    from .refresh_stages.incremental_card_html_reuse import compute_stamp_invariant_html_sha256
     from .refresh_stages.incremental_invariant_memo import (
         compute_historical_season_digests,
         extract_reusable_historical_seasons,
@@ -582,16 +583,33 @@ def run_semantic_invariants(
         _v_after = sum(b["violations"] for b in invariants.values())
         _p_entry: Dict[str, Any] = {
             "sha256": sha256_bytes(_raw_html_bytes),
+            "stamp_invariant_sha256": compute_stamp_invariant_html_sha256(_raw_html_bytes),
             "violations": _v_after - _v_before,
             "club_hyperlinks": total_club_hyperlinks - _links_before,
             "evidence_urls": sorted(_page_ev_urls),
+            "has_gamelog_drawer": "gamelog-drawer" in raw_html,
+            "has_combine_kw": bool(re.search(r"\b(?:wingspan_cm|body_fat_pct|standing_reach_cm)\b", raw_html, re.IGNORECASE)),
+            "has_grass_uid": bool(re.search(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", raw_html, re.IGNORECASE)),
         }
         if is_person_page:
+            _m_id_p = re.search(r'"identifier"\s*:\s*"(PERS-[^"]+)"', raw_html)
+            _m_deck_p = re.search(r'<p class="deck">(.*?)</p>', raw_html, flags=re.S) or re.search(
+                r'<article[^>]*class="[^"]*card-body[^"]*"[^>]*>.*?<p>(.*?)</p>', raw_html, flags=re.S
+            )
+            _lead_plain_p = _html.unescape(re.sub(r"<[^>]+>", "", _m_deck_p.group(1))).strip() if _m_deck_p else ""
+            _m_reg_tbl_p = re.search(
+                r'CBA 历年注册与合同记录.*?</h2[^>]*>\s*<table[^>]*>.*?<tbody>(.*?)</tbody>', raw_html, flags=re.S
+            )
             _p_entry.update({
                 "has_lead_stats": "CBA常规赛累计出战" in raw_html,
                 "has_stats_table": bool(has_stats_table),
                 "current_club": html_cur_club,
                 "regular_seasons": sorted(reg_seasons_in_html),
+                "jsonld_identifier": _m_id_p.group(1).strip() if _m_id_p else None,
+                "present_tense_lead_unregistered": bool(
+                    _lead_plain_p and "效力于" in _lead_plain_p and not re.search(r"曾[^。；]*效力于", _lead_plain_p)
+                ),
+                "html_reg_rows": len(re.findall(r"<tr\b", _m_reg_tbl_p.group(1))) if _m_reg_tbl_p else 0,
             })
         _memo_html_entries[_rel_html_key] = _p_entry
 
@@ -717,6 +735,34 @@ def run_semantic_invariants(
     if valid_person_htmls_count < expected_html_persons:
         _add_violation("INV-10", f"html_persons_truncated:{valid_person_htmls_count}<{expected_html_persons}")
 
+    # Pre-index dossier cache, public season_stats UIDs, and 2026-2027 active roster clubs in O(M)
+    _dossier_cache_pub: Dict[str, Dict[str, Any]] = {}
+
+    def _get_pub_dossier(target_uid: str) -> Dict[str, Any]:
+        cached_d = _dossier_cache_pub.get(target_uid)
+        if cached_d is None:
+            cached_d = ds.tool_get_person_dossier({"person_uid": target_uid}, auth)
+            _dossier_cache_pub[target_uid] = cached_d
+        return cached_d
+
+    _public_stat_uids_all: Set[str] = {
+        str(s.get("person_uid") or "").strip()
+        for s in (getattr(ds, "season_stats", ()) or ())
+        if isinstance(s, Mapping) and str(s.get("person_uid") or "").strip() and stat_visible_to_tier(s, "public")
+    }
+    _active_roster_clubs_2627: Dict[str, List[str]] = defaultdict(list)
+    for _rl in ds.roster_ledger or ():
+        if not isinstance(_rl, Mapping):
+            continue
+        _rl_uid = str(_rl.get("person_uid") or "").strip()
+        if not _rl_uid or str(_rl.get("season") or "").strip() != "2026-2027":
+            continue
+        if str(_rl.get("status") or "").strip().upper() not in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED"}:
+            continue
+        _r_club = str(_rl.get("organization_name") or _rl.get("club") or _rl.get("organization_id") or "").strip()
+        if _r_club and _r_club not in _active_roster_clubs_2627[_rl_uid]:
+            _active_roster_clubs_2627[_rl_uid].append(_r_club)
+
     # 3. Check every person in KnowledgeDataset (shards) against PPV and HTML
     for p in ds.persons:
         uid = str(p.get("person_uid") or "").strip()
@@ -757,7 +803,7 @@ def run_semantic_invariants(
                     _add_violation("INV-01", f"{uid}:{oid}:{role}:{spans[i-1]}~{spans[i]}")
 
         # INV-07: strict 3-way per-person HTML <-> MCP <-> PPV parity
-        dossier = ds.tool_get_person_dossier({"person_uid": uid}, auth)
+        dossier = _get_pub_dossier(uid)
         summary = dossier.get("summary") or {}
         bio = dossier.get("bio") or {}
         mcp_club = summary.get("current_club")
@@ -802,10 +848,7 @@ def run_semantic_invariants(
             if not _clubs_equivalent(registry, mcp_club, html_info.get("current_club"), club_oid_by_name=club_oid_by_name):
                 _add_violation("INV-07", f"{uid}:mcp_vs_html_current_club")
 
-        has_public_stat_for_uid = any(
-            str(s.get("person_uid") or "").strip() == uid and stat_visible_to_tier(s, "public")
-            for s in ds.season_stats
-        )
+        has_public_stat_for_uid = uid in _public_stat_uids_all
         if html_info is not None and html_info.get("has_stats_table") and has_public_stat_for_uid:
             html_pers_career_stats_persons += 1
         cs_seasons = (dossier.get("career_stats") or {}).get("seasons") or []
@@ -824,17 +867,8 @@ def run_semantic_invariants(
                 _add_violation("INV-03", f"{uid}:asymmetric_active:claimed={mcp_club!r}:club_roster={in_clubs!r}")
             elif mcp_club and in_clubs:
                 allowed_clubs = [mcp_club]
-                for _rl in ds.roster_ledger:
-                    if not isinstance(_rl, Mapping):
-                        continue
-                    if str(_rl.get("person_uid") or "").strip() != uid:
-                        continue
-                    if str(_rl.get("season") or "").strip() != "2026-2027":
-                        continue
-                    if str(_rl.get("status") or "").strip().upper() not in {"ACTIVE", "RETAINED", "JOINED", "REGISTERED"}:
-                        continue
-                    _r_club = str(_rl.get("organization_name") or _rl.get("club") or _rl.get("organization_id") or "").strip()
-                    if _r_club and _r_club not in allowed_clubs:
+                for _r_club in _active_roster_clubs_2627.get(uid, ()):
+                    if _r_club not in allowed_clubs:
                         allowed_clubs.append(_r_club)
                 if not any(_clubs_equivalent(registry, mcp_club, c, club_oid_by_name=club_oid_by_name) for c in in_clubs) or not all(
                     any(_clubs_equivalent(registry, c, ac, club_oid_by_name=club_oid_by_name) for ac in allowed_clubs)
@@ -879,12 +913,52 @@ def run_semantic_invariants(
         )
 
     # INV-11 & INV-12: Unregistered lead historical-tense guard + 10-year registration count identity lock
-    html_text_by_uid: Dict[str, str] = {}
+    _inv12_raw_rows_by_uid: Dict[str, Tuple[List[Mapping[str, Any]], List[Mapping[str, Any]], List[Mapping[str, Any]]]] = {}
+    for _r in ds.master_rows or ():
+        if isinstance(_r, Mapping):
+            _ru = str(_r.get("person_uid") or _r.get("player_uid") or "").strip()
+            if _ru:
+                _inv12_raw_rows_by_uid.setdefault(_ru, ([], [], []))[0].append(_r)
+    for _r in ds.foreign_rows or ():
+        if isinstance(_r, Mapping):
+            _ru = str(_r.get("person_uid") or _r.get("player_uid") or "").strip()
+            if _ru:
+                _inv12_raw_rows_by_uid.setdefault(_ru, ([], [], []))[1].append(_r)
+    for _r in ds.roster_ledger or ():
+        if isinstance(_r, Mapping):
+            _ru = str(_r.get("person_uid") or _r.get("player_uid") or "").strip()
+            if _ru:
+                _inv12_raw_rows_by_uid.setdefault(_ru, ([], [], []))[2].append(_r)
+
+    html_meta_by_uid: Dict[str, Dict[str, Any]] = {}
     for _ph in person_htmls:
+        _rel_ph = str(_ph.relative_to(site_dir))
+        _memo_p = _memo_html_entries.get(_rel_ph)
+        if _memo_p is not None and "html_reg_rows" in _memo_p and "jsonld_identifier" in _memo_p:
+            _j_id = _memo_p.get("jsonld_identifier")
+            if _j_id:
+                html_meta_by_uid[str(_j_id).casefold()] = _memo_p
+            elif _ph.name.startswith("pers-"):
+                _add_violation("INV-12", f"{_ph.name}:missing_jsonld_identifier")
+            continue
         _ptxt = _ph.read_text(encoding="utf-8")
         _m_id = re.search(r'"identifier"\s*:\s*"(PERS-[^"]+)"', _ptxt)
         if _m_id:
-            html_text_by_uid[_m_id.group(1).casefold()] = _ptxt
+            _m_deck = re.search(r'<p class="deck">(.*?)</p>', _ptxt, flags=re.S) or re.search(
+                r'<article[^>]*class="[^"]*card-body[^"]*"[^>]*>.*?<p>(.*?)</p>', _ptxt, flags=re.S
+            )
+            _lead_plain = _html.unescape(re.sub(r"<[^>]+>", "", _m_deck.group(1))).strip() if _m_deck else ""
+            _m_reg_tbl = re.search(
+                r'CBA 历年注册与合同记录.*?</h2[^>]*>\s*<table[^>]*>.*?<tbody>(.*?)</tbody>',
+                _ptxt,
+                flags=re.S,
+            )
+            html_meta_by_uid[_m_id.group(1).casefold()] = {
+                "present_tense_lead_unregistered": bool(
+                    _lead_plain and "效力于" in _lead_plain and not re.search(r"曾[^。；]*效力于", _lead_plain)
+                ),
+                "html_reg_rows": len(re.findall(r"<tr\b", _m_reg_tbl.group(1))) if _m_reg_tbl else 0,
+            }
         elif _ph.name.startswith("pers-"):
             _add_violation("INV-12", f"{_ph.name}:missing_jsonld_identifier")
 
@@ -904,12 +978,9 @@ def run_semantic_invariants(
             rec_id = str(r.get("record_id") or r.get("registration_id") or "").strip()
             return (ss, oid, cat or ("FOREIGN" if is_foreign else ""), term, meth, former, st, ev_date, rec_id)
 
-        for _src_kind, _rows in (("domestic", ds.master_rows), ("foreign", ds.foreign_rows)):
-            for _r in _rows or ():
-                if not isinstance(_r, Mapping):
-                    continue
-                if str(_r.get("person_uid") or _r.get("player_uid") or "").strip() != target_uid:
-                    continue
+        _dom_r, _for_r, _ros_r = _inv12_raw_rows_by_uid.get(target_uid, ((), (), ()))
+        for _src_kind, _rows in (("domestic", _dom_r), ("foreign", _for_r)):
+            for _r in _rows:
                 _ss = str(_r.get("season") or "").strip().replace("–", "-")
                 if not _ss or not re.match(r"^\d{4}-\d{4}$", _ss):
                     continue
@@ -926,11 +997,7 @@ def run_semantic_invariants(
                     continue
                 seen_events.add(_row_event_key(_r, _ss, _oid, _src_kind == "foreign"))
                 seen_base.add((_ss, _oid))
-        for _rl in ds.roster_ledger or ():
-            if not isinstance(_rl, Mapping):
-                continue
-            if str(_rl.get("person_uid") or _rl.get("player_uid") or "").strip() != target_uid:
-                continue
+        for _rl in _ros_r:
             _ss = str(_rl.get("season") or "").strip().replace("–", "-")
             if not _ss or not re.match(r"^\d{4}-\d{4}$", _ss):
                 continue
@@ -968,28 +1035,18 @@ def run_semantic_invariants(
                 for t in _tenures
             )
         )
-        _ptxt = html_text_by_uid.get(_uid.casefold())
-        if _ptxt is None:
+        _pmeta = html_meta_by_uid.get(_uid.casefold())
+        if _pmeta is None:
             if not _is_pure_pre2025_retired and not _uid.upper().startswith("PERS-GRASS-"):
                 _add_violation("INV-12", f"{_uid}:missing_person_html_page")
             continue
-        if not _p.get("current_club"):
-            _m_deck = re.search(r'<p class="deck">(.*?)</p>', _ptxt, flags=re.S)
-            if not _m_deck:
-                _m_deck = re.search(r'<article[^>]*class="[^"]*card-body[^"]*"[^>]*>.*?<p>(.*?)</p>', _ptxt, flags=re.S)
-            _lead_plain = _html.unescape(re.sub(r"<[^>]+>", "", _m_deck.group(1))).strip() if _m_deck else ""
-            if _lead_plain and "效力于" in _lead_plain and not re.search(r"曾[^。；]*效力于", _lead_plain):
-                _add_violation("INV-11", f"{_uid}:present_tense_lead_on_unregistered_player")
+        if not _p.get("current_club") and _pmeta.get("present_tense_lead_unregistered"):
+            _add_violation("INV-11", f"{_uid}:present_tense_lead_on_unregistered_player")
 
-        _dossier_inv12 = ds.tool_get_person_dossier({"person_uid": _uid}, auth)
+        _dossier_inv12 = _get_pub_dossier(_uid)
         _mcp_reg_hist = _dossier_inv12.get("registration_history") or []
         _bound_reg_count = _count_raw_bound_events(_uid)
-        _m_reg_tbl = re.search(
-            r'CBA 历年注册与合同记录.*?</h2[^>]*>\s*<table[^>]*>.*?<tbody>(.*?)</tbody>',
-            _ptxt,
-            flags=re.S,
-        )
-        _html_reg_rows = len(re.findall(r"<tr\b", _m_reg_tbl.group(1))) if _m_reg_tbl else 0
+        _html_reg_rows = int(_pmeta.get("html_reg_rows") or 0)
         if len(_mcp_reg_hist) != _bound_reg_count or len(_mcp_reg_hist) != _html_reg_rows:
             _add_violation(
                 "INV-12",
@@ -1412,14 +1469,38 @@ def run_semantic_invariants(
     )
     _reusable_hist_seasons = extract_reusable_historical_seasons(_prior_inv_memo, _hist_digests)
     _memo_skipped_historical_rows = 0
+    _cur_season_team_pts: Dict[Tuple[str, str], List[int]] = defaultdict(list)
+    _cur_season_team_player_rows: Dict[Tuple[str, str], int] = defaultdict(int)
+    _cur_season_orphan_gids: List[Tuple[str, str]] = []
+    _dated_public_gl_uids: Set[str] = set()
     for _gl_inv in gl_rows_all:
         _gl_uid = str(_gl_inv.get("person_uid") or "").strip()
         _gl_gid = str(_gl_inv.get("game_id") or "").strip()
         _gl_sea = str(_gl_inv.get("season") or "").strip()
-        if _gl_uid and stat_visible_to_tier(_gl_inv, "public"):
+        _is_pub_gl = stat_visible_to_tier(_gl_inv, "public")
+        if _gl_uid and _is_pub_gl:
             mcp_public_gl_uids.add(_gl_uid)
+            if (
+                str(_gl_inv.get("game_date") or "").strip()
+                and _gl_gid
+                and (not target_ss or not _gl_sea or _gl_sea == target_ss)
+            ):
+                _dated_public_gl_uids.add(_gl_uid)
         if _gl_uid and target_ss and _gl_sea == target_ss:
             active_season_gl_uids.add(_gl_uid)
+            # Live current-season cross-table FK & boxscore conservation accumulators (NEVER skipped!)
+            if seen_match_gids and _gl_gid and _gl_gid not in seen_match_gids:
+                _cur_season_orphan_gids.append((_gl_uid, _gl_gid))
+            if seen_ds_uids and _gl_uid.startswith("PERS-") and _gl_uid not in seen_ds_uids:
+                _add_violation("INV-16", f"cur_season_orphan_game_log_uid:{_gl_uid}:{_gl_gid}")
+            _gl_oid = str(_gl_inv.get("organization_id") or _gl_inv.get("team_id") or "").strip()
+            _gl_metrics = _gl_inv.get("metrics")
+            _gl_pts = _gl_metrics.get("points") if (isinstance(_gl_metrics, Mapping) and _gl_metrics.get("points") is not None) else _gl_inv.get("points")
+            _is_dnp_gl = _gl_inv.get("did_not_play") is True or bool(str(_gl_inv.get("dnp_reason") or "").strip())
+            if _gl_gid and _gl_oid and not _is_dnp_gl:
+                _cur_season_team_player_rows[(_gl_gid, _gl_oid)] += 1
+                if isinstance(_gl_pts, (int, float)) and not isinstance(_gl_pts, bool):
+                    _cur_season_team_pts[(_gl_gid, _gl_oid)].append(int(_gl_pts))
         if _gl_sea and _gl_sea in _reusable_hist_seasons:
             _memo_skipped_historical_rows += 1
             continue
@@ -1427,6 +1508,39 @@ def run_semantic_invariants(
             if (_gl_uid, _gl_gid) in seen_gl_pairs:
                 _add_violation("INV-16", f"duplicate_game_log:{_gl_uid}:{_gl_gid}")
             seen_gl_pairs.add((_gl_uid, _gl_gid))
+
+    _has_full_cur_boxscores = any(cnt >= 5 for cnt in _cur_season_team_player_rows.values())
+    if _cur_season_orphan_gids and (_has_full_cur_boxscores or prior_dir is not None):
+        for _ouid, _ogid in _cur_season_orphan_gids:
+            _add_violation("INV-16", f"cur_season_orphan_game_log_gid:{_ouid}:{_ogid}")
+
+    # Live current-season match score conservation (quarter sums & boxscore player sums)
+    if target_ss:
+        for _mr_cons in getattr(ds, "match_results", ()) or ():
+            if not isinstance(_mr_cons, Mapping):
+                continue
+            if str(_mr_cons.get("season") or "").strip() != target_ss:
+                continue
+            if str(_mr_cons.get("status") or "").strip().upper() != "FINAL":
+                continue
+            _c_gid = str(_mr_cons.get("game_id") or "").strip()
+            if not _c_gid:
+                continue
+            _c_qs = _mr_cons.get("quarter_scores")
+            for _side_k, _oid_k, _sc_k in (("home", "home_org_id", "home_score"), ("away", "away_org_id", "away_score")):
+                _c_sc = _mr_cons.get(_sc_k)
+                _c_oid = str(_mr_cons.get(_oid_k) or "").strip()
+                if isinstance(_c_sc, int) and not isinstance(_c_sc, bool):
+                    if isinstance(_c_qs, Mapping) and isinstance(_c_qs.get(_side_k), list) and _c_qs[_side_k]:
+                        _q_nums = [x for x in _c_qs[_side_k] if isinstance(x, int) and not isinstance(x, bool)]
+                        if len(_q_nums) == len(_c_qs[_side_k]) and sum(_q_nums) != _c_sc:
+                            _add_violation("INV-16", f"cur_season_quarter_sum_mismatch:{_c_gid}:{_side_k}:{sum(_q_nums)}!={_c_sc}")
+                    if _c_oid and ((_c_gid, _c_oid) in _cur_season_team_player_rows or (_c_gid, _c_oid) in _cur_season_team_pts):
+                        _p_list = _cur_season_team_pts.get((_c_gid, _c_oid), ())
+                        _row_cnt = _cur_season_team_player_rows.get((_c_gid, _c_oid), 0)
+                        _p_sum = sum(_p_list)
+                        if _p_sum > _c_sc or (_row_cnt >= 5 and _p_sum != _c_sc):
+                            _add_violation("INV-16", f"cur_season_boxscore_score_mismatch:{_c_gid}:{_c_oid}:{_p_sum}!={_c_sc}")
 
     mcp_gl_by_uid_gid: Dict[Tuple[str, str], Mapping[str, Any]] = {}
     mcp_gl_list_by_uid: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
@@ -1564,27 +1678,22 @@ def run_semantic_invariants(
     html_recent_games_persons = 0
     html_recent_uids: Set[str] = set()
     for _ph in person_htmls:
+        _rel_ph_gl = str(_ph.relative_to(site_dir))
+        _memo_ph_gl = _memo_html_entries.get(_rel_ph_gl)
+        if _memo_ph_gl is not None and "has_gamelog_drawer" in _memo_ph_gl and "jsonld_identifier" in _memo_ph_gl:
+            if _memo_ph_gl.get("has_gamelog_drawer"):
+                html_recent_games_persons += 1
+                if _memo_ph_gl.get("jsonld_identifier"):
+                    html_recent_uids.add(str(_memo_ph_gl["jsonld_identifier"]).strip())
+            continue
         _ptxt_gl = _ph.read_text(encoding="utf-8", errors="ignore")
         if "gamelog-drawer" in _ptxt_gl:
             html_recent_games_persons += 1
             _m_gl = re.search(r'"identifier"\s*:\s*"(PERS-[^"]+)"', _ptxt_gl)
             if _m_gl:
                 html_recent_uids.add(_m_gl.group(1).strip())
-    for _m_uid_gl in sorted(mcp_public_gl_uids):
-        _has_dated_game = any(
-            str(_g.get("person_uid") or "").strip() == _m_uid_gl
-            and bool(str(_g.get("game_date") or "").strip())
-            and bool(str(_g.get("game_id") or "").strip())
-            and (
-                not target_ss
-                or not str(_g.get("season") or "").strip()
-                or str(_g.get("season") or "").strip() == target_ss
-            )
-            and stat_visible_to_tier(_g, "public")
-            for _g in getattr(ds, "game_logs", ()) or ()
-            if isinstance(_g, Mapping)
-        )
-        if _has_dated_game and _m_uid_gl.casefold() in html_text_by_uid and _m_uid_gl not in html_recent_uids:
+    for _m_uid_gl in sorted(_dated_public_gl_uids):
+        if _m_uid_gl.casefold() in html_meta_by_uid and _m_uid_gl not in html_recent_uids:
             _add_violation("INV-16", f"missing_html_gamelog_drawer:{_m_uid_gl}")
     sz_undecided_10y, league_undecided_10y = count_ten_year_undecided_rows(ds.master_rows)
     withheld_implausible_numbers_count = len(getattr(ds, "withheld_anomalies", ()) or ())
@@ -1612,18 +1721,52 @@ def run_semantic_invariants(
             _ds_logs_by_gid[_gk_inv].append(_g_inv)
     _ds_orgs = getattr(ds, "organizations", ()) or ()
     _ds_resolver = _inv_build_resolver(_ds_orgs)
+    _env_content_digest = hashlib.sha256(
+        json.dumps(
+            [
+                str(e.get("envelope_id") or e.get("post_id") or e.get("explicit_game_id") or "")
+                for e in (*(getattr(ds, "content_envelopes", ()) or ()), *(getattr(ds, "social_posts", ()) or ()))
+                if isinstance(e, Mapping)
+            ],
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    _prior_hist_dossiers = (
+        (_prior_inv_memo.get("historical_game_dossiers") or {})
+        if isinstance(_prior_inv_memo, Mapping)
+        and _prior_inv_memo.get("env_content_digest") == _env_content_digest
+        else {}
+    )
+    _new_hist_dossiers: Dict[str, Dict[str, int]] = {}
     for _mr in _ds_matches:
         if str(_mr.get("status") or "").strip().upper() == "FINAL":
             _gid = str(_mr.get("game_id") or "").strip()
+            _m_sea = str(_mr.get("season") or "").strip()
             _kp = compute_match_key_players(_mr, _ds_logs_by_gid.get(_gid, ()), organizations=_ds_orgs, resolver=_ds_resolver)
             if _kp.get("home") or _kp.get("away"):
                 final_matches_with_key_players += 1
+            if _gid and _m_sea and _m_sea in _reusable_hist_seasons and _m_sea in _prior_hist_dossiers:
+                continue
             if _gid and hasattr(ds, "tool_get_game_dossier"):
                 _dossier = ds.tool_get_game_dossier({"game_id": _gid, "recipient_tier": "public"}, _inv_pub_auth)
                 if isinstance(_dossier, Mapping) and _dossier.get("found") is True:
                     game_dossiers_built += 1
-                    if _dossier.get("linked_content"):
+                    _has_lc = bool(_dossier.get("linked_content"))
+                    if _has_lc:
                         linked_content_games_count += 1
+                    if _m_sea and _m_sea != target_ss:
+                        _bucket_hd = _new_hist_dossiers.setdefault(_m_sea, {"built": 0, "linked": 0})
+                        _bucket_hd["built"] += 1
+                        if _has_lc:
+                            _bucket_hd["linked"] += 1
+    for _hsea in _reusable_hist_seasons:
+        _hd_c = _prior_hist_dossiers.get(_hsea)
+        if isinstance(_hd_c, Mapping):
+            _b_cnt = int(_hd_c.get("built") or 0)
+            _l_cnt = int(_hd_c.get("linked") or 0)
+            game_dossiers_built += _b_cnt
+            linked_content_games_count += _l_cnt
+            _new_hist_dossiers[_hsea] = {"built": _b_cnt, "linked": _l_cnt}
 
     # INV-17: Single-player physical combine metrics & internal_full chunks zero-byte public leak gate
     _inv17_public_tars: List[Path] = []
@@ -1872,11 +2015,19 @@ def run_semantic_invariants(
         r"<table\b[^>]*>.*?</table>|<section\b[^>]*class=\"[^\"]*\bstats\b[^\"]*\"[^>]*>.*?</section>",
         re.IGNORECASE | re.DOTALL,
     )
+    _has_combine_vals = bool(_combine_vals_by_uid)
     for _p_path in sorted((site_dir / "persons").glob("*.html")):
+        _rel_p_c = str(_p_path.relative_to(site_dir))
+        _memo_p_c = _memo_html_entries.get(_rel_p_c)
+        _p_stem_u = _p_path.stem.upper()
+        _has_uid_combine = _has_combine_vals and bool(_combine_vals_by_uid.get(_p_stem_u))
+        if _memo_p_c is not None and not _has_uid_combine and "has_combine_kw" in _memo_p_c:
+            if _memo_p_c.get("has_combine_kw"):
+                _add_violation("INV-17", f"public_html_combine_leak:{_p_path.name}")
+            continue
         _p_txt = _p_path.read_text(encoding="utf-8", errors="replace")
         if _combine_leak_re.search(_p_txt):
             _add_violation("INV-17", f"public_html_combine_leak:{_p_path.name}")
-        _p_stem_u = _p_path.stem.upper()
         _p_txt_non_stats: Optional[str] = None
         _pub_vals = _public_stat_vals_by_uid.get(_p_stem_u, ())
         for _cv in _combine_vals_by_uid.get(_p_stem_u, ()):
@@ -1932,7 +2083,7 @@ def run_semantic_invariants(
     for _p in ds.persons:
         if isinstance(_p, Mapping) and _p.get("person_uid"):
             _puid = str(_p["person_uid"]).strip()
-            _pd_pub = ds.tool_get_person_dossier({"person_uid": _puid, "sections": ["summary", "bio"]}, auth)
+            _pd_pub = _get_pub_dossier(_puid)
             if _pd_pub.get("combine_metrics"):
                 _add_violation("INV-17", f"mcp_public_combine_leak:{_puid}")
 
@@ -1967,6 +2118,12 @@ def run_semantic_invariants(
         _stem_l = _p_path.stem.lower()
         if _stem_l.startswith("pers-grass-") or _stem_l in {g.lower() for g in _grass_uids}:
             _add_violation("INV-18", f"grassroots_public_page:{_p_path.name}")
+        _rel_p_g = str(_p_path.relative_to(site_dir))
+        _memo_p_g = _memo_html_entries.get(_rel_p_g)
+        if _memo_p_g is not None and "has_grass_uid" in _memo_p_g:
+            if _memo_p_g.get("has_grass_uid"):
+                _add_violation("INV-18", f"grassroots_uid_in_public_html:{_p_path.name}")
+            continue
         _p_txt = _p_path.read_text(encoding="utf-8", errors="replace")
         if _grass_uid_text_re.search(_p_txt):
             _add_violation("INV-18", f"grassroots_uid_in_public_html:{_p_path.name}")
@@ -2065,7 +2222,7 @@ def run_semantic_invariants(
     for _p in ds.persons:
         if isinstance(_p, Mapping) and _p.get("person_uid"):
             _puid = str(_p["person_uid"]).strip()
-            _pd_rel = ds.tool_get_person_dossier({"person_uid": _puid, "sections": ["summary"]}, auth)
+            _pd_rel = _get_pub_dossier(_puid)
             for _rel in _pd_rel.get("relationships") or ():
                 if not isinstance(_rel, Mapping):
                     continue
@@ -2347,6 +2504,10 @@ def run_semantic_invariants(
             html_entries=_memo_html_entries,
             historical_season_digests=_hist_digests,
             release_id=_rel_id_inv,
+            extra_sections={
+                "env_content_digest": _env_content_digest,
+                "historical_game_dossiers": _new_hist_dossiers,
+            },
         )
     report: Dict[str, Any] = {
         "schema": INVARIANT_REPORT_SCHEMA,

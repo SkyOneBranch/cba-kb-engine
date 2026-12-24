@@ -268,7 +268,37 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         local_archive_viewer=local_archive_viewer, club_season_standings=_club_season_standings_early,
     )
     _cur_dirty_hashes: Dict[str, str] = {}
+    _cur_html_reuse_hashes: Dict[str, str] = {}
     _dirty_cache_reused_persons = 0
+    from .. import __version__ as _site_pkg_ver
+    from .incremental_card_html_reuse import (
+        build_site_entities_digest,
+        collect_reusable_person_html_with_stamp_refresh,
+        compute_person_html_content_hash,
+        load_prior_html_reuse_index,
+        save_html_reuse_index,
+    )
+
+    _prev_html_reuse_hashes = load_prior_html_reuse_index(_prev_dir_for_cache, current_engine_version=_site_pkg_ver)
+    _site_entities_digest = build_site_entities_digest(
+        persons=persons, clubs=organizations, local_archive_viewer=local_archive_viewer,
+        club_season_standings=_club_season_standings_early,
+    )
+    _club_active_roster_digests: Dict[str, str] = {}
+    if isinstance(_effective_roster_ledger, Sequence):
+        _rl_by_oid: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+        for _rl_e in _effective_roster_ledger:
+            if isinstance(_rl_e, Mapping) and str(_rl_e.get("season") or "").strip() == target_season:
+                _rl_oid = str(_rl_e.get("organization_id") or "").strip().upper()
+                _rl_uid = str(_rl_e.get("person_uid") or "").strip()
+                _rl_st = str(_rl_e.get("status") or "").strip().upper()
+                if _rl_oid and _rl_uid:
+                    _rl_by_oid[_rl_oid].append((_rl_uid, _rl_st))
+        for _rl_oid, _rl_items in _rl_by_oid.items():
+            _rl_items.sort()
+            _club_active_roster_digests[_rl_oid] = hashlib.sha256(
+                json.dumps(_rl_items, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
     _bio_by_uid: Dict[str, Mapping[str, Any]] = {}
     if isinstance(bio_profiles, Mapping):
         _profs_raw = bio_profiles.get("profiles") if isinstance(bio_profiles.get("profiles"), (list, dict)) else bio_profiles
@@ -376,6 +406,16 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 site_display_digest=_site_display_digest, card_markdown=str(pcard.get("markdown") or ""),
                 card_citations=pcard.get("citations"), availability_status=_p_avail, annotated_injury_events=_p_inj,
                 person_notices=notices_by_person.get(_built_uid, ()),
+            )
+            _p_rec_b = registry_by_uid.get(_built_uid)
+            _p_oid_b = str((_p_rec_b or {}).get("primary_organization_id") or (_p_rec_b or {}).get("organization_id") or "").strip().upper()
+            _cur_html_reuse_hashes[_built_uid] = compute_person_html_content_hash(
+                _built_uid, person_record=_p_rec_b, bio_profile=_bio_rec,
+                prebuckets=_prebuckets, target_season=target_season,
+                site_entities_digest=_site_entities_digest, card_markdown=str(pcard.get("markdown") or ""),
+                card_citations=pcard.get("citations"), availability_status=_p_avail, annotated_injury_events=_p_inj,
+                person_notices=notices_by_person.get(_built_uid, ()),
+                active_club_roster_digest=_club_active_roster_digests.get(_p_oid_b, ""),
             )
         all_person_cards.append(pcard)
 
@@ -616,19 +656,33 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
             build_multi_club_public_site,
         )
         _reusable_html = collect_reusable_person_html(_cur_dirty_hashes, _prev_dirty_hashes, _prev_dir_for_cache)
-        _sb_extra = {"reusable_person_html": _reusable_html} if (_reusable_html and site_builder is build_multi_club_public_site) else {}
-        site_receipt = site_builder(
-            club_entries=club_entries,
-            person_cards=all_person_cards,
-            output_dir=public_site_root,
-            site_title="CBA-KB 公开百科门户",
+        _stamp_reusable_html = collect_reusable_person_html_with_stamp_refresh(
+            _cur_html_reuse_hashes,
+            _prev_html_reuse_hashes,
+            _prev_dir_for_cache,
             observed_until=observed_until,
-            story_records=stories,
+            staging_dir=staging,
             freshness_notice=_freshness_summary["notice_zh"],
-            local_archive_viewer=local_archive_viewer,
-            evidence_search_dirs=_ev_search_dirs,
-            **_sb_extra,
         )
+        if _stamp_reusable_html:
+            _reusable_html = {**_stamp_reusable_html, **_reusable_html}
+        _sb_extra = {"reusable_person_html": _reusable_html} if (_reusable_html and site_builder is build_multi_club_public_site) else {}
+        try:
+            site_receipt = site_builder(
+                club_entries=club_entries,
+                person_cards=all_person_cards,
+                output_dir=public_site_root,
+                site_title="CBA-KB 公开百科门户",
+                observed_until=observed_until,
+                story_records=stories,
+                freshness_notice=_freshness_summary["notice_zh"],
+                local_archive_viewer=local_archive_viewer,
+                evidence_search_dirs=_ev_search_dirs,
+                **_sb_extra,
+            )
+        finally:
+            shutil.rmtree(staging / ".html_reuse_cache", ignore_errors=True)
+        save_html_reuse_index(out, engine_version=_site_pkg_ver, content_hashes=_cur_html_reuse_hashes)
         _dirty_cache_reused_persons = int(site_receipt.get("reused_person_count") or 0)
         broken_links_total += int(site_receipt.get("broken_internal_links") or 0)
     pages, actual_broken = site_pages(public_site_root)
