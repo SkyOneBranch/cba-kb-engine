@@ -587,7 +587,7 @@ def enrich_game_with_stage61_context(
         nv_list.sort(key=lambda s: -int(s.get("weight") or 0) if isinstance(s, Mapping) else 0)
         game_row["news_value_signals"] = nv_list
         if boost > 0:
-            game_row["news_value_score"] = int(game_row.get("news_value_score") or 0) + boost
+            game_row["news_value_score"] = min(100, int(game_row.get("news_value_score") or 0) + boost)
     if adv_afus or redist_afus:
         existing = list(game_row.get("atomic_fact_units") or [])
         seen = {(u.get("entity_id"), u.get("metric_family"), u.get("game_id")) for u in existing if isinstance(u, Mapping)}

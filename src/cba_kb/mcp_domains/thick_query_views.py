@@ -530,6 +530,7 @@ def compute_daily_slate(
             home_name=home_disp_name or h_oid, away_name=away_disp_name or a_oid,
             visible_matches=visible_matches, visible_logs=visible_logs, visible_season_stats=visible_season_stats, tier=tier,
         )
+        game_row["news_value_signals"] = list(game_row.get("news_value_signals") or [])[:3]
         all_afus.extend(game_row["atomic_fact_units"])
         games_out.append(game_row)
 
