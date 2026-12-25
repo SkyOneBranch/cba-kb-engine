@@ -156,6 +156,7 @@ def _build_refresh_output(
     local_archive_viewer: bool = True,
     counter_baselines: Optional[Mapping[str, int]] = None,
     enforce_production_floors: bool = False,
+    force_rebuild: bool = False,
 ) -> tuple[dict, list, dict]:
     _t_refresh_start = time.monotonic()
     _t_stage_mark = _t_refresh_start
@@ -168,7 +169,7 @@ def _build_refresh_output(
         source, history, previous, revocations, deletions, contract_admission
     )
     has_upstream_freshness, operational_freshness_digest = _compute_operational_freshness_digest(source)
-    if _can_short_circuit_noop(
+    if not force_rebuild and _can_short_circuit_noop(
         previous,
         source,
         history,

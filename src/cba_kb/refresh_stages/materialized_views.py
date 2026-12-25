@@ -25,7 +25,7 @@ from ..mcp_domains.tier_guardrails import _sanitize_value_for_tier, standings_vi
 
 MATERIALIZED_VIEWS_FILENAME = "materialized_analytics_v1.json"
 MATERIALIZED_VIEWS_SCHEMA = "cba-kb.materialized-analytics.v1"
-MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.3-post1"
+MATERIALIZED_VIEWS_IMPL_VERSION = "v2.9.4"
 
 _MATERIALIZED_PUBLIC_URS = frozenset({"PUBLIC_QUOTE_ALLOWED", "PUBLIC_ALLOWED"})
 _MATERIALIZED_BLOCKED_EPISTEMIC = frozenset({
@@ -113,6 +113,7 @@ _FINGERPRINT_EXACT_NAMES = frozenset({
     "canonical_facts.json",
     "operational_checkpoint.json",
     "coverage_ledger.json",
+    "changes_ledger.json",
     "source_health.json",
     "quarantined_games.jsonl",
     "quarantined_games.json",
@@ -209,6 +210,15 @@ def compute_materialized_views_fingerprint(staging_dir: Path) -> str:
                     cov_obj = json.loads(raw.decode("utf-8"))
                     if isinstance(cov_obj, Mapping):
                         raw = canonical_json_bytes({k: cov_obj.get(k) for k in _COVERAGE_LEDGER_SEMANTIC_KEYS})
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    pass
+            elif fname_low == "changes_ledger.json":
+                try:
+                    cl_obj = json.loads(raw.decode("utf-8"))
+                    if isinstance(cl_obj, Mapping):
+                        raw = canonical_json_bytes({
+                            "stat_corrections_by_game_id": cl_obj.get("stat_corrections_by_game_id") or {},
+                        })
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     pass
             h.update(hashlib.sha256(raw).hexdigest().encode("ascii"))
@@ -407,117 +417,156 @@ def build_materialized_analytics(
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             prev_mat_doc = None
 
-    def _compute_club_fp(oid_c: str) -> str:
-        c_matches = [
-            m for m in (ds.match_results or ())
-            if isinstance(m, Mapping)
-            and (str(m.get("home_org_id") or "").strip().upper() == oid_c or str(m.get("away_org_id") or "").strip().upper() == oid_c)
-        ]
-        c_logs = [
-            g for g in (ds.game_logs or ())
-            if isinstance(g, Mapping)
-            and str(g.get("organization_id") or g.get("team_id") or "").strip().upper() == oid_c
-        ]
-        c_stats = [
-            s for s in (ds.season_stats or ())
-            if isinstance(s, Mapping)
-            and str(s.get("organization_id") or s.get("team_id") or "").strip().upper() == oid_c
-        ]
-        c_roster = [
-            r for r in (ds.roster_ledger or ())
-            if isinstance(r, Mapping)
-            and str(r.get("organization_id") or "").strip().upper() == oid_c
-        ]
-        c_inj = [
-            e for e in (getattr(ds, "injury_availability_events", ()) or ())
-            if isinstance(e, Mapping)
-            and str(e.get("organization_id") or "").strip().upper() == oid_c
-        ]
-        c_rce = [
-            e for e in (getattr(ds, "roster_change_events", ()) or ())
-            if isinstance(e, Mapping)
-            and str(e.get("organization_id") or "").strip().upper() == oid_c
-        ]
-        c_st = [
-            sr for (o_k, _), sr in sorted(standings_by_org_season.items())
-            if o_k == oid_c
-        ]
-        c_payload = {
+    _b_matches: Dict[str, List[Mapping[str, Any]]] = {}
+    for _m in ds.match_results or ():
+        if type(_m) is dict or isinstance(_m, Mapping):
+            _ho = str(_m.get("home_org_id") or "").strip().upper()
+            _ao = str(_m.get("away_org_id") or "").strip().upper()
+            if _ho:
+                _b_matches.setdefault(_ho, []).append(_m)
+            if _ao and _ao != _ho:
+                _b_matches.setdefault(_ao, []).append(_m)
+    _b_logs: Dict[str, List[Mapping[str, Any]]] = {}
+    for _g in ds.game_logs or ():
+        if type(_g) is dict or isinstance(_g, Mapping):
+            _go = str(_g.get("organization_id") or _g.get("team_id") or "").strip().upper()
+            if _go:
+                _b_logs.setdefault(_go, []).append(_g)
+    _b_stats: Dict[str, List[Mapping[str, Any]]] = {}
+    for _s in ds.season_stats or ():
+        if type(_s) is dict or isinstance(_s, Mapping):
+            _so = str(_s.get("organization_id") or _s.get("team_id") or "").strip().upper()
+            if _so:
+                _b_stats.setdefault(_so, []).append(_s)
+    _b_roster: Dict[str, List[Mapping[str, Any]]] = {}
+    for _r in ds.roster_ledger or ():
+        if type(_r) is dict or isinstance(_r, Mapping):
+            _ro = str(_r.get("organization_id") or "").strip().upper()
+            if _ro:
+                _b_roster.setdefault(_ro, []).append(_r)
+    _b_inj: Dict[str, List[Mapping[str, Any]]] = {}
+    for _e in getattr(ds, "injury_availability_events", ()) or ():
+        if type(_e) is dict or isinstance(_e, Mapping):
+            _eo = str(_e.get("organization_id") or "").strip().upper()
+            if _eo:
+                _b_inj.setdefault(_eo, []).append(_e)
+    _b_rce: Dict[str, List[Mapping[str, Any]]] = {}
+    for _e in getattr(ds, "roster_change_events", ()) or ():
+        if type(_e) is dict or isinstance(_e, Mapping):
+            _eo = str(_e.get("organization_id") or "").strip().upper()
+            if _eo:
+                _b_rce.setdefault(_eo, []).append(_e)
+    from ..game_stats import build_team_org_resolver as _mv_build_res, resolve_team_org_id as _mv_res_oid
+    from ..mcp_domains.rulesets_and_slo import build_active_rulesets_summary as _mv_active_rs
+
+    _mv_res = _mv_build_res(getattr(ds, "organizations", ()) or ())
+    _b_st: Dict[str, List[Mapping[str, Any]]] = {}
+    for _sr in getattr(ds, "club_season_standings", ()) or ():
+        if type(_sr) is dict or isinstance(_sr, Mapping):
+            _so_k = str(_sr.get("organization_id") or "").strip().upper()
+            if not _so_k:
+                _so_k = str(_mv_res_oid(_sr.get("organization_id"), _sr.get("club"), _sr.get("team_name"), resolver=_mv_res) or "").strip().upper()
+            if _so_k:
+                _b_st.setdefault(_so_k, []).append(_sr)
+    _b_master: Dict[str, List[Mapping[str, Any]]] = {}
+    for _mr_r in getattr(ds, "master_rows", ()) or ():
+        if type(_mr_r) is dict or isinstance(_mr_r, Mapping):
+            _mo_k = str(_mr_r.get("organization_id") or "").strip().upper()
+            if not _mo_k:
+                _mo_k = str(_mv_res_oid(_mr_r.get("organization_id"), _mr_r.get("club") or _mr_r.get("club_official"), _mr_r.get("team_name"), resolver=_mv_res) or "").strip().upper()
+            if _mo_k:
+                _b_master.setdefault(_mo_k, []).append(_mr_r)
+    _b_foreign: Dict[str, List[Mapping[str, Any]]] = {}
+    for _fr_r in getattr(ds, "foreign_rows", ()) or ():
+        if type(_fr_r) is dict or isinstance(_fr_r, Mapping):
+            _fo_k = str(_fr_r.get("organization_id") or "").strip().upper()
+            if not _fo_k:
+                _fo_k = str(_mv_res_oid(_fr_r.get("organization_id"), _fr_r.get("club") or _fr_r.get("club_official"), _fr_r.get("team_name"), resolver=_mv_res) or "").strip().upper()
+            if _fo_k:
+                _b_foreign.setdefault(_fo_k, []).append(_fr_r)
+    _b_reg_slices: Dict[str, List[Mapping[str, Any]]] = {}
+    for _rs_r in getattr(ds, "registration_time_slices", ()) or ():
+        if type(_rs_r) is dict or isinstance(_rs_r, Mapping):
+            _rso_k = str(_rs_r.get("organization_id") or "").strip().upper()
+            if not _rso_k:
+                _rso_k = str(_mv_res_oid(_rs_r.get("organization_id"), _rs_r.get("club") or _rs_r.get("club_official"), _rs_r.get("team_name"), resolver=_mv_res) or "").strip().upper()
+            if _rso_k:
+                _b_reg_slices.setdefault(_rso_k, []).append(_rs_r)
+
+    def _compute_club_fp_pair(oid_c: str) -> Tuple[str, str]:
+        static_payload = {
             "impl": MATERIALIZED_VIEWS_IMPL_VERSION,
             "oid": oid_c,
             "target_season": target_season,
-            "observed_until": observed_until,
             "org": ds.by_org_id.get(oid_c) if isinstance(ds.by_org_id, Mapping) else None,
-            "matches": c_matches,
-            "logs": c_logs,
-            "stats": c_stats,
-            "roster": c_roster,
-            "inj": c_inj,
-            "rce": c_rce,
-            "standings": c_st,
+            "matches": _b_matches.get(oid_c, ()),
+            "logs": _b_logs.get(oid_c, ()),
+            "stats": _b_stats.get(oid_c, ()),
+            "roster": _b_roster.get(oid_c, ()),
+            "master": _b_master.get(oid_c, ()),
+            "foreign": _b_foreign.get(oid_c, ()),
+            "reg_slices": _b_reg_slices.get(oid_c, ()),
+            "inj": _b_inj.get(oid_c, ()),
+            "rce": _b_rce.get(oid_c, ()),
+            "standings": _b_st.get(oid_c, ()),
         }
-        return hashlib.sha256(canonical_json_bytes(c_payload)).hexdigest()
+        static_fp = hashlib.sha256(canonical_json_bytes(static_payload)).hexdigest()
+        full_fp = hashlib.sha256(f"{static_fp}|obs:{observed_until}".encode("utf-8")).hexdigest()
+        return full_fp, static_fp
 
     club_fingerprints: Dict[str, str] = {}
+    club_fingerprints_static: Dict[str, str] = {}
+    daily_slate_fingerprints: Dict[str, str] = {}
+    game_dossier_fingerprints: Dict[str, str] = {}
     reused_clubs = 0
     prev_club_fps = prev_mat_doc.get("club_fingerprints", {}) if isinstance(prev_mat_doc, Mapping) else {}
+    prev_club_fps_static = prev_mat_doc.get("club_fingerprints_static", {}) if isinstance(prev_mat_doc, Mapping) else {}
     prev_tp_map = prev_mat_doc.get("team_profile", {}) if isinstance(prev_mat_doc, Mapping) else {}
     prev_pf_map = prev_mat_doc.get("player_form", {}) if isinstance(prev_mat_doc, Mapping) else {}
     prev_tl_map = prev_mat_doc.get("team_leaders", {}) if isinstance(prev_mat_doc, Mapping) else {}
+    prev_slate_map = prev_mat_doc.get("daily_slate", {}) if isinstance(prev_mat_doc, Mapping) else {}
+    prev_slate_fps = prev_mat_doc.get("daily_slate_fingerprints", {}) if isinstance(prev_mat_doc, Mapping) else {}
+    prev_gd_map = prev_mat_doc.get("game_dossier", {}) if isinstance(prev_mat_doc, Mapping) else {}
+    prev_gd_fps = prev_mat_doc.get("game_dossier_fingerprints", {}) if isinstance(prev_mat_doc, Mapping) else {}
+    prev_obs_d = str(prev_mat_doc.get("observed_until") or "").strip()[:10] if isinstance(prev_mat_doc, Mapping) else ""
+
+    _cl_doc = getattr(ds, "changes_ledger", None)
+    _stat_corrections_by_gid = (
+        _cl_doc.get("stat_corrections_by_game_id")
+        if isinstance(_cl_doc, Mapping) and isinstance(_cl_doc.get("stat_corrections_by_game_id"), Mapping)
+        else {}
+    )
+    _env_digest = hashlib.sha256(
+        canonical_json_bytes({
+            "ce": getattr(ds, "content_envelopes", ()) or (),
+            "sp": getattr(ds, "social_posts", ()) or (),
+            "na": getattr(ds, "news_articles", ()) or (),
+        })
+    ).hexdigest()
 
     team_profiles: Dict[str, Any] = {}
     player_forms: Dict[str, Any] = {}
     team_leaders: Dict[str, Any] = {}
 
     season_variants: List[Optional[str]] = [target_season, None] if target_season else [None]
-    for oid in club_oids:
-        cfp = _compute_club_fp(oid)
-        club_fingerprints[oid] = cfp
-        can_reuse_club = (
-            isinstance(prev_club_fps, Mapping)
-            and prev_club_fps.get(oid) == cfp
-            and all(f"{oid}|{s_val or ''}" in prev_tp_map and f"{oid}|{s_val or ''}" in prev_pf_map for s_val in season_variants)
-            and (not target_season or f"{oid}|{target_season}" in prev_tl_map)
-        )
-        if can_reuse_club:
-            for s_val in season_variants:
-                k = f"{oid}|{s_val or ''}"
-                team_profiles[k] = prev_tp_map[k]
-                player_forms[k] = prev_pf_map[k]
-            if target_season:
-                team_leaders[f"{oid}|{target_season}"] = prev_tl_map[f"{oid}|{target_season}"]
-            reused_clubs += 1
-            continue
-        for s_val in season_variants:
-            k = f"{oid}|{s_val or ''}"
-            tp = ds.tool_get_team_profile({"club": oid, **({"season": s_val} if s_val else {})}, pub_auth)
-            team_profiles[k] = _sanitize_value_for_tier(tp, "public")
-            pf = ds.tool_get_player_form({"club": oid, **({"season": s_val} if s_val else {})}, pub_auth)
-            player_forms[k] = _sanitize_value_for_tier(pf, "public")
-        if target_season:
-            tl = compute_team_leaders(
-                ds,
-                club=oid,
-                season=target_season,
-                sort_by="minutes",
-                min_games=None,
-                active_roster_only=True,
-                limit=None,
-                as_of=None,
-                as_of_game=None,
-                tier="public",
-                bypass_materialized=True,
-                _unbounded_materialization=True,
-            )
-            team_leaders[f"{oid}|{target_season}"] = _sanitize_value_for_tier(tl, "public")
+    daily_slates: Dict[str, Any] = {}
+    dossier_gids: List[str] = []
+    game_dossiers: Dict[str, Any] = {}
+    seen_dgids: set[str] = set()
 
     # Precompute daily_slate for observed_until +/- 3 calendar days (all 7 days incl. empty days)
     # plus up to max_slate_dates latest distinct game dates (deterministic fallback if observed_until invalid).
-    all_dates = sorted({
-        _d.isoformat()
-        for m in (ds.match_results or ())
-        if isinstance(m, Mapping) and (_d := _parse_iso_ymd_opt(m.get("game_date"))) is not None
-    })
+    _matches_by_date: Dict[str, List[Mapping[str, Any]]] = {}
+    _matches_by_gid: Dict[str, Mapping[str, Any]] = {}
+    for _m_idx in ds.match_results or ():
+        if type(_m_idx) is dict or isinstance(_m_idx, Mapping):
+            _d_m = _parse_iso_ymd_opt(_m_idx.get("game_date"))
+            if _d_m is not None:
+                _matches_by_date.setdefault(_d_m.isoformat(), []).append(_m_idx)
+            _g_m = str(_m_idx.get("game_id") or "").strip()
+            if _g_m:
+                _matches_by_gid[_g_m] = _m_idx
+    all_dates = sorted(_matches_by_date.keys())
     obs_d = _parse_iso_ymd_opt(observed_until)
     if obs_d is None and all_dates:
         obs_d = _parse_iso_ymd_opt(all_dates[-1])
@@ -532,36 +581,211 @@ def build_materialized_analytics(
             slate_dates.append((obs_d + _timedelta(days=delta)).isoformat())
     slate_dates = sorted(set(slate_dates))
 
-    daily_slates: Dict[str, Any] = {}
-    dossier_gids: List[str] = []
-    seen_dgids: set[str] = set()
-    for d in slate_dates:
-        sl = compute_daily_slate(
-            ds,
-            active_on_date=d,
-            club=None,
-            season=None,
-            tier="public",
-            standings_by_org_season=standings_by_org_season,
-            bypass_materialized=True,
-        )
-        daily_slates[d] = _sanitize_value_for_tier(sl, "public")
-        for g_item in (sl.get("games") or ()):
-            if isinstance(g_item, Mapping):
-                gid_s = str(g_item.get("game_id") or "").strip()
-                if gid_s and gid_s not in seen_dgids:
-                    seen_dgids.add(gid_s)
-                    dossier_gids.append(gid_s)
+    _wl_by_season: Dict[str, Dict[str, List[int]]] = {}
+    _distinct_seasons: set[str] = set()
+    for _mr_g in ds.match_results or ():
+        if type(_mr_g) is not dict and not isinstance(_mr_g, Mapping):
+            continue
+        _ms_g = str(_mr_g.get("season") or "").strip()
+        if _ms_g:
+            _distinct_seasons.add(_ms_g)
+        if str(_mr_g.get("status") or "").strip().upper() != "FINAL":
+            continue
+        _hs_g, _as_g = _mr_g.get("home_score"), _mr_g.get("away_score")
+        if not isinstance(_hs_g, (int, float)) or not isinstance(_as_g, (int, float)):
+            continue
+        _hi, _ai = int(_hs_g), int(_as_g)
+        if _hi != _ai:
+            _h_o = _mv_res_oid(_mr_g.get("home_org_id"), _mr_g.get("home_team"), _mr_g.get("home_team_name"), resolver=_mv_res)
+            _a_o = _mv_res_oid(_mr_g.get("away_org_id"), _mr_g.get("away_team"), _mr_g.get("away_team_name"), resolver=_mv_res)
+            _swl = _wl_by_season.setdefault(_ms_g, {})
+            if _h_o:
+                _swl.setdefault(_h_o, [0, 0])[0 if _hi > _ai else 1] += 1
+            if _a_o:
+                _swl.setdefault(_a_o, [0, 0])[0 if _ai > _hi else 1] += 1
+    _above_500_by_season = {
+        _s_k: sorted(_o_k for _o_k, (_w, _l) in _swl.items() if (_w + _l) > 0 and _w / (_w + _l) >= 0.5)
+        for _s_k, _swl in sorted(_wl_by_season.items())
+    }
+    _persons_meta_fp = hashlib.sha256(canonical_json_bytes(list(ds.persons or ()))).hexdigest()
+    _active_rulesets_by_season = {
+        _s_k: _mv_active_rs(getattr(ds, "rulesets", ()) or (), _s_k, fallback_observed_until=observed_until)
+        for _s_k in sorted(_distinct_seasons)
+    }
+    _quarantined_fp = hashlib.sha256(canonical_json_bytes(getattr(ds, "quarantined_games", ()) or ())).hexdigest()
+    _global_sched_fp = hashlib.sha256(
+        canonical_json_bytes({
+            "a500": _above_500_by_season,
+            "pm": _persons_meta_fp,
+            "rs": _active_rulesets_by_season,
+            "qg": _quarantined_fp,
+        })
+    ).hexdigest()
 
-    game_dossiers: Dict[str, Any] = {}
-    for gid_s in dossier_gids:
-        gd_res = ds.tool_get_game_dossier({"game_id": gid_s, "bypass_materialized": True}, pub_auth)
-        gd_san = _sanitize_value_for_tier(gd_res, "public")
-        if isinstance(gd_san, dict) and isinstance(gd_san.get("linked_content"), list):
-            gd_san["linked_content"] = [
-                it for it in gd_san["linked_content"] if _is_public_materialized_envelope(it)
-            ]
-        game_dossiers[gid_s] = gd_san
+    ds._mat_form_cache = {}
+    try:
+        for oid in club_oids:
+            cfp, cfp_static = _compute_club_fp_pair(oid)
+            club_fingerprints[oid] = cfp
+            club_fingerprints_static[oid] = cfp_static
+            can_reuse_club = (
+                isinstance(prev_club_fps, Mapping)
+                and prev_club_fps.get(oid) == cfp
+                and all(f"{oid}|{s_val or ''}" in prev_tp_map and f"{oid}|{s_val or ''}" in prev_pf_map for s_val in season_variants)
+                and (not target_season or f"{oid}|{target_season}" in prev_tl_map)
+            )
+            if can_reuse_club:
+                for s_val in season_variants:
+                    k = f"{oid}|{s_val or ''}"
+                    team_profiles[k] = prev_tp_map[k]
+                    player_forms[k] = prev_pf_map[k]
+                if target_season:
+                    team_leaders[f"{oid}|{target_season}"] = prev_tl_map[f"{oid}|{target_season}"]
+                reused_clubs += 1
+                continue
+            for s_val in season_variants:
+                k = f"{oid}|{s_val or ''}"
+                tp = ds.tool_get_team_profile({"club": oid, **({"season": s_val} if s_val else {})}, pub_auth)
+                team_profiles[k] = _sanitize_value_for_tier(tp, "public")
+                pf = ds.tool_get_player_form({"club": oid, **({"season": s_val} if s_val else {})}, pub_auth)
+                player_forms[k] = _sanitize_value_for_tier(pf, "public")
+            if target_season:
+                if (
+                    isinstance(prev_club_fps_static, Mapping)
+                    and prev_club_fps_static.get(oid) == cfp_static
+                    and f"{oid}|{target_season}" in prev_tl_map
+                ):
+                    team_leaders[f"{oid}|{target_season}"] = prev_tl_map[f"{oid}|{target_season}"]
+                else:
+                    tl = compute_team_leaders(
+                        ds,
+                        club=oid,
+                        season=target_season,
+                        sort_by="minutes",
+                        min_games=None,
+                        active_roster_only=True,
+                        limit=None,
+                        as_of=None,
+                        as_of_game=None,
+                        tier="public",
+                        bypass_materialized=True,
+                        _unbounded_materialization=True,
+                    )
+                    team_leaders[f"{oid}|{target_season}"] = _sanitize_value_for_tier(tl, "public")
+
+        for d in slate_dates:
+            d_matches = _matches_by_date.get(d, ())
+            d_all_final = bool(d_matches) and all(str(m.get("status") or "").strip().upper() == "FINAL" for m in d_matches)
+            d_clubs = sorted({
+                o
+                for m in d_matches
+                for o in (str(m.get("home_org_id") or "").strip().upper(), str(m.get("away_org_id") or "").strip().upper())
+                if o
+            })
+            d_corr = {
+                str(m.get("game_id") or "").strip(): _stat_corrections_by_gid.get(str(m.get("game_id") or "").strip())
+                for m in d_matches
+                if str(m.get("game_id") or "").strip()
+            }
+            d_all_scheduled = bool(d_matches) and all(str(m.get("status") or "").strip().upper() != "FINAL" for m in d_matches)
+            d_fp = hashlib.sha256(
+                canonical_json_bytes({
+                    "impl": MATERIALIZED_VIEWS_IMPL_VERSION,
+                    "d": d,
+                    "matches": d_matches,
+                    "club_fps": {o: club_fingerprints_static.get(o) for o in d_clubs},
+                    "corr": d_corr,
+                    "env": _env_digest,
+                    "gs": _global_sched_fp,
+                    "wl_all": _wl_by_season if any(not _b_st.get(o) for o in d_clubs) else None,
+                })
+            ).hexdigest()
+            daily_slate_fingerprints[d] = d_fp
+            d_can_reuse = bool(
+                prev_obs_d
+                and observed_until
+                and (
+                    (d < min(observed_until, prev_obs_d) and d_all_final)
+                    or (d > max(observed_until, prev_obs_d) and d_all_scheduled)
+                )
+            )
+            if (
+                d_can_reuse
+                and isinstance(prev_slate_fps, Mapping)
+                and prev_slate_fps.get(d) == d_fp
+                and isinstance(prev_slate_map.get(d), Mapping)
+            ):
+                sl = prev_slate_map[d]
+            else:
+                sl = _sanitize_value_for_tier(
+                    compute_daily_slate(
+                        ds,
+                        active_on_date=d,
+                        club=None,
+                        season=None,
+                        tier="public",
+                        standings_by_org_season=standings_by_org_season,
+                        bypass_materialized=True,
+                    ),
+                    "public",
+                )
+            daily_slates[d] = sl
+            for g_item in (sl.get("games") or ()):
+                if isinstance(g_item, Mapping):
+                    gid_s = str(g_item.get("game_id") or "").strip()
+                    if gid_s and gid_s not in seen_dgids:
+                        seen_dgids.add(gid_s)
+                        dossier_gids.append(gid_s)
+
+        for gid_s in dossier_gids:
+            m_row = _matches_by_gid.get(gid_s)
+            g_all_final = isinstance(m_row, Mapping) and str(m_row.get("status") or "").strip().upper() == "FINAL"
+            g_clubs = sorted({
+                o
+                for o in (
+                    str((m_row or {}).get("home_org_id") or "").strip().upper(),
+                    str((m_row or {}).get("away_org_id") or "").strip().upper(),
+                )
+                if o
+            })
+            g_date_s = str((m_row or {}).get("game_date") or "").strip()[:10]
+            g_is_future_sched = bool(
+                isinstance(m_row, Mapping)
+                and not g_all_final
+                and prev_obs_d
+                and observed_until
+                and g_date_s > max(observed_until, prev_obs_d)
+            )
+            g_fp = hashlib.sha256(
+                canonical_json_bytes({
+                    "impl": MATERIALIZED_VIEWS_IMPL_VERSION,
+                    "gid": gid_s,
+                    "match": m_row,
+                    "club_fps": {o: club_fingerprints_static.get(o) for o in g_clubs},
+                    "corr": _stat_corrections_by_gid.get(gid_s),
+                    "env": _env_digest,
+                    "gs": _global_sched_fp,
+                    "wl_all": _wl_by_season if any(not _b_st.get(o) for o in g_clubs) else None,
+                })
+            ).hexdigest()
+            game_dossier_fingerprints[gid_s] = g_fp
+            if (
+                (g_all_final or g_is_future_sched)
+                and isinstance(prev_gd_fps, Mapping)
+                and prev_gd_fps.get(gid_s) == g_fp
+                and isinstance(prev_gd_map.get(gid_s), Mapping)
+            ):
+                gd_san = dict(prev_gd_map[gid_s])
+            else:
+                gd_res = ds.tool_get_game_dossier({"game_id": gid_s, "bypass_materialized": True}, pub_auth)
+                gd_san = _sanitize_value_for_tier(gd_res, "public")
+            if isinstance(gd_san, dict) and isinstance(gd_san.get("linked_content"), list):
+                gd_san["linked_content"] = [
+                    it for it in gd_san["linked_content"] if _is_public_materialized_envelope(it)
+                ]
+            game_dossiers[gid_s] = gd_san
+    finally:
+        ds._mat_form_cache = None
 
     payload: Dict[str, Any] = {
         "schema": MATERIALIZED_VIEWS_SCHEMA,
@@ -570,6 +794,9 @@ def build_materialized_analytics(
         "fingerprint": fp,
         "input_fingerprint": fp,
         "club_fingerprints": club_fingerprints,
+        "club_fingerprints_static": club_fingerprints_static,
+        "daily_slate_fingerprints": daily_slate_fingerprints,
+        "game_dossier_fingerprints": game_dossier_fingerprints,
         "target_season": target_season,
         "observed_until": observed_until,
         "team_profile": team_profiles,
@@ -596,6 +823,7 @@ def build_materialized_analytics(
 
 INCREMENTAL_REFRESH_SLO_CEILING_SECONDS = 240
 INCREMENTAL_REFRESH_TARGET_SECONDS = 180
+_CLASSIFY_MV_CACHE: Dict[Tuple[str, int, int], bool] = {}
 
 
 def classify_refresh_kind(
@@ -609,20 +837,6 @@ def classify_refresh_kind(
     cur_eng = current_engine_version if isinstance(current_engine_version, str) else str(current_engine_version)
     is_same_ver = False
     if prev_dir is not None and prev_dir.is_dir():
-        mv_ok = False
-        prev_mat_p = prev_dir / "staging" / MATERIALIZED_VIEWS_FILENAME
-        if prev_mat_p.is_file() and not prev_mat_p.is_symlink():
-            try:
-                pm_doc = json.loads(prev_mat_p.read_text(encoding="utf-8"))
-                mv_ok = (
-                    isinstance(pm_doc, Mapping)
-                    and isinstance(pm_doc.get("schema"), str)
-                    and pm_doc.get("schema") == MATERIALIZED_VIEWS_SCHEMA
-                    and isinstance(pm_doc.get("impl_version"), str)
-                    and pm_doc.get("impl_version") == MATERIALIZED_VIEWS_IMPL_VERSION
-                )
-            except (OSError, ValueError):
-                mv_ok = False
         prev_eng_ver: Optional[str] = None
         rec_mv_ok = False
         prev_rec_p = prev_dir / "refresh_receipt.json"
@@ -638,8 +852,29 @@ def classify_refresh_kind(
             except (OSError, ValueError):
                 prev_eng_ver = None
                 rec_mv_ok = False
-        if mv_ok and rec_mv_ok and prev_eng_ver is not None and prev_eng_ver == cur_eng:
-            is_same_ver = True
+        if rec_mv_ok and prev_eng_ver is not None and prev_eng_ver == cur_eng:
+            prev_mat_p = prev_dir / "staging" / MATERIALIZED_VIEWS_FILENAME
+            if prev_mat_p.is_file() and not prev_mat_p.is_symlink():
+                try:
+                    st = prev_mat_p.stat()
+                    ckey = (str(prev_mat_p.resolve()), st.st_mtime_ns, st.st_size)
+                    mv_ok = _CLASSIFY_MV_CACHE.get(ckey)
+                    if mv_ok is None:
+                        pm_doc = json.loads(prev_mat_p.read_text(encoding="utf-8"))
+                        mv_ok = (
+                            isinstance(pm_doc, Mapping)
+                            and isinstance(pm_doc.get("schema"), str)
+                            and pm_doc.get("schema") == MATERIALIZED_VIEWS_SCHEMA
+                            and isinstance(pm_doc.get("impl_version"), str)
+                            and pm_doc.get("impl_version") == MATERIALIZED_VIEWS_IMPL_VERSION
+                        )
+                        if len(_CLASSIFY_MV_CACHE) > 64:
+                            _CLASSIFY_MV_CACHE.clear()
+                        _CLASSIFY_MV_CACHE[ckey] = mv_ok
+                except (OSError, ValueError):
+                    mv_ok = False
+                if mv_ok:
+                    is_same_ver = True
     kind = "incremental_same_version" if is_same_ver else "cold_or_cross_version"
     slo_met = bool(int(total_ms) <= int(slo_ceiling_seconds) * 1000) if is_same_ver else None
     return {

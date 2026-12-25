@@ -1930,6 +1930,8 @@ def build_changes_ledger(
     prior_event_revs: Dict[str, Dict[str, str]] = {}
     prior_stat_hashes: Dict[str, str] = {}
     prior_matches_by_gid: Dict[str, Mapping[str, Any]] = {}
+    prior_game_logs_by_gid: Dict[str, List[Mapping[str, Any]]] = {}
+    prior_game_rev_by_gid: Dict[str, str] = {}
     prior_game_log_ids: Set[str] = set()
     prior_social_hashes: Dict[str, str] = {}
     prior_rce_hashes: Dict[str, str] = {}
@@ -1991,6 +1993,13 @@ def build_changes_ledger(
             try:
                 prev_ledger = json.loads(prev_cl.read_text(encoding="utf-8"))
                 if isinstance(prev_ledger, Mapping):
+                    _prev_rev_map = prev_ledger.get("game_stats_revision_sha256_by_gid")
+                    if isinstance(_prev_rev_map, Mapping):
+                        for _rk, _rv in _prev_rev_map.items():
+                            _rk_s = str(_rk or "").strip()
+                            _rv_s = str(_rv or "").strip()
+                            if _rk_s and _rv_s:
+                                prior_game_rev_by_gid[_rk_s] = _rv_s
                     for k, chs in (prev_ledger.get("current_revoked_channels") or {}).items():
                         if isinstance(k, str) and isinstance(chs, (list, tuple, set)):
                             current_revoked_channels[k] = {str(ch).strip() for ch in chs if str(ch).strip()}
@@ -2045,16 +2054,42 @@ def build_changes_ledger(
             gid = str(pm.get("game_id") or "").strip()
             if gid:
                 prior_matches_by_gid[gid] = pm
+        prior_primary_logs: List[Dict[str, Any]] = []
+        prior_cross_logs: List[Dict[str, Any]] = []
         if (previous_dir / "staging" / "game_logs").is_dir():
             for gl_file in sorted((previous_dir / "staging" / "game_logs").glob("*.jsonl")):
                 for ln in gl_file.read_text(encoding="utf-8").splitlines():
                     if ln.strip():
                         try:
                             g_obj = json.loads(ln)
-                            if isinstance(g_obj, dict) and g_obj.get("record_id"):
-                                prior_game_log_ids.add(str(g_obj["record_id"]).strip())
+                            if isinstance(g_obj, dict):
+                                if g_obj.get("record_id"):
+                                    prior_game_log_ids.add(str(g_obj["record_id"]).strip())
+                                prior_primary_logs.append(g_obj)
                         except ValueError:
                             pass
+        if (previous_dir / "staging" / "game_logs_by_season").is_dir():
+            for gl_file in sorted((previous_dir / "staging" / "game_logs_by_season").glob("*.jsonl")):
+                for ln in gl_file.read_text(encoding="utf-8").splitlines():
+                    if ln.strip():
+                        try:
+                            g_obj = json.loads(ln)
+                            if isinstance(g_obj, dict):
+                                if g_obj.get("record_id"):
+                                    prior_game_log_ids.add(str(g_obj["record_id"]).strip())
+                                prior_cross_logs.append(g_obj)
+                        except ValueError:
+                            pass
+        if not prior_primary_logs and not prior_cross_logs:
+            prior_primary_logs = _read_prev_jsonl("game_logs.jsonl")
+        if prior_primary_logs or prior_cross_logs:
+            from .mcp_domains.stats_bridge import deduplicate_game_log_rows
+
+            for g_obj in deduplicate_game_log_rows(prior_primary_logs, prior_cross_logs):
+                if isinstance(g_obj, Mapping):
+                    _pgl_gid = str(g_obj.get("game_id") or "").strip()
+                    if _pgl_gid and _stat_visibility(g_obj) == "public_safe":
+                        prior_game_logs_by_gid.setdefault(_pgl_gid, []).append(g_obj)
 
         for st in _read_prev_jsonl("story_records.jsonl"):
             if st.get("story_id"):
@@ -2596,6 +2631,10 @@ def build_changes_ledger(
             if _gk_kp:
                 _kp_logs_by_gid.setdefault(_gk_kp, []).append(_gl_kp)
 
+    from .mcp_domains.stats_revision_lineage import compute_game_stats_revision_sha256
+
+    stat_corrections_by_game_id: Dict[str, Dict[str, Any]] = {}
+    current_game_rev_by_gid: Dict[str, str] = {}
     for mr in current_match_results or ():
         if not isinstance(mr, Mapping):
             continue
@@ -2608,11 +2647,23 @@ def build_changes_ledger(
         prev_status = str(prev_m.get("status") or "").strip().upper() if prev_m else None
         prev_scores = (prev_m.get("home_score"), prev_m.get("away_score")) if prev_m else None
 
+        cur_rev_sha = compute_game_stats_revision_sha256(mr, _kp_logs_by_gid.get(gid, ())) if cur_status == "FINAL" else None
+        if cur_status == "FINAL" and cur_rev_sha:
+            current_game_rev_by_gid[gid] = cur_rev_sha
+        prior_rev_sha = (
+            (prior_game_rev_by_gid.get(gid) or compute_game_stats_revision_sha256(prev_m, prior_game_logs_by_gid.get(gid, ())))
+            if (prev_m is not None and prev_status == "FINAL")
+            else None
+        )
+
         change_type: Optional[str] = None
+        is_stat_corr = False
         if cur_status == "FINAL" and prev_status != "FINAL":
             change_type = "GAME_RESULT"
-        elif cur_status == "FINAL" and prev_status == "FINAL" and cur_scores != prev_scores:
-            change_type = "CORRECTION"
+        elif cur_status == "FINAL" and prev_status == "FINAL":
+            if cur_scores != prev_scores or (prior_rev_sha and cur_rev_sha and cur_rev_sha != prior_rev_sha):
+                change_type = "CORRECTION"
+                is_stat_corr = True
         if change_type is None:
             continue
         occ = mr.get("occurred_at") or mr.get("game_date")
@@ -2640,9 +2691,21 @@ def build_changes_ledger(
             kp_val = compute_match_key_players(mr, _kp_logs_by_gid.get(gid, ()))
         home_name = str(mr.get("home_team") or home_oid or "").strip()
         away_name = str(mr.get("away_team") or away_oid or "").strip()
+        rev_suffix = f":{cur_rev_sha[:8]}" if (is_stat_corr and cur_rev_sha) else ""
+        if is_stat_corr:
+            corr_summary = f"CBA官方技术统计修正：{home_name} vs {away_name}（{cur_scores[0]}-{cur_scores[1]}）"
+            stat_corrections_by_game_id[gid] = {
+                "game_id": gid,
+                "is_stat_correction": True,
+                "prior_stats_revision_sha256": prior_rev_sha,
+                "stats_revision_sha256": cur_rev_sha,
+                "summary_zh": corr_summary,
+            }
+        else:
+            corr_summary = f"{home_name} vs {away_name} ({cur_scores[0]}-{cur_scores[1]})".strip()
         _append_change(
             {
-                "change_id": f"match_results:{gid}:{change_type.lower()}:{cur_scores[0]}-{cur_scores[1]}",
+                "change_id": f"match_results:{gid}:{change_type.lower()}:{cur_scores[0]}-{cur_scores[1]}{rev_suffix}",
                 "domain": "match_results",
                 "game_id": gid,
                 "item_id": gid,
@@ -2658,6 +2721,7 @@ def build_changes_ledger(
                 "away_standing_brief": away_brief,
                 "key_players": kp_val,
                 "title": f"{home_name} vs {away_name} ({cur_scores[0]}-{cur_scores[1]})".strip(),
+                "summary_zh": corr_summary,
                 "organization_ids": m_orgs,
                 "occurred_at": occ,
                 "ingested_at": ing,
@@ -2668,6 +2732,10 @@ def build_changes_ledger(
                 "change_type": change_type,
                 "change_kind": ck,
                 "classification": ck,
+                "is_stat_correction": is_stat_corr,
+                "prior_stats_revision_sha256": prior_rev_sha if is_stat_corr else None,
+                "stats_revision_sha256": cur_rev_sha,
+                **({"correction_subtype": "OFFICIAL_BOXSCORE_REVISION", "correction_kind": "STAT_CORRECTION"} if is_stat_corr else {}),
                 "since_generation_id": prior_generation_id,
             }
         )
@@ -2864,6 +2932,8 @@ def build_changes_ledger(
         "current_observed_until": current_observed_until,
         "newly_occurred_changes": newly_occurred,
         "historical_backfills_and_corrections": historical_backfills,
+        "stat_corrections_by_game_id": stat_corrections_by_game_id,
+        "game_stats_revision_sha256_by_gid": current_game_rev_by_gid,
     }
 
     return {
@@ -2886,6 +2956,8 @@ def build_changes_ledger(
         "latest_edge": latest_edge,
         "newly_occurred_changes": newly_occurred,
         "historical_backfills_and_corrections": historical_backfills,
+        "stat_corrections_by_game_id": stat_corrections_by_game_id,
+        "game_stats_revision_sha256_by_gid": current_game_rev_by_gid,
     }
 
 
@@ -3036,6 +3108,19 @@ def query_changes_ledger(
 
     newly_page = [_enrich_item_grade(x) for x in selected_newly[off : off + lim]]
     backfill_page = [_enrich_item_grade(x) for x in selected_backfills[off : off + lim]]
+    all_corrections = [
+        {**x, "change_kind": "STAT_CORRECTION", "classification": "STAT_CORRECTION"}
+        for x in backfill_page
+        if str(x.get("change_kind") or "") == "STAT_CORRECTION"
+        or str(x.get("change_type") or "") == "CORRECTION"
+        or x.get("is_stat_correction") is True
+    ]
+    total_corr_cnt = sum(
+        1 for x in selected_backfills
+        if str(x.get("change_kind") or "") == "STAT_CORRECTION"
+        or str(x.get("change_type") or "") == "CORRECTION"
+        or x.get("is_stat_correction") is True
+    )
     has_more = (off + lim) < max(len(selected_newly), len(selected_backfills))
     next_cursor = str(off + lim) if has_more else None
 
@@ -3048,8 +3133,10 @@ def query_changes_ledger(
         "suppressed_anchor_bindings_count": int(ledger.get("suppressed_anchor_bindings_count") or 0),
         "newly_occurred_changes": newly_page,
         "historical_backfills_and_corrections": backfill_page,
+        "corrections": all_corrections,
         "total_newly_occurred": len(selected_newly),
         "total_historical_backfills": len(selected_backfills),
+        "total_corrections": total_corr_cnt,
         "next_cursor": next_cursor,
         "truncated": has_more,
     }

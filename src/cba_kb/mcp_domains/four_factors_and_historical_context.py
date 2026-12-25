@@ -591,6 +591,12 @@ def enrich_game_with_stage61_context(
     absent_items = [it for sig in (game_row.get("news_value_signals") or ()) if isinstance(sig, Mapping) and sig.get("code") == "KEY_INJURY_MATCHUP" for it in ((sig.get("details") or {}).get("injuries_and_absences") or ()) if isinstance(it, Mapping)]
     redist, redist_afus = compute_without_star_redistribution(dataset, match, target_date=target_date, target_game_id=gid, season=season, absent_items=absent_items, home_name=h_disp, away_name=a_disp, visible_matches=eff_matches, visible_logs=eff_logs, tier=tier)
     hist_sigs = compute_historical_context_signals(dataset, match, target_date=target_date, target_game_id=gid, season=season, home_name=h_disp, away_name=a_disp, visible_matches=eff_matches, visible_logs=eff_logs, visible_season_stats=eff_ss, tier=tier)
+    from .stats_revision_lineage import compute_game_stats_revision_sha256, lookup_game_stat_correction
+    _rev_sha = compute_game_stats_revision_sha256(match, [g for g in eff_logs if str(g.get("game_id") or "").strip() == gid])
+    _is_corr, _prior_rev_sha = lookup_game_stat_correction(dataset, match, stats_revision_sha256=_rev_sha)
+    game_row["stats_revision_sha256"] = _rev_sha
+    game_row["is_stat_correction"] = _is_corr
+    game_row["prior_stats_revision_sha256"] = _prior_rev_sha
     game_row["advanced_team_factors"] = adv
     game_row["schedule_fatigue"] = fatigue
     game_row["without_star_redistribution"] = redist

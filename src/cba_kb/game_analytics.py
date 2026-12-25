@@ -54,7 +54,7 @@ def _partition_match_logs(
     home_rows: List[Dict[str, Any]] = []
     away_rows: List[Dict[str, Any]] = []
     for row in game_logs or ():
-        if not isinstance(row, Mapping):
+        if type(row) is not dict and not isinstance(row, Mapping):
             continue
         if str(row.get("game_id") or "").strip() != gid:
             continue
@@ -88,26 +88,27 @@ def _partition_match_logs(
 
 def _boxscore_entry(row: Mapping[str, Any]) -> Dict[str, Any]:
     uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
-    metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
-    pts = _stat_num(dict(metrics), dict(row), "points")
-    reb = _stat_num(dict(metrics), dict(row), "rebounds")
-    ast = _stat_num(dict(metrics), dict(row), "assists")
-    stl = _stat_num(dict(metrics), dict(row), "steals")
-    blk = _stat_num(dict(metrics), dict(row), "blocks")
-    tov = _stat_num(dict(metrics), dict(row), "turnovers")
-    fgm = _stat_num(dict(metrics), dict(row), "field_goals_made")
-    fga = _stat_num(dict(metrics), dict(row), "field_goals_attempted")
-    fg3m = _stat_num(dict(metrics), dict(row), "three_point_made")
-    fg3a = _stat_num(dict(metrics), dict(row), "three_point_attempted")
-    ftm = _stat_num(dict(metrics), dict(row), "free_throws_made")
-    fta = _stat_num(dict(metrics), dict(row), "free_throws_attempted")
-    mins = _stat_num(dict(metrics), dict(row), "minutes_played")
-    oreb = _stat_num(dict(metrics), dict(row), "offensive_rebounds")
+    raw_m = row.get("metrics")
+    metrics = raw_m if (type(raw_m) is dict or isinstance(raw_m, Mapping)) else {}
+    pts = _stat_num(metrics, row, "points")
+    reb = _stat_num(metrics, row, "rebounds")
+    ast = _stat_num(metrics, row, "assists")
+    stl = _stat_num(metrics, row, "steals")
+    blk = _stat_num(metrics, row, "blocks")
+    tov = _stat_num(metrics, row, "turnovers")
+    fgm = _stat_num(metrics, row, "field_goals_made")
+    fga = _stat_num(metrics, row, "field_goals_attempted")
+    fg3m = _stat_num(metrics, row, "three_point_made")
+    fg3a = _stat_num(metrics, row, "three_point_attempted")
+    ftm = _stat_num(metrics, row, "free_throws_made")
+    fta = _stat_num(metrics, row, "free_throws_attempted")
+    mins = _stat_num(metrics, row, "minutes_played")
+    oreb = _stat_num(metrics, row, "offensive_rebounds")
     if oreb is None:
-        oreb = _stat_num(dict(metrics), dict(row), "oreb")
-    dreb = _stat_num(dict(metrics), dict(row), "defensive_rebounds")
+        oreb = _stat_num(metrics, row, "oreb")
+    dreb = _stat_num(metrics, row, "defensive_rebounds")
     if dreb is None:
-        dreb = _stat_num(dict(metrics), dict(row), "dreb")
+        dreb = _stat_num(metrics, row, "dreb")
     return {
         "person_uid": uid,
         "person_id": uid,
@@ -370,7 +371,7 @@ def build_causal_analytics_snapshot(
     all_logs_by_uid: Dict[str, List[Tuple[str, str, float]]] = {}
 
     for row in game_logs or ():
-        if not isinstance(row, Mapping):
+        if type(row) is not dict and not isinstance(row, Mapping):
             continue
         if row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip():
             continue
@@ -924,8 +925,9 @@ def _safe_div(num: Optional[float], den: Optional[float], *, ndigits: int = 4) -
 
 
 def _metric_of(row: Mapping[str, Any], key: str) -> Optional[float]:
-    metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
-    return _stat_num(dict(metrics), dict(row), key)
+    raw_m = row.get("metrics")
+    metrics = raw_m if (type(raw_m) is dict or isinstance(raw_m, Mapping)) else {}
+    return _stat_num(metrics, row, key)
 
 
 def _summarize_player_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -1011,10 +1013,77 @@ def _compute_team_win_pcts_as_of(
     season: Optional[str] = None,
     as_of: Optional[str] = None,
     as_of_game: Optional[Tuple[str, str]] = None,
+    _win_pcts_cache: Optional[Dict[Any, Any]] = None,
+    _final_matches: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, float]:
+    if _win_pcts_cache is not None:
+        resolved = _win_pcts_cache.get("_resolved_finals")
+        if resolved is None:
+            src_rows = _final_matches if _final_matches is not None else (match_results or ())
+            resolved = []
+            max_fd = ""
+            for mr in src_rows:
+                if type(mr) is not dict and not isinstance(mr, Mapping):
+                    continue
+                if str(mr.get("status") or "").strip().upper() != "FINAL":
+                    continue
+                hs, aws = mr.get("home_score"), mr.get("away_score")
+                if not isinstance(hs, (int, float)) or not isinstance(aws, (int, float)) or hs == aws:
+                    continue
+                gd = _parse_iso_ymd(mr.get("game_date")) or ""
+                if gd > max_fd:
+                    max_fd = gd
+                h_oid = resolve_team_org_id(
+                    mr.get("home_org_id"), mr.get("home_team"), mr.get("home_team_name"), resolver=team_lookup
+                )
+                a_oid = resolve_team_org_id(
+                    mr.get("away_org_id"), mr.get("away_team"), mr.get("away_team_name"), resolver=team_lookup
+                )
+                resolved.append((
+                    str(mr.get("season") or "").strip(),
+                    gd,
+                    str(mr.get("game_id") or "").strip(),
+                    h_oid,
+                    a_oid,
+                    hs,
+                    aws,
+                ))
+            _win_pcts_cache["_resolved_finals"] = resolved
+            _win_pcts_cache["_max_final_date"] = max_fd
+        else:
+            max_fd = _win_pcts_cache["_max_final_date"]
+        as_of_ymd = _parse_iso_ymd(as_of) if as_of else None
+        if (
+            (as_of_ymd is None and as_of_game is None)
+            or (as_of_game is None and as_of_ymd and max_fd and as_of_ymd >= max_fd)
+            or (as_of_ymd is None and as_of_game is not None and max_fd and as_of_game[0] > max_fd)
+        ):
+            ckey: Any = (season or "", "ALL")
+        else:
+            ckey = (season or "", as_of_ymd, as_of_game)
+        cached_res = _win_pcts_cache.get(ckey)
+        if cached_res is not None:
+            return cached_res
+        wl_c: Dict[str, List[int]] = {}
+        cutoff_d = _parse_iso_ymd(as_of) if as_of else None
+        for m_sea, gd, gid, h_oid, a_oid, hs, aws in resolved:
+            if season and m_sea != season:
+                continue
+            if cutoff_d and (not gd or gd > cutoff_d):
+                continue
+            if as_of_game is not None and (not gd or (gd, gid) > as_of_game):
+                continue
+            if h_oid:
+                wl_c.setdefault(h_oid, [0, 0])[0 if hs > aws else 1] += 1
+            if a_oid:
+                wl_c.setdefault(a_oid, [0, 0])[0 if aws > hs else 1] += 1
+        out_c = {oid: w / (w + l) for oid, (w, l) in wl_c.items() if (w + l) > 0}
+        _win_pcts_cache[ckey] = out_c
+        return out_c
+
     wl: Dict[str, List[int]] = {}
     for mr in match_results or ():
-        if not isinstance(mr, Mapping):
+        if type(mr) is not dict and not isinstance(mr, Mapping):
             continue
         if str(mr.get("status") or "").strip().upper() != "FINAL":
             continue
@@ -1053,6 +1122,31 @@ def _date_in_tenure_intervals(
     return False
 
 
+def _preindex_match_results(
+    match_results: Sequence[Mapping[str, Any]],
+    lookup: Mapping[str, str],
+) -> Tuple[bool, Dict[str, Mapping[str, Any]], Dict[str, List[Mapping[str, Any]]]]:
+    has_match_table = False
+    final_match_by_id: Dict[str, Mapping[str, Any]] = {}
+    final_matches_by_club: Dict[str, List[Mapping[str, Any]]] = {}
+    for mr in match_results or ():
+        if type(mr) is not dict and not isinstance(mr, Mapping):
+            continue
+        gid = str(mr.get("game_id") or "").strip()
+        if not gid:
+            continue
+        has_match_table = True
+        if str(mr.get("status") or "").strip().upper() == "FINAL":
+            final_match_by_id[gid] = mr
+            h_oid = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), mr.get("home_team_name"), resolver=lookup)
+            a_oid = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), mr.get("away_team_name"), resolver=lookup)
+            if h_oid:
+                final_matches_by_club.setdefault(h_oid, []).append(mr)
+            if a_oid and a_oid != h_oid:
+                final_matches_by_club.setdefault(a_oid, []).append(mr)
+    return has_match_table, final_match_by_id, final_matches_by_club
+
+
 def _compute_availability_and_absence_flag(
     uid: str,
     *,
@@ -1068,6 +1162,7 @@ def _compute_availability_and_absence_flag(
     tenure_intervals: Optional[Sequence[Tuple[Optional[str], Optional[str]]]],
     injury_events: Sequence[Mapping[str, Any]],
     reference_date: Optional[str],
+    _match_index: Optional[Tuple[bool, Dict[str, Mapping[str, Any]], Dict[str, List[Mapping[str, Any]]]]] = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """Compute deterministic 11-key Wire v3.3.0 availability_status & optional LONG_ABSENCE_WARNING flag."""
     from .mcp_domains.availability_and_injuries import (
@@ -1093,24 +1188,18 @@ def _compute_availability_and_absence_flag(
         )
 
     explicit_season = str(season or "").strip()
+    _, _idx_final_by_id, _idx_final_by_club = _match_index if _match_index is not None else _preindex_match_results(match_results, lookup)
     club_horizon_matches: List[Mapping[str, Any]] = []
     seen_match_gids: set[str] = set()
     if eff_club_id:
-        for mr in match_results or ():
-            if not isinstance(mr, Mapping):
-                continue
-            if str(mr.get("status") or "").strip().upper() != "FINAL":
-                continue
+        for mr in _idx_final_by_club.get(eff_club_id, ()):
             gid = str(mr.get("game_id") or "").strip()
             if not gid or gid in seen_match_gids or not _within_horizon(mr.get("game_date"), gid, as_of=as_of, as_of_game=as_of_game):
                 continue
             if explicit_season and str(mr.get("season") or "").strip() != explicit_season:
                 continue
-            h_oid = resolve_team_org_id(mr.get("home_org_id"), mr.get("home_team"), mr.get("home_team_name"), resolver=lookup)
-            a_oid = resolve_team_org_id(mr.get("away_org_id"), mr.get("away_team"), mr.get("away_team_name"), resolver=lookup)
-            if eff_club_id in (h_oid, a_oid):
-                seen_match_gids.add(gid)
-                club_horizon_matches.append(mr)
+            seen_match_gids.add(gid)
+            club_horizon_matches.append(mr)
 
     if explicit_season:
         eff_avail_season = explicit_season
@@ -1127,14 +1216,6 @@ def _compute_availability_and_absence_flag(
                 if not str(mr.get("season") or "").strip() or str(mr.get("season") or "").strip() == eff_avail_season
             ]
 
-    verified_final_gids: set[str] = {
-        str(mr.get("game_id") or "").strip()
-        for mr in (match_results or ())
-        if isinstance(mr, Mapping)
-        and str(mr.get("status") or "").strip().upper() == "FINAL"
-        and str(mr.get("game_id") or "").strip()
-        and _within_horizon(mr.get("game_date"), str(mr.get("game_id") or "").strip(), as_of=as_of, as_of_game=as_of_game)
-    }
     avail_player_rows: List[Mapping[str, Any]] = []
     seen_player_gids: set[str] = set()
     for r in player_rows:
@@ -1143,7 +1224,8 @@ def _compute_availability_and_absence_flag(
         if not _row_positive_minutes(r):
             continue
         rgid = str(r.get("game_id") or "").strip()
-        if not rgid or rgid not in verified_final_gids:
+        _mr_v = _idx_final_by_id.get(rgid) if rgid else None
+        if _mr_v is None or not _within_horizon(_mr_v.get("game_date"), rgid, as_of=as_of, as_of_game=as_of_game):
             continue
         if eff_club_id:
             r_club = resolve_team_org_id(
@@ -1293,30 +1375,22 @@ def compute_player_form(
     tenure_intervals: Optional[Sequence[Tuple[Optional[str], Optional[str]]]] = None,
     injury_events: Sequence[Mapping[str, Any]] = (),
     reference_date: Optional[str] = None,
+    _lookup: Optional[Mapping[str, str]] = None,
+    _match_index: Optional[Tuple[bool, Dict[str, Mapping[str, Any]], Dict[str, List[Mapping[str, Any]]]]] = None,
+    _win_pcts_cache: Optional[Dict[Any, Any]] = None,
 ) -> Dict[str, Any]:
     """Deterministic causal player advanced form, inflection & availability detector (REQ-275 / REQ-281)."""
     from .mcp_domains.availability_and_injuries import _row_positive_minutes
 
     uid = str(person_uid or "").strip()
-    lookup = build_team_org_resolver(organizations)
-
-    all_match_ids = set()
-    final_match_by_id: Dict[str, Mapping[str, Any]] = {}
-    for mr in match_results or ():
-        if not isinstance(mr, Mapping):
-            continue
-        gid = str(mr.get("game_id") or "").strip()
-        if not gid:
-            continue
-        all_match_ids.add(gid)
-        if str(mr.get("status") or "").strip().upper() == "FINAL":
-            final_match_by_id[gid] = mr
-    has_match_table = bool(all_match_ids)
+    lookup = _lookup if _lookup is not None else build_team_org_resolver(organizations)
+    eff_match_index = _match_index if _match_index is not None else _preindex_match_results(match_results, lookup)
+    has_match_table, final_match_by_id, _ = eff_match_index
 
     dedup_by_gid: Dict[str, Tuple[int, Dict[str, Any]]] = {}
     ungid_rows: List[Dict[str, Any]] = []
     for row in game_logs or ():
-        if not isinstance(row, Mapping):
+        if type(row) is not dict and not isinstance(row, Mapping):
             continue
         if str(row.get("person_uid") or row.get("player_uid") or "").strip() != uid:
             continue
@@ -1372,6 +1446,7 @@ def compute_player_form(
             tenure_intervals=tenure_intervals,
             injury_events=injury_events,
             reference_date=reference_date,
+            _match_index=eff_match_index,
         )
         empty_flags = [empty_abs_flag] if empty_abs_flag is not None else []
         return {
@@ -1448,7 +1523,8 @@ def compute_player_form(
 
     # Splits: home / away / back_to_back / vs_winning_teams / vs_losing_teams
     opp_win_pcts = _compute_team_win_pcts_as_of(
-        match_results, team_lookup=lookup, season=season, as_of=as_of, as_of_game=as_of_game
+        match_results, team_lookup=lookup, season=season, as_of=as_of, as_of_game=as_of_game,
+        _win_pcts_cache=_win_pcts_cache, _final_matches=list(final_match_by_id.values()) if _win_pcts_cache is not None else None,
     )
     home_rows: List[Dict[str, Any]] = []
     away_rows: List[Dict[str, Any]] = []
@@ -1563,6 +1639,7 @@ def compute_player_form(
         tenure_intervals=tenure_intervals,
         injury_events=injury_events,
         reference_date=reference_date,
+        _match_index=eff_match_index,
     )
     if long_abs_flag is not None:
         inflection_flags.append(long_abs_flag)

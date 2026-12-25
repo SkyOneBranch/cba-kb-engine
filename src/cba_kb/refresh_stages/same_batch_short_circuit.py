@@ -1,0 +1,334 @@
+"""Sub-200ms unchanged-batch hard short-circuit for CLI, systemd, and API (REQ-294 ENG-294-E1).
+
+100% Python stdlib. Computes a fast (<30ms) deterministic snapshot fingerprint and
+fail-closed eligibility check against ``previous_output_dir/refresh_receipt.json``
+before loading full business tables.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+__all__ = [
+    "check_unchanged_batch_short_circuit",
+    "compute_history_dirs_fingerprint",
+    "compute_source_snapshot_fingerprint",
+]
+
+_LARGE_FILE_SHA_THRESHOLD = 4 * 1024 * 1024
+_BOUNDARY_SLICE = 65536
+
+
+def _safe_regular_file_inside(path: Path, root_res: Path) -> Optional[Path]:
+    """Return resolved Path iff path is a regular non-symlink file contained inside root_res."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        res = path.resolve(strict=True)
+    except OSError:
+        return None
+    if not res.is_relative_to(root_res):
+        return None
+    return res
+
+
+def _fast_file_digest_token(path: Path) -> str:
+    """Compute a fast deterministic digest token for snapshot files (full SHA-256 <= 4MB)."""
+    st = path.stat(follow_symlinks=False)
+    size = st.st_size
+    if size <= _LARGE_FILE_SHA_THRESHOLD:
+        return f"sha256:{size}:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+    with path.open("rb") as fh:
+        head = fh.read(_BOUNDARY_SLICE)
+        if size > _BOUNDARY_SLICE:
+            fh.seek(max(0, size - _BOUNDARY_SLICE))
+            tail = fh.read(_BOUNDARY_SLICE)
+        else:
+            tail = b""
+    h_head = hashlib.sha256(head).hexdigest()
+    h_tail = hashlib.sha256(tail).hexdigest()
+    return f"fast:{size}:{st.st_mtime_ns}:{h_head}:{h_tail}"
+
+
+def _resolve_snapshot_root(instance_dir: Path | str) -> Optional[Path]:
+    """Resolve two-level or single-level snapshot root without following unsafe targets."""
+    raw = Path(instance_dir)
+    if not raw.exists() or not raw.is_dir():
+        return None
+    try:
+        root_res = raw.resolve(strict=True)
+    except OSError:
+        return None
+    cur_link = root_res / "current"
+    if cur_link.is_symlink() or cur_link.is_dir():
+        try:
+            cand = cur_link.resolve(strict=True)
+            if cand.is_dir() and cand.is_relative_to(root_res):
+                return cand
+        except OSError:
+            pass
+    snaps = root_res / "snapshots"
+    if snaps.is_dir() and not snaps.is_symlink():
+        batch_dirs = sorted(
+            (d for d in snaps.iterdir() if d.is_dir() and not d.is_symlink() and d.name.startswith("batch-")),
+            key=lambda p: p.name,
+        )
+        if batch_dirs:
+            return batch_dirs[-1].resolve(strict=True)
+    return root_res
+
+
+def compute_source_snapshot_fingerprint(instance_dir: Path | str) -> Optional[Dict[str, Optional[str]]]:
+    """Compute <30ms deterministic fingerprint of an approved collector snapshot directory."""
+    snap_root = _resolve_snapshot_root(instance_dir)
+    if snap_root is None or not snap_root.is_dir():
+        return None
+
+    h = hashlib.sha256()
+    batch_id: Optional[str] = None
+    manifest_sha: Optional[str] = None
+    manifest_p = snap_root / "manifest.json"
+    if manifest_p.is_file() and not manifest_p.is_symlink():
+        try:
+            m_bytes = manifest_p.read_bytes()
+            manifest_sha = hashlib.sha256(m_bytes).hexdigest()
+            m_doc = json.loads(m_bytes.decode("utf-8"))
+            if isinstance(m_doc, Mapping) and m_doc.get("batch_id"):
+                batch_id = str(m_doc["batch_id"]).strip()
+            h.update(b"manifest:")
+            h.update(manifest_sha.encode("ascii"))
+            h.update(b"\n")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None
+    if not batch_id and snap_root.name.startswith("batch-"):
+        batch_id = snap_root.name
+
+    for p in sorted(snap_root.iterdir()):
+        if p.is_symlink() or not p.is_file() or p.name == "manifest.json":
+            continue
+        if p.suffix.lower() in (".json", ".jsonl", ".csv"):
+            try:
+                tok = _fast_file_digest_token(p)
+            except OSError:
+                return None
+            h.update(p.name.encode("utf-8"))
+            h.update(b":")
+            h.update(tok.encode("ascii"))
+            h.update(b"\n")
+
+    for subname in ("game_logs", "game_logs_by_season", "clubs"):
+        sub = snap_root / subname
+        if not sub.is_dir() or sub.is_symlink():
+            continue
+        sub_files = sorted(
+            p for p in sub.rglob("*")
+            if not p.is_symlink() and p.is_file() and p.suffix.lower() in (".json", ".jsonl", ".csv")
+        )
+        h.update(f"dir:{subname}:count={len(sub_files)}\n".encode("utf-8"))
+        if len(sub_files) <= 50:
+            for p in sub_files:
+                try:
+                    tok = _fast_file_digest_token(p)
+                except OSError:
+                    return None
+                h.update(p.relative_to(snap_root).as_posix().encode("utf-8"))
+                h.update(b":")
+                h.update(tok.encode("ascii"))
+                h.update(b"\n")
+        else:
+            meta_rows: List[tuple[int, Path]] = []
+            for p in sub_files:
+                try:
+                    st = p.stat(follow_symlinks=False)
+                except OSError:
+                    return None
+                rel = p.relative_to(snap_root).as_posix()
+                h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+                meta_rows.append((st.st_mtime_ns, p))
+            meta_rows.sort(key=lambda item: (item[0], str(item[1])), reverse=True)
+            for _, p in meta_rows[:10]:
+                try:
+                    tok = _fast_file_digest_token(p)
+                except OSError:
+                    return None
+                h.update(b"newest:")
+                h.update(p.relative_to(snap_root).as_posix().encode("utf-8"))
+                h.update(b":")
+                h.update(tok.encode("ascii"))
+                h.update(b"\n")
+
+    return {
+        "batch_id": batch_id,
+        "source_manifest_sha256": manifest_sha,
+        "source_snapshot_fingerprint": h.hexdigest(),
+    }
+
+
+def compute_history_dirs_fingerprint(history_dirs: Sequence[Path | str]) -> str:
+    """Compute a fast deterministic fingerprint over history_dirs list."""
+    if not history_dirs:
+        return "none"
+    h = hashlib.sha256()
+    for raw in history_dirs:
+        p = Path(raw)
+        try:
+            res = str(p.resolve(strict=True))
+        except OSError:
+            res = str(p)
+        h.update(res.encode("utf-8"))
+        h.update(b"\n")
+        man = p / "manifest.json"
+        if man.is_file() and not man.is_symlink():
+            try:
+                h.update(hashlib.sha256(man.read_bytes()).hexdigest().encode("ascii"))
+            except OSError:
+                pass
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def check_unchanged_batch_short_circuit(
+    instance_dir: Path | str,
+    previous_output_dir: Optional[Path | str],
+    *,
+    current_engine_version: str,
+    history_dirs: Sequence[Path | str] = (),
+    reference_year: int = 2026,
+    local_archive_viewer: bool = True,
+    reject_synthetic_stubs: bool = True,
+    build_single_bundle: bool = True,
+    enforce_production_floors: bool = False,
+    counter_baselines: Optional[Mapping[str, int]] = None,
+    force_rebuild: bool = False,
+    require_canonical_batch_id: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Fail-closed sub-200ms check for unchanged approved snapshot + identical engine/MV versions."""
+    t0 = time.monotonic()
+    if force_rebuild or not previous_output_dir:
+        return None
+    pdir = Path(previous_output_dir)
+    if pdir.is_symlink() or not pdir.is_dir():
+        return None
+    try:
+        pdir_res = pdir.resolve(strict=True)
+    except OSError:
+        return None
+
+    rec_path = _safe_regular_file_inside(pdir_res / "refresh_receipt.json", pdir_res)
+    shards_dir = pdir_res / "shards"
+    staging_dir = pdir_res / "staging"
+    if rec_path is None or shards_dir.is_symlink() or not shards_dir.is_dir() or staging_dir.is_symlink() or not staging_dir.is_dir():
+        return None
+
+    from .materialized_views import MATERIALIZED_VIEWS_FILENAME, MATERIALIZED_VIEWS_IMPL_VERSION, MATERIALIZED_VIEWS_SCHEMA
+
+    man_path = _safe_regular_file_inside(shards_dir / "shard_manifest.json", pdir_res)
+    mv_path = _safe_regular_file_inside(staging_dir / MATERIALIZED_VIEWS_FILENAME, pdir_res)
+    if man_path is None or mv_path is None:
+        return None
+
+    try:
+        rec_doc = json.loads(rec_path.read_text(encoding="utf-8"))
+        mv_doc = json.loads(mv_path.read_text(encoding="utf-8"))
+        man_raw = man_path.read_bytes()
+        man_doc = json.loads(man_raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(rec_doc, Mapping) or not isinstance(mv_doc, Mapping) or not isinstance(man_doc, Mapping):
+        return None
+
+    if (rec_doc.get("replacement") or {}).get("stage") != "CONFIRMED":
+        return None
+    if rec_doc.get("semantic_invariants_passed") is not True or int(rec_doc.get("semantic_invariant_violations") or 0) != 0:
+        return None
+    if str(rec_doc.get("engine_version") or "") != str(current_engine_version):
+        return None
+    if str(rec_doc.get("materialized_views_impl_version") or "") != str(MATERIALIZED_VIEWS_IMPL_VERSION):
+        return None
+    if mv_doc.get("schema") != MATERIALIZED_VIEWS_SCHEMA or str(mv_doc.get("impl_version") or "") != str(MATERIALIZED_VIEWS_IMPL_VERSION):
+        return None
+    if rec_doc.get("reference_year") != reference_year:
+        return None
+    if bool(rec_doc.get("local_archive_viewer", True)) != bool(local_archive_viewer):
+        return None
+    if reject_synthetic_stubs and rec_doc.get("reject_synthetic_stubs") is False:
+        return None
+    if enforce_production_floors and not bool(rec_doc.get("enforce_production_floors")):
+        return None
+    if build_single_bundle and not (pdir_res / "instance_bundle.tar.gz").is_file():
+        return None
+
+    src_fp = compute_source_snapshot_fingerprint(instance_dir)
+    if not src_fp:
+        return None
+    if require_canonical_batch_id:
+        _bid = src_fp.get("batch_id")
+        if not (isinstance(_bid, str) and _bid.startswith("batch-") and bool(src_fp.get("source_manifest_sha256"))):
+            return None
+    prev_fp = str(rec_doc.get("source_snapshot_fingerprint") or "").strip()
+    if not prev_fp or prev_fp != src_fp["source_snapshot_fingerprint"]:
+        return None
+    if src_fp["batch_id"] and str((rec_doc.get("inputs") or {}).get("batch_id") or rec_doc.get("batch_id") or "") != src_fp["batch_id"]:
+        return None
+    if src_fp["source_manifest_sha256"]:
+        prev_man_sha = str(rec_doc.get("source_manifest_sha256") or (rec_doc.get("inputs") or {}).get("source_manifest_sha256") or "")
+        if prev_man_sha != src_fp["source_manifest_sha256"]:
+            return None
+
+    hist_fp = compute_history_dirs_fingerprint(history_dirs)
+    if str(rec_doc.get("history_dirs_fingerprint") or "") != hist_fp:
+        return None
+
+    if counter_baselines or enforce_production_floors:
+        inv_path = _safe_regular_file_inside(pdir_res / "semantic_invariant_report.json", pdir_res)
+        if inv_path is None:
+            return None
+        try:
+            inv_doc = json.loads(inv_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if (
+            not isinstance(inv_doc, Mapping)
+            or inv_doc.get("passed") is not True
+            or int(inv_doc.get("total_violations") or 0) != 0
+            or bool(inv_doc.get("counter_lock_failures"))
+        ):
+            return None
+        if counter_baselines:
+            metrics = inv_doc.get("counter_metrics") or {}
+            for k, v in counter_baselines.items():
+                if isinstance(v, int) and int(metrics.get(k, 0)) < v:
+                    return None
+
+    reused_gen_id = str(
+        rec_doc.get("generation_id")
+        or f"gen-{hashlib.sha256(man_raw).hexdigest()[:12]}"
+    )
+    elapsed_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
+    return {
+        "schema": rec_doc.get("schema") or "cba-kb.refresh-receipt.v1",
+        "engine_version": str(current_engine_version),
+        "materialized_views_impl_version": str(MATERIALIZED_VIEWS_IMPL_VERSION),
+        "release_id": rec_doc.get("release_id") or f"v{current_engine_version}",
+        "observed_until": rec_doc.get("observed_until"),
+        "batch_id": src_fp["batch_id"],
+        "source_manifest_sha256": src_fp["source_manifest_sha256"],
+        "source_snapshot_fingerprint": src_fp["source_snapshot_fingerprint"],
+        "history_dirs_fingerprint": hist_fp,
+        "refresh_kind": "noop_same_batch_short_circuit",
+        "noop_business_short_circuit": True,
+        "reused_generation_id": reused_gen_id,
+        "reused_output_dir": str(pdir_res),
+        "semantic_invariants_passed": True,
+        "semantic_invariant_violations": 0,
+        "audit_passed": True,
+        "materialized_views_reused": True,
+        "shard_manifest_sha256": rec_doc.get("shard_manifest_sha256") or hashlib.sha256(man_raw).hexdigest(),
+        "stage_timings_ms": {
+            "same_batch_short_circuit_ms": elapsed_ms,
+            "total_ms": elapsed_ms,
+        },
+    }

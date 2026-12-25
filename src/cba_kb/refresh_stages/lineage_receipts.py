@@ -742,6 +742,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
     _pre_rk = _classify_rk_pre(_eff_prev_for_inv, current_engine_version=_pkg_ver_pre, total_ms=0)
     _allow_inv_memo = (_pre_rk.get("refresh_kind") == "incremental_same_version")
     _t_inv_start = _time_lr.monotonic()
+    _loaded_inv_shards: Dict[str, Any] = {}
     invariant_report = run_semantic_invariants(
         out,
         counter_baselines=_auto_baselines,
@@ -757,6 +758,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         prior_stat_orgs=prior_stat_orgs,
         blocked_unmerge_targets=blocked_ten_year_targets,
         allow_invariant_memo=_allow_inv_memo,
+        _out_loaded_shards=_loaded_inv_shards,
     )
     _invariants_ms = max(0, int(round((_time_lr.monotonic() - _t_inv_start) * 1000)))
 
@@ -794,7 +796,12 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
 
     _raw_rec_rel = str(checkpoint.get("release_id") or "").strip()
     _eff_rec_rel = _raw_rec_rel if (_raw_rec_rel and _raw_rec_rel.lower() != "unknown") else f"v{_pkg_ver_rec}"
-    tier_checks = _audit_shard_projections(shards_dir, attestation_key)
+    tier_checks = _audit_shard_projections(
+        shards_dir,
+        attestation_key,
+        preloaded_files=_loaded_inv_shards.get("files"),
+        preloaded_dataset=_loaded_inv_shards.get("dataset"),
+    )
     from .veteran_bridges import apply_output_dir_permissions
     apply_output_dir_permissions(out, staging, shards_dir, cards_dir, public_site_root)
     _total_ms_final = max(0, int(round((_time_lr.monotonic() - _t_lr_start) * 1000)))

@@ -16,7 +16,7 @@ import io
 import re
 import tarfile
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 STUB_HYGIENE_SCHEMA = "cba-kb.stub-hygiene.v1"
 
@@ -52,6 +52,19 @@ _STUB_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+_FAST_STUB_NEEDLES_LOWER: Tuple[bytes, ...] = (
+    b"example.",
+    b"localhost",
+    b"127.0.0.1",
+    b"test.local",
+    b".invalid",
+    b"fake",
+    b"synth",
+    b"dummy",
+    b"test_stub",
+    b"_zhoupeng11",
+)
+
 
 class SyntheticStubError(ValueError):
     """Raised when a synthetic test stub or placeholder ID is detected in production data."""
@@ -60,8 +73,24 @@ class SyntheticStubError(ValueError):
 def _scan_text_value(text: str, label: str) -> List[Dict[str, Any]]:
     if not text:
         return []
+    low = text.lower()
     findings: List[Dict[str, Any]] = []
     for rule_id, pattern in _STUB_RULES:
+        if rule_id == "STUB_FORBIDDEN_DOMAIN":
+            if not ("example." in low or "localhost" in low or "127.0.0.1" in low or "test.local" in low or ".invalid" in low):
+                continue
+        elif rule_id == "STUB_FAKE_MARKER":
+            if "fake" not in low:
+                continue
+        elif rule_id == "STUB_SYNTH_ID":
+            if "synth" not in low:
+                continue
+        elif rule_id == "STUB_DUMMY_OR_TEST_MARKER":
+            if not ("dummy" in low or "test_stub" in low or "_zhoupeng11" in low):
+                continue
+        elif rule_id == "STUB_ZERO_PADDED_ID":
+            if "00000000" not in text:
+                continue
         if pattern.search(text):
             findings.append({
                 "path": label,
@@ -69,6 +98,21 @@ def _scan_text_value(text: str, label: str) -> List[Dict[str, Any]]:
                 "detail": f"matched {rule_id}",
             })
     return findings
+
+
+def _scan_raw_bytes(raw: bytes, label: str, *, low_b: Optional[bytes] = None) -> List[Dict[str, Any]]:
+    if not raw:
+        return []
+    hit = b"00000000" in raw
+    if not hit:
+        lb = raw.lower() if low_b is None else low_b
+        for needle in _FAST_STUB_NEEDLES_LOWER:
+            if needle in lb:
+                hit = True
+                break
+    if not hit:
+        return []
+    return _scan_text_value(raw.decode("utf-8", errors="replace"), label)
 
 
 def _scan_tar_gz_bytes(raw: bytes, label: str) -> List[Dict[str, Any]]:
@@ -84,8 +128,7 @@ def _scan_tar_gz_bytes(raw: bytes, label: str) -> List[Dict[str, Any]]:
                 fobj = tf.extractfile(member)
                 if fobj is None:
                     continue
-                text = fobj.read().decode("utf-8", errors="replace")
-                findings.extend(_scan_text_value(text, f"{label}!{member.name}"))
+                findings.extend(_scan_raw_bytes(fobj.read(), f"{label}!{member.name}"))
     return findings
 
 
@@ -110,12 +153,11 @@ def scan_for_synthetic_stubs(target: Any, *, label: str = "<input>") -> List[Dic
             findings.extend(_scan_tar_gz_bytes(target.read_bytes(), label if label != "<input>" else target.name))
             return findings
         if any(low.endswith(ext) for ext in _TEXT_EXTENSIONS):
-            text = target.read_text(encoding="utf-8", errors="replace")
-            findings.extend(_scan_text_value(text, label if label != "<input>" else target.name))
+            findings.extend(_scan_raw_bytes(target.read_bytes(), label if label != "<input>" else target.name))
         return findings
 
     if isinstance(target, bytes):
-        findings.extend(_scan_text_value(target.decode("utf-8", errors="replace"), label))
+        findings.extend(_scan_raw_bytes(target, label))
         return findings
 
     if isinstance(target, str):

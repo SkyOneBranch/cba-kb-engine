@@ -245,7 +245,7 @@ def _rebase_relative_links_deeper(html_text: str) -> str:
 
 def _assert_no_redacted_links(text: str, *, label: str) -> None:
     """Fail closed if any redacted placeholder appears in exported site text."""
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str) or not text or "redacted-" not in text.lower():
         return
     if _REDACTED_LINK_RE.search(text):
         raise ValueError(f"PUBLIC_SITE_REDACTED_DEAD_LINK:{label}")

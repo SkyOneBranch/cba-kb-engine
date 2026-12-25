@@ -555,19 +555,24 @@ def resolve_person_primary_club_and_names(
     uid = str(person.get("person_uid") or "").strip()
     primary_club = _clean_geo_value(person.get("primary_club")) or _clean_geo_value(person.get("current_club"))
 
+    m_rows_uid: Sequence[Mapping[str, Any]] = ()
+    f_rows_uid: Sequence[Mapping[str, Any]] = ()
+    if uid and dataset is not None:
+        from .entity_dossier_helpers import get_cached_reg_rows_by_uid
+
+        m_by_uid, f_by_uid, _ = get_cached_reg_rows_by_uid(dataset)
+        m_rows_uid = m_by_uid.get(uid, ())
+        f_rows_uid = f_by_uid.get(uid, ())
+
     if not primary_club and uid:
         # 1. Prefer current active registration
-        for row in (*getattr(dataset, "master_rows", ()), *getattr(dataset, "foreign_rows", ())):
-            if not isinstance(row, Mapping):
-                continue
-            if str(row.get("person_uid") or row.get("player_uid") or "").strip() != uid:
-                continue
+        for row in (*m_rows_uid, *f_rows_uid):
             if row.get("is_current_active") is False:
                 continue
             oid = str(row.get("organization_id") or "").strip()
             org = getattr(dataset, "by_org_id", {}).get(oid) if oid else None
             cname = (
-                (org.get("canonical_name") or org.get("short_name")) if isinstance(org, Mapping) else None
+                (org.get("canonical_name") or org.get("short_name")) if (type(org) is dict or isinstance(org, Mapping)) else None
             ) or row.get("club_official") or row.get("club")
             if cname:
                 primary_club = str(cname).strip()
@@ -577,12 +582,12 @@ def resolve_person_primary_club_and_names(
         # 2. Longest tenure club from role_tenures
         counts: Dict[str, int] = {}
         for t in person.get("role_tenures") or ():
-            if not isinstance(t, Mapping):
+            if type(t) is not dict and not isinstance(t, Mapping):
                 continue
             oid = str(t.get("organization_id") or "").strip()
             org = getattr(dataset, "by_org_id", {}).get(oid) if oid else None
             cname = str(
-                ((org.get("canonical_name") or org.get("short_name")) if isinstance(org, Mapping) else None)
+                ((org.get("canonical_name") or org.get("short_name")) if (type(org) is dict or isinstance(org, Mapping)) else None)
                 or t.get("organization_name")
                 or t.get("club")
                 or ""
@@ -594,14 +599,11 @@ def resolve_person_primary_club_and_names(
 
     english_name = _clean_geo_value(person.get("english_name")) or _clean_geo_value(bio.get("english_name"))
     if not english_name and uid:
-        for row in (*getattr(dataset, "foreign_rows", ()), *getattr(dataset, "master_rows", ())):
-            if not isinstance(row, Mapping):
-                continue
-            if str(row.get("person_uid") or row.get("player_uid") or "").strip() == uid:
-                en = _clean_geo_value(row.get("player_en") or row.get("player_name_en"))
-                if en:
-                    english_name = en
-                    break
+        for row in (*f_rows_uid, *m_rows_uid):
+            en = _clean_geo_value(row.get("player_en") or row.get("player_name_en"))
+            if en:
+                english_name = en
+                break
 
     aliases: List[str] = []
     for candidate in (

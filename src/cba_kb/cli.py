@@ -603,6 +603,8 @@ def main(argv=None):
     q.add_argument('--reference-year',type=int,default=2026)
     q.add_argument('--production-floors',action='store_true',default=False)
     q.add_argument('--previous-output-dir',type=Path,default=None)
+    q.add_argument('--skip-if-unchanged-batch',action=argparse.BooleanOptionalAction,default=True)
+    q.add_argument('--force-rebuild',action='store_true',default=False)
     q.add_argument('--profile-config',type=Path,default=None)
     q.add_argument('--attestation-key-file',type=Path,default=None)
     q=sub.add_parser('export-scored-identity-candidates')
@@ -2670,6 +2672,8 @@ def main(argv=None):
                 reference_year=a.reference_year,
                 enforce_production_floors=bool(getattr(a, 'production_floors', False)),
                 previous_output_dir=getattr(a, 'previous_output_dir', None),
+                skip_if_unchanged_batch=bool(getattr(a, 'skip_if_unchanged_batch', True)),
+                force_rebuild=bool(getattr(a, 'force_rebuild', False)),
                 profile_config=getattr(a, 'profile_config', None),
                 **({"attestation_key_file": a.attestation_key_file} if getattr(a, "attestation_key_file", None) is not None else {}),
             )

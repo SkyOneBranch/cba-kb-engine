@@ -280,6 +280,25 @@ def _is_join_rce(etype: str, summary_zh: str) -> bool:
     return any(tok in etype for tok in ("SIGN", "JOIN", "TRANSFER", "REGISTER", "ACTIVATE", "LOAN_IN", "RETURN"))
 
 
+def _get_uid_indexed_rows(dataset: Any, attr_name: str, cache_attr: str, uid: str) -> List[Mapping[str, Any]]:
+    seq = getattr(dataset, attr_name, ()) or ()
+    key = (id(seq), len(seq))
+    cached = getattr(dataset, cache_attr, None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
+        return cached[1].get(uid, [])
+    idx: Dict[str, List[Mapping[str, Any]]] = {}
+    for r in seq:
+        if type(r) is dict or isinstance(r, Mapping):
+            ru = str(r.get("person_uid") or "").strip()
+            if ru:
+                idx.setdefault(ru, []).append(r)
+    try:
+        setattr(dataset, cache_attr, (key, idx))
+    except AttributeError:
+        pass
+    return idx.get(uid, [])
+
+
 def resolve_player_club_and_tenure_intervals(
     dataset: Any,
     person_uid: str,
@@ -314,9 +333,7 @@ def resolve_player_club_and_tenure_intervals(
             club_id = str(p.get("primary_organization_id") or p.get("organization_id") or "").strip() or None
 
     rce_for_uid: List[Tuple[str, int, Mapping[str, Any]]] = []
-    for idx_r, rce in enumerate(getattr(dataset, "roster_change_events", ()) or ()):
-        if not isinstance(rce, Mapping) or str(rce.get("person_uid") or "").strip() != uid:
-            continue
+    for idx_r, rce in enumerate(_get_uid_indexed_rows(dataset, "roster_change_events", "_idx_rce_by_uid", uid)):
         if season_s and rce.get("season") and str(rce.get("season")).strip() != season_s:
             continue
         ev_d = parse_iso_ymd_strict(rce.get("effective_date") or rce.get("event_date"))
@@ -404,10 +421,11 @@ def resolve_player_club_and_tenure_intervals(
         intervals = [(first_s, None)] if first_s else []
     else:
         fallback_joins: List[str] = []
-        for coll in (getattr(dataset, "master_rows", ()) or (), getattr(dataset, "roster_ledger", ()) or ()):
+        for coll in (
+            _get_uid_indexed_rows(dataset, "master_rows", "_idx_master_by_uid", uid),
+            _get_uid_indexed_rows(dataset, "roster_ledger", "_idx_roster_by_uid", uid),
+        ):
             for row in coll:
-                if not isinstance(row, Mapping) or str(row.get("person_uid") or "").strip() != uid:
-                    continue
                 if club_id and row.get("organization_id") and str(row.get("organization_id")).strip() != club_id:
                     continue
                 if season_s and row.get("season") and str(row.get("season")).strip() != season_s:
@@ -636,3 +654,137 @@ def build_orthogonal_pack_for_dataset(
                 len(entry["repost_urls"]),
             )
     return [grouped[k] for k in order]
+
+
+def cached_visible_rows(dataset: Any, attr_name: str, tier: str) -> List[Dict[str, Any]]:
+    """Return cached tier-filtered list for a dataset table attribute (read-only callers only)."""
+    from .tier_guardrails import stat_visible_to_tier
+
+    raw = getattr(dataset, attr_name, ()) or ()
+    ds_epoch = dataset._mutation_epoch() if (dataset is not None and hasattr(dataset, "_mutation_epoch")) else 0
+    key = (id(raw), len(raw), ds_epoch)
+    cache = getattr(dataset, "_cached_visible_rows_map", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            dataset._cached_visible_rows_map = cache
+        except AttributeError:
+            pass
+    slot = (attr_name, tier)
+    hit = cache.get(slot)
+    if isinstance(hit, tuple) and len(hit) == 2 and hit[0] == key:
+        return hit[1]
+    filtered = [r for r in raw if (type(r) is dict or isinstance(r, Mapping)) and stat_visible_to_tier(r, tier)]
+    cache[slot] = (key, filtered)
+    return filtered
+
+
+def cached_visible_game_logs_by_uid(dataset: Any, tier: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Return cached person_uid -> visible game_logs index aligned with cached_visible_rows."""
+    vis_logs = cached_visible_rows(dataset, "game_logs", tier)
+    key = (tier, id(vis_logs), len(vis_logs))
+    cache = getattr(dataset, "_cached_vis_gl_by_uid_map", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            dataset._cached_vis_gl_by_uid_map = cache
+        except AttributeError:
+            pass
+    hit = cache.get(tier)
+    if isinstance(hit, tuple) and len(hit) == 2 and hit[0] == key:
+        return hit[1]
+    by_uid: Dict[str, List[Dict[str, Any]]] = {}
+    for gl in vis_logs:
+        if type(gl) is dict or isinstance(gl, Mapping):
+            u = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
+            if u:
+                by_uid.setdefault(u, []).append(gl)
+    cache[tier] = (key, by_uid)
+    return by_uid
+
+
+def cached_visible_season_stats_by_uid(dataset: Any, tier: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Return cached person_uid -> visible season_stats index aligned with cached_visible_rows."""
+    vis_stats = cached_visible_rows(dataset, "season_stats", tier)
+    key = (tier, id(vis_stats), len(vis_stats))
+    cache = getattr(dataset, "_cached_vis_ss_by_uid_map", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            dataset._cached_vis_ss_by_uid_map = cache
+        except AttributeError:
+            pass
+    hit = cache.get(tier)
+    if isinstance(hit, tuple) and len(hit) == 2 and hit[0] == key:
+        return hit[1]
+    by_uid: Dict[str, List[Dict[str, Any]]] = {}
+    for s in vis_stats:
+        if type(s) is dict or isinstance(s, Mapping):
+            u = str(s.get("person_uid") or "").strip()
+            if u:
+                by_uid.setdefault(u, []).append(s)
+    cache[tier] = (key, by_uid)
+    return by_uid
+
+
+def cached_club_roster_uids(dataset: Any, oid: str, season: Optional[str] = None) -> List[str]:
+    """Return cached sorted registered player UIDs for (oid, season), excluding PERS-GRASS-*."""
+    persons = getattr(dataset, "persons", ()) or ()
+    m_rows = getattr(dataset, "master_rows", ()) or ()
+    rl_rows = getattr(dataset, "roster_ledger", ()) or ()
+    f_rows = getattr(dataset, "foreign_rows", ()) or ()
+    ds_epoch = dataset._mutation_epoch() if (dataset is not None and hasattr(dataset, "_mutation_epoch")) else 0
+    key = (
+        id(persons), len(persons),
+        id(m_rows), len(m_rows),
+        id(rl_rows), len(rl_rows),
+        id(f_rows), len(f_rows),
+        ds_epoch,
+    )
+    cached = getattr(dataset, "_cached_club_roster_uids_map", None)
+    if not (isinstance(cached, tuple) and len(cached) == 5 and cached[0] == key):
+        p_by_org: Dict[str, Set[str]] = {}
+        for p in persons:
+            if type(p) is not dict and not isinstance(p, Mapping):
+                continue
+            uid = str(p.get("person_uid") or "").strip()
+            if not uid or uid.upper().startswith("PERS-GRASS-"):
+                continue
+            p_org = str(p.get("primary_organization_id") or p.get("organization_id") or "").strip()
+            if p_org:
+                p_by_org.setdefault(p_org, set()).add(uid)
+        reg_by_org_s: Dict[Tuple[str, str], Set[str]] = {}
+        reg_all_by_org: Dict[str, Set[str]] = {}
+        reg_seasonless_by_org: Dict[str, Set[str]] = {}
+        for src_rows in (m_rows, rl_rows, f_rows):
+            for row in src_rows:
+                if type(row) is not dict and not isinstance(row, Mapping):
+                    continue
+                r_oid = str(row.get("organization_id") or "").strip()
+                if not r_oid:
+                    continue
+                uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
+                if not uid or uid.upper().startswith("PERS-GRASS-"):
+                    continue
+                raw_s = row.get("season")
+                if raw_s:
+                    r_s = str(raw_s).strip()
+                    if r_s:
+                        reg_by_org_s.setdefault((r_oid, r_s), set()).add(uid)
+                    reg_all_by_org.setdefault(r_oid, set()).add(uid)
+                else:
+                    reg_seasonless_by_org.setdefault(r_oid, set()).add(uid)
+        cached = (key, p_by_org, reg_by_org_s, reg_all_by_org, reg_seasonless_by_org)
+        try:
+            dataset._cached_club_roster_uids_map = cached
+        except AttributeError:
+            pass
+    _, p_by_org, reg_by_org_s, reg_all_by_org, reg_seasonless_by_org = cached
+    season_s = str(season or "").strip()
+    uids: Set[str] = set(p_by_org.get(oid, ()))
+    uids.update(reg_seasonless_by_org.get(oid, ()))
+    if season_s:
+        uids.update(reg_by_org_s.get((oid, season_s), ()))
+    else:
+        uids.update(reg_all_by_org.get(oid, ()))
+    return sorted(uids)

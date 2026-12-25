@@ -432,8 +432,8 @@ def _get_or_build_signals_index(
     ds_epoch = dataset._mutation_epoch() if (dataset is not None and hasattr(dataset, "_mutation_epoch")) else (0 if dataset is not None else None)
     cache = getattr(dataset, "_req282_signals_cache", None) if dataset is not None else None
     ss_extra = 0 if (isinstance(visible_season_stats, _TrackedList) or isinstance(getattr(dataset, "_epoch_cell", None), list)) else hash(tuple(
-        (s.get("person_uid"), s.get("season"), tuple(sorted(st.items())) if isinstance((st := s.get("season_totals")), Mapping) else st)
-        for s in visible_season_stats if isinstance(s, Mapping)
+        (s.get("person_uid"), s.get("season"), tuple(sorted(st.items())) if (type((st := s.get("season_totals"))) is dict or isinstance(st, Mapping)) else st)
+        for s in visible_season_stats if (type(s) is dict or isinstance(s, Mapping))
     ))
     cache_key = (tier, ds_epoch, id(all_matches), len(all_matches), id(visible_logs), len(visible_logs), id(visible_season_stats), len(visible_season_stats), ss_extra)
     if ds_epoch is not None and isinstance(cache, dict):
@@ -452,7 +452,7 @@ def _get_or_build_signals_index(
     final_date_by_gid: Dict[str, str] = {}
     any_match_date_by_gid: Dict[str, str] = {}
     for mr in all_matches:
-        if not isinstance(mr, Mapping):
+        if type(mr) is not dict and not isinstance(mr, Mapping):
             continue
         gid = str(mr.get("game_id") or "").strip()
         gd = str(mr.get("game_date") or "").strip()[:10]
@@ -523,7 +523,7 @@ def _get_or_build_signals_index(
     undated_logs_by_uid_season: Dict[Tuple[str, str], List[Tuple[str, Mapping[str, Any]]]] = defaultdict(list)
     logs_by_gid: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
     for gl in visible_logs:
-        if not isinstance(gl, Mapping):
+        if type(gl) is not dict and not isinstance(gl, Mapping):
             continue
         gid = str(gl.get("game_id") or "").strip()
         if gid:
@@ -584,7 +584,7 @@ def _get_or_build_signals_index(
 
     sstats_by_uid: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
     for sr in visible_season_stats:
-        if isinstance(sr, Mapping):
+        if type(sr) is dict or isinstance(sr, Mapping):
             u = str(sr.get("person_uid") or "").strip()
             if u:
                 sstats_by_uid[u].append(sr)

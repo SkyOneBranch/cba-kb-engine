@@ -658,12 +658,37 @@ def _run_refresh_instance_shards(
     enforce_production_floors: bool = False,
     profile_config: Optional[Path | str | Mapping[str, Any]] = None,
     attestation_key_file: Optional[Path | str] = None,
+    skip_if_unchanged_batch: Optional[bool] = None,
+    force_rebuild: bool = False,
     _build_output_fn: Any = None,
 ) -> Dict[str, Any]:
     """Build, audit, and read back a complete local publication."""
     validate_profile_config(profile_config)
     if not Path(instance_dir).is_dir():
         raise ValueError("INSTANCE_DIR_NOT_FOUND")
+    if skip_if_unchanged_batch is not False and not force_rebuild and previous_output_dir is not None:
+        from .. import __version__ as _cur_eng_sc
+        from .same_batch_short_circuit import check_unchanged_batch_short_circuit
+
+        _sc_out = Path(output_dir)
+        if _sc_out.is_symlink() or (_sc_out.exists() and not _sc_out.is_dir()):
+            raise ValueError("INVALID_REFRESH_OUTPUT")
+        _sc_receipt = check_unchanged_batch_short_circuit(
+            instance_dir,
+            previous_output_dir,
+            current_engine_version=_cur_eng_sc,
+            history_dirs=history_dirs,
+            reference_year=reference_year,
+            local_archive_viewer=local_archive_viewer,
+            reject_synthetic_stubs=reject_synthetic_stubs,
+            build_single_bundle=build_single_bundle,
+            enforce_production_floors=enforce_production_floors,
+            counter_baselines=counter_baselines,
+            force_rebuild=force_rebuild,
+            require_canonical_batch_id=(skip_if_unchanged_batch is None and not reject_synthetic_stubs),
+        )
+        if _sc_receipt is not None:
+            return _sc_receipt
     out, paths = _refresh_candidate_inputs(instance_dir, output_dir, history_dirs)
     out.parent.mkdir(parents=True, exist_ok=True)
     lock_path = out.with_name(f".{out.name}.refresh-lock")
@@ -695,15 +720,32 @@ def _run_refresh_instance_shards(
                 files = assemble_business_files(source, [item.files for item in history], [_old_business(previous)])
                 key = refresh_attestation_key(out, create=True, key_file=attestation_key_file)
                 from .pipeline import _build_refresh_output as _default_build_fn
-                build_fn = _build_output_fn or _default_build_fn
-                build_out = build_fn(
-                    source, files, candidate, previous=previous, ledger_previous=ledger_previous, history=history,
-                    public_rights_generation=local_public_rights_generation(out), revocations=revocations, deletions=deletions, reject_synthetic_stubs=reject_synthetic_stubs,
-                    build_single_bundle=build_single_bundle, reference_year=reference_year, attestation_key=key,
-                    local_archive_viewer=local_archive_viewer,
-                    counter_baselines=counter_baselines,
-                    enforce_production_floors=enforce_production_floors,
+                from .same_batch_short_circuit import (
+                    compute_history_dirs_fingerprint,
+                    compute_source_snapshot_fingerprint,
                 )
+
+                _src_fp_meta = compute_source_snapshot_fingerprint(instance_dir) or {}
+                _hist_fp = compute_history_dirs_fingerprint(history_dirs)
+                build_fn = _build_output_fn or _default_build_fn
+                _build_kw: Dict[str, Any] = {
+                    "previous": previous,
+                    "ledger_previous": ledger_previous,
+                    "history": history,
+                    "public_rights_generation": local_public_rights_generation(out),
+                    "revocations": revocations,
+                    "deletions": deletions,
+                    "reject_synthetic_stubs": reject_synthetic_stubs,
+                    "build_single_bundle": build_single_bundle,
+                    "reference_year": reference_year,
+                    "attestation_key": key,
+                    "local_archive_viewer": local_archive_viewer,
+                    "counter_baselines": counter_baselines,
+                    "enforce_production_floors": enforce_production_floors,
+                }
+                if force_rebuild:
+                    _build_kw["force_rebuild"] = True
+                build_out = build_fn(source, files, candidate, **_build_kw)
                 if isinstance(build_out, Mapping):
                     return dict(build_out)
                 result, rows, tier_checks = build_out
@@ -711,6 +753,17 @@ def _run_refresh_instance_shards(
                     write_json(candidate / "refresh_applied_revocations.json", operation_ids)
                 for item in [source, *history]:
                     item.assert_unchanged()
+                if isinstance(result, dict):
+                    result.setdefault("batch_id", _src_fp_meta.get("batch_id") or source.batch_id)
+                    if _src_fp_meta.get("source_snapshot_fingerprint"):
+                        result["source_snapshot_fingerprint"] = _src_fp_meta["source_snapshot_fingerprint"]
+                    result["history_dirs_fingerprint"] = _hist_fp
+                    _cand_man = candidate / "shards" / "shard_manifest.json"
+                    if _cand_man.is_file():
+                        result.setdefault(
+                            "generation_id",
+                            f"gen-{hashlib.sha256(_cand_man.read_bytes()).hexdigest()[:12]}",
+                        )
                 receipt = receipt_fields(transaction, source, history, candidate, result, rows, tier_checks)
                 publish_fn = getattr(sys.modules.get("cba_kb.instance_refresh"), "publish_directory", publish_directory)
                 published_receipt = transaction.publish(candidate, receipt, publish_fn, attestation_key=key)
