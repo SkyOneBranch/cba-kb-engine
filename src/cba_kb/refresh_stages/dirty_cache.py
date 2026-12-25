@@ -550,6 +550,8 @@ def compute_public_person_availability_and_injuries(
     roster_ledger: Sequence[Mapping[str, Any]],
     checkpoint_target_season: Optional[str],
     observed_until: Optional[str],
+    _lookup: Optional[Mapping[str, str]] = None,
+    _match_index: Optional[Tuple[bool, Dict[str, Mapping[str, Any]], Dict[str, List[Mapping[str, Any]]]]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Compute 11-key availability_status & annotated public injury_events homologously for HTML & PPV."""
     from ..game_analytics import compute_player_form
@@ -607,6 +609,8 @@ def compute_public_person_availability_and_injuries(
         tenure_intervals=tenure_intervals,
         injury_events=annotated_inj,
         reference_date=observed_until,
+        _lookup=_lookup,
+        _match_index=_match_index,
     )
     return (dict(form.get("availability_status") or {}), annotated_inj)
 

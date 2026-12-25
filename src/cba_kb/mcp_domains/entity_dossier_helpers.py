@@ -37,6 +37,67 @@ from .upstream_health import probe_upstream_collector_health
 
 
 
+def get_cached_grassroots_minors(dataset: Any) -> Tuple[Set[str], Set[str]]:
+    """Return cached (minor_uids, minor_names) for PERS-GRASS-* rows on dataset."""
+    gr_rows = getattr(dataset, "grassroots_registrations_2025", ()) or ()
+    ds_epoch = dataset._mutation_epoch() if (dataset is not None and hasattr(dataset, "_mutation_epoch")) else 0
+    gr_key = (id(gr_rows), len(gr_rows), ds_epoch)
+    gr_cached = getattr(dataset, "_cached_grassroots_minor_sets", None)
+    if isinstance(gr_cached, tuple) and len(gr_cached) == 3 and gr_cached[0] == gr_key:
+        return gr_cached[1], gr_cached[2]
+    minor_uids: Set[str] = set()
+    minor_names: Set[str] = set()
+    for g in gr_rows:
+        if type(g) is dict or isinstance(g, Mapping):
+            gu = str(g.get("person_uid") or "").strip()
+            if gu.upper().startswith("PERS-GRASS-"):
+                minor_uids.add(gu)
+                gn = g.get("canonical_name")
+                if gn:
+                    minor_names.add(str(gn).strip())
+    try:
+        dataset._cached_grassroots_minor_sets = (gr_key, minor_uids, minor_names)
+    except AttributeError:
+        pass
+    return minor_uids, minor_names
+
+
+def get_cached_reg_rows_by_uid(
+    dataset: Any,
+) -> Tuple[
+    Dict[str, List[Mapping[str, Any]]],
+    Dict[str, List[Mapping[str, Any]]],
+    Dict[str, List[Mapping[str, Any]]],
+]:
+    """Return cached (master_by_uid, foreign_by_uid, roster_by_uid) dicts on dataset."""
+    m_rows = getattr(dataset, "master_rows", ()) or ()
+    f_rows = getattr(dataset, "foreign_rows", ()) or ()
+    r_rows = getattr(dataset, "roster_ledger", ()) or ()
+    ds_epoch = dataset._mutation_epoch() if (dataset is not None and hasattr(dataset, "_mutation_epoch")) else 0
+    cache_key = (id(m_rows), len(m_rows), id(f_rows), len(f_rows), id(r_rows), len(r_rows), ds_epoch)
+    cached = getattr(dataset, "_cached_reg_rows_by_uid", None)
+    if isinstance(cached, tuple) and len(cached) == 4 and cached[0] == cache_key:
+        return cached[1], cached[2], cached[3]
+
+    def _index(rows: Sequence[Any]) -> Dict[str, List[Mapping[str, Any]]]:
+        out: Dict[str, List[Mapping[str, Any]]] = {}
+        for row in rows:
+            if type(row) is dict or isinstance(row, Mapping):
+                ru = str(row.get("person_uid") or row.get("player_uid") or "").strip()
+                if ru:
+                    out.setdefault(ru, []).append(row)
+        return out
+
+    m_by_uid = _index(m_rows)
+    f_by_uid = _index(f_rows)
+    r_by_uid = _index(r_rows)
+    try:
+        dataset._cached_reg_rows_by_uid = (cache_key, m_by_uid, f_by_uid, r_by_uid)
+    except AttributeError:
+        pass
+    return m_by_uid, f_by_uid, r_by_uid
+
+
 def build_person_dossier_payload(
     self: Any,
     arguments: Mapping[str, Any],
@@ -170,6 +231,7 @@ def build_person_dossier_payload(
             story_copy = project_bio_without_evidence_digests(story_copy)
         person_stories.append(story_copy)
 
+    _m_by_uid, _f_by_uid, _r_by_uid = get_cached_reg_rows_by_uid(self)
     if "summary" in sections:
         def _fact_visible(f: Mapping[str, Any]) -> bool:
             if tier_allows_internal(tier):
@@ -262,10 +324,7 @@ def build_person_dossier_payload(
                 "former_club_raw": c.get("former_club_raw"),
             }
         else:
-            person_master = [
-                m for m in self.master_rows
-                if str(m.get("person_uid") or m.get("player_uid") or "") == uid
-            ]
+            person_master = _m_by_uid.get(uid, ())
             latest_master = person_master[-1] if person_master else None
             if latest_master is not None:
                 contract_summary = {
@@ -338,9 +397,9 @@ def build_person_dossier_payload(
         from ..canonical_projection import collect_person_registration_history
         result["registration_history"] = collect_person_registration_history(
             uid,
-            self.master_rows,
-            self.foreign_rows,
-            self.roster_ledger,
+            _m_by_uid.get(uid, ()),
+            _f_by_uid.get(uid, ()),
+            _r_by_uid.get(uid, ()),
             registry=self.club_registry,
         )
 
@@ -413,26 +472,7 @@ def build_person_dossier_payload(
             if str(r.get("person_uid") or "") == uid
         ]
     else:
-        _gr_rows = getattr(self, "grassroots_registrations_2025", ()) or ()
-        _gr_key = (id(_gr_rows), len(_gr_rows))
-        _gr_cached = getattr(self, "_cached_grassroots_minor_sets", None)
-        if isinstance(_gr_cached, tuple) and len(_gr_cached) == 3 and _gr_cached[0] == _gr_key:
-            minor_uids, minor_names = _gr_cached[1], _gr_cached[2]
-        else:
-            minor_uids = set()
-            minor_names = set()
-            for g in _gr_rows:
-                if type(g) is dict or isinstance(g, Mapping):
-                    _gu = str(g.get("person_uid") or "").strip()
-                    if _gu.upper().startswith("PERS-GRASS-"):
-                        minor_uids.add(_gu)
-                        _gn = g.get("canonical_name")
-                        if _gn:
-                            minor_names.add(str(_gn).strip())
-            try:
-                self._cached_grassroots_minor_sets = (_gr_key, minor_uids, minor_names)
-            except AttributeError:
-                pass
+        minor_uids, minor_names = get_cached_grassroots_minors(self)
         rel_rows = filter_public_relationships(
             getattr(self, "person_relationships", ()) or (),
             person_uid=uid,
@@ -478,9 +518,8 @@ def build_person_dossier_payload(
         )
 
     if "references" in sections:
-        registration = [row["source_url"] for row in self.roster_ledger
-                        if row.get("collector_registration") and row.get("person_uid") == uid
-                        and row.get("source_url")]
+        registration = [row["source_url"] for row in _r_by_uid.get(uid, ())
+                        if row.get("collector_registration") and row.get("source_url")]
         ref_sources = [person, bio, stats_rows, overseas_rows, youth_rows, person_stories, registration]
         result["references"] = _extract_https_urls(ref_sources)
 

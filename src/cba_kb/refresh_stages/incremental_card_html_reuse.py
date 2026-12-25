@@ -36,6 +36,13 @@ _JSONLD_DATE_MOD_RE = re.compile(
 _OBS_UNTIL_RE = re.compile(r"(Observed until:\s*)\d{4}-\d{2}-\d{2}(?![0-9-])")
 _OBS_ZH_RE = re.compile(r"(数据观察截止至[:：]?\s*)\d{4}-\d{2}-\d{2}(?![0-9-])")
 _MD_OBS_RE = re.compile(r"(数据观察截止至[:：]?\s*)\d{4}-\d{2}-\d{2}(?![0-9-])")
+_AVAIL_SECTION_RE = re.compile(r'<section class="availability-status">.*?</section>', re.DOTALL)
+_AVAIL_DAYS_LI_RE = re.compile(
+    r'(<li data-field="days_since_last_game" data-is-null="false" data-value=")\d+("><strong>距最近出场自然日</strong>：)\d+( 天</li>)'
+)
+_AVAIL_ROLL_LI_RE = re.compile(
+    r'(<li data-field="rolling_window_(?:start|end)_date" data-is-null="false" data-value=")\d{4}-\d{2}-\d{2}("><strong>近期滚动窗口(?:起始|截止)日</strong>：)\d{4}-\d{2}-\d{2}(</li>)'
+)
 
 
 def _norm_key(val: Any) -> str:
@@ -138,7 +145,7 @@ def compute_person_html_content_hash(
         "external_entity_ids": prebuckets.get("ext_ids_by_uid", {}).get(person_uid, {}),
         "roster_change_events": prebuckets.get("rce_by_uid", {}).get(person_uid, []),
         "injury_events": list(annotated_injury_events) if annotated_injury_events is not None else prebuckets.get("inj_by_uid", {}).get(person_uid, []),
-        "availability_status": dict(availability_status or {}),
+        "has_availability_status": bool(availability_status),
         "person_notices_sha256": hashlib.sha256(jsonl_bytes(list(person_notices or ()))).hexdigest(),
         "resolver_decisions": prebuckets.get("decisions_by_uid", {}).get(person_uid, []),
     }
@@ -151,6 +158,8 @@ def compute_stamp_invariant_html_sha256(raw_bytes: bytes) -> str:
     norm = _JSONLD_DATE_MOD_RE.sub(r"\g<1><OBS_DATE>\g<3>", text)
     norm = _OBS_UNTIL_RE.sub(r"\g<1><OBS_DATE>", norm)
     norm = _OBS_ZH_RE.sub(r"\g<1><OBS_DATE>", norm)
+    norm = _AVAIL_DAYS_LI_RE.sub(r"\g<1><D>\g<2><D>\g<3>", norm)
+    norm = _AVAIL_ROLL_LI_RE.sub(r"\g<1><OBS_DATE>\g<2><OBS_DATE>\g<3>", norm)
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
@@ -232,6 +241,7 @@ def collect_reusable_person_html_with_stamp_refresh(
     observed_until: str,
     staging_dir: Path | str,
     freshness_notice: str = "",
+    availability_by_uid: Optional[Mapping[str, Optional[Mapping[str, Any]]]] = None,
 ) -> Dict[str, Path]:
     """Return {person_uid: stamp_refreshed_html_path} with strict symlink-escape resistance."""
     if previous_dir is None or not cur_hashes or not prev_hashes:
@@ -270,6 +280,15 @@ def collect_reusable_person_html_with_stamp_refresh(
             observed_until=observed_until,
             freshness_notice=freshness_notice,
         )
+        if availability_by_uid is not None and uid in availability_by_uid:
+            from ..static_site_builder import _render_availability_status_html
+
+            new_avail_html = _render_availability_status_html(availability_by_uid.get(uid))
+            has_old = bool(_AVAIL_SECTION_RE.search(updated_html))
+            if new_avail_html and has_old:
+                updated_html = _AVAIL_SECTION_RE.sub(lambda _m: new_avail_html, updated_html, count=1)
+            elif new_avail_html or has_old:
+                continue
         dst_path = cache_dir / fname
         dst_path.write_text(updated_html, encoding="utf-8")
         reusable[str(uid)] = dst_path

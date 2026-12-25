@@ -330,6 +330,10 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     ]
     _avail_cache_by_uid: Dict[str, tuple[Dict[str, Any], List[Dict[str, Any]]]] = {}
     _eff_roster_by_uid = _prebuckets["roster_by_uid"]
+    from ..game_analytics import _preindex_match_results as _sl_preindex_matches
+    from ..game_stats import build_team_org_resolver as _sl_build_org_resolver
+    _sl_org_lookup = _sl_build_org_resolver(organizations)
+    _sl_match_index = _sl_preindex_matches(public_match_results, _sl_org_lookup)
     for q in person_queries:
         candidates = exact_candidates.get(q, [])
         resolved = candidates[0] if q.startswith("PERS-") and len(candidates) == 1 else None
@@ -395,7 +399,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                 _built_uid, person_record=registry_by_uid.get(_built_uid), prebuckets=_prebuckets,
                 public_match_results=public_match_results, organizations=organizations,
                 roster_ledger=_effective_roster_ledger, checkpoint_target_season=checkpoint.get("target_season"),
-                observed_until=observed_until,
+                observed_until=observed_until, _lookup=_sl_org_lookup, _match_index=_sl_match_index,
             )
             _avail_cache_by_uid[_built_uid] = (_p_avail, _p_inj)
             pcard["availability_status"] = _p_avail
@@ -621,10 +625,7 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
     if _pl_blob is not None:
         try:
             _parsed_pl = json.loads(_pl_blob.decode("utf-8"))
-            if isinstance(_parsed_pl, dict):
-                atomic(staging / "pinyin_lookup.json", _pl_blob)
-            else:
-                (staging / "pinyin_lookup.json").unlink(missing_ok=True)
+            atomic(staging / "pinyin_lookup.json", _pl_blob) if isinstance(_parsed_pl, dict) else (staging / "pinyin_lookup.json").unlink(missing_ok=True)
         except (ValueError, UnicodeDecodeError):
             (staging / "pinyin_lookup.json").unlink(missing_ok=True)
 
@@ -657,12 +658,9 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
         )
         _reusable_html = collect_reusable_person_html(_cur_dirty_hashes, _prev_dirty_hashes, _prev_dir_for_cache)
         _stamp_reusable_html = collect_reusable_person_html_with_stamp_refresh(
-            _cur_html_reuse_hashes,
-            _prev_html_reuse_hashes,
-            _prev_dir_for_cache,
-            observed_until=observed_until,
-            staging_dir=staging,
-            freshness_notice=_freshness_summary["notice_zh"],
+            _cur_html_reuse_hashes, _prev_html_reuse_hashes, _prev_dir_for_cache,
+            observed_until=observed_until, staging_dir=staging, freshness_notice=_freshness_summary["notice_zh"],
+            availability_by_uid={_u: _v[0] for _u, _v in _avail_cache_by_uid.items()},
         )
         if _stamp_reusable_html:
             _reusable_html = {**_stamp_reusable_html, **_reusable_html}
@@ -929,10 +927,10 @@ def _build_site_shards_and_receipt(ctx: Mapping[str, Any]) -> Dict[str, Any]:
                             _avail_cache_by_uid[uid]
                             if uid in _avail_cache_by_uid
                             else compute_public_person_availability_and_injuries(
-                                uid, person_record=p, prebuckets=_prebuckets,
-                                public_match_results=public_match_results, organizations=organizations,
-                                roster_ledger=_effective_roster_ledger, checkpoint_target_season=checkpoint.get("target_season"),
-                                observed_until=observed_until,
+                                uid, person_record=p, prebuckets=_prebuckets, public_match_results=public_match_results,
+                                organizations=organizations, roster_ledger=_effective_roster_ledger,
+                                checkpoint_target_season=checkpoint.get("target_season"), observed_until=observed_until,
+                                _lookup=_sl_org_lookup, _match_index=_sl_match_index,
                             )
                         ),
                     )

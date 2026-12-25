@@ -563,17 +563,9 @@ class _EntityAndRosterMixin:
             ledger_entries.append(copy.deepcopy(clean_entry))
         if not tier_allows_internal(tier):
             from .comparisons_and_slots import redact_minor_roster_entries
+            from .entity_dossier_helpers import get_cached_grassroots_minors
 
-            _m_uids = {
-                str(g.get("person_uid") or "").strip()
-                for g in (getattr(self, "grassroots_registrations_2025", ()) or ())
-                if isinstance(g, Mapping) and str(g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-")
-            }
-            _m_names = {
-                str(g.get("canonical_name") or "").strip()
-                for g in (getattr(self, "grassroots_registrations_2025", ()) or ())
-                if isinstance(g, Mapping) and str(g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-") and g.get("canonical_name")
-            }
+            _m_uids, _m_names = get_cached_grassroots_minors(self)
             ledger_entries = redact_minor_roster_entries(ledger_entries, minor_uids=_m_uids, minor_names=_m_names)
 
         movement_ledger: Dict[str, List[Dict[str, Any]]] = {}

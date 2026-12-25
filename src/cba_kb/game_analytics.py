@@ -54,7 +54,7 @@ def _partition_match_logs(
     home_rows: List[Dict[str, Any]] = []
     away_rows: List[Dict[str, Any]] = []
     for row in game_logs or ():
-        if not isinstance(row, Mapping):
+        if type(row) is not dict and not isinstance(row, Mapping):
             continue
         if str(row.get("game_id") or "").strip() != gid:
             continue
@@ -88,26 +88,27 @@ def _partition_match_logs(
 
 def _boxscore_entry(row: Mapping[str, Any]) -> Dict[str, Any]:
     uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
-    metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
-    pts = _stat_num(dict(metrics), dict(row), "points")
-    reb = _stat_num(dict(metrics), dict(row), "rebounds")
-    ast = _stat_num(dict(metrics), dict(row), "assists")
-    stl = _stat_num(dict(metrics), dict(row), "steals")
-    blk = _stat_num(dict(metrics), dict(row), "blocks")
-    tov = _stat_num(dict(metrics), dict(row), "turnovers")
-    fgm = _stat_num(dict(metrics), dict(row), "field_goals_made")
-    fga = _stat_num(dict(metrics), dict(row), "field_goals_attempted")
-    fg3m = _stat_num(dict(metrics), dict(row), "three_point_made")
-    fg3a = _stat_num(dict(metrics), dict(row), "three_point_attempted")
-    ftm = _stat_num(dict(metrics), dict(row), "free_throws_made")
-    fta = _stat_num(dict(metrics), dict(row), "free_throws_attempted")
-    mins = _stat_num(dict(metrics), dict(row), "minutes_played")
-    oreb = _stat_num(dict(metrics), dict(row), "offensive_rebounds")
+    raw_m = row.get("metrics")
+    metrics = raw_m if (type(raw_m) is dict or isinstance(raw_m, Mapping)) else {}
+    pts = _stat_num(metrics, row, "points")
+    reb = _stat_num(metrics, row, "rebounds")
+    ast = _stat_num(metrics, row, "assists")
+    stl = _stat_num(metrics, row, "steals")
+    blk = _stat_num(metrics, row, "blocks")
+    tov = _stat_num(metrics, row, "turnovers")
+    fgm = _stat_num(metrics, row, "field_goals_made")
+    fga = _stat_num(metrics, row, "field_goals_attempted")
+    fg3m = _stat_num(metrics, row, "three_point_made")
+    fg3a = _stat_num(metrics, row, "three_point_attempted")
+    ftm = _stat_num(metrics, row, "free_throws_made")
+    fta = _stat_num(metrics, row, "free_throws_attempted")
+    mins = _stat_num(metrics, row, "minutes_played")
+    oreb = _stat_num(metrics, row, "offensive_rebounds")
     if oreb is None:
-        oreb = _stat_num(dict(metrics), dict(row), "oreb")
-    dreb = _stat_num(dict(metrics), dict(row), "defensive_rebounds")
+        oreb = _stat_num(metrics, row, "oreb")
+    dreb = _stat_num(metrics, row, "defensive_rebounds")
     if dreb is None:
-        dreb = _stat_num(dict(metrics), dict(row), "dreb")
+        dreb = _stat_num(metrics, row, "dreb")
     return {
         "person_uid": uid,
         "person_id": uid,
@@ -370,7 +371,7 @@ def build_causal_analytics_snapshot(
     all_logs_by_uid: Dict[str, List[Tuple[str, str, float]]] = {}
 
     for row in game_logs or ():
-        if not isinstance(row, Mapping):
+        if type(row) is not dict and not isinstance(row, Mapping):
             continue
         if row.get("did_not_play") is True or str(row.get("dnp_reason") or "").strip():
             continue
@@ -924,8 +925,9 @@ def _safe_div(num: Optional[float], den: Optional[float], *, ndigits: int = 4) -
 
 
 def _metric_of(row: Mapping[str, Any], key: str) -> Optional[float]:
-    metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
-    return _stat_num(dict(metrics), dict(row), key)
+    raw_m = row.get("metrics")
+    metrics = raw_m if (type(raw_m) is dict or isinstance(raw_m, Mapping)) else {}
+    return _stat_num(metrics, row, key)
 
 
 def _summarize_player_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -1320,7 +1322,7 @@ def compute_player_form(
     dedup_by_gid: Dict[str, Tuple[int, Dict[str, Any]]] = {}
     ungid_rows: List[Dict[str, Any]] = []
     for row in game_logs or ():
-        if not isinstance(row, Mapping):
+        if type(row) is not dict and not isinstance(row, Mapping):
             continue
         if str(row.get("person_uid") or row.get("player_uid") or "").strip() != uid:
             continue

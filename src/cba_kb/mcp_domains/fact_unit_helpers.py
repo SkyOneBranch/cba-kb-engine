@@ -230,45 +230,79 @@ def _resolve_active_roster_with_authority(
         return set(), False
     p_by_uid = getattr(dataset, "by_person_uid", None) or getattr(dataset, "_person_by_uid", None) or {}
     eff_ref = effective_roster_ref_date(dataset, ref_date)
-    active_uids: Set[str] = set()
-    seen_auth_uids: Set[str] = set()
-    has_auth_roster = False
+    m_rows = getattr(dataset, "master_rows", ()) or ()
+    f_rows = getattr(dataset, "foreign_rows", ()) or ()
+    rl_rows = getattr(dataset, "roster_ledger", ()) or ()
+    ts_rows = getattr(dataset, "registration_time_slices", ()) or ()
+    ds_epoch = dataset._mutation_epoch() if hasattr(dataset, "_mutation_epoch") else 0
+    tl_id = id(team_lookup) if team_lookup is not None else 0
+    cache_key = (
+        id(m_rows), len(m_rows), id(f_rows), len(f_rows),
+        id(rl_rows), len(rl_rows), id(ts_rows), len(ts_rows),
+        id(p_by_uid), len(p_by_uid), ds_epoch, target_oid, season, eff_ref, tl_id,
+    )
+    auth_cache = getattr(dataset, "_cached_active_roster_auth", None)
+    if not isinstance(auth_cache, dict):
+        auth_cache = {}
+        try:
+            dataset._cached_active_roster_auth = auth_cache
+        except AttributeError:
+            pass
+    cached_hit = auth_cache.get(cache_key)
+    if isinstance(cached_hit, tuple) and len(cached_hit) == 3:
+        c_active, c_seen, has_auth_roster = cached_hit
+        active_uids: Set[str] = set(c_active)
+        seen_auth_uids: Set[str] = set(c_seen)
+        if has_auth_roster:
+            return active_uids, True
+    else:
+        active_uids = set()
+        seen_auth_uids = set()
+        has_auth_roster = False
 
-    def _row_org(r: Mapping[str, Any]) -> str:
-        raw_oid = str(r.get("organization_id") or r.get("team_id") or "").strip()
-        if team_lookup is not None:
-            resolved = resolve_team_org_id(
-                raw_oid, r.get("club"), r.get("team"), resolver=team_lookup
-            )
-            if resolved:
-                return str(resolved).strip().upper()
-        return raw_oid.upper()
+        def _row_org(r: Mapping[str, Any]) -> str:
+            raw_oid = str(r.get("organization_id") or r.get("team_id") or "").strip()
+            if team_lookup is not None:
+                resolved = resolve_team_org_id(
+                    raw_oid, r.get("club"), r.get("team"), resolver=team_lookup
+                )
+                if resolved:
+                    return str(resolved).strip().upper()
+            return raw_oid.upper()
 
-    for attr in ("master_rows", "foreign_rows", "roster_ledger", "registration_time_slices"):
-        for r in getattr(dataset, attr, ()) or ():
-            if not isinstance(r, Mapping):
-                continue
-            if _row_org(r) != target_oid:
-                continue
-            if season and str(r.get("season") or "").strip() != season:
-                continue
-            u = str(r.get("person_uid") or r.get("player_uid") or "").strip()
-            if not u:
-                continue
-            has_auth_roster = True
-            seen_auth_uids.add(u)
-            if row_within_validity_window(r, eff_ref) and is_active_player_record(
-                u, p_by_uid, season=season, ref_date=eff_ref
-            ):
-                active_uids.add(u)
+        for src_rows in (m_rows, f_rows, rl_rows, ts_rows):
+            for r in src_rows:
+                if type(r) is not dict and not isinstance(r, Mapping):
+                    continue
+                if _row_org(r) != target_oid:
+                    continue
+                if season and str(r.get("season") or "").strip() != season:
+                    continue
+                u = str(r.get("person_uid") or r.get("player_uid") or "").strip()
+                if not u:
+                    continue
+                has_auth_roster = True
+                seen_auth_uids.add(u)
+                if row_within_validity_window(r, eff_ref) and is_active_player_record(
+                    u, p_by_uid, season=season, ref_date=eff_ref
+                ):
+                    active_uids.add(u)
+        if len(auth_cache) > 512:
+            auth_cache.clear()
+        auth_cache[cache_key] = (frozenset(active_uids), frozenset(seen_auth_uids), has_auth_roster)
 
-    if not has_auth_roster:
+    if not has_auth_roster and visible_logs:
         for gl in visible_logs:
-            if not isinstance(gl, Mapping):
+            if type(gl) is not dict and not isinstance(gl, Mapping):
                 continue
             if season and str(gl.get("season") or "").strip() != season:
                 continue
-            gl_oid = _row_org(gl)
+            raw_gl_oid = str(gl.get("organization_id") or gl.get("team_id") or "").strip()
+            if team_lookup is not None:
+                res_gl = resolve_team_org_id(raw_gl_oid, gl.get("club"), gl.get("team"), resolver=team_lookup)
+                gl_oid = str(res_gl).strip().upper() if res_gl else raw_gl_oid.upper()
+            else:
+                gl_oid = raw_gl_oid.upper()
             if gl_oid == target_oid:
                 u = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
                 if u and u not in seen_auth_uids and is_active_player_record(
@@ -306,17 +340,21 @@ def collect_active_roster_uids_for_side(
     """Collect active current-season player UIDs for (side_oid, m_season) or None if unavailable."""
     if not m_season or dataset is None:
         return None
+    uids, has_auth_roster = _resolve_active_roster_with_authority(
+        dataset, side_oid, m_season, visible_logs=(), ref_date=ref_date
+    )
+    if has_auth_roster:
+        return uids
     side_logs: List[Mapping[str, Any]] = []
     for (_, s_l), gl_list in (idx.get("logs_by_uid_season") or {}).items():
         if s_l == m_season and gl_list:
             for _, _, g in gl_list:
-                if isinstance(g, Mapping):
+                if type(g) is dict or isinstance(g, Mapping):
                     side_logs.append(g)
-    uids, has_auth_roster = _resolve_active_roster_with_authority(
-        dataset, side_oid, m_season, visible_logs=side_logs, ref_date=ref_date
-    )
-    if has_auth_roster:
-        return uids
+    if side_logs:
+        uids, _ = _resolve_active_roster_with_authority(
+            dataset, side_oid, m_season, visible_logs=side_logs, ref_date=ref_date
+        )
     return uids or None
 
 

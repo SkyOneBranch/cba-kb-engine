@@ -258,10 +258,14 @@ def compute_daily_slate(
             if isinstance(sr, Mapping) and standings_visible_to_tier(sr, tier)
             and str(sr.get("organization_id") or "").strip() and str(sr.get("season") or "").strip()
         }
-    visible_matches = [
-        mr for mr in (getattr(dataset, "match_results", ()) or ())
-        if isinstance(mr, Mapping) and stat_visible_to_tier(mr, tier)
-    ]
+    visible_matches = (
+        dataset._visible_match_results(tier)
+        if hasattr(dataset, "_visible_match_results")
+        else [
+            mr for mr in (getattr(dataset, "match_results", ()) or ())
+            if (type(mr) is dict or isinstance(mr, Mapping)) and stat_visible_to_tier(mr, tier)
+        ]
+    )
     cutoff_tuple = _resolve_strict_cutoff_tuple(dataset, as_of, as_of_game, visible_matches)
     is_historical = bool(bypass_materialized or cutoff_tuple is not None)
 
@@ -334,22 +338,26 @@ def compute_daily_slate(
                 cached_slate["effective_tier"] = tier
                 return cached_slate
 
-    visible_logs = [
-        g for g in (getattr(dataset, "game_logs", ()) or ())
-        if isinstance(g, Mapping) and stat_visible_to_tier(g, tier)
-        and (cutoff_tuple is None or (str(g.get("game_date") or "").strip()[:10], str(g.get("game_id") or "").strip()) <= cutoff_tuple)
-    ]
-    visible_season_stats = [
-        s for s in (getattr(dataset, "season_stats", ()) or ())
-        if isinstance(s, Mapping) and stat_visible_to_tier(s, tier)
-        and (
-            cutoff_tuple is None
-            or all(
-                not (s.get(tk) and len(str(s.get(tk)).strip()) >= 10 and str(s.get(tk)).strip()[:10] > cutoff_tuple[0])
-                for tk in ("known_time", "published_at", "captured_at", "as_of_date")
+    if cutoff_tuple is None and hasattr(dataset, "_visible_game_logs") and hasattr(dataset, "_visible_season_stats"):
+        visible_logs = dataset._visible_game_logs(tier)
+        visible_season_stats = dataset._visible_season_stats(tier)
+    else:
+        visible_logs = [
+            g for g in (getattr(dataset, "game_logs", ()) or ())
+            if isinstance(g, Mapping) and stat_visible_to_tier(g, tier)
+            and (cutoff_tuple is None or (str(g.get("game_date") or "").strip()[:10], str(g.get("game_id") or "").strip()) <= cutoff_tuple)
+        ]
+        visible_season_stats = [
+            s for s in (getattr(dataset, "season_stats", ()) or ())
+            if isinstance(s, Mapping) and stat_visible_to_tier(s, tier)
+            and (
+                cutoff_tuple is None
+                or all(
+                    not (s.get(tk) and len(str(s.get(tk)).strip()) >= 10 and str(s.get(tk)).strip()[:10] > cutoff_tuple[0])
+                    for tk in ("known_time", "published_at", "captured_at", "as_of_date")
+                )
             )
-        )
-    ]
+        ]
     logs_by_gid: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
     for g in visible_logs:
         gid_k = str(g.get("game_id") or "").strip()
@@ -643,10 +651,14 @@ def compute_team_leaders(
 
     team_lookup = build_team_org_resolver(getattr(dataset, "organizations", ()) or ())
     org_id = _resolve_club_org_id(dataset, club, team_lookup)
-    visible_matches = [
-        mr for mr in (getattr(dataset, "match_results", ()) or ())
-        if isinstance(mr, Mapping) and stat_visible_to_tier(mr, tier)
-    ]
+    visible_matches = (
+        dataset._visible_match_results(tier)
+        if hasattr(dataset, "_visible_match_results")
+        else [
+            mr for mr in (getattr(dataset, "match_results", ()) or ())
+            if (type(mr) is dict or isinstance(mr, Mapping)) and stat_visible_to_tier(mr, tier)
+        ]
+    )
     target_season = str(season or "").strip() or _default_target_season(dataset, visible_matches)
     cutoff_tuple = _resolve_strict_cutoff_tuple(dataset, as_of, as_of_game, visible_matches)
 

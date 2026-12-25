@@ -452,6 +452,7 @@ def run_semantic_invariants(
     person_htmls = sorted((site_dir / "persons").glob("*.html")) if (site_dir / "persons").is_dir() else []
     club_htmls = sorted((site_dir / "clubs").glob("*/index.html")) if (site_dir / "clubs").is_dir() else []
     html_by_uid: Dict[str, Dict[str, Any]] = {}
+    _escaped_html_tag_re = re.compile(r"<\s*/?(?:p|div|span)\b[^>]*>", flags=re.I)
 
     for html_path in [*person_htmls, *club_htmls]:
         _rel_html_key = str(html_path.relative_to(site_dir))
@@ -480,6 +481,20 @@ def run_semantic_invariants(
         raw_html = _raw_html_bytes.decode("utf-8")
         inspector = _DOMInspector()
         inspector.feed(raw_html)
+        inspector.close()
+        _has_escaped_tag = any(_escaped_html_tag_re.search(_seg) for _seg in inspector.text_segments)
+        _body_deck_leak = bool(inspector.body_deck_leak)
+        _rel_hrefs: List[str] = []
+        for _raw_href in re.findall(r'href="([^"]+)"', raw_html):
+            _href_u = _html.unescape(_raw_href).strip()
+            if not _href_u or _href_u.startswith("#"):
+                continue
+            _parsed = urlsplit(_href_u)
+            if _parsed.scheme.lower() in {"http", "https", "mailto", "javascript", "data"}:
+                continue
+            _rel_p = unquote(_parsed.path)
+            if _rel_p:
+                _rel_hrefs.append(_rel_p)
         outside_text = "\n".join(inspector.text_outside_a)
         all_text = "\n".join(inspector.all_text)
         is_person_page = html_path.parent.name == "persons"
@@ -594,6 +609,9 @@ def run_semantic_invariants(
             "has_gamelog_drawer": "gamelog-drawer" in raw_html,
             "has_combine_kw": bool(re.search(r"\b(?:wingspan_cm|body_fat_pct|standing_reach_cm)\b", raw_html, re.IGNORECASE)),
             "has_grass_uid": bool(re.search(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", raw_html, re.IGNORECASE)),
+            "escaped_html_tag_literal": _has_escaped_tag,
+            "body_deck_leak": _body_deck_leak,
+            "rel_hrefs": _rel_hrefs,
         }
         if is_person_page:
             _m_id_p = re.search(r'"identifier"\s*:\s*"(PERS-[^"]+)"', raw_html)
@@ -1069,16 +1087,42 @@ def run_semantic_invariants(
 
     broken_links_total = 0
     site_root_res = site_dir.resolve()
-    _escaped_html_tag_re = re.compile(r"<\s*/?(?:p|div|span)\b[^>]*>", flags=re.I)
+    _resolved_href_ok: Dict[Tuple[Path, str], bool] = {}
+
+    def _check_rel_target(parent_dir: Path, rel_p: str) -> bool:
+        _k = (parent_dir, rel_p)
+        _hit = _resolved_href_ok.get(_k)
+        if _hit is None:
+            _target = (parent_dir / rel_p).resolve()
+            _hit = (site_root_res in _target.parents or _target == site_root_res) and _target.exists()
+            _resolved_href_ok[_k] = _hit
+        return _hit
+
     for _hf in sorted(site_dir.rglob("*.html")):
+        _rel_hf_posix = _hf.relative_to(site_dir).as_posix()
+        _m_hyg = _memo_html_entries.get(str(_hf.relative_to(site_dir)))
+        if (
+            _m_hyg is not None
+            and "escaped_html_tag_literal" in _m_hyg
+            and "body_deck_leak" in _m_hyg
+            and "rel_hrefs" in _m_hyg
+        ):
+            if _m_hyg["escaped_html_tag_literal"]:
+                _add_violation("INV-14", f"{_rel_hf_posix}:escaped_html_tag_literal")
+            if _m_hyg["body_deck_leak"]:
+                _add_violation("INV-14", f"{_rel_hf_posix}:body_deck_tag_leak")
+            for _rel_path in _m_hyg["rel_hrefs"]:
+                if not _check_rel_target(_hf.parent, _rel_path):
+                    broken_links_total += 1
+            continue
         _htxt = _hf.read_text(encoding="utf-8")
         _hygiene_dom = _DOMInspector()
         _hygiene_dom.feed(_htxt)
         _hygiene_dom.close()
         if any(_escaped_html_tag_re.search(_seg) for _seg in _hygiene_dom.text_segments):
-            _add_violation("INV-14", f"{_hf.relative_to(site_dir).as_posix()}:escaped_html_tag_literal")
+            _add_violation("INV-14", f"{_rel_hf_posix}:escaped_html_tag_literal")
         if _hygiene_dom.body_deck_leak:
-            _add_violation("INV-14", f"{_hf.relative_to(site_dir).as_posix()}:body_deck_tag_leak")
+            _add_violation("INV-14", f"{_rel_hf_posix}:body_deck_tag_leak")
         for _raw_href in re.findall(r'href="([^"]+)"', _htxt):
             _href_u = _html.unescape(_raw_href).strip()
             if not _href_u or _href_u.startswith("#"):
@@ -1089,10 +1133,7 @@ def run_semantic_invariants(
             _rel_path = unquote(_parsed.path)
             if not _rel_path:
                 continue
-            _target = (_hf.parent / _rel_path).resolve()
-            if site_root_res not in _target.parents and _target != site_root_res:
-                broken_links_total += 1
-            elif not _target.exists():
+            if not _check_rel_target(_hf.parent, _rel_path):
                 broken_links_total += 1
 
     # INV-14 (index & active-20 roster non-zero guard)
@@ -2118,9 +2159,10 @@ def run_semantic_invariants(
     }
     _iso_date_re = re.compile(r"\b(?:19|20)\d{2}-\d{2}-\d{2}\b")
     _grass_uid_text_re = re.compile(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", re.IGNORECASE)
+    _grass_uids_lower = {g.lower() for g in _grass_uids}
     for _p_path in sorted((site_dir / "persons").glob("*.html")):
         _stem_l = _p_path.stem.lower()
-        if _stem_l.startswith("pers-grass-") or _stem_l in {g.lower() for g in _grass_uids}:
+        if _stem_l.startswith("pers-grass-") or _stem_l in _grass_uids_lower:
             _add_violation("INV-18", f"grassroots_public_page:{_p_path.name}")
         _rel_p_g = str(_p_path.relative_to(site_dir))
         _memo_p_g = _memo_html_entries.get(_rel_p_g)

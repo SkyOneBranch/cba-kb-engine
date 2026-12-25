@@ -85,7 +85,16 @@ class _AnalyticsAndPacksMixin:
         return None
 
     def _visible_game_logs(self, tier: str) -> List[Dict[str, Any]]:
-        return [g for g in self.game_logs if stat_visible_to_tier(g, tier)]
+        from .availability_calculators import cached_visible_rows
+        return cached_visible_rows(self, "game_logs", tier)
+
+    def _visible_match_results(self, tier: str) -> List[Dict[str, Any]]:
+        from .availability_calculators import cached_visible_rows
+        return cached_visible_rows(self, "match_results", tier)
+
+    def _visible_season_stats(self, tier: str) -> List[Dict[str, Any]]:
+        from .availability_calculators import cached_visible_rows
+        return cached_visible_rows(self, "season_stats", tier)
 
     def _resolve_as_of_game(self, as_of_game_arg: Any) -> Optional[Tuple[str, str]]:
         if as_of_game_arg is None:
@@ -143,6 +152,9 @@ class _AnalyticsAndPacksMixin:
         )
         if p_logs_override is not None:
             p_logs = p_logs_override
+        elif vis_logs is self._visible_game_logs(tier):
+            from .availability_calculators import cached_visible_game_logs_by_uid
+            p_logs = list(cached_visible_game_logs_by_uid(self, tier).get(uid, ()))
         else:
             p_logs = [
                 gl for gl in vis_logs
@@ -270,29 +282,8 @@ class _AnalyticsAndPacksMixin:
 
     def _club_roster_uids(self, oid: str, season: Optional[str] = None) -> List[str]:
         """Return registered player UIDs for a club (skipping PERS-GRASS-*, preserving <18 youth)."""
-        uids: Set[str] = set()
-        season_s = str(season or "").strip()
-        for p in self.persons or ():
-            if not isinstance(p, Mapping):
-                continue
-            uid = str(p.get("person_uid") or "").strip()
-            if not uid or uid.upper().startswith("PERS-GRASS-"):
-                continue
-            p_org = str(p.get("primary_organization_id") or p.get("organization_id") or "").strip()
-            if p_org == oid:
-                uids.add(uid)
-        for src_rows in (getattr(self, "master_rows", ()) or (), getattr(self, "roster_ledger", ()) or (), getattr(self, "foreign_rows", ()) or ()):
-            for row in src_rows:
-                if not isinstance(row, Mapping):
-                    continue
-                if str(row.get("organization_id") or "").strip() != oid:
-                    continue
-                if season_s and row.get("season") and str(row.get("season")).strip() != season_s:
-                    continue
-                uid = str(row.get("person_uid") or row.get("player_uid") or "").strip()
-                if uid and not uid.upper().startswith("PERS-GRASS-"):
-                    uids.add(uid)
-        return sorted(uids)
+        from .availability_calculators import cached_club_roster_uids
+        return cached_club_roster_uids(self, oid, season)
 
     def tool_get_player_form(self, args: Mapping[str, Any], auth_context: AuthContext) -> Dict[str, Any]:
         tier = auth_context.effective_tier

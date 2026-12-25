@@ -36,7 +36,7 @@ def record_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
         return False
     if "rights" in row:
         rights = row["rights"]
-        return isinstance(rights, Mapping) and rights.get("public_export_allowed") is True
+        return (type(rights) is dict or isinstance(rights, Mapping)) and rights.get("public_export_allowed") is True
     return True
 
 
@@ -56,7 +56,7 @@ def stat_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
         return False
     if "rights" in row:
         rights = row["rights"]
-        if not isinstance(rights, Mapping):
+        if type(rights) is not dict and not isinstance(rights, Mapping):
             return False
         raw_cls = rights.get("classification")
         if raw_cls is not None and not isinstance(raw_cls, str):
@@ -83,7 +83,7 @@ def standings_visible_to_tier(row: Mapping[str, Any], tier: str) -> bool:
     """Standings visibility: explicit public_export_allowed=False always denies non-internal tiers."""
     if not tier_allows_internal(tier):
         rights = row.get("rights")
-        if isinstance(rights, Mapping) and rights.get("public_export_allowed") is False:
+        if (type(rights) is dict or isinstance(rights, Mapping)) and rights.get("public_export_allowed") is False:
             return False
     return stat_visible_to_tier(row, tier)
 
@@ -125,10 +125,10 @@ def _is_public_record_allowed(row: Mapping[str, Any]) -> bool:
     if row.get("public_export_allowed") is False or row.get("public_rights_revoked") is True:
         return False
     vp = row.get("visibility_policy")
-    if isinstance(vp, Mapping) and vp.get("public_export_allowed") is False:
+    if (type(vp) is dict or isinstance(vp, Mapping)) and vp.get("public_export_allowed") is False:
         return False
     rights = row.get("rights")
-    if isinstance(rights, Mapping) and rights.get("public_export_allowed") is False:
+    if (type(rights) is dict or isinstance(rights, Mapping)) and rights.get("public_export_allowed") is False:
         return False
     return True
 
@@ -146,7 +146,7 @@ def filter_by_recipient_tier(payload: Any, recipient_tier: str = "public") -> An
         return copy.deepcopy(payload)
 
     def _walk(node: Any) -> Any:
-        if isinstance(node, Mapping):
+        if type(node) is dict or isinstance(node, Mapping):
             if not _is_public_record_allowed(node):
                 return None
             out_d: Dict[str, Any] = {}
@@ -165,10 +165,10 @@ def filter_by_recipient_tier(payload: Any, recipient_tier: str = "public") -> An
                 if cleaned is not None or v is None:
                     out_d[k] = cleaned
             return out_d
-        if isinstance(node, list):
+        if type(node) is list:
             out_l: List[Any] = []
             for item in node:
-                if isinstance(item, Mapping) and not _is_public_record_allowed(item):
+                if (type(item) is dict or isinstance(item, Mapping)) and not _is_public_record_allowed(item):
                     continue
                 cleaned_item = _walk(item)
                 if cleaned_item is not None or item is None:
