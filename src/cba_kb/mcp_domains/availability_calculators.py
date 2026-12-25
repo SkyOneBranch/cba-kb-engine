@@ -703,6 +703,30 @@ def cached_visible_game_logs_by_uid(dataset: Any, tier: str) -> Dict[str, List[D
     return by_uid
 
 
+def cached_visible_season_stats_by_uid(dataset: Any, tier: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Return cached person_uid -> visible season_stats index aligned with cached_visible_rows."""
+    vis_stats = cached_visible_rows(dataset, "season_stats", tier)
+    key = (tier, id(vis_stats), len(vis_stats))
+    cache = getattr(dataset, "_cached_vis_ss_by_uid_map", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            dataset._cached_vis_ss_by_uid_map = cache
+        except AttributeError:
+            pass
+    hit = cache.get(tier)
+    if isinstance(hit, tuple) and len(hit) == 2 and hit[0] == key:
+        return hit[1]
+    by_uid: Dict[str, List[Dict[str, Any]]] = {}
+    for s in vis_stats:
+        if type(s) is dict or isinstance(s, Mapping):
+            u = str(s.get("person_uid") or "").strip()
+            if u:
+                by_uid.setdefault(u, []).append(s)
+    cache[tier] = (key, by_uid)
+    return by_uid
+
+
 def cached_club_roster_uids(dataset: Any, oid: str, season: Optional[str] = None) -> List[str]:
     """Return cached sorted registered player UIDs for (oid, season), excluding PERS-GRASS-*."""
     persons = getattr(dataset, "persons", ()) or ()

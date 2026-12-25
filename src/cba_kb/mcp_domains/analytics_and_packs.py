@@ -200,13 +200,22 @@ class _AnalyticsAndPacksMixin:
                 self._cached_match_indices = _mi_cache
             except AttributeError:
                 pass
+        _wp_caches = getattr(self, "_cached_win_pcts_maps", None)
+        if not isinstance(_wp_caches, dict):
+            _wp_caches = {}
+            try:
+                self._cached_win_pcts_maps = _wp_caches
+            except AttributeError:
+                pass
         _mi_key = (id(eff_matches), len(eff_matches), id(_lookup))
         _m_idx = _mi_cache.get(_mi_key)
         if _m_idx is None:
             if len(_mi_cache) > 64:
                 _mi_cache.clear()
+                _wp_caches.clear()
             _m_idx = _preindex_match_results(eff_matches, _lookup)
             _mi_cache[_mi_key] = _m_idx
+        _wp_cache = _wp_caches.setdefault(_mi_key, {})
         raw_form = compute_player_form(
             uid,
             game_logs=p_logs,
@@ -223,6 +232,7 @@ class _AnalyticsAndPacksMixin:
             reference_date=getattr(self, "observed_until", None),
             _lookup=_lookup,
             _match_index=_m_idx,
+            _win_pcts_cache=_wp_cache,
         )
         if season is None:
             raw_form["season"] = None

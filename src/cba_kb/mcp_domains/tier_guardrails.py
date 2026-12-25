@@ -182,15 +182,18 @@ def filter_by_recipient_tier(payload: Any, recipient_tier: str = "public") -> An
 
 
 def _scrub_stat_value(val: Any, blocked_keys: set[str]) -> Any:
-    if isinstance(val, Mapping):
+    tv = type(val)
+    if val is None or tv is int or tv is float or tv is str or tv is bool:
+        return val
+    if tv is dict or isinstance(val, Mapping):
         return {
             sk: _scrub_stat_value(sv, blocked_keys)
             for sk, sv in val.items()
-            if sk not in blocked_keys and not str(sk).endswith("_sha256")
+            if sk not in blocked_keys and not (sk if type(sk) is str else str(sk)).endswith("_sha256")
         }
-    if isinstance(val, list):
+    if tv is list:
         return [_scrub_stat_value(item, blocked_keys) for item in val]
-    if isinstance(val, tuple):
+    if tv is tuple:
         return [_scrub_stat_value(item, blocked_keys) for item in val]
     return copy.deepcopy(val)
 
@@ -206,17 +209,21 @@ def _sanitize_value_for_tier(value: Any, tier: str) -> Any:
     if tier_allows_internal(tier):
         return copy.deepcopy(value)
 
+    tval = type(value)
+    if value is None or tval is int or tval is float or tval is bool:
+        return value
+
     allow_quotes = tier_allows_quote_spans(tier)
 
-    if isinstance(value, str):
-        if _INTERNAL_FILE_EXT_RE.search(value):
+    if tval is str:
+        if "." in value and _INTERNAL_FILE_EXT_RE.search(value):
             return None
         for marker in _INTERNAL_MARKER_SUBSTRINGS:
             if marker in value:
                 return None
         return value
 
-    if isinstance(value, list):
+    if tval is list:
         cleaned_list = []
         for item in value:
             cleaned = _sanitize_value_for_tier(item, tier)
@@ -224,15 +231,16 @@ def _sanitize_value_for_tier(value: Any, tier: str) -> Any:
                 cleaned_list.append(cleaned)
         return cleaned_list
 
-    if isinstance(value, dict):
+    if tval is dict:
         # Drop objects explicitly tagged as NEEDS_SOURCE / INTERNAL_CLUE
         status_val = str(value.get("status") or value.get("verification_status") or "").strip().upper()
         if status_val in ("NEEDS_SOURCE", "INTERNAL_CLUE"):
             return None
 
         cleaned_dict: Dict[str, Any] = {}
+        is_pub = (tier == "public") or (str(tier or "").strip().lower() == "public")
         for k, v in value.items():
-            k_low = str(k).lower()
+            k_low = k.lower() if type(k) is str else str(k).lower()
             if k_low in (
                 "internal_verbatim_or_note",
                 "internal_clue",
@@ -251,13 +259,13 @@ def _sanitize_value_for_tier(value: Any, tier: str) -> Any:
 
             cleaned_v = _sanitize_value_for_tier(v, tier)
             if (
-                str(tier or "").strip().lower() == "public"
+                is_pub
                 and k_low == "short_excerpt"
-                and isinstance(cleaned_v, str)
+                and type(cleaned_v) is str
                 and len(cleaned_v) > PUBLIC_EXCERPT_MAX_CHARS
             ):
                 cleaned_v = cleaned_v[: PUBLIC_EXCERPT_MAX_CHARS - 1] + "…"
-            if cleaned_v is None and isinstance(v, (str, dict)):
+            if cleaned_v is None and (type(v) is str or type(v) is dict):
                 # Stripped internal/filename string or NEEDS_SOURCE/INTERNAL_CLUE nested dict
                 continue
             cleaned_dict[k] = cleaned_v

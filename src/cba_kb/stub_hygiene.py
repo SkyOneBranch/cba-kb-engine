@@ -52,6 +52,11 @@ _STUB_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+_FAST_STUB_PRECHECK_BYTES_RE = re.compile(
+    rb"example\.|localhost|127\.0\.0\.1|test\.local|\.invalid|fake|synth|dummy|test_stub|_zhoupeng11|00000000",
+    re.IGNORECASE,
+)
+
 
 class SyntheticStubError(ValueError):
     """Raised when a synthetic test stub or placeholder ID is detected in production data."""
@@ -87,6 +92,12 @@ def _scan_text_value(text: str, label: str) -> List[Dict[str, Any]]:
     return findings
 
 
+def _scan_raw_bytes(raw: bytes, label: str) -> List[Dict[str, Any]]:
+    if not raw or _FAST_STUB_PRECHECK_BYTES_RE.search(raw) is None:
+        return []
+    return _scan_text_value(raw.decode("utf-8", errors="replace"), label)
+
+
 def _scan_tar_gz_bytes(raw: bytes, label: str) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
@@ -100,8 +111,7 @@ def _scan_tar_gz_bytes(raw: bytes, label: str) -> List[Dict[str, Any]]:
                 fobj = tf.extractfile(member)
                 if fobj is None:
                     continue
-                text = fobj.read().decode("utf-8", errors="replace")
-                findings.extend(_scan_text_value(text, f"{label}!{member.name}"))
+                findings.extend(_scan_raw_bytes(fobj.read(), f"{label}!{member.name}"))
     return findings
 
 
@@ -126,12 +136,11 @@ def scan_for_synthetic_stubs(target: Any, *, label: str = "<input>") -> List[Dic
             findings.extend(_scan_tar_gz_bytes(target.read_bytes(), label if label != "<input>" else target.name))
             return findings
         if any(low.endswith(ext) for ext in _TEXT_EXTENSIONS):
-            text = target.read_text(encoding="utf-8", errors="replace")
-            findings.extend(_scan_text_value(text, label if label != "<input>" else target.name))
+            findings.extend(_scan_raw_bytes(target.read_bytes(), label if label != "<input>" else target.name))
         return findings
 
     if isinstance(target, bytes):
-        findings.extend(_scan_text_value(target.decode("utf-8", errors="replace"), label))
+        findings.extend(_scan_raw_bytes(target, label))
         return findings
 
     if isinstance(target, str):

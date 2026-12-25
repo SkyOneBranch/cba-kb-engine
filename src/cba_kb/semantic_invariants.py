@@ -611,7 +611,7 @@ def run_semantic_invariants(
             "has_grass_uid": bool(re.search(r"(?<![A-Za-z0-9_-])PERS-GRASS-[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", raw_html, re.IGNORECASE)),
             "escaped_html_tag_literal": _has_escaped_tag,
             "body_deck_leak": _body_deck_leak,
-            "rel_hrefs": _rel_hrefs,
+            "rel_hrefs": sorted(set(_rel_hrefs)),
         }
         if is_person_page:
             _m_id_p = re.search(r'"identifier"\s*:\s*"(PERS-[^"]+)"', raw_html)
@@ -2015,11 +2015,19 @@ def run_semantic_invariants(
                         _reason = _inv17_row_leak_reason(_row_obj, _m_base)
                         if _reason is not None:
                             _add_violation("INV-17", f"public_archive_restricted_row_leak:{_pub_tar.name}:{_m_name}:{_lno}:{_reason}")
+    _combine_re_cache: Dict[float, re.Pattern[str]] = {}
+
     def _combine_num_re(val: float) -> re.Pattern[str]:
+        cached_pat = _combine_re_cache.get(val)
+        if cached_pat is not None:
+            return cached_pat
         if val == int(val):
-            return re.compile(rf"(?<![0-9.]){re.escape(str(int(val)))}(?:\.0+)?(?![0-9.])")
-        s_val = f"{val:g}"
-        return re.compile(rf"(?<![0-9.]){re.escape(s_val)}0*(?![0-9.])")
+            pat = re.compile(rf"(?<![0-9.]){re.escape(str(int(val)))}(?:\.0+)?(?![0-9.])")
+        else:
+            s_val = f"{val:g}"
+            pat = re.compile(rf"(?<![0-9.]){re.escape(s_val)}0*(?![0-9.])")
+        _combine_re_cache[val] = pat
+        return pat
 
     _combine_leak_re = re.compile(r"\b(?:wingspan_cm|body_fat_pct|standing_reach_cm)\b", re.IGNORECASE)
     _combine_vals_by_uid: Dict[str, Set[float]] = defaultdict(set)
@@ -2076,6 +2084,9 @@ def run_semantic_invariants(
         _p_txt_non_stats: Optional[str] = None
         _pub_vals = _public_stat_vals_by_uid.get(_p_stem_u, ())
         for _cv in _combine_vals_by_uid.get(_p_stem_u, ()):
+            _cv_needle = str(int(_cv)) if _cv == int(_cv) else f"{_cv:g}"
+            if _cv_needle not in _p_txt:
+                continue
             _scan_txt = _p_txt
             _num_pat = _combine_num_re(_cv)
             if round(_cv, 4) in _pub_vals:
@@ -2103,6 +2114,9 @@ def run_semantic_invariants(
         if _pp.get("combine_metrics") or _combine_leak_re.search(_pp_json):
             _add_violation("INV-17", f"ppv_combine_leak:{_pp.get('person_uid')}")
         _pp_u = str(_pp.get("person_uid") or "").strip().upper()
+        _pp_cvals = _combine_vals_by_uid.get(_pp_u)
+        if not _pp_cvals:
+            continue
         _pp_non_stats = {
             _k: _v for _k, _v in _pp.items()
             if _k not in ("season_stats", "career_stats", "game_logs", "recent_games", "deterministic_comparisons")
@@ -2119,8 +2133,11 @@ def run_semantic_invariants(
             for _bk in ("height_cm", "weight_kg")
             if isinstance(_pp.get(_bk), (int, float)) and not isinstance(_pp.get(_bk), bool)
         }
-        for _cv in _combine_vals_by_uid.get(_pp_u, ()):
+        for _cv in _pp_cvals:
             if round(_cv, 4) in _pp_bio_vals:
+                continue
+            _cv_needle = str(int(_cv)) if _cv == int(_cv) else f"{_cv:g}"
+            if _cv_needle not in _pp_non_stats_json and (not _pp_stat_notes_txt or _cv_needle not in _pp_stat_notes_txt):
                 continue
             _num_pat = _combine_num_re(_cv)
             if _num_pat.search(_pp_non_stats_json) or (_pp_stat_notes_txt and _num_pat.search(_pp_stat_notes_txt)):

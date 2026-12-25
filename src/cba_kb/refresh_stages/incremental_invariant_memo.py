@@ -252,5 +252,5 @@ def save_invariant_memo(
         for k, v in extra_sections.items():
             if k not in doc:
                 doc[k] = v
-    memo_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    memo_path.write_text(json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     return memo_path

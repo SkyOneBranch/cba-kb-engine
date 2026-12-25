@@ -536,6 +536,72 @@ def build_materialized_analytics(
             slate_dates.append((obs_d + _timedelta(days=delta)).isoformat())
     slate_dates = sorted(set(slate_dates))
 
+    from ..game_stats import build_team_org_resolver as _mv_build_res, resolve_team_org_id as _mv_res_oid
+    from ..mcp_domains.rulesets_and_slo import build_active_rulesets_summary as _mv_active_rs
+
+    _mv_res = _mv_build_res(getattr(ds, "organizations", ()) or ())
+    _season_extremes: Dict[str, List[int]] = {}
+    _wl_by_season: Dict[str, Dict[str, List[int]]] = {}
+    _distinct_seasons: set[str] = set()
+    for _mr_g in ds.match_results or ():
+        if type(_mr_g) is not dict and not isinstance(_mr_g, Mapping):
+            continue
+        _ms_g = str(_mr_g.get("season") or "").strip()
+        if _ms_g:
+            _distinct_seasons.add(_ms_g)
+        if str(_mr_g.get("status") or "").strip().upper() != "FINAL":
+            continue
+        _hs_g, _as_g = _mr_g.get("home_score"), _mr_g.get("away_score")
+        if not isinstance(_hs_g, (int, float)) or not isinstance(_as_g, (int, float)):
+            continue
+        _hi, _ai = int(_hs_g), int(_as_g)
+        _ex = _season_extremes.get(_ms_g)
+        if _ex is None:
+            _season_extremes[_ms_g] = [1, min(_hi, _ai), max(_hi, _ai), abs(_hi - _ai)]
+        else:
+            _ex[0] += 1
+            if min(_hi, _ai) < _ex[1]:
+                _ex[1] = min(_hi, _ai)
+            if max(_hi, _ai) > _ex[2]:
+                _ex[2] = max(_hi, _ai)
+            if abs(_hi - _ai) > _ex[3]:
+                _ex[3] = abs(_hi - _ai)
+        if _hi != _ai:
+            _h_o = _mv_res_oid(_mr_g.get("home_org_id"), _mr_g.get("home_team"), _mr_g.get("home_team_name"), resolver=_mv_res)
+            _a_o = _mv_res_oid(_mr_g.get("away_org_id"), _mr_g.get("away_team"), _mr_g.get("away_team_name"), resolver=_mv_res)
+            _swl = _wl_by_season.setdefault(_ms_g, {})
+            if _h_o:
+                _swl.setdefault(_h_o, [0, 0])[0 if _hi > _ai else 1] += 1
+            if _a_o:
+                _swl.setdefault(_a_o, [0, 0])[0 if _ai > _hi else 1] += 1
+    _above_500_by_season = {
+        _s_k: sorted(_o_k for _o_k, (_w, _l) in _swl.items() if (_w + _l) > 0 and _w / (_w + _l) >= 0.5)
+        for _s_k, _swl in sorted(_wl_by_season.items())
+    }
+    _persons_meta_fp = hashlib.sha256(
+        canonical_json_bytes(
+            sorted(
+                (str(p.get("person_uid") or ""), str(p.get("canonical_name") or ""), str(p.get("current_club") or ""), str(p.get("birth_date") or ""))
+                for p in (ds.persons or ())
+                if type(p) is dict or isinstance(p, Mapping)
+            )
+        )
+    ).hexdigest()
+    _active_rulesets_by_season = {
+        _s_k: _mv_active_rs(getattr(ds, "rulesets", ()) or (), _s_k, fallback_observed_until=observed_until)
+        for _s_k in sorted(_distinct_seasons)
+    }
+    _quarantined_fp = hashlib.sha256(canonical_json_bytes(getattr(ds, "quarantined_games", ()) or ())).hexdigest()
+    _global_sched_fp = hashlib.sha256(
+        canonical_json_bytes({
+            "ext": _season_extremes,
+            "a500": _above_500_by_season,
+            "pm": _persons_meta_fp,
+            "rs": _active_rulesets_by_season,
+            "qg": _quarantined_fp,
+        })
+    ).hexdigest()
+
     ds._mat_form_cache = {}
     try:
         for oid in club_oids:
@@ -601,6 +667,7 @@ def build_materialized_analytics(
                 for m in d_matches
                 if str(m.get("game_id") or "").strip()
             }
+            d_all_scheduled = bool(d_matches) and all(str(m.get("status") or "").strip().upper() != "FINAL" for m in d_matches)
             d_fp = hashlib.sha256(
                 canonical_json_bytes({
                     "impl": MATERIALIZED_VIEWS_IMPL_VERSION,
@@ -609,14 +676,20 @@ def build_materialized_analytics(
                     "club_fps": {o: club_fingerprints_static.get(o) for o in d_clubs},
                     "corr": d_corr,
                     "env": _env_digest,
+                    "gs": _global_sched_fp,
                 })
             ).hexdigest()
             daily_slate_fingerprints[d] = d_fp
-            if (
+            d_can_reuse = bool(
                 prev_obs_d
                 and observed_until
-                and d < min(observed_until, prev_obs_d)
-                and d_all_final
+                and (
+                    (d < min(observed_until, prev_obs_d) and d_all_final)
+                    or (d > max(observed_until, prev_obs_d) and d_all_scheduled)
+                )
+            )
+            if (
+                d_can_reuse
                 and isinstance(prev_slate_fps, Mapping)
                 and prev_slate_fps.get(d) == d_fp
                 and isinstance(prev_slate_map.get(d), Mapping)
@@ -654,6 +727,14 @@ def build_materialized_analytics(
                 )
                 if o
             })
+            g_date_s = str((m_row or {}).get("game_date") or "").strip()[:10]
+            g_is_future_sched = bool(
+                isinstance(m_row, Mapping)
+                and not g_all_final
+                and prev_obs_d
+                and observed_until
+                and g_date_s > max(observed_until, prev_obs_d)
+            )
             g_fp = hashlib.sha256(
                 canonical_json_bytes({
                     "impl": MATERIALIZED_VIEWS_IMPL_VERSION,
@@ -662,11 +743,12 @@ def build_materialized_analytics(
                     "club_fps": {o: club_fingerprints_static.get(o) for o in g_clubs},
                     "corr": _stat_corrections_by_gid.get(gid_s),
                     "env": _env_digest,
+                    "gs": _global_sched_fp,
                 })
             ).hexdigest()
             game_dossier_fingerprints[gid_s] = g_fp
             if (
-                g_all_final
+                (g_all_final or g_is_future_sched)
                 and isinstance(prev_gd_fps, Mapping)
                 and prev_gd_fps.get(gid_s) == g_fp
                 and isinstance(prev_gd_map.get(gid_s), Mapping)
@@ -719,6 +801,7 @@ def build_materialized_analytics(
 
 INCREMENTAL_REFRESH_SLO_CEILING_SECONDS = 240
 INCREMENTAL_REFRESH_TARGET_SECONDS = 180
+_CLASSIFY_MV_CACHE: Dict[Tuple[str, int, int], bool] = {}
 
 
 def classify_refresh_kind(
@@ -732,20 +815,6 @@ def classify_refresh_kind(
     cur_eng = current_engine_version if isinstance(current_engine_version, str) else str(current_engine_version)
     is_same_ver = False
     if prev_dir is not None and prev_dir.is_dir():
-        mv_ok = False
-        prev_mat_p = prev_dir / "staging" / MATERIALIZED_VIEWS_FILENAME
-        if prev_mat_p.is_file() and not prev_mat_p.is_symlink():
-            try:
-                pm_doc = json.loads(prev_mat_p.read_text(encoding="utf-8"))
-                mv_ok = (
-                    isinstance(pm_doc, Mapping)
-                    and isinstance(pm_doc.get("schema"), str)
-                    and pm_doc.get("schema") == MATERIALIZED_VIEWS_SCHEMA
-                    and isinstance(pm_doc.get("impl_version"), str)
-                    and pm_doc.get("impl_version") == MATERIALIZED_VIEWS_IMPL_VERSION
-                )
-            except (OSError, ValueError):
-                mv_ok = False
         prev_eng_ver: Optional[str] = None
         rec_mv_ok = False
         prev_rec_p = prev_dir / "refresh_receipt.json"
@@ -761,8 +830,29 @@ def classify_refresh_kind(
             except (OSError, ValueError):
                 prev_eng_ver = None
                 rec_mv_ok = False
-        if mv_ok and rec_mv_ok and prev_eng_ver is not None and prev_eng_ver == cur_eng:
-            is_same_ver = True
+        if rec_mv_ok and prev_eng_ver is not None and prev_eng_ver == cur_eng:
+            prev_mat_p = prev_dir / "staging" / MATERIALIZED_VIEWS_FILENAME
+            if prev_mat_p.is_file() and not prev_mat_p.is_symlink():
+                try:
+                    st = prev_mat_p.stat()
+                    ckey = (str(prev_mat_p.resolve()), st.st_mtime_ns, st.st_size)
+                    mv_ok = _CLASSIFY_MV_CACHE.get(ckey)
+                    if mv_ok is None:
+                        pm_doc = json.loads(prev_mat_p.read_text(encoding="utf-8"))
+                        mv_ok = (
+                            isinstance(pm_doc, Mapping)
+                            and isinstance(pm_doc.get("schema"), str)
+                            and pm_doc.get("schema") == MATERIALIZED_VIEWS_SCHEMA
+                            and isinstance(pm_doc.get("impl_version"), str)
+                            and pm_doc.get("impl_version") == MATERIALIZED_VIEWS_IMPL_VERSION
+                        )
+                        if len(_CLASSIFY_MV_CACHE) > 64:
+                            _CLASSIFY_MV_CACHE.clear()
+                        _CLASSIFY_MV_CACHE[ckey] = mv_ok
+                except (OSError, ValueError):
+                    mv_ok = False
+                if mv_ok:
+                    is_same_ver = True
     kind = "incremental_same_version" if is_same_ver else "cold_or_cross_version"
     slo_met = bool(int(total_ms) <= int(slo_ceiling_seconds) * 1000) if is_same_ver else None
     return {

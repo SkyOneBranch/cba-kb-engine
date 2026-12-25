@@ -103,6 +103,10 @@ _FORBIDDEN_MEDIA_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".mp3"
 _FORBIDDEN_SECRET_NAMES = ("mcp_acl", ".credentials", "client_secret", "token.json")
 _TRACKING_PATTERNS = ("xsec_token=", "utm_", "share_id=", "sec_uid=")
 _BARE_PLAYER_RE = re.compile(r"(?:>|\s)PLAYER(?:<|\s|$)")
+_TRACKING_BYTES_RE = re.compile(rb"xsec_token=|utm_|share_id=|sec_uid=", re.IGNORECASE)
+_HTTP_BYTES_RE = re.compile(rb"https?://", re.IGNORECASE)
+_REDACTED_BYTES_RE = re.compile(rb"redacted-", re.IGNORECASE)
+_H2_BYTES_RE = re.compile(rb"<h2", re.IGNORECASE)
 
 def _should_skip_source_rel(rel: str | Path) -> bool:
     parts = PurePosixPath(str(rel).replace("\\", "/")).parts
@@ -221,12 +225,20 @@ def _run_deterministic_audits(
     broken_links_total: int,
     reject_synthetic_stubs: bool,
 ) -> Dict[str, Any]:
-    if reject_synthetic_stubs:
-        assert_no_synthetic_stubs(staging, label="staging")
-        assert_no_synthetic_stubs(public_site_dir, label="public_site")
-        assert_no_synthetic_stubs(shards_dir, label="shards")
+    from ..stub_hygiene import (
+        SyntheticStubError,
+        _SKIP_DIR_NAMES,
+        _TEXT_EXTENSIONS,
+        _scan_raw_bytes,
+        _scan_tar_gz_bytes,
+    )
 
-    for root in (staging, public_site_dir, shards_dir):
+    for root_label, root in (("staging", staging), ("public_site", public_site_dir), ("shards", shards_dir)):
+        if not root.exists():
+            continue
+        is_site_or_staging = root is public_site_dir or root is staging
+        is_public_site = root is public_site_dir
+        persons_dir = public_site_dir / "persons"
         for p in sorted(root.rglob("*")):
             if not p.is_file():
                 continue
@@ -235,25 +247,49 @@ def _run_deterministic_audits(
                 raise ValueError(f"AUDIT_FORBIDDEN_MEDIA_FILE:{p.name}")
             if any(kw in low for kw in _FORBIDDEN_SECRET_NAMES):
                 raise ValueError(f"AUDIT_FORBIDDEN_SECRET_FILE:{p.name}")
-            if low.endswith((".html", ".md", ".json", ".jsonl")):
-                text = p.read_text(encoding="utf-8", errors="replace")
-                text_low = text.lower()
-                if "http" in text_low and any(tp in text_low for tp in _TRACKING_PATTERNS):
+            is_audit_text = low.endswith((".html", ".md", ".json", ".jsonl"))
+            is_tar = low.endswith((".tar.gz", ".tgz"))
+            do_stub = bool(
+                reject_synthetic_stubs
+                and not p.is_symlink()
+                and not any(part in _SKIP_DIR_NAMES for part in p.parts)
+                and (is_tar or any(low.endswith(ext) for ext in _TEXT_EXTENSIONS))
+            )
+            if not (do_stub or is_audit_text):
+                continue
+            raw = p.read_bytes()
+            if do_stub:
+                rel = p.relative_to(root).as_posix()
+                stub_lbl = f"{root_label}/{rel}"
+                findings = _scan_tar_gz_bytes(raw, stub_lbl) if is_tar else _scan_raw_bytes(raw, stub_lbl)
+                if findings:
+                    first = findings[0]
+                    raise SyntheticStubError(f"SYNTHETIC_STUB_DETECTED:{len(findings)}:{first['rule_id']}@{first['path']}")
+            if is_audit_text:
+                text: Optional[str] = None
+                if _TRACKING_BYTES_RE.search(raw) is not None and _HTTP_BYTES_RE.search(raw) is not None:
+                    text = raw.decode("utf-8", errors="replace")
                     for _um in re.finditer(r"https?://[^\s\"'<>\\]+", text, re.IGNORECASE):
                         _url_low = _um.group(0).lower()
                         for tp in _TRACKING_PATTERNS:
                             if tp in _url_low:
                                 raise ValueError(f"AUDIT_TRACKING_PARAM_LEAK:{tp}@{p.name}")
-                if low.endswith((".html", ".md")) and _BARE_PLAYER_RE.search(text):
-                    raise ValueError(f"AUDIT_BARE_ENGLISH_PLAYER:{p.name}")
-                if p.is_relative_to(public_site_dir) or p.is_relative_to(staging):
+                if low.endswith((".html", ".md")) and b"PLAYER" in raw:
+                    if text is None:
+                        text = raw.decode("utf-8", errors="replace")
+                    if _BARE_PLAYER_RE.search(text):
+                        raise ValueError(f"AUDIT_BARE_ENGLISH_PLAYER:{p.name}")
+                if is_site_or_staging and _REDACTED_BYTES_RE.search(raw) is not None:
+                    if text is None:
+                        text = raw.decode("utf-8", errors="replace")
                     _assert_no_redacted_links(text, label=p.name)
                 if (
-                    p.is_relative_to(public_site_dir / "persons")
+                    is_public_site
                     and low.endswith(".html")
-                    and 'class="infobox"' not in text
-                    and 'class="wiki-infobox"' not in text
-                    and "<h2" not in text_low
+                    and p.is_relative_to(persons_dir)
+                    and b'class="infobox"' not in raw
+                    and b'class="wiki-infobox"' not in raw
+                    and _H2_BYTES_RE.search(raw) is None
                 ):
                     raise ValueError(f"AUDIT_MINIMAL_PERSON_STUB:{p.name}")
 

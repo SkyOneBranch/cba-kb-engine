@@ -1013,10 +1013,77 @@ def _compute_team_win_pcts_as_of(
     season: Optional[str] = None,
     as_of: Optional[str] = None,
     as_of_game: Optional[Tuple[str, str]] = None,
+    _win_pcts_cache: Optional[Dict[Any, Any]] = None,
+    _final_matches: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, float]:
+    if _win_pcts_cache is not None:
+        resolved = _win_pcts_cache.get("_resolved_finals")
+        if resolved is None:
+            src_rows = _final_matches if _final_matches is not None else (match_results or ())
+            resolved = []
+            max_fd = ""
+            for mr in src_rows:
+                if type(mr) is not dict and not isinstance(mr, Mapping):
+                    continue
+                if str(mr.get("status") or "").strip().upper() != "FINAL":
+                    continue
+                hs, aws = mr.get("home_score"), mr.get("away_score")
+                if not isinstance(hs, (int, float)) or not isinstance(aws, (int, float)) or hs == aws:
+                    continue
+                gd = _parse_iso_ymd(mr.get("game_date")) or ""
+                if gd > max_fd:
+                    max_fd = gd
+                h_oid = resolve_team_org_id(
+                    mr.get("home_org_id"), mr.get("home_team"), mr.get("home_team_name"), resolver=team_lookup
+                )
+                a_oid = resolve_team_org_id(
+                    mr.get("away_org_id"), mr.get("away_team"), mr.get("away_team_name"), resolver=team_lookup
+                )
+                resolved.append((
+                    str(mr.get("season") or "").strip(),
+                    gd,
+                    str(mr.get("game_id") or "").strip(),
+                    h_oid,
+                    a_oid,
+                    hs,
+                    aws,
+                ))
+            _win_pcts_cache["_resolved_finals"] = resolved
+            _win_pcts_cache["_max_final_date"] = max_fd
+        else:
+            max_fd = _win_pcts_cache["_max_final_date"]
+        as_of_ymd = _parse_iso_ymd(as_of) if as_of else None
+        if (
+            (as_of_ymd is None and as_of_game is None)
+            or (as_of_game is None and as_of_ymd and max_fd and as_of_ymd >= max_fd)
+            or (as_of_ymd is None and as_of_game is not None and max_fd and as_of_game[0] > max_fd)
+        ):
+            ckey: Any = (season or "", "ALL")
+        else:
+            ckey = (season or "", as_of_ymd, as_of_game)
+        cached_res = _win_pcts_cache.get(ckey)
+        if cached_res is not None:
+            return cached_res
+        wl_c: Dict[str, List[int]] = {}
+        cutoff_d = _parse_iso_ymd(as_of) if as_of else None
+        for m_sea, gd, gid, h_oid, a_oid, hs, aws in resolved:
+            if season and m_sea != season:
+                continue
+            if cutoff_d and (not gd or gd > cutoff_d):
+                continue
+            if as_of_game is not None and (not gd or (gd, gid) > as_of_game):
+                continue
+            if h_oid:
+                wl_c.setdefault(h_oid, [0, 0])[0 if hs > aws else 1] += 1
+            if a_oid:
+                wl_c.setdefault(a_oid, [0, 0])[0 if aws > hs else 1] += 1
+        out_c = {oid: w / (w + l) for oid, (w, l) in wl_c.items() if (w + l) > 0}
+        _win_pcts_cache[ckey] = out_c
+        return out_c
+
     wl: Dict[str, List[int]] = {}
     for mr in match_results or ():
-        if not isinstance(mr, Mapping):
+        if type(mr) is not dict and not isinstance(mr, Mapping):
             continue
         if str(mr.get("status") or "").strip().upper() != "FINAL":
             continue
@@ -1310,6 +1377,7 @@ def compute_player_form(
     reference_date: Optional[str] = None,
     _lookup: Optional[Mapping[str, str]] = None,
     _match_index: Optional[Tuple[bool, Dict[str, Mapping[str, Any]], Dict[str, List[Mapping[str, Any]]]]] = None,
+    _win_pcts_cache: Optional[Dict[Any, Any]] = None,
 ) -> Dict[str, Any]:
     """Deterministic causal player advanced form, inflection & availability detector (REQ-275 / REQ-281)."""
     from .mcp_domains.availability_and_injuries import _row_positive_minutes
@@ -1455,7 +1523,8 @@ def compute_player_form(
 
     # Splits: home / away / back_to_back / vs_winning_teams / vs_losing_teams
     opp_win_pcts = _compute_team_win_pcts_as_of(
-        match_results, team_lookup=lookup, season=season, as_of=as_of, as_of_game=as_of_game
+        match_results, team_lookup=lookup, season=season, as_of=as_of, as_of_game=as_of_game,
+        _win_pcts_cache=_win_pcts_cache, _final_matches=list(final_match_by_id.values()) if _win_pcts_cache is not None else None,
     )
     home_rows: List[Dict[str, Any]] = []
     away_rows: List[Dict[str, Any]] = []

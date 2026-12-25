@@ -167,15 +167,16 @@ def build_person_dossier_payload(
         bio = project_public_bio(bio)
     from ..game_analytics import _filter_season_stats_by_as_of
 
+    from .availability_calculators import cached_visible_game_logs_by_uid, cached_visible_season_stats_by_uid
+
     _dossier_as_of = arguments.get("as_of") or (getattr(self._cutoff, "label", None) if self._cutoff is not None else None)
     stats_rows = _filter_season_stats_by_as_of(
-        [s for s in self.season_stats if str(s.get("person_uid") or "") == uid and stat_visible_to_tier(s, tier)],
+        list(cached_visible_season_stats_by_uid(self, tier).get(uid, ())),
         as_of=_dossier_as_of,
         snapshot_horizon=obs_until,
     )
     game_rows = sorted(
-        [g for g in self.game_logs
-         if str(g.get("person_uid") or "") == uid and stat_visible_to_tier(g, tier)],
+        [g for g in cached_visible_game_logs_by_uid(self, tier).get(uid, ()) if str(g.get("person_uid") or "") == uid],
         key=lambda g: str(g.get("game_date") or ""),
         reverse=True,
     )
