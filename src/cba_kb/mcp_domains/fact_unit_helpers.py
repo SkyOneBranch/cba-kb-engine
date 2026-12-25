@@ -182,9 +182,12 @@ def is_active_player_record(
     if not pu:
         return False
     u_up = pu.upper()
-    if u_up.startswith(("PERS-HIST-", "PERS-GRASS-", "PERS-COACH-", "PERS-STAFF-")):
+    if u_up.startswith(("PERS-GRASS-", "PERS-COACH-", "PERS-STAFF-")):
         return False
     prec = p_by_uid.get(pu)
+    if u_up.startswith("PERS-HIST-"):
+        if not (isinstance(prec, Mapping) and str(prec.get("current_club") or "").strip()):
+            return False
     if isinstance(prec, Mapping):
         pstatus = str(prec.get("career_status") or prec.get("status") or "").strip().upper()
         if prec.get("is_retired") is True or pstatus in ("RETIRED", "INACTIVE_HISTORICAL"):
