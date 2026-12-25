@@ -595,8 +595,9 @@ def apply_ten_year_veteran_bridges(
                 _normalize_role_tenures(p, organizations=organizations)
                 p_oid = str(p.get("primary_organization_id") or "").strip()
                 if uid.startswith("PERS-HIST-"):
-                    p["current_club"] = None
-                    p.pop("primary_club", None)
+                    if not str(p.get("current_club") or "").strip():
+                        p["current_club"] = None
+                        p.pop("primary_club", None)
                     latest_s, latest_c = "", ""
                     for t in p.get("role_tenures") or ():
                         if isinstance(t, Mapping) and str(t.get("role") or "PLAYER").upper() == "PLAYER":
@@ -609,12 +610,15 @@ def apply_ten_year_veteran_bridges(
                         p["last_registered_club"] = latest_c
                 elif p_oid and p_oid in org_name_by_id:
                     p.setdefault("primary_club", org_name_by_id[p_oid])
-                if person_state_by_uid is not None and uid not in person_state_by_uid:
-                    person_state_by_uid[uid] = {
-                        "person_uid": uid,
-                        "current_club": p.get("current_club"),
-                        "primary_role": p.get("primary_role") or "PLAYER",
-                    }
+                if person_state_by_uid is not None:
+                    if uid not in person_state_by_uid:
+                        person_state_by_uid[uid] = {
+                            "person_uid": uid,
+                            "current_club": p.get("current_club"),
+                            "primary_role": p.get("primary_role") or "PLAYER",
+                        }
+                    elif uid.startswith("PERS-HIST-") and str(p.get("current_club") or "").strip():
+                        person_state_by_uid[uid]["current_club"] = p["current_club"]
 
     if resolution_metrics_out is not None:
         resolution_metrics_out.update(
