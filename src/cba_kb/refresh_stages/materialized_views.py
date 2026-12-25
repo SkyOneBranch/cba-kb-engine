@@ -417,53 +417,62 @@ def build_materialized_analytics(
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             prev_mat_doc = None
 
+    _b_matches: Dict[str, List[Mapping[str, Any]]] = {}
+    for _m in ds.match_results or ():
+        if type(_m) is dict or isinstance(_m, Mapping):
+            _ho = str(_m.get("home_org_id") or "").strip().upper()
+            _ao = str(_m.get("away_org_id") or "").strip().upper()
+            if _ho:
+                _b_matches.setdefault(_ho, []).append(_m)
+            if _ao and _ao != _ho:
+                _b_matches.setdefault(_ao, []).append(_m)
+    _b_logs: Dict[str, List[Mapping[str, Any]]] = {}
+    for _g in ds.game_logs or ():
+        if type(_g) is dict or isinstance(_g, Mapping):
+            _go = str(_g.get("organization_id") or _g.get("team_id") or "").strip().upper()
+            if _go:
+                _b_logs.setdefault(_go, []).append(_g)
+    _b_stats: Dict[str, List[Mapping[str, Any]]] = {}
+    for _s in ds.season_stats or ():
+        if type(_s) is dict or isinstance(_s, Mapping):
+            _so = str(_s.get("organization_id") or _s.get("team_id") or "").strip().upper()
+            if _so:
+                _b_stats.setdefault(_so, []).append(_s)
+    _b_roster: Dict[str, List[Mapping[str, Any]]] = {}
+    for _r in ds.roster_ledger or ():
+        if type(_r) is dict or isinstance(_r, Mapping):
+            _ro = str(_r.get("organization_id") or "").strip().upper()
+            if _ro:
+                _b_roster.setdefault(_ro, []).append(_r)
+    _b_inj: Dict[str, List[Mapping[str, Any]]] = {}
+    for _e in getattr(ds, "injury_availability_events", ()) or ():
+        if type(_e) is dict or isinstance(_e, Mapping):
+            _eo = str(_e.get("organization_id") or "").strip().upper()
+            if _eo:
+                _b_inj.setdefault(_eo, []).append(_e)
+    _b_rce: Dict[str, List[Mapping[str, Any]]] = {}
+    for _e in getattr(ds, "roster_change_events", ()) or ():
+        if type(_e) is dict or isinstance(_e, Mapping):
+            _eo = str(_e.get("organization_id") or "").strip().upper()
+            if _eo:
+                _b_rce.setdefault(_eo, []).append(_e)
+    _b_st: Dict[str, List[Mapping[str, Any]]] = {}
+    for (_o_k, _), _sr in sorted(standings_by_org_season.items()):
+        _b_st.setdefault(_o_k, []).append(_sr)
+
     def _compute_club_fp_pair(oid_c: str) -> Tuple[str, str]:
-        c_matches = [
-            m for m in (ds.match_results or ())
-            if (type(m) is dict or isinstance(m, Mapping))
-            and (str(m.get("home_org_id") or "").strip().upper() == oid_c or str(m.get("away_org_id") or "").strip().upper() == oid_c)
-        ]
-        c_logs = [
-            g for g in (ds.game_logs or ())
-            if (type(g) is dict or isinstance(g, Mapping))
-            and str(g.get("organization_id") or g.get("team_id") or "").strip().upper() == oid_c
-        ]
-        c_stats = [
-            s for s in (ds.season_stats or ())
-            if (type(s) is dict or isinstance(s, Mapping))
-            and str(s.get("organization_id") or s.get("team_id") or "").strip().upper() == oid_c
-        ]
-        c_roster = [
-            r for r in (ds.roster_ledger or ())
-            if (type(r) is dict or isinstance(r, Mapping))
-            and str(r.get("organization_id") or "").strip().upper() == oid_c
-        ]
-        c_inj = [
-            e for e in (getattr(ds, "injury_availability_events", ()) or ())
-            if (type(e) is dict or isinstance(e, Mapping))
-            and str(e.get("organization_id") or "").strip().upper() == oid_c
-        ]
-        c_rce = [
-            e for e in (getattr(ds, "roster_change_events", ()) or ())
-            if (type(e) is dict or isinstance(e, Mapping))
-            and str(e.get("organization_id") or "").strip().upper() == oid_c
-        ]
-        c_st = [
-            sr for (o_k, _), sr in sorted(standings_by_org_season.items())
-            if o_k == oid_c
-        ]
         static_payload = {
             "impl": MATERIALIZED_VIEWS_IMPL_VERSION,
             "oid": oid_c,
             "target_season": target_season,
             "org": ds.by_org_id.get(oid_c) if isinstance(ds.by_org_id, Mapping) else None,
-            "matches": c_matches,
-            "logs": c_logs,
-            "stats": c_stats,
-            "roster": c_roster,
-            "inj": c_inj,
-            "rce": c_rce,
-            "standings": c_st,
+            "matches": _b_matches.get(oid_c, ()),
+            "logs": _b_logs.get(oid_c, ()),
+            "stats": _b_stats.get(oid_c, ()),
+            "roster": _b_roster.get(oid_c, ()),
+            "inj": _b_inj.get(oid_c, ()),
+            "rce": _b_rce.get(oid_c, ()),
+            "standings": _b_st.get(oid_c, ()),
         }
         static_fp = hashlib.sha256(canonical_json_bytes(static_payload)).hexdigest()
         full_fp = hashlib.sha256(f"{static_fp}|obs:{observed_until}".encode("utf-8")).hexdigest()
@@ -540,7 +549,6 @@ def build_materialized_analytics(
     from ..mcp_domains.rulesets_and_slo import build_active_rulesets_summary as _mv_active_rs
 
     _mv_res = _mv_build_res(getattr(ds, "organizations", ()) or ())
-    _season_extremes: Dict[str, List[int]] = {}
     _wl_by_season: Dict[str, Dict[str, List[int]]] = {}
     _distinct_seasons: set[str] = set()
     for _mr_g in ds.match_results or ():
@@ -555,17 +563,6 @@ def build_materialized_analytics(
         if not isinstance(_hs_g, (int, float)) or not isinstance(_as_g, (int, float)):
             continue
         _hi, _ai = int(_hs_g), int(_as_g)
-        _ex = _season_extremes.get(_ms_g)
-        if _ex is None:
-            _season_extremes[_ms_g] = [1, min(_hi, _ai), max(_hi, _ai), abs(_hi - _ai)]
-        else:
-            _ex[0] += 1
-            if min(_hi, _ai) < _ex[1]:
-                _ex[1] = min(_hi, _ai)
-            if max(_hi, _ai) > _ex[2]:
-                _ex[2] = max(_hi, _ai)
-            if abs(_hi - _ai) > _ex[3]:
-                _ex[3] = abs(_hi - _ai)
         if _hi != _ai:
             _h_o = _mv_res_oid(_mr_g.get("home_org_id"), _mr_g.get("home_team"), _mr_g.get("home_team_name"), resolver=_mv_res)
             _a_o = _mv_res_oid(_mr_g.get("away_org_id"), _mr_g.get("away_team"), _mr_g.get("away_team_name"), resolver=_mv_res)
@@ -594,7 +591,6 @@ def build_materialized_analytics(
     _quarantined_fp = hashlib.sha256(canonical_json_bytes(getattr(ds, "quarantined_games", ()) or ())).hexdigest()
     _global_sched_fp = hashlib.sha256(
         canonical_json_bytes({
-            "ext": _season_extremes,
             "a500": _above_500_by_season,
             "pm": _persons_meta_fp,
             "rs": _active_rulesets_by_season,

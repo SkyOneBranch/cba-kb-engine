@@ -16,7 +16,7 @@ import io
 import re
 import tarfile
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 STUB_HYGIENE_SCHEMA = "cba-kb.stub-hygiene.v1"
 
@@ -52,9 +52,17 @@ _STUB_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-_FAST_STUB_PRECHECK_BYTES_RE = re.compile(
-    rb"example\.|localhost|127\.0\.0\.1|test\.local|\.invalid|fake|synth|dummy|test_stub|_zhoupeng11|00000000",
-    re.IGNORECASE,
+_FAST_STUB_NEEDLES_LOWER: Tuple[bytes, ...] = (
+    b"example.",
+    b"localhost",
+    b"127.0.0.1",
+    b"test.local",
+    b".invalid",
+    b"fake",
+    b"synth",
+    b"dummy",
+    b"test_stub",
+    b"_zhoupeng11",
 )
 
 
@@ -92,8 +100,17 @@ def _scan_text_value(text: str, label: str) -> List[Dict[str, Any]]:
     return findings
 
 
-def _scan_raw_bytes(raw: bytes, label: str) -> List[Dict[str, Any]]:
-    if not raw or _FAST_STUB_PRECHECK_BYTES_RE.search(raw) is None:
+def _scan_raw_bytes(raw: bytes, label: str, *, low_b: Optional[bytes] = None) -> List[Dict[str, Any]]:
+    if not raw:
+        return []
+    hit = b"00000000" in raw
+    if not hit:
+        lb = raw.lower() if low_b is None else low_b
+        for needle in _FAST_STUB_NEEDLES_LOWER:
+            if needle in lb:
+                hit = True
+                break
+    if not hit:
         return []
     return _scan_text_value(raw.decode("utf-8", errors="replace"), label)
 

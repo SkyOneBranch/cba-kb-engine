@@ -102,11 +102,8 @@ from ..stub_hygiene import assert_no_synthetic_stubs
 _FORBIDDEN_MEDIA_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".mp3", ".wav", ".m4a", ".aac")
 _FORBIDDEN_SECRET_NAMES = ("mcp_acl", ".credentials", "client_secret", "token.json")
 _TRACKING_PATTERNS = ("xsec_token=", "utm_", "share_id=", "sec_uid=")
+_TRACKING_BYTES_NEEDLES = (b"xsec_token=", b"utm_", b"share_id=", b"sec_uid=")
 _BARE_PLAYER_RE = re.compile(r"(?:>|\s)PLAYER(?:<|\s|$)")
-_TRACKING_BYTES_RE = re.compile(rb"xsec_token=|utm_|share_id=|sec_uid=", re.IGNORECASE)
-_HTTP_BYTES_RE = re.compile(rb"https?://", re.IGNORECASE)
-_REDACTED_BYTES_RE = re.compile(rb"redacted-", re.IGNORECASE)
-_H2_BYTES_RE = re.compile(rb"<h2", re.IGNORECASE)
 
 def _should_skip_source_rel(rel: str | Path) -> bool:
     parts = PurePosixPath(str(rel).replace("\\", "/")).parts
@@ -196,7 +193,7 @@ def _load_table_rows(staging: Path, json_names: Sequence[str], csv_globs: Sequen
 
 def _write_single_bundle_tarball(staging: Path, dest_tar: Path) -> str:
     buf = io.BytesIO()
-    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0, compresslevel=1) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
             for path in sorted(staging.rglob("*")):
                 if not path.is_file() or path.is_symlink():
@@ -258,16 +255,17 @@ def _run_deterministic_audits(
             if not (do_stub or is_audit_text):
                 continue
             raw = p.read_bytes()
+            low_b = raw.lower() if (not is_tar and raw) else b""
             if do_stub:
                 rel = p.relative_to(root).as_posix()
                 stub_lbl = f"{root_label}/{rel}"
-                findings = _scan_tar_gz_bytes(raw, stub_lbl) if is_tar else _scan_raw_bytes(raw, stub_lbl)
+                findings = _scan_tar_gz_bytes(raw, stub_lbl) if is_tar else _scan_raw_bytes(raw, stub_lbl, low_b=low_b)
                 if findings:
                     first = findings[0]
                     raise SyntheticStubError(f"SYNTHETIC_STUB_DETECTED:{len(findings)}:{first['rule_id']}@{first['path']}")
             if is_audit_text:
                 text: Optional[str] = None
-                if _TRACKING_BYTES_RE.search(raw) is not None and _HTTP_BYTES_RE.search(raw) is not None:
+                if (b"http://" in low_b or b"https://" in low_b) and any(tn in low_b for tn in _TRACKING_BYTES_NEEDLES):
                     text = raw.decode("utf-8", errors="replace")
                     for _um in re.finditer(r"https?://[^\s\"'<>\\]+", text, re.IGNORECASE):
                         _url_low = _um.group(0).lower()
@@ -279,7 +277,7 @@ def _run_deterministic_audits(
                         text = raw.decode("utf-8", errors="replace")
                     if _BARE_PLAYER_RE.search(text):
                         raise ValueError(f"AUDIT_BARE_ENGLISH_PLAYER:{p.name}")
-                if is_site_or_staging and _REDACTED_BYTES_RE.search(raw) is not None:
+                if is_site_or_staging and b"redacted-" in low_b:
                     if text is None:
                         text = raw.decode("utf-8", errors="replace")
                     _assert_no_redacted_links(text, label=p.name)
@@ -289,7 +287,7 @@ def _run_deterministic_audits(
                     and p.is_relative_to(persons_dir)
                     and b'class="infobox"' not in raw
                     and b'class="wiki-infobox"' not in raw
-                    and _H2_BYTES_RE.search(raw) is None
+                    and b"<h2" not in low_b
                 ):
                     raise ValueError(f"AUDIT_MINIMAL_PERSON_STUB:{p.name}")
 
