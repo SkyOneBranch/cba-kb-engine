@@ -456,9 +456,42 @@ def build_materialized_analytics(
             _eo = str(_e.get("organization_id") or "").strip().upper()
             if _eo:
                 _b_rce.setdefault(_eo, []).append(_e)
+    from ..game_stats import build_team_org_resolver as _mv_build_res, resolve_team_org_id as _mv_res_oid
+    from ..mcp_domains.rulesets_and_slo import build_active_rulesets_summary as _mv_active_rs
+
+    _mv_res = _mv_build_res(getattr(ds, "organizations", ()) or ())
     _b_st: Dict[str, List[Mapping[str, Any]]] = {}
-    for (_o_k, _), _sr in sorted(standings_by_org_season.items()):
-        _b_st.setdefault(_o_k, []).append(_sr)
+    for _sr in getattr(ds, "club_season_standings", ()) or ():
+        if type(_sr) is dict or isinstance(_sr, Mapping):
+            _so_k = str(_sr.get("organization_id") or "").strip().upper()
+            if not _so_k:
+                _so_k = str(_mv_res_oid(_sr.get("organization_id"), _sr.get("club"), _sr.get("team_name"), resolver=_mv_res) or "").strip().upper()
+            if _so_k:
+                _b_st.setdefault(_so_k, []).append(_sr)
+    _b_master: Dict[str, List[Mapping[str, Any]]] = {}
+    for _mr_r in getattr(ds, "master_rows", ()) or ():
+        if type(_mr_r) is dict or isinstance(_mr_r, Mapping):
+            _mo_k = str(_mr_r.get("organization_id") or "").strip().upper()
+            if not _mo_k:
+                _mo_k = str(_mv_res_oid(_mr_r.get("organization_id"), _mr_r.get("club") or _mr_r.get("club_official"), _mr_r.get("team_name"), resolver=_mv_res) or "").strip().upper()
+            if _mo_k:
+                _b_master.setdefault(_mo_k, []).append(_mr_r)
+    _b_foreign: Dict[str, List[Mapping[str, Any]]] = {}
+    for _fr_r in getattr(ds, "foreign_rows", ()) or ():
+        if type(_fr_r) is dict or isinstance(_fr_r, Mapping):
+            _fo_k = str(_fr_r.get("organization_id") or "").strip().upper()
+            if not _fo_k:
+                _fo_k = str(_mv_res_oid(_fr_r.get("organization_id"), _fr_r.get("club") or _fr_r.get("club_official"), _fr_r.get("team_name"), resolver=_mv_res) or "").strip().upper()
+            if _fo_k:
+                _b_foreign.setdefault(_fo_k, []).append(_fr_r)
+    _b_reg_slices: Dict[str, List[Mapping[str, Any]]] = {}
+    for _rs_r in getattr(ds, "registration_time_slices", ()) or ():
+        if type(_rs_r) is dict or isinstance(_rs_r, Mapping):
+            _rso_k = str(_rs_r.get("organization_id") or "").strip().upper()
+            if not _rso_k:
+                _rso_k = str(_mv_res_oid(_rs_r.get("organization_id"), _rs_r.get("club") or _rs_r.get("club_official"), _rs_r.get("team_name"), resolver=_mv_res) or "").strip().upper()
+            if _rso_k:
+                _b_reg_slices.setdefault(_rso_k, []).append(_rs_r)
 
     def _compute_club_fp_pair(oid_c: str) -> Tuple[str, str]:
         static_payload = {
@@ -470,6 +503,9 @@ def build_materialized_analytics(
             "logs": _b_logs.get(oid_c, ()),
             "stats": _b_stats.get(oid_c, ()),
             "roster": _b_roster.get(oid_c, ()),
+            "master": _b_master.get(oid_c, ()),
+            "foreign": _b_foreign.get(oid_c, ()),
+            "reg_slices": _b_reg_slices.get(oid_c, ()),
             "inj": _b_inj.get(oid_c, ()),
             "rce": _b_rce.get(oid_c, ()),
             "standings": _b_st.get(oid_c, ()),
@@ -545,10 +581,6 @@ def build_materialized_analytics(
             slate_dates.append((obs_d + _timedelta(days=delta)).isoformat())
     slate_dates = sorted(set(slate_dates))
 
-    from ..game_stats import build_team_org_resolver as _mv_build_res, resolve_team_org_id as _mv_res_oid
-    from ..mcp_domains.rulesets_and_slo import build_active_rulesets_summary as _mv_active_rs
-
-    _mv_res = _mv_build_res(getattr(ds, "organizations", ()) or ())
     _wl_by_season: Dict[str, Dict[str, List[int]]] = {}
     _distinct_seasons: set[str] = set()
     for _mr_g in ds.match_results or ():
@@ -575,15 +607,7 @@ def build_materialized_analytics(
         _s_k: sorted(_o_k for _o_k, (_w, _l) in _swl.items() if (_w + _l) > 0 and _w / (_w + _l) >= 0.5)
         for _s_k, _swl in sorted(_wl_by_season.items())
     }
-    _persons_meta_fp = hashlib.sha256(
-        canonical_json_bytes(
-            sorted(
-                (str(p.get("person_uid") or ""), str(p.get("canonical_name") or ""), str(p.get("current_club") or ""), str(p.get("birth_date") or ""))
-                for p in (ds.persons or ())
-                if type(p) is dict or isinstance(p, Mapping)
-            )
-        )
-    ).hexdigest()
+    _persons_meta_fp = hashlib.sha256(canonical_json_bytes(list(ds.persons or ()))).hexdigest()
     _active_rulesets_by_season = {
         _s_k: _mv_active_rs(getattr(ds, "rulesets", ()) or (), _s_k, fallback_observed_until=observed_until)
         for _s_k in sorted(_distinct_seasons)
@@ -673,6 +697,7 @@ def build_materialized_analytics(
                     "corr": d_corr,
                     "env": _env_digest,
                     "gs": _global_sched_fp,
+                    "wl_all": _wl_by_season if any(not _b_st.get(o) for o in d_clubs) else None,
                 })
             ).hexdigest()
             daily_slate_fingerprints[d] = d_fp
@@ -740,6 +765,7 @@ def build_materialized_analytics(
                     "corr": _stat_corrections_by_gid.get(gid_s),
                     "env": _env_digest,
                     "gs": _global_sched_fp,
+                    "wl_all": _wl_by_season if any(not _b_st.get(o) for o in g_clubs) else None,
                 })
             ).hexdigest()
             game_dossier_fingerprints[gid_s] = g_fp
