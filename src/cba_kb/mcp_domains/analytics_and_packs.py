@@ -146,9 +146,17 @@ class _AnalyticsAndPacksMixin:
         else:
             p_logs = [
                 gl for gl in vis_logs
-                if isinstance(gl, Mapping) and str(gl.get("person_uid") or gl.get("player_uid") or "").strip() == uid
+                if (type(gl) is dict or isinstance(gl, Mapping)) and str(gl.get("person_uid") or gl.get("player_uid") or "").strip() == uid
             ]
         eff_matches = match_results_override if match_results_override is not None else self.match_results
+        _mat_fc = getattr(self, "_mat_form_cache", None)
+        _fc_key = (
+            uid, eff_season, eff_as_of, as_of_game, window_games, explicit_club_id, tier,
+            id(eff_matches), len(eff_matches), len(p_logs),
+        ) if isinstance(_mat_fc, dict) else None
+        if _fc_key is not None and _fc_key in _mat_fc:
+            _cf, _ci = _mat_fc[_fc_key]
+            return dict(_cf), list(_ci)
         inj_events = query_dataset_injury_events(
             self,
             person_uid=uid,
@@ -159,11 +167,39 @@ class _AnalyticsAndPacksMixin:
             match_results=eff_matches,
             tier=tier,
         )
+        from ..game_analytics import _preindex_match_results
+        from ..game_stats import build_team_org_resolver
+
+        _orgs = self.organizations
+        _lk_key = (id(_orgs), len(_orgs))
+        _lk_c = getattr(self, "_cached_org_lookup", None)
+        if isinstance(_lk_c, tuple) and len(_lk_c) == 2 and _lk_c[0] == _lk_key:
+            _lookup = _lk_c[1]
+        else:
+            _lookup = build_team_org_resolver(_orgs)
+            try:
+                self._cached_org_lookup = (_lk_key, _lookup)
+            except AttributeError:
+                pass
+        _mi_cache = getattr(self, "_cached_match_indices", None)
+        if not isinstance(_mi_cache, dict):
+            _mi_cache = {}
+            try:
+                self._cached_match_indices = _mi_cache
+            except AttributeError:
+                pass
+        _mi_key = (id(eff_matches), len(eff_matches), id(_lookup))
+        _m_idx = _mi_cache.get(_mi_key)
+        if _m_idx is None:
+            if len(_mi_cache) > 64:
+                _mi_cache.clear()
+            _m_idx = _preindex_match_results(eff_matches, _lookup)
+            _mi_cache[_mi_key] = _m_idx
         raw_form = compute_player_form(
             uid,
             game_logs=p_logs,
             match_results=eff_matches,
-            organizations=self.organizations,
+            organizations=_orgs,
             season=eff_season,
             as_of=eff_as_of,
             as_of_game=as_of_game,
@@ -173,12 +209,16 @@ class _AnalyticsAndPacksMixin:
             tenure_intervals=tenure_intervals,
             injury_events=inj_events,
             reference_date=getattr(self, "observed_until", None),
+            _lookup=_lookup,
+            _match_index=_m_idx,
         )
         if season is None:
             raw_form["season"] = None
         if as_of is None:
             raw_form["as_of"] = None
         raw_form["injury_events"] = list(inj_events)
+        if _fc_key is not None and isinstance(_mat_fc, dict):
+            _mat_fc[_fc_key] = (raw_form, inj_events)
         return raw_form, inj_events
 
     def _decorate_player_form(

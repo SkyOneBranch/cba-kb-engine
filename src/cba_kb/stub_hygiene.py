@@ -60,8 +60,24 @@ class SyntheticStubError(ValueError):
 def _scan_text_value(text: str, label: str) -> List[Dict[str, Any]]:
     if not text:
         return []
+    low = text.lower()
     findings: List[Dict[str, Any]] = []
     for rule_id, pattern in _STUB_RULES:
+        if rule_id == "STUB_FORBIDDEN_DOMAIN":
+            if not ("example." in low or "localhost" in low or "127.0.0.1" in low or "test.local" in low or ".invalid" in low):
+                continue
+        elif rule_id == "STUB_FAKE_MARKER":
+            if "fake" not in low:
+                continue
+        elif rule_id == "STUB_SYNTH_ID":
+            if "synth" not in low:
+                continue
+        elif rule_id == "STUB_DUMMY_OR_TEST_MARKER":
+            if not ("dummy" in low or "test_stub" in low or "_zhoupeng11" in low):
+                continue
+        elif rule_id == "STUB_ZERO_PADDED_ID":
+            if "00000000" not in text:
+                continue
         if pattern.search(text):
             findings.append({
                 "path": label,

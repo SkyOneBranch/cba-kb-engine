@@ -203,6 +203,7 @@ def check_unchanged_batch_short_circuit(
     enforce_production_floors: bool = False,
     counter_baselines: Optional[Mapping[str, int]] = None,
     force_rebuild: bool = False,
+    require_canonical_batch_id: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Fail-closed sub-200ms check for unchanged approved snapshot + identical engine/MV versions."""
     t0 = time.monotonic()
@@ -263,6 +264,10 @@ def check_unchanged_batch_short_circuit(
     src_fp = compute_source_snapshot_fingerprint(instance_dir)
     if not src_fp:
         return None
+    if require_canonical_batch_id:
+        _bid = src_fp.get("batch_id")
+        if not (isinstance(_bid, str) and _bid.startswith("batch-") and bool(src_fp.get("source_manifest_sha256"))):
+            return None
     prev_fp = str(rec_doc.get("source_snapshot_fingerprint") or "").strip()
     if not prev_fp or prev_fp != src_fp["source_snapshot_fingerprint"]:
         return None

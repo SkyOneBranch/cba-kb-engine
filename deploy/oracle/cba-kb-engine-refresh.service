@@ -33,7 +33,10 @@ ExecStart=/bin/bash -euo pipefail -c '\
       PREV_ARGS=(--previous-output-dir "$$PREV_DIR"); \
     fi; \
   fi; \
-  if [ -n "$$PREV_DIR" ] && [ "$${CBA_KB_FORCE_REBUILD:-0}" != "1" ] && [ "$${CBA_KB_FORCE_REBUILD:-0}" != "true" ]; then \
+  FORCE_ARGS=(); \
+  if [ "$${CBA_KB_FORCE_REBUILD:-0}" = "1" ] || [ "$${CBA_KB_FORCE_REBUILD:-0}" = "true" ]; then \
+    FORCE_ARGS=(--force-rebuild); \
+  elif [ -n "$$PREV_DIR" ]; then \
     if /opt/cba-kb/cba-kb-engine/.venv/bin/python -c '\''import json, sys; from cba_kb import __version__; from cba_kb.refresh_stages.same_batch_short_circuit import check_unchanged_batch_short_circuit; r = check_unchanged_batch_short_circuit(sys.argv[1], sys.argv[2], current_engine_version=__version__, history_dirs=[sys.argv[3]], enforce_production_floors=True); print(json.dumps({"status": "SKIPPED_UNCHANGED_APPROVED_BATCH", "batch_id": r.get("batch_id"), "reused_generation_id": r.get("reused_generation_id"), "engine_version": r.get("engine_version")}, ensure_ascii=False)) if r else None; sys.exit(0 if r else 42)'\'' "$$SOURCE_DIR" "$$PREV_DIR" /opt/cba-kb/instance/seed_v260_history; then \
       exit 0; \
     fi; \
@@ -44,6 +47,7 @@ ExecStart=/bin/bash -euo pipefail -c '\
     --instance-dir "$$SOURCE_DIR" \
     --history-dir /opt/cba-kb/instance/seed_v260_history \
     "$${PREV_ARGS[@]}" \
+    "$${FORCE_ARGS[@]}" \
     --output-dir "$$NEXT_DIR" \
     --attestation-key-file /etc/cba-kb/shard_attestation.key \
     --production-floors; \

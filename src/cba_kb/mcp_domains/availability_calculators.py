@@ -280,6 +280,25 @@ def _is_join_rce(etype: str, summary_zh: str) -> bool:
     return any(tok in etype for tok in ("SIGN", "JOIN", "TRANSFER", "REGISTER", "ACTIVATE", "LOAN_IN", "RETURN"))
 
 
+def _get_uid_indexed_rows(dataset: Any, attr_name: str, cache_attr: str, uid: str) -> List[Mapping[str, Any]]:
+    seq = getattr(dataset, attr_name, ()) or ()
+    key = (id(seq), len(seq))
+    cached = getattr(dataset, cache_attr, None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == key:
+        return cached[1].get(uid, [])
+    idx: Dict[str, List[Mapping[str, Any]]] = {}
+    for r in seq:
+        if type(r) is dict or isinstance(r, Mapping):
+            ru = str(r.get("person_uid") or "").strip()
+            if ru:
+                idx.setdefault(ru, []).append(r)
+    try:
+        setattr(dataset, cache_attr, (key, idx))
+    except AttributeError:
+        pass
+    return idx.get(uid, [])
+
+
 def resolve_player_club_and_tenure_intervals(
     dataset: Any,
     person_uid: str,
@@ -314,9 +333,7 @@ def resolve_player_club_and_tenure_intervals(
             club_id = str(p.get("primary_organization_id") or p.get("organization_id") or "").strip() or None
 
     rce_for_uid: List[Tuple[str, int, Mapping[str, Any]]] = []
-    for idx_r, rce in enumerate(getattr(dataset, "roster_change_events", ()) or ()):
-        if not isinstance(rce, Mapping) or str(rce.get("person_uid") or "").strip() != uid:
-            continue
+    for idx_r, rce in enumerate(_get_uid_indexed_rows(dataset, "roster_change_events", "_idx_rce_by_uid", uid)):
         if season_s and rce.get("season") and str(rce.get("season")).strip() != season_s:
             continue
         ev_d = parse_iso_ymd_strict(rce.get("effective_date") or rce.get("event_date"))
@@ -404,10 +421,11 @@ def resolve_player_club_and_tenure_intervals(
         intervals = [(first_s, None)] if first_s else []
     else:
         fallback_joins: List[str] = []
-        for coll in (getattr(dataset, "master_rows", ()) or (), getattr(dataset, "roster_ledger", ()) or ()):
+        for coll in (
+            _get_uid_indexed_rows(dataset, "master_rows", "_idx_master_by_uid", uid),
+            _get_uid_indexed_rows(dataset, "roster_ledger", "_idx_roster_by_uid", uid),
+        ):
             for row in coll:
-                if not isinstance(row, Mapping) or str(row.get("person_uid") or "").strip() != uid:
-                    continue
                 if club_id and row.get("organization_id") and str(row.get("organization_id")).strip() != club_id:
                     continue
                 if season_s and row.get("season") and str(row.get("season")).strip() != season_s:

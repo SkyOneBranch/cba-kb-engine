@@ -413,16 +413,26 @@ def build_person_dossier_payload(
             if str(r.get("person_uid") or "") == uid
         ]
     else:
-        minor_uids = {
-            str(g.get("person_uid") or "").strip()
-            for g in (getattr(self, "grassroots_registrations_2025", ()) or ())
-            if isinstance(g, Mapping) and str(g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-")
-        }
-        minor_names = {
-            str(g.get("canonical_name") or "").strip()
-            for g in (getattr(self, "grassroots_registrations_2025", ()) or ())
-            if isinstance(g, Mapping) and str(g.get("person_uid") or "").strip().upper().startswith("PERS-GRASS-") and g.get("canonical_name")
-        }
+        _gr_rows = getattr(self, "grassroots_registrations_2025", ()) or ()
+        _gr_key = (id(_gr_rows), len(_gr_rows))
+        _gr_cached = getattr(self, "_cached_grassroots_minor_sets", None)
+        if isinstance(_gr_cached, tuple) and len(_gr_cached) == 3 and _gr_cached[0] == _gr_key:
+            minor_uids, minor_names = _gr_cached[1], _gr_cached[2]
+        else:
+            minor_uids = set()
+            minor_names = set()
+            for g in _gr_rows:
+                if type(g) is dict or isinstance(g, Mapping):
+                    _gu = str(g.get("person_uid") or "").strip()
+                    if _gu.upper().startswith("PERS-GRASS-"):
+                        minor_uids.add(_gu)
+                        _gn = g.get("canonical_name")
+                        if _gn:
+                            minor_names.add(str(_gn).strip())
+            try:
+                self._cached_grassroots_minor_sets = (_gr_key, minor_uids, minor_names)
+            except AttributeError:
+                pass
         rel_rows = filter_public_relationships(
             getattr(self, "person_relationships", ()) or (),
             person_uid=uid,

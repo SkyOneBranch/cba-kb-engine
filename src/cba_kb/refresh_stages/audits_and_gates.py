@@ -238,11 +238,12 @@ def _run_deterministic_audits(
             if low.endswith((".html", ".md", ".json", ".jsonl")):
                 text = p.read_text(encoding="utf-8", errors="replace")
                 text_low = text.lower()
-                for _um in re.finditer(r"https?://[^\s\"'<>\\]+", text, re.IGNORECASE):
-                    _url_low = _um.group(0).lower()
-                    for tp in _TRACKING_PATTERNS:
-                        if tp in _url_low:
-                            raise ValueError(f"AUDIT_TRACKING_PARAM_LEAK:{tp}@{p.name}")
+                if "http" in text_low and any(tp in text_low for tp in _TRACKING_PATTERNS):
+                    for _um in re.finditer(r"https?://[^\s\"'<>\\]+", text, re.IGNORECASE):
+                        _url_low = _um.group(0).lower()
+                        for tp in _TRACKING_PATTERNS:
+                            if tp in _url_low:
+                                raise ValueError(f"AUDIT_TRACKING_PARAM_LEAK:{tp}@{p.name}")
                 if low.endswith((".html", ".md")) and _BARE_PLAYER_RE.search(text):
                     raise ValueError(f"AUDIT_BARE_ENGLISH_PLAYER:{p.name}")
                 if p.is_relative_to(public_site_dir) or p.is_relative_to(staging):
@@ -308,7 +309,7 @@ def _old_business(previous):
     return {name: read_member(staging, name) for name in snapshot_paths(staging)
             if Path(name).stem not in {"official_events", "identity_links", "ruleset_versions"}}
 
-def _audit_shard_projections(root, key):
+def _audit_shard_projections(root, key, *, preloaded_files=None, preloaded_dataset=None):
     from ..club_sharding import _is_attested, _load_manifest_members, _local_manifest, _parse_manifest
     from ..mcp_auth import AuthContext
     from ..official_events import _visible
@@ -317,8 +318,12 @@ def _audit_shard_projections(root, key):
     manifest = _parse_manifest(_local_manifest(root))
     if not _is_attested(manifest, key):
         raise ValueError("INVALID_ENGINE_SHARD_ATTESTATION")
-    files = _load_manifest_members(root, manifest, None, attestation_key=key)
-    dataset = KnowledgeDataset._from_file_map(files, audited_shards=True)
+    if preloaded_files is not None and preloaded_dataset is not None:
+        files = preloaded_files
+        dataset = preloaded_dataset
+    else:
+        files = _load_manifest_members(root, manifest, None, attestation_key=key)
+        dataset = KnowledgeDataset._from_file_map(files, audited_shards=True)
     events = defaultdict(list)
     for row in jsonl_rows(files.get("official_events.jsonl", b"")):
         events[(row.get("event_id"), row.get("revision_id"))].append(row)

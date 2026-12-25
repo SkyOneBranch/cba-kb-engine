@@ -362,6 +362,7 @@ def run_semantic_invariants(
     prior_stat_orgs: Optional[Mapping[str, Set[str]]] = None,
     blocked_unmerge_targets: Optional[Set[str]] = None,
     allow_invariant_memo: bool = True,
+    _out_loaded_shards: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run INV-01..INV-10 full-corpus checks and Anti-Goodhart counter-metric locks."""
     root = Path(output_dir)
@@ -393,6 +394,9 @@ def run_semantic_invariants(
         if _local_manifest(shards_dir) != blob:
             raise ValueError("SHARD_MANIFEST_CHANGED_DURING_LOAD")
         ds = KnowledgeDataset._from_file_map(files, audited_shards=True, from_engine_shard=True)
+        if _out_loaded_shards is not None:
+            _out_loaded_shards["files"] = files
+            _out_loaded_shards["dataset"] = ds
     else:
         try:
             ds = KnowledgeDataset.from_sharded_dir(
@@ -2416,7 +2420,14 @@ def run_semantic_invariants(
                 except (OSError, ValueError):
                     pass
             prior_shards_dir = prior_path / "shards"
-            if (prior_shards_dir / "shard_manifest.json").is_file():
+            _need_prev_ds = (
+                any(
+                    isinstance(min_val, int) and counter_metrics.get(k, 0) < min_val
+                    for k, min_val in counter_baselines.items()
+                )
+                or bool(revocations or deletions or unmerge_rows or registration_transitions or blocked_unmerge_targets)
+            )
+            if _need_prev_ds and (prior_shards_dir / "shard_manifest.json").is_file():
                 try:
                     prev_ds = KnowledgeDataset.from_sharded_dir(prior_shards_dir)
                     for pp in prev_ds.persons:

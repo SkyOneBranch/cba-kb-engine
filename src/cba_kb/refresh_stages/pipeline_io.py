@@ -658,7 +658,7 @@ def _run_refresh_instance_shards(
     enforce_production_floors: bool = False,
     profile_config: Optional[Path | str | Mapping[str, Any]] = None,
     attestation_key_file: Optional[Path | str] = None,
-    skip_if_unchanged_batch: bool = False,
+    skip_if_unchanged_batch: Optional[bool] = None,
     force_rebuild: bool = False,
     _build_output_fn: Any = None,
 ) -> Dict[str, Any]:
@@ -666,7 +666,7 @@ def _run_refresh_instance_shards(
     validate_profile_config(profile_config)
     if not Path(instance_dir).is_dir():
         raise ValueError("INSTANCE_DIR_NOT_FOUND")
-    if skip_if_unchanged_batch and not force_rebuild and previous_output_dir is not None:
+    if skip_if_unchanged_batch is not False and not force_rebuild and previous_output_dir is not None:
         from .. import __version__ as _cur_eng_sc
         from .same_batch_short_circuit import check_unchanged_batch_short_circuit
 
@@ -685,6 +685,7 @@ def _run_refresh_instance_shards(
             enforce_production_floors=enforce_production_floors,
             counter_baselines=counter_baselines,
             force_rebuild=force_rebuild,
+            require_canonical_batch_id=(skip_if_unchanged_batch is None and not reject_synthetic_stubs),
         )
         if _sc_receipt is not None:
             return _sc_receipt

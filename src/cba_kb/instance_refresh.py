@@ -77,7 +77,7 @@ def refresh_instance_shards(
     enforce_production_floors: bool = False,
     profile_config: Optional[Path | str | Mapping[str, Any]] = None,
     attestation_key_file: Optional[Path | str] = None,
-    skip_if_unchanged_batch: bool = False,
+    skip_if_unchanged_batch: Optional[bool] = None,
     force_rebuild: bool = False,
 ) -> Dict[str, Any]:
     """Build, audit, and read back a complete local publication."""
