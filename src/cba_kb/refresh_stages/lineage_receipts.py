@@ -521,7 +521,16 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         previous_mat_path=_prev_mat_path,
         previous_fingerprint=str(_prev_mat_fp) if _prev_mat_fp else None,
         previous_content_sha256=str(_prev_mat_sha) if _prev_mat_sha else None,
+        history_snapshot_dir=ctx.get("history_snapshot_dir"),
+        instance_dir=getattr(source, "path", None),
     )
+    _cp_hist_path = staging / "operational_checkpoint.json"
+    if _cp_hist_path.is_file():
+        _cp_hist_doc = _read_json_if_exists(_cp_hist_path, {})
+        if isinstance(_cp_hist_doc, dict):
+            _cp_hist_doc["historical_archive_mounted"] = bool(_mat_summary.get("historical_archive_mounted"))
+            _cp_hist_doc["history_manifest_sha256"] = _mat_summary.get("history_manifest_sha256")
+            write_json(_cp_hist_path, _cp_hist_doc)
     _cur_dirty_hashes["_materialized_views_fingerprint"] = _mat_summary["input_fingerprint"]
     _cur_dirty_hashes["_materialized_views_content_sha256"] = _mat_summary["content_sha256"]
     _materialized_views_ms = max(0, int(round((_time_lr.monotonic() - _t_mat_start) * 1000)))
@@ -854,6 +863,10 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "materialized_views_reused": bool(_mat_reused),
         "materialized_views_reused_clubs": int(_mat_summary.get("reused_clubs") or 0),
         "materialized_views_fingerprint": _mat_summary["input_fingerprint"],
+        "historical_archive_mounted": bool(_mat_summary.get("historical_archive_mounted")),
+        "history_manifest_sha256": _mat_summary.get("history_manifest_sha256"),
+        "historical_archive_cutoff_season": _mat_summary.get("historical_archive_cutoff_season"),
+        "historical_archive_quality_counts": dict(_mat_summary.get("historical_archive_quality_counts") or {}),
         "collector_version": _sq_collector_version,
         "domain_freshness": _sq_domain_freshness,
         "has_partial_domain_degradation": _sq_has_partial_deg,

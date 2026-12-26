@@ -778,6 +778,18 @@ class _AnalyticsAndPacksMixin:
                             h2h_wins += 1
                         else:
                             h2h_losses += 1
+            from .franchise_h2h_and_records import (
+                compute_franchise_leaderboard_chase,
+                compute_historical_h2h_summary,
+            )
+            _pack_h2h = (
+                compute_historical_h2h_summary(self, primary_org, opp_oid, cutoff_date=as_of, tier=tier)
+                if primary_org else None
+            )
+            _pack_chase = (
+                compute_franchise_leaderboard_chase(self, primary_org, cutoff_date=as_of, tier=tier)
+                if primary_org else []
+            )
             matchup_context: Dict[str, Any] = {
                 "opponent_organization_id": opp_oid,
                 "opponent_team_names": build_team_names_context(self, opp_oid, season=season),
@@ -790,6 +802,8 @@ class _AnalyticsAndPacksMixin:
                     "losses": h2h_losses,
                     "game_ids": h2h_games,
                 },
+                "historical_h2h_summary": _pack_h2h,
+                "franchise_leaderboard_chase": _pack_chase,
             }
         else:
             matchup_context = {

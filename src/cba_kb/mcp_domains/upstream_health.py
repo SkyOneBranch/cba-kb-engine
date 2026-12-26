@@ -212,6 +212,17 @@ def _iter_upstream_health_candidate_dirs(
 
 
 _SAFE_SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:\.(?:post)?[0-9]+)?\Z")
+_PEP440_VER_RE = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.post([0-9]+))?\Z", re.IGNORECASE)
+
+
+def parse_pep440_version_tuple(val: Any) -> Optional[Tuple[int, int, int, int]]:
+    """Parse PEP 440 X.Y.Z[.postN] (with optional leading 'v') into sortable 4-int tuple."""
+    if not isinstance(val, str):
+        return None
+    m = _PEP440_VER_RE.fullmatch(val.strip())
+    if m is None:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0))
 
 
 def _parse_safe_semver(val: Any) -> Optional[str]:

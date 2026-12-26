@@ -196,6 +196,7 @@ def check_unchanged_batch_short_circuit(
     *,
     current_engine_version: str,
     history_dirs: Sequence[Path | str] = (),
+    history_snapshot_dir: Optional[Path | str] = None,
     reference_year: int = 2026,
     local_archive_viewer: bool = True,
     reject_synthetic_stubs: bool = True,
@@ -282,6 +283,14 @@ def check_unchanged_batch_short_circuit(
     if str(rec_doc.get("history_dirs_fingerprint") or "") != hist_fp:
         return None
 
+    from .historical_mount_bridge import probe_approved_history_mount
+
+    hist_mount = probe_approved_history_mount(instance_dir, history_snapshot_dir=history_snapshot_dir)
+    if bool(rec_doc.get("historical_archive_mounted", False)) != bool(hist_mount["historical_archive_mounted"]):
+        return None
+    if str(rec_doc.get("history_manifest_sha256") or "") != str(hist_mount.get("history_manifest_sha256") or ""):
+        return None
+
     if counter_baselines or enforce_production_floors:
         inv_path = _safe_regular_file_inside(pdir_res / "semantic_invariant_report.json", pdir_res)
         if inv_path is None:
@@ -318,6 +327,8 @@ def check_unchanged_batch_short_circuit(
         "source_manifest_sha256": src_fp["source_manifest_sha256"],
         "source_snapshot_fingerprint": src_fp["source_snapshot_fingerprint"],
         "history_dirs_fingerprint": hist_fp,
+        "historical_archive_mounted": bool(hist_mount["historical_archive_mounted"]),
+        "history_manifest_sha256": hist_mount.get("history_manifest_sha256"),
         "refresh_kind": "noop_same_batch_short_circuit",
         "noop_business_short_circuit": True,
         "reused_generation_id": reused_gen_id,

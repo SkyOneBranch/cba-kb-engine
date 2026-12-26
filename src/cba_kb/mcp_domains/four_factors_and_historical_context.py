@@ -591,6 +591,12 @@ def enrich_game_with_stage61_context(
     absent_items = [it for sig in (game_row.get("news_value_signals") or ()) if isinstance(sig, Mapping) and sig.get("code") == "KEY_INJURY_MATCHUP" for it in ((sig.get("details") or {}).get("injuries_and_absences") or ()) if isinstance(it, Mapping)]
     redist, redist_afus = compute_without_star_redistribution(dataset, match, target_date=target_date, target_game_id=gid, season=season, absent_items=absent_items, home_name=h_disp, away_name=a_disp, visible_matches=eff_matches, visible_logs=eff_logs, tier=tier)
     hist_sigs = compute_historical_context_signals(dataset, match, target_date=target_date, target_game_id=gid, season=season, home_name=h_disp, away_name=a_disp, visible_matches=eff_matches, visible_logs=eff_logs, visible_season_stats=eff_ss, tier=tier)
+    from .franchise_h2h_and_records import build_game_historical_h2h_and_chase
+    _hist_h2h, _franchise_chase, _h2h_afus = build_game_historical_h2h_and_chase(
+        dataset, match, target_date=target_date, target_game_id=gid, home_oid=h_oid, away_oid=a_oid,
+        home_name=h_disp, away_name=a_disp, visible_matches=eff_matches, visible_logs=eff_logs,
+        visible_season_stats=eff_ss, tier=tier,
+    )
     from .stats_revision_lineage import compute_game_stats_revision_sha256, lookup_game_stat_correction
     _rev_sha = compute_game_stats_revision_sha256(match, [g for g in eff_logs if str(g.get("game_id") or "").strip() == gid])
     _is_corr, _prior_rev_sha = lookup_game_stat_correction(dataset, match, stats_revision_sha256=_rev_sha)
@@ -601,6 +607,8 @@ def enrich_game_with_stage61_context(
     game_row["schedule_fatigue"] = fatigue
     game_row["without_star_redistribution"] = redist
     game_row["historical_context_signals"] = hist_sigs
+    game_row["historical_h2h_summary"] = _hist_h2h
+    game_row["franchise_leaderboard_chase"] = _franchise_chase
     if str(match.get("status") or game_row.get("status") or "").strip().upper() != "FINAL":
         nv_sigs = game_row.get("news_value_signals") or ()
         folded_diag = sum(int((s.get("details") or {}).get("folded_season_zero_gp_inactive_count") or 0) for s in nv_sigs if isinstance(s, Mapping))
@@ -626,10 +634,10 @@ def enrich_game_with_stage61_context(
         game_row["news_value_signals"] = nv_list
         if boost > 0:
             game_row["news_value_score"] = min(100, int(game_row.get("news_value_score") or 0) + boost)
-    if adv_afus or redist_afus:
+    if adv_afus or redist_afus or _h2h_afus:
         existing = list(game_row.get("atomic_fact_units") or [])
         seen = {(u.get("entity_id"), u.get("metric_family"), u.get("game_id")) for u in existing if isinstance(u, Mapping)}
-        for u in (*adv_afus, *redist_afus):
+        for u in (*adv_afus, *redist_afus, *_h2h_afus):
             k = (u.get("entity_id"), u.get("metric_family"), u.get("game_id"))
             if k not in seen:
                 seen.add(k)
