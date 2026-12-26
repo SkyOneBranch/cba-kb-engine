@@ -286,16 +286,19 @@ def build_materialized_analytics(
     Returns `(summary_dict, reused_bool)`.
     """
     from .. import __version__ as _mv_pkg_ver
-    from .historical_mount_bridge import build_historical_archive_projection
+    from .historical_mount_bridge import (
+        HISTORICAL_PROJECTION_VERSION,
+        build_historical_archive_projection,
+        probe_approved_history_mount,
+    )
 
-    hist_proj = build_historical_archive_projection(
+    hist_probe = probe_approved_history_mount(
         instance_dir=instance_dir or staging_dir,
         history_snapshot_dir=history_snapshot_dir,
     )
-    hist_proj_san = _sanitize_value_for_tier(hist_proj, "public")
     fp = compute_materialized_views_fingerprint(
         staging_dir,
-        history_manifest_sha256=hist_proj_san.get("history_manifest_sha256"),
+        history_manifest_sha256=hist_probe.get("history_manifest_sha256"),
     )
     out_path = staging_dir / MATERIALIZED_VIEWS_FILENAME
 
@@ -319,6 +322,11 @@ def build_materialized_analytics(
             parsed_prev = None
         if raw_prev is not None and _is_valid_reusable_materialized_payload(parsed_prev, fp):
             atomic(out_path, raw_prev)
+            _prev_ha = parsed_prev.get("historical_archive") if isinstance(parsed_prev.get("historical_archive"), Mapping) else {}
+            _ha_mounted = bool(_prev_ha.get("mounted")) if _prev_ha else bool(hist_probe.get("historical_archive_mounted"))
+            _ha_sha = _prev_ha.get("history_manifest_sha256") if _prev_ha else hist_probe.get("history_manifest_sha256")
+            _ha_cut = _prev_ha.get("cutoff_season") if _prev_ha else hist_probe.get("cutoff_season")
+            _ha_qc = dict(_prev_ha.get("quality_counts") or {}) if _prev_ha else dict(hist_probe.get("quality_counts") or {})
             return {
                 "schema": MATERIALIZED_VIEWS_SCHEMA,
                 "input_fingerprint": fp,
@@ -329,10 +337,10 @@ def build_materialized_analytics(
                 "player_form_count": len(parsed_prev["player_form"]),
                 "team_leaders_count": len(parsed_prev["team_leaders"]),
                 "daily_slate_count": len(parsed_prev["daily_slate"]),
-                "historical_archive_mounted": bool(hist_proj_san.get("mounted")),
-                "history_manifest_sha256": hist_proj_san.get("history_manifest_sha256"),
-                "historical_archive_cutoff_season": hist_proj_san.get("cutoff_season"),
-                "historical_archive_quality_counts": dict(hist_proj_san.get("quality_counts") or {}),
+                "historical_archive_mounted": _ha_mounted,
+                "history_manifest_sha256": _ha_sha,
+                "historical_archive_cutoff_season": _ha_cut,
+                "historical_archive_quality_counts": _ha_qc,
             }, True
 
     from ..file_handoff import (
@@ -375,7 +383,6 @@ def build_materialized_analytics(
         )
     # Ensure live compute (never self-read stale cache) & strip non-public-core envelopes (INV-17)
     ds.materialized_analytics = None
-    ds._live_historical_archive_cache = hist_proj_san
     for _env_attr in ("content_envelopes", "social_posts", "news_articles"):
         _raw_env_rows = getattr(ds, _env_attr, None)
         if isinstance(_raw_env_rows, list):
@@ -439,6 +446,27 @@ def build_materialized_analytics(
                     prev_mat_doc = _parsed_pm
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
             prev_mat_doc = None
+
+    hist_proj_san: Optional[Dict[str, Any]] = None
+    if isinstance(prev_mat_doc, Mapping):
+        _prev_ha = prev_mat_doc.get("historical_archive")
+        if (
+            isinstance(_prev_ha, Mapping)
+            and prev_mat_doc.get("engine_version") == _mv_pkg_ver
+            and _prev_ha.get("projection_version") == HISTORICAL_PROJECTION_VERSION
+            and bool(_prev_ha.get("mounted")) == bool(hist_probe.get("historical_archive_mounted"))
+            and _prev_ha.get("history_manifest_sha256") == hist_probe.get("history_manifest_sha256")
+            and _prev_ha.get("mount_status") == hist_probe.get("mount_status")
+        ):
+            hist_proj_san = dict(_prev_ha)
+    if hist_proj_san is None:
+        hist_proj = build_historical_archive_projection(
+            instance_dir=instance_dir or staging_dir,
+            history_snapshot_dir=history_snapshot_dir,
+            precomputed_probe=hist_probe,
+        )
+        hist_proj_san = _sanitize_value_for_tier(hist_proj, "public")
+    ds._live_historical_archive_cache = hist_proj_san
 
     _b_matches: Dict[str, List[Mapping[str, Any]]] = {}
     for _m in ds.match_results or ():

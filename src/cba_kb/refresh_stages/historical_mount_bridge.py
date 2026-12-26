@@ -11,16 +11,19 @@ import json
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from urllib.parse import quote
 
 __all__ = [
-    "ENV_APPROVED_HISTORY_DIR", "HISTORY_DB_FILENAME", "HISTORY_MANIFEST_FILENAME",
+    "ENV_APPROVED_HISTORY_DIR", "HISTORICAL_PROJECTION_VERSION",
+    "HISTORY_DB_FILENAME", "HISTORY_MANIFEST_FILENAME",
     "SHENZHEN_ORG_ID", "YIKANG_ORG_ID", "YIKANG_ORG_IDS",
     "build_historical_archive_projection", "discover_approved_history_dir",
     "normalize_historical_org_id", "normalize_match_type",
     "open_history_sqlite_ro", "probe_approved_history_mount",
 ]
 
+HISTORICAL_PROJECTION_VERSION = "v2.9.5-r1"
 HISTORY_DB_FILENAME = "history_index_1995_2025.sqlite3"
 HISTORY_MANIFEST_FILENAME = "history_manifest.json"
 ENV_APPROVED_HISTORY_DIR = "CBA_KB_APPROVED_HISTORY_DIR"
@@ -95,10 +98,21 @@ def discover_approved_history_dir(
     return None
 
 
+def _validate_sqlite_single_file_header(resolved: Path) -> None:
+    if Path(f"{resolved}-wal").exists() or Path(f"{resolved}-shm").exists():
+        raise sqlite3.DatabaseError("WAL sidecars forbidden for immutable read-only mount")
+    with resolved.open("rb") as fh:
+        hdr = fh.read(20)
+    if len(hdr) < 20 or hdr[:16] != b"SQLite format 3\x00" or hdr[18] == 2 or hdr[19] == 2:
+        raise sqlite3.DatabaseError("WAL-mode or non-standard SQLite header blocked")
+
+
 def open_history_sqlite_ro(db_path: Path) -> sqlite3.Connection:
-    """Open history_index_1995_2025.sqlite3 strictly read-only via URI mode=ro."""
+    """Open history_index_1995_2025.sqlite3 strictly read-only via immutable URI."""
     resolved = db_path.resolve(strict=True)
-    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+    _validate_sqlite_single_file_header(resolved)
+    uri = f"file:{quote(resolved.as_posix(), safe='/:')}?mode=ro&immutable=1"
+    conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -143,7 +157,18 @@ def probe_approved_history_mount(
         return {**empty, "mount_status": "CORRUPT"}
     if not isinstance(man_doc, Mapping):
         return {**empty, "mount_status": "CORRUPT"}
-    expected_db_sha = str(man_doc.get("sqlite_sha256") or man_doc.get("db_sha256") or man_doc.get("history_db_sha256") or "").strip().lower()
+    raw_sha = next((man_doc[k] for k in ("sqlite_sha256", "db_sha256", "history_db_sha256") if k in man_doc and man_doc[k] is not None), "")
+    raw_cutoff = man_doc.get("cutoff_season")
+    raw_qc = man_doc.get("quality_counts")
+    raw_cb = man_doc.get("metric_coverage_bounds")
+    if (
+        not isinstance(raw_sha, str)
+        or (raw_cutoff is not None and not isinstance(raw_cutoff, str))
+        or (raw_qc is not None and not isinstance(raw_qc, Mapping))
+        or (raw_cb is not None and not isinstance(raw_cb, Mapping))
+    ):
+        return {**empty, "mount_status": "CORRUPT"}
+    expected_db_sha = raw_sha.strip().lower()
     if expected_db_sha:
         try:
             if hashlib.sha256(db_p.read_bytes()).hexdigest().lower() != expected_db_sha:
@@ -158,14 +183,14 @@ def probe_approved_history_mount(
                 return {**empty, "mount_status": "CORRUPT"}
         finally:
             conn.close()
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError, ValueError, TypeError):
         return {**empty, "mount_status": "CORRUPT"}
     return {
         "historical_archive_mounted": True, "mount_status": "MOUNTED",
         "history_dir": str(leaf), "db_path": str(db_p), "history_manifest_sha256": man_sha,
-        "cutoff_season": str(man_doc.get("cutoff_season") or "2024-2025").strip(),
-        "quality_counts": dict(man_doc.get("quality_counts") or {}),
-        "metric_coverage_bounds": dict(man_doc.get("metric_coverage_bounds") or {}),
+        "cutoff_season": (raw_cutoff or "2024-2025").strip() or "2024-2025",
+        "quality_counts": dict(raw_qc or {}),
+        "metric_coverage_bounds": dict(raw_cb or {}),
     }
 
 
@@ -196,17 +221,29 @@ def _empty_org_cold() -> Dict[str, Any]:
     }
 
 
+def _row_is_public_safe(row: sqlite3.Row, cols: set[str]) -> bool:
+    vis = _pick(row, cols, "visibility", default=None)
+    if vis is not None and str(vis).strip().lower() not in ("", "public_safe", "public"):
+        return False
+    pub_ok = _pick(row, cols, "public_export_allowed", default=None)
+    if pub_ok is not None and (pub_ok is False or str(pub_ok).strip().lower() in ("0", "false", "no")):
+        return False
+    return True
+
+
 def build_historical_archive_projection(
     instance_dir: Optional[Path | str] = None,
     *,
     history_snapshot_dir: Optional[Path | str] = None,
     shard_dir: Optional[Path | str] = None,
+    precomputed_probe: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Read approved_history SQLite (?mode=ro) once and build compact public projection."""
-    probe = probe_approved_history_mount(instance_dir, history_snapshot_dir=history_snapshot_dir, shard_dir=shard_dir)
-    if not probe["historical_archive_mounted"] or not probe["db_path"]:
+    probe = dict(precomputed_probe) if precomputed_probe is not None else probe_approved_history_mount(instance_dir, history_snapshot_dir=history_snapshot_dir, shard_dir=shard_dir)
+    if not probe.get("historical_archive_mounted") or not probe.get("db_path"):
         return {
-            "mounted": False, "mount_status": probe["mount_status"], "history_manifest_sha256": None,
+            "projection_version": HISTORICAL_PROJECTION_VERSION,
+            "mounted": False, "mount_status": probe.get("mount_status", "NOT_FOUND"), "history_manifest_sha256": None,
             "cutoff_season": None, "quality_counts": {}, "metric_coverage_bounds": {},
             "total_cold_matches": 0, "h2h_pairs": {}, "franchise_cold_totals": {},
         }
@@ -221,11 +258,14 @@ def build_historical_archive_projection(
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         m_cols = _table_cols(conn, "historical_matches")
         for row in conn.execute("SELECT * FROM historical_matches").fetchall():
+            if not _row_is_public_safe(row, m_cols):
+                continue
             gid = str(_pick(row, m_cols, "game_id", "schedule_id", default="") or "").strip()
             if not gid:
                 continue
             season = str(_pick(row, m_cols, "season", default="") or "").strip()
             date_s = str(_pick(row, m_cols, "date", "game_date", default="") or "").strip()[:10]
+            ts_s = str(_pick(row, m_cols, "tipoff_at", "scheduled_at", "schedule_time", "start_time", "game_time", default="") or "").strip()
             h_name = str(_pick(row, m_cols, "home_team_name", "home_team", default="") or "").strip()
             a_name = str(_pick(row, m_cols, "away_team_name", "away_team", default="") or "").strip()
             h_oid = normalize_historical_org_id(_pick(row, m_cols, "home_org_id", "home_canonical_org_id"), _pick(row, m_cols, "home_team_id", "home_provider_team_id"), h_name)
@@ -243,12 +283,13 @@ def build_historical_archive_projection(
             h_idx = 0 if h_oid == org_left else 1
             mt_code = "P" if mt == "PLAYOFF" else "R"
             bq_code = "F" if bq == "NO_BOXSCORE_OR_FORFEIT" else ("D" if bq == "HISTORICAL_BOX_DIFF" else "C")
-            pair_entry["games"].append([gid, date_s, season, mt_code, h_idx, hs, as_, excl, bq_code, h_name, a_name])
+            pair_entry["games"].append([gid, date_s, season, mt_code, h_idx, hs, as_, excl, bq_code, h_name, a_name, ts_s])
 
         for pe in h2h_pairs.values():
-            pe["games"].sort(key=lambda g: (g[1], g[0]))
+            pe["games"].sort(key=lambda g: (g[1], g[11] if len(g) > 11 else "", g[0]))
 
         links_by_pid: Dict[str, Dict[str, str]] = {}
+        poisoned_pids: Set[str] = set()
         if "curated_person_links" in tables:
             l_cols = _table_cols(conn, "curated_person_links")
             for row in conn.execute("SELECT * FROM curated_person_links").fetchall():
@@ -257,17 +298,24 @@ def build_historical_archive_projection(
                     continue
                 is_rev = _safe_int_val(_pick(row, l_cols, "is_revoked", "revoked", default=0)) != 0
                 lstatus = "UNMERGED_ISOLATED" if is_rev else str(_pick(row, l_cols, "link_status", "status", default="UNMERGED_ISOLATED") or "UNMERGED_ISOLATED").strip().upper()
-                links_by_pid[pid] = {
-                    "person_uid": str(_pick(row, l_cols, "person_uid", "candidate_person_uid", "target_person_uid", default="") or "").strip(),
-                    "link_status": lstatus,
-                    "historical_name": str(_pick(row, l_cols, "historical_name", "player_name", default="") or "").strip(),
-                }
+                puid = str(_pick(row, l_cols, "person_uid", "candidate_person_uid", "target_person_uid", default="") or "").strip()
+                hname = str(_pick(row, l_cols, "historical_name", "player_name", default="") or "").strip()
+                if is_rev or lstatus not in _APPROVED_LINK_STATUSES or not puid or puid.startswith("PERS-HIST-RAW-"):
+                    poisoned_pids.add(pid)
+                elif pid in links_by_pid and links_by_pid[pid]["person_uid"] != puid:
+                    poisoned_pids.add(pid)
+                else:
+                    links_by_pid[pid] = {"person_uid": puid, "link_status": lstatus, "historical_name": hname}
+            for pid in poisoned_pids:
+                links_by_pid[pid] = {"person_uid": "", "link_status": "UNMERGED_ISOLATED", "historical_name": ""}
 
         if "historical_player_season_stats" in tables:
             s_cols = _table_cols(conn, "historical_player_season_stats")
             approved_acc: Dict[Tuple[str, str], Dict[str, Any]] = {}
             unmerged_acc: Dict[Tuple[str, str], Dict[str, int]] = {}
             for row in conn.execute("SELECT * FROM historical_player_season_stats").fetchall():
+                if not _row_is_public_safe(row, s_cols):
+                    continue
                 pid = str(_pick(row, s_cols, "provider_player_id", default="") or "").strip()
                 if not pid:
                     continue
@@ -317,6 +365,7 @@ def build_historical_archive_projection(
         conn.close()
 
     return {
+        "projection_version": HISTORICAL_PROJECTION_VERSION,
         "mounted": True, "mount_status": "MOUNTED",
         "history_manifest_sha256": probe["history_manifest_sha256"],
         "cutoff_season": probe["cutoff_season"],

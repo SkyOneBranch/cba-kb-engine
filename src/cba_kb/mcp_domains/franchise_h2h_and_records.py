@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..game_stats import build_team_org_resolver, resolve_team_org_id
@@ -53,7 +55,37 @@ def get_historical_archive_context(dataset: Any, *, history_snapshot_dir: Option
     return proj
 
 
-def _is_game_included(gdate: str, gid: str, *, cutoff_date: Optional[str], target_game_id: Optional[str], target_status: Optional[str]) -> bool:
+_CBA_TZ = timezone(timedelta(hours=8))
+_SEASON_SPAN_RE = re.compile(r"^(19|20)\d{2}-(19|20)\d{2}$")
+
+
+def _is_valid_season(s: str) -> bool:
+    return bool(_SEASON_SPAN_RE.match(s) and int(s[5:]) == int(s[:4]) + 1)
+
+
+def _match_ts_raw(m: Mapping[str, Any]) -> str:
+    return str(m.get("tipoff_at") or m.get("scheduled_at") or m.get("schedule_time") or m.get("start_time") or m.get("game_time") or "").strip()
+
+
+def _parse_match_ts(val: Any) -> Optional[float]:
+    s = str(val or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_CBA_TZ)
+    return dt.timestamp()
+
+
+def _is_game_included(
+    gdate: str, gid: str, *, cutoff_date: Optional[str], target_game_id: Optional[str],
+    target_status: Optional[str], match_ts: Optional[str] = None, target_timestamp: Optional[str] = None,
+) -> bool:
     t_stat = str(target_status or "").strip().upper()
     if target_game_id and gid == target_game_id:
         return t_stat == "FINAL"
@@ -61,7 +93,12 @@ def _is_game_included(gdate: str, gid: str, *, cutoff_date: Optional[str], targe
         return True
     if gdate != cutoff_date:
         return gdate < cutoff_date
-    return (gid < target_game_id) if target_game_id else True
+    if not target_game_id:
+        return True
+    m_ep, t_ep = _parse_match_ts(match_ts), _parse_match_ts(target_timestamp)
+    if m_ep is not None and t_ep is not None:
+        return (m_ep, gid) < (t_ep, target_game_id)
+    return False
 
 
 def _game_summary_ref(g: Mapping[str, Any]) -> Dict[str, Any]:
@@ -125,6 +162,7 @@ def compute_historical_h2h_summary(
     cutoff_date: Optional[str] = None,
     target_game_id: Optional[str] = None,
     target_status: Optional[str] = None,
+    target_timestamp: Optional[str] = None,
     visible_matches: Optional[Sequence[Mapping[str, Any]]] = None,
     tier: str = "public",
     history_snapshot_dir: Optional[Any] = None,
@@ -155,8 +193,9 @@ def compute_historical_h2h_summary(
     if isinstance(pair_blk, Mapping) and len(pair_blk.get("orgs") or ()) == 2:
         orgs = pair_blk["orgs"]
         for row in pair_blk.get("games") or ():
-            gid, gdate, season, mt_code, h_idx, hs, as_, excl, bq_code, h_nm, a_nm = row
-            if not _is_game_included(str(gdate), str(gid), cutoff_date=cutoff_date, target_game_id=target_game_id, target_status=target_status):
+            gid, gdate, season, mt_code, h_idx, hs, as_, excl, bq_code, h_nm, a_nm = row[:11]
+            row_ts = str(row[11]) if len(row) > 11 else ""
+            if not _is_game_included(str(gdate), str(gid), cutoff_date=cutoff_date, target_game_id=target_game_id, target_status=target_status, match_ts=row_ts, target_timestamp=target_timestamp):
                 continue
             h_oid, a_oid = str(orgs[int(h_idx)]), str(orgs[1 - int(h_idx)])
             if YIKANG_ORG_ID in (h_oid, a_oid):
@@ -171,7 +210,7 @@ def compute_historical_h2h_summary(
                 "winner_org_id": h_oid if hs_i > as_i else (a_oid if as_i > hs_i else None),
                 "exclude_from_score_extremes": int(excl),
                 "boxscore_quality": ("NO_BOXSCORE_OR_FORFEIT" if bq_code == "F" else ("HISTORICAL_BOX_DIFF" if bq_code == "D" else "CONSERVED")),
-                "layer": "cold_1995_2025",
+                "layer": "cold_1995_2025", "sort_ts": row_ts,
             }
 
     eff_matches = visible_matches if visible_matches is not None else [
@@ -181,7 +220,8 @@ def compute_historical_h2h_summary(
         if str(m.get("status") or "").strip().upper() != "FINAL":
             continue
         gid, gdate = str(m.get("game_id") or "").strip(), str(m.get("game_date") or m.get("date") or "").strip()[:10]
-        if not gid or not _is_game_included(gdate, gid, cutoff_date=cutoff_date, target_game_id=target_game_id, target_status=target_status):
+        m_ts = _match_ts_raw(m)
+        if not gid or not _is_game_included(gdate, gid, cutoff_date=cutoff_date, target_game_id=target_game_id, target_status=target_status, match_ts=m_ts, target_timestamp=target_timestamp):
             continue
         raw_h = resolve_team_org_id(m.get("home_org_id"), m.get("home_team"), m.get("home_team_name"), resolver=lookup) or str(m.get("home_org_id") or "").strip()
         raw_a = resolve_team_org_id(m.get("away_org_id"), m.get("away_team"), m.get("away_team_name"), resolver=lookup) or str(m.get("away_org_id") or "").strip()
@@ -203,10 +243,10 @@ def compute_historical_h2h_summary(
             "home_score": hs_i, "away_score": as_i,
             "winner_org_id": h_oid if hs_i > as_i else (a_oid if as_i > hs_i else None),
             "exclude_from_score_extremes": 1 if (m.get("exclude_from_score_extremes") or bq == "NO_BOXSCORE_OR_FORFEIT") else 0,
-            "boxscore_quality": bq, "layer": "hot_2025_2027",
+            "boxscore_quality": bq, "layer": "hot_2025_2027", "sort_ts": m_ts,
         }
 
-    ordered = sorted(merged_by_gid.values(), key=lambda g: (g["date"], g["game_id"]))
+    ordered = sorted(merged_by_gid.values(), key=lambda g: (g["date"], _parse_match_ts(g.get("sort_ts")) or 0.0, g["game_id"]))
     excluded_cnt = sum(1 for g in ordered if int(g.get("exclude_from_score_extremes") or 0) != 0)
     all_b = _summarize_bucket(ordered, subj_oid)
     reg_b = _summarize_bucket([g for g in ordered if g["match_type"] == "REGULAR"], subj_oid)
@@ -238,6 +278,7 @@ def compute_franchise_leaderboard_chase(
     cutoff_date: Optional[str] = None,
     target_game_id: Optional[str] = None,
     target_status: Optional[str] = None,
+    target_timestamp: Optional[str] = None,
     visible_season_stats: Optional[Sequence[Mapping[str, Any]]] = None,
     visible_logs: Optional[Sequence[Mapping[str, Any]]] = None,
     tier: str = "public",
@@ -264,6 +305,11 @@ def compute_franchise_leaderboard_chase(
     eff_ss = visible_season_stats if visible_season_stats is not None else [r for r in (getattr(dataset, "season_stats", ()) or ()) if isinstance(r, Mapping) and stat_visible_to_tier(r, tier)]
 
     approved_by_uid = {str(r["person_uid"]): r for r in approved_rows if r.get("person_uid")}
+    match_ts_by_gid = {
+        str(m.get("game_id") or "").strip(): _match_ts_raw(m)
+        for m in (getattr(dataset, "match_results", ()) or ())
+        if isinstance(m, Mapping) and m.get("game_id") and _match_ts_raw(m)
+    }
     hot_by_uid: Dict[str, Dict[str, int]] = {}
     logged_seasons: Dict[str, Set[str]] = {}
     seen_gids: Dict[str, Set[str]] = {}
@@ -278,7 +324,8 @@ def compute_franchise_leaderboard_chase(
         gdate = str(gl.get("game_date") or gl.get("date") or "").strip()[:10]
         if (g_oid and g_oid != oid) or not season or season <= cutoff_season or not gid or gid in seen_gids.setdefault(uid, set()):
             continue
-        if not _is_game_included(gdate, gid, cutoff_date=cutoff_date, target_game_id=target_game_id, target_status=target_status):
+        gl_ts = match_ts_by_gid.get(gid) or _match_ts_raw(gl)
+        if not _is_game_included(gdate, gid, cutoff_date=cutoff_date, target_game_id=target_game_id, target_status=target_status, match_ts=gl_ts, target_timestamp=target_timestamp):
             continue
         seen_gids[uid].add(gid)
         logged_seasons.setdefault(uid, set()).add(season)
@@ -317,11 +364,16 @@ def compute_franchise_leaderboard_chase(
             [(int(cr.get(m) or 0) + int((hot_by_uid.get(uid) or {}).get(m) or 0), uid, str(cr.get("player_name") or uid), str(cr.get("link_status") or "")) for uid, cr in approved_by_uid.items()],
             key=lambda x: (-x[0], x[1]),
         )
-        m_cov = cov_bounds.get(m) if isinstance(cov_bounds.get(m), Mapping) else {}
-        cov_from = str(m_cov.get("from_season") or "1995-1996")
-        cov_to = str(m_cov.get("to_season") or cutoff_season)
-        complete_since = str(m_cov.get("complete_for_franchise_since") or cov_from)
-        coverage_complete = cov_from <= expected_start and complete_since <= expected_start
+        m_cov = cov_bounds.get(m) if isinstance(cov_bounds, Mapping) and isinstance(cov_bounds.get(m), Mapping) else {}
+        cov_from = str(m_cov.get("from_season") or "").strip()
+        cov_to = str(m_cov.get("to_season") or "").strip()
+        complete_since = str(m_cov.get("complete_for_franchise_since") or cov_from).strip()
+        coverage_complete = (
+            _is_valid_season(cutoff_season) and _is_valid_season(cov_from)
+            and _is_valid_season(cov_to) and _is_valid_season(complete_since)
+            and m_cov.get("is_complete") is not False and m_cov.get("partial") is not True
+            and cov_from <= expected_start and complete_since <= expected_start and cov_to >= cutoff_season
+        )
         unmerged_max = int(unmerged_max_map.get(m) or 0)
 
         for idx, (cur_tot, uid, pname, lstatus) in enumerate(board):
@@ -330,8 +382,8 @@ def compute_franchise_leaderboard_chase(
             next_entry = next((item for item in reversed(board[:idx]) if item[0] > cur_tot), None)
             rank_allowed = bool(coverage_complete and unmerged_max < cur_tot)
             base_cov = (
-                f"已核实口径覆盖{expected_start}至{cov_to}冷归档及2025-2027热层（深圳队史含东莞新世纪时期，已隔离100002945）"
-                if oid == SHENZHEN_ORG_ID else f"已核实口径覆盖{cov_from}至{cov_to}冷归档及热层"
+                f"已核实口径覆盖{expected_start}至{cov_to or '未知'}冷归档及2025-2027热层（深圳队史含东莞新世纪时期，已隔离100002945）"
+                if oid == SHENZHEN_ORG_ID else f"已核实口径覆盖{cov_from or '未知'}至{cov_to or '未知'}冷归档及热层"
             )
             cov_note = base_cov if rank_allowed else f"{base_cov}；因存在未消歧历史同队高分候选或早期数据缺口（Unknown != 0），暂不输出队史绝对名次"
             out.append({
@@ -391,16 +443,17 @@ def build_game_historical_h2h_and_chase(
     subj_oid = SHENZHEN_ORG_ID if SHENZHEN_ORG_ID in (home_oid, away_oid) else home_oid
     opp_oid = away_oid if subj_oid == home_oid else home_oid
     t_status = str(match.get("status") or "").strip().upper()
+    t_ts = _match_ts_raw(match)
     h2h = compute_historical_h2h_summary(
         dataset, subj_oid, opp_oid, cutoff_date=target_date, target_game_id=target_game_id,
-        target_status=t_status, visible_matches=visible_matches, tier=tier,
+        target_status=t_status, target_timestamp=t_ts, visible_matches=visible_matches, tier=tier,
     )
     chase: List[Dict[str, Any]] = []
     for oid in (home_oid, away_oid):
         if oid:
             chase.extend(compute_franchise_leaderboard_chase(
                 dataset, oid, cutoff_date=target_date, target_game_id=target_game_id,
-                target_status=t_status, visible_season_stats=visible_season_stats, visible_logs=visible_logs, tier=tier,
+                target_status=t_status, target_timestamp=t_ts, visible_season_stats=visible_season_stats, visible_logs=visible_logs, tier=tier,
             ))
     afus: List[Dict[str, Any]] = []
     all_b = h2h.get("all_franchise_h2h") or {}
