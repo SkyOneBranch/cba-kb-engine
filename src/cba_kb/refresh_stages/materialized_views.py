@@ -173,13 +173,18 @@ def _is_allowed_staging_member(rel_posix: str) -> bool:
     )
 
 
-def compute_materialized_views_fingerprint(staging_dir: Path) -> str:
+def compute_materialized_views_fingerprint(
+    staging_dir: Path,
+    *,
+    history_manifest_sha256: Optional[str] = None,
+) -> str:
     """Compute deterministic SHA-256 fingerprint over all allowed dataset dependency files in staging_dir."""
+    from .. import __version__ as _mv_pkg_ver
     from ..file_handoff import pin_snapshot, read_member, snapshot_paths, verified_snapshot
 
     root = Path(staging_dir)
     h = hashlib.sha256()
-    h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}\n".encode("utf-8"))
+    h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}:eng={_mv_pkg_ver}:hist={history_manifest_sha256 or 'unmounted'}\n".encode("utf-8"))
     if root.is_dir() or root.is_symlink():
         pinned = pin_snapshot(root)
         paths = sorted(snapshot_paths(pinned))
@@ -273,12 +278,25 @@ def build_materialized_analytics(
     previous_fingerprint: Optional[str] = None,
     previous_content_sha256: Optional[str] = None,
     max_slate_dates: int = 30,
+    history_snapshot_dir: Optional[Path | str] = None,
+    instance_dir: Optional[Path | str] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Build or reuse `materialized_analytics_v1.json` in `staging_dir`.
 
     Returns `(summary_dict, reused_bool)`.
     """
-    fp = compute_materialized_views_fingerprint(staging_dir)
+    from .. import __version__ as _mv_pkg_ver
+    from .historical_mount_bridge import build_historical_archive_projection
+
+    hist_proj = build_historical_archive_projection(
+        instance_dir=instance_dir or staging_dir,
+        history_snapshot_dir=history_snapshot_dir,
+    )
+    hist_proj_san = _sanitize_value_for_tier(hist_proj, "public")
+    fp = compute_materialized_views_fingerprint(
+        staging_dir,
+        history_manifest_sha256=hist_proj_san.get("history_manifest_sha256"),
+    )
     out_path = staging_dir / MATERIALIZED_VIEWS_FILENAME
 
     # Fast reuse only when fingerprint, trusted content_sha256, and strict inner schema all pass
@@ -311,6 +329,10 @@ def build_materialized_analytics(
                 "player_form_count": len(parsed_prev["player_form"]),
                 "team_leaders_count": len(parsed_prev["team_leaders"]),
                 "daily_slate_count": len(parsed_prev["daily_slate"]),
+                "historical_archive_mounted": bool(hist_proj_san.get("mounted")),
+                "history_manifest_sha256": hist_proj_san.get("history_manifest_sha256"),
+                "historical_archive_cutoff_season": hist_proj_san.get("cutoff_season"),
+                "historical_archive_quality_counts": dict(hist_proj_san.get("quality_counts") or {}),
             }, True
 
     from ..file_handoff import (
@@ -353,6 +375,7 @@ def build_materialized_analytics(
         )
     # Ensure live compute (never self-read stale cache) & strip non-public-core envelopes (INV-17)
     ds.materialized_analytics = None
+    ds._live_historical_archive_cache = hist_proj_san
     for _env_attr in ("content_envelopes", "social_posts", "news_articles"):
         _raw_env_rows = getattr(ds, _env_attr, None)
         if isinstance(_raw_env_rows, list):
@@ -759,6 +782,8 @@ def build_materialized_analytics(
             g_fp = hashlib.sha256(
                 canonical_json_bytes({
                     "impl": MATERIALIZED_VIEWS_IMPL_VERSION,
+                    "eng_ver": _mv_pkg_ver,
+                    "hist_sha": hist_proj_san.get("history_manifest_sha256"),
                     "gid": gid_s,
                     "match": m_row,
                     "club_fps": {o: club_fingerprints_static.get(o) for o in g_clubs},
@@ -790,9 +815,11 @@ def build_materialized_analytics(
     payload: Dict[str, Any] = {
         "schema": MATERIALIZED_VIEWS_SCHEMA,
         "visibility": "public_safe",
+        "engine_version": _mv_pkg_ver,
         "impl_version": MATERIALIZED_VIEWS_IMPL_VERSION,
         "fingerprint": fp,
         "input_fingerprint": fp,
+        "historical_archive": hist_proj_san,
         "club_fingerprints": club_fingerprints,
         "club_fingerprints_static": club_fingerprints_static,
         "daily_slate_fingerprints": daily_slate_fingerprints,
@@ -818,6 +845,10 @@ def build_materialized_analytics(
         "player_form_count": len(player_forms),
         "team_leaders_count": len(team_leaders),
         "daily_slate_count": len(daily_slates),
+        "historical_archive_mounted": bool(hist_proj_san.get("mounted")),
+        "history_manifest_sha256": hist_proj_san.get("history_manifest_sha256"),
+        "historical_archive_cutoff_season": hist_proj_san.get("cutoff_season"),
+        "historical_archive_quality_counts": dict(hist_proj_san.get("quality_counts") or {}),
     }, False
 
 

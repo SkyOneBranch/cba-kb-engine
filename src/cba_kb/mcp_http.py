@@ -98,6 +98,7 @@ def handle_mcp_http_request(
                 json.dumps({"error": "METHOD_NOT_ALLOWED"}).encode("utf-8"),
             )
         dataset = server.dataset
+        from . import __version__ as _engine_version
         from .mcp_tools import probe_upstream_collector_health
 
         manifest_sha = getattr(dataset, "shard_manifest_sha256", None)
@@ -112,13 +113,27 @@ def handle_mcp_http_request(
         domain_freshness, has_partial_domain_degradation, upstream_health = resolve_dataset_domain_freshness(
             dataset, upstream_health=upstream_health
         )
+        _mat_doc = getattr(dataset, "materialized_analytics", None)
+        _mat_hist = _mat_doc.get("historical_archive") if isinstance(_mat_doc, Mapping) else None
+        _cp_doc = getattr(dataset, "operational_checkpoint", None)
+        _hist_mounted = bool(
+            (_mat_hist.get("mounted") if isinstance(_mat_hist, Mapping) else False)
+            or (_cp_doc.get("historical_archive_mounted") if isinstance(_cp_doc, Mapping) else False)
+        )
+        _hist_sha = (
+            (_mat_hist.get("history_manifest_sha256") if isinstance(_mat_hist, Mapping) else None)
+            or (_cp_doc.get("history_manifest_sha256") if isinstance(_cp_doc, Mapping) else None)
+        )
         health_payload = {
             "status": "ok",
+            "engine_version": _engine_version,
             "release_id": dataset.release_id,
             "observed_until": dataset.observed_until,
             "entity_count": dataset.entity_count,
             "manifest_sha256_prefix": manifest_sha[:12] if manifest_sha else None,
             "club_count": club_count,
+            "historical_archive_mounted": _hist_mounted,
+            "history_manifest_sha256": _hist_sha,
             "upstream_collector_health": upstream_health,
             "domain_slo": upstream_health.get("domain_slo"),
             "domain_freshness": domain_freshness,

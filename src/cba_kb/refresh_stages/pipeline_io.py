@@ -660,6 +660,7 @@ def _run_refresh_instance_shards(
     attestation_key_file: Optional[Path | str] = None,
     skip_if_unchanged_batch: Optional[bool] = None,
     force_rebuild: bool = False,
+    history_snapshot_dir: Optional[Path | str] = None,
     _build_output_fn: Any = None,
 ) -> Dict[str, Any]:
     """Build, audit, and read back a complete local publication."""
@@ -678,6 +679,7 @@ def _run_refresh_instance_shards(
             previous_output_dir,
             current_engine_version=_cur_eng_sc,
             history_dirs=history_dirs,
+            history_snapshot_dir=history_snapshot_dir,
             reference_year=reference_year,
             local_archive_viewer=local_archive_viewer,
             reject_synthetic_stubs=reject_synthetic_stubs,
@@ -745,6 +747,8 @@ def _run_refresh_instance_shards(
                 }
                 if force_rebuild:
                     _build_kw["force_rebuild"] = True
+                if history_snapshot_dir is not None:
+                    _build_kw["history_snapshot_dir"] = history_snapshot_dir
                 build_out = build_fn(source, files, candidate, **_build_kw)
                 if isinstance(build_out, Mapping):
                     return dict(build_out)
