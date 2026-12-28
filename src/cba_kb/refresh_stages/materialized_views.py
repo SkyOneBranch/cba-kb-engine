@@ -289,7 +289,7 @@ def build_materialized_analytics(
     Returns `(summary_dict, reused_bool)`.
     """
     from .. import __version__ as _mv_pkg_ver
-    from .cbanet_multi_mount import build_cbanet_mv_state, extract_cbanet_summary_fields, probe_approved_cbanet_mount
+    from .cbanet_multi_mount import build_cbanet_mv_state, cbanet_mv_fingerprint_token, extract_cbanet_summary_fields, probe_approved_cbanet_mount
     from .historical_mount_bridge import (
         HISTORICAL_PROJECTION_VERSION,
         build_historical_archive_projection,
@@ -304,7 +304,7 @@ def build_materialized_analytics(
     fp = compute_materialized_views_fingerprint(
         staging_dir,
         history_manifest_sha256=hist_probe.get("history_manifest_sha256"),
-        cbanet_manifest_sha256=cbanet_probe.get("cbanet_manifest_sha256"),
+        cbanet_manifest_sha256=cbanet_mv_fingerprint_token(cbanet_probe),
     )
     out_path = staging_dir / MATERIALIZED_VIEWS_FILENAME
 

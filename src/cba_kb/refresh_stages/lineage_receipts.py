@@ -533,6 +533,8 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
             _cp_hist_doc["history_manifest_sha256"] = _mat_summary.get("history_manifest_sha256")
             _cp_hist_doc["cbanet_archive_mounted"] = bool(_mat_summary.get("cbanet_archive_mounted"))
             _cp_hist_doc["cbanet_manifest_sha256"] = _mat_summary.get("cbanet_manifest_sha256")
+            _cp_hist_doc["cbanet_db_path"] = _mat_summary.get("cbanet_db_path")
+            _cp_hist_doc["cbanet_dir"] = _mat_summary.get("cbanet_dir")
             _cp_hist_doc["cbanet_subsystem_match_counts"] = dict(_mat_summary.get("cbanet_subsystem_match_counts") or {})
             _cp_hist_doc["cbanet_cross_person_trajectory_count"] = int(_mat_summary.get("cbanet_cross_person_trajectory_count") or 0)
             _cp_hist_doc["fan_pulse_count"] = int(_mat_summary.get("fan_pulse_count") or 0)
@@ -875,6 +877,8 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "historical_archive_quality_counts": dict(_mat_summary.get("historical_archive_quality_counts") or {}),
         "cbanet_archive_mounted": bool(_mat_summary.get("cbanet_archive_mounted")),
         "cbanet_manifest_sha256": _mat_summary.get("cbanet_manifest_sha256"),
+        "cbanet_db_path": _mat_summary.get("cbanet_db_path"),
+        "cbanet_dir": _mat_summary.get("cbanet_dir"),
         "cbanet_subsystem_match_counts": dict(_mat_summary.get("cbanet_subsystem_match_counts") or {}),
         "cbanet_cross_person_trajectory_count": int(_mat_summary.get("cbanet_cross_person_trajectory_count") or 0),
         "fan_pulse_count": int(_mat_summary.get("fan_pulse_count") or 0),

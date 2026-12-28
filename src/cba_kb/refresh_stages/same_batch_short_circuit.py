@@ -284,7 +284,7 @@ def check_unchanged_batch_short_circuit(
     if str(rec_doc.get("history_dirs_fingerprint") or "") != hist_fp:
         return None
 
-    from .cbanet_multi_mount import probe_approved_cbanet_mount
+    from .cbanet_multi_mount import cbanet_mount_matches_published, probe_approved_cbanet_mount
     from .historical_mount_bridge import probe_approved_history_mount
 
     hist_mount = probe_approved_history_mount(instance_dir, history_snapshot_dir=history_snapshot_dir)
@@ -294,9 +294,7 @@ def check_unchanged_batch_short_circuit(
         return None
 
     cbanet_mount = probe_approved_cbanet_mount(instance_dir, cbanet_snapshot_dir=cbanet_snapshot_dir)
-    if bool(rec_doc.get("cbanet_archive_mounted", False)) != bool(cbanet_mount["cbanet_archive_mounted"]):
-        return None
-    if str(rec_doc.get("cbanet_manifest_sha256") or "") != str(cbanet_mount.get("cbanet_manifest_sha256") or ""):
+    if not cbanet_mount_matches_published(rec_doc, cbanet_mount, prev_output_dir=pdir_res, prev_mv_doc=mv_doc):
         return None
 
     if counter_baselines or enforce_production_floors:
@@ -339,6 +337,8 @@ def check_unchanged_batch_short_circuit(
         "history_manifest_sha256": hist_mount.get("history_manifest_sha256"),
         "cbanet_archive_mounted": bool(cbanet_mount["cbanet_archive_mounted"]),
         "cbanet_manifest_sha256": cbanet_mount.get("cbanet_manifest_sha256"),
+        "cbanet_db_path": cbanet_mount.get("cbanet_db_path") if cbanet_mount["cbanet_archive_mounted"] else None,
+        "cbanet_dir": cbanet_mount.get("cbanet_dir") if cbanet_mount["cbanet_archive_mounted"] else None,
         "cbanet_subsystem_match_counts": dict(cbanet_mount.get("cbanet_subsystem_match_counts") or {}),
         "cbanet_cross_person_trajectory_count": int(cbanet_mount.get("cbanet_cross_person_trajectory_count") or 0),
         "fan_pulse_count": int(rec_doc.get("fan_pulse_count") or 0),

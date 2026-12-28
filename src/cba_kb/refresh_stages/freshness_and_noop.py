@@ -639,7 +639,7 @@ def _can_short_circuit_noop(
         return False
     if not (isinstance(prior_receipt.get("materialized_views_impl_version"), str) and prior_receipt.get("materialized_views_impl_version") == _MV_IMPL):
         return False
-    from .cbanet_multi_mount import probe_approved_cbanet_mount
+    from .cbanet_multi_mount import cbanet_mount_matches_published, probe_approved_cbanet_mount
     from .historical_mount_bridge import probe_approved_history_mount
 
     _hm_noop = probe_approved_history_mount(getattr(source, "path", None), history_snapshot_dir=history_snapshot_dir)
@@ -648,10 +648,6 @@ def _can_short_circuit_noop(
     if str(prior_receipt.get("history_manifest_sha256") or "") != str(_hm_noop.get("history_manifest_sha256") or ""):
         return False
     _cm_noop = probe_approved_cbanet_mount(getattr(source, "path", None), cbanet_snapshot_dir=cbanet_snapshot_dir)
-    if bool(prior_receipt.get("cbanet_archive_mounted", False)) != bool(_cm_noop["cbanet_archive_mounted"]):
-        return False
-    if str(prior_receipt.get("cbanet_manifest_sha256") or "") != str(_cm_noop.get("cbanet_manifest_sha256") or ""):
-        return False
     prev_mv_p = previous / "staging" / _MV_FNAME
     if not (prev_mv_p.is_file() and not prev_mv_p.is_symlink()):
         return False
@@ -666,6 +662,8 @@ def _can_short_circuit_noop(
         or not isinstance(prev_mv_doc.get("impl_version"), str)
         or prev_mv_doc.get("impl_version") != _MV_IMPL
     ):
+        return False
+    if not cbanet_mount_matches_published(prior_receipt, _cm_noop, prev_output_dir=previous, prev_mv_doc=prev_mv_doc):
         return False
 
     # Security non-bypass: never short-circuit if source OR history carries control/unmerge files (at any path).
@@ -883,6 +881,14 @@ def _apply_noop_heartbeat_short_circuit(
     _noop_kind_meta = classify_refresh_kind(
         previous if previous.is_dir() else None, current_engine_version=_pkg_ver_noop, total_ms=_total_noop_ms,
     )
+    _noop_cbanet_mounted = bool(prior_receipt.get("cbanet_archive_mounted", False))
+    _noop_cbanet_db = prior_receipt.get("cbanet_db_path") if _noop_cbanet_mounted else None
+    _noop_cbanet_dir = prior_receipt.get("cbanet_dir") if _noop_cbanet_mounted else None
+    if _noop_cbanet_mounted and (not _noop_cbanet_db or not _noop_cbanet_dir):
+        _noop_mv_ca = (_read_json_if_exists(staging / "materialized_analytics_v1.json", {}) or {}).get("cbanet_archive") or {}
+        if isinstance(_noop_mv_ca, Mapping):
+            _noop_cbanet_db = _noop_cbanet_db or _noop_mv_ca.get("cbanet_db_path")
+            _noop_cbanet_dir = _noop_cbanet_dir or _noop_mv_ca.get("cbanet_dir")
     receipt = {
         **_noop_kind_meta,
         "release_id": _eff_noop_rel,
@@ -907,8 +913,10 @@ def _apply_noop_heartbeat_short_circuit(
         "materialized_views_reused": True,
         "historical_archive_mounted": bool(prior_receipt.get("historical_archive_mounted", False)),
         "history_manifest_sha256": prior_receipt.get("history_manifest_sha256"),
-        "cbanet_archive_mounted": bool(prior_receipt.get("cbanet_archive_mounted", False)),
-        "cbanet_manifest_sha256": prior_receipt.get("cbanet_manifest_sha256"),
+        "cbanet_archive_mounted": _noop_cbanet_mounted,
+        "cbanet_manifest_sha256": prior_receipt.get("cbanet_manifest_sha256") if _noop_cbanet_mounted else None,
+        "cbanet_db_path": _noop_cbanet_db,
+        "cbanet_dir": _noop_cbanet_dir,
         "cbanet_subsystem_match_counts": dict(prior_receipt.get("cbanet_subsystem_match_counts") or {}),
         "cbanet_cross_person_trajectory_count": int(prior_receipt.get("cbanet_cross_person_trajectory_count") or 0),
         "fan_pulse_count": int(prior_receipt.get("fan_pulse_count") or 0),
