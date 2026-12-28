@@ -637,7 +637,7 @@ class _GamesAndDossierMixin:
         effective_auth_tier = "public" if effective_recipient_tier == "public" else auth_tier
 
         gid = str(arguments.get("game_id") or "").strip()
-        if not bool(arguments.get("bypass_materialized")) and effective_recipient_tier == "public" and getattr(self, "_cutoff", None) is None and gid:
+        if not bool(arguments.get("bypass_materialized")) and effective_recipient_tier == "public" and getattr(self, "_cutoff", None) is None and not arguments.get("as_of") and gid:
             mat = getattr(self, "materialized_analytics", None)
             mat_gd = mat.get("game_dossier") if isinstance(mat, Mapping) else None
             if isinstance(mat_gd, Mapping) and gid in mat_gd and isinstance(mat_gd.get(gid), Mapping):
@@ -646,7 +646,7 @@ class _GamesAndDossierMixin:
                     cached_gd = copy.deepcopy(mat_gd[gid])
                     from .multi_competition_and_pulse import get_game_fan_pulse_summary
 
-                    cached_gd["fan_pulse_summary"] = get_game_fan_pulse_summary(self, gid)
+                    cached_gd["fan_pulse_summary"] = get_game_fan_pulse_summary(self, gid, as_of=arguments.get("as_of"))
                     return cached_gd
         tcache = self._get_or_build_dossier_tier_cache(effective_auth_tier, effective_recipient_tier)
         all_matches = tcache["all_matches"]
@@ -654,7 +654,9 @@ class _GamesAndDossierMixin:
         if target_match is None:
             from .multi_competition_and_pulse import build_cbanet_game_dossier
 
-            cbanet_fallback = build_cbanet_game_dossier(self, gid, effective_recipient_tier=effective_recipient_tier)
+            cbanet_fallback = build_cbanet_game_dossier(
+                self, gid, effective_recipient_tier=effective_recipient_tier, as_of=arguments.get("as_of"),
+            )
             if cbanet_fallback is not None:
                 return cbanet_fallback
             return {
@@ -877,6 +879,6 @@ class _GamesAndDossierMixin:
         )
         from .multi_competition_and_pulse import get_game_fan_pulse_summary
 
-        raw_dossier["fan_pulse_summary"] = get_game_fan_pulse_summary(self, gid)
+        raw_dossier["fan_pulse_summary"] = get_game_fan_pulse_summary(self, gid, as_of=arguments.get("as_of"))
         filtered = filter_by_recipient_tier(raw_dossier, effective_recipient_tier)
         return _sanitize_value_for_tier(filtered, "public" if effective_recipient_tier == "public" else auth_tier)

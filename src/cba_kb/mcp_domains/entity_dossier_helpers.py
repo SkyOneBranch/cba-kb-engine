@@ -126,6 +126,7 @@ def build_person_dossier_payload(
                 name=arguments.get("name"),
                 person_uid=arguments.get("person_uid"),
                 recipient_tier=tier,
+                as_of=arguments.get("as_of"),
             )
             if cbanet_fallback is not None:
                 return cbanet_fallback
@@ -602,10 +603,10 @@ def build_person_dossier_payload(
     from .multi_competition_and_pulse import get_person_recent_fan_pulse, lookup_person_cross_trajectories
 
     result["cross_competition_trajectories"] = lookup_person_cross_trajectories(
-        self, person_uid=uid, name=person.get("canonical_name"),
+        self, person_uid=uid, name=person.get("canonical_name"), as_of=arguments.get("as_of"),
     )
     result["recent_fan_pulse"] = get_person_recent_fan_pulse(
-        self, person_uid=uid, name=person.get("canonical_name"),
+        self, person_uid=uid, name=person.get("canonical_name"), as_of=arguments.get("as_of"),
     )
 
     return _sanitize_value_for_tier(result, tier)
