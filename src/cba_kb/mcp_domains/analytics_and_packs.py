@@ -112,6 +112,11 @@ class _AnalyticsAndPacksMixin:
                 gd = _parse_iso_ymd(gl.get("game_date"))
                 if gd:
                     return (gd, gid)
+        from .multi_competition_and_pulse import resolve_cbanet_as_of_game
+
+        cbanet_hit = resolve_cbanet_as_of_game(self, gid)
+        if cbanet_hit is not None:
+            return cbanet_hit
         raise ValueError(f"AS_OF_GAME_NOT_FOUND: {gid}")
 
     def _person_display_name(self, uid: str) -> str:

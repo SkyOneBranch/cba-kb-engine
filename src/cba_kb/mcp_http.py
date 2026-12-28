@@ -124,6 +124,8 @@ def handle_mcp_http_request(
             (_mat_hist.get("history_manifest_sha256") if isinstance(_mat_hist, Mapping) else None)
             or (_cp_doc.get("history_manifest_sha256") if isinstance(_cp_doc, Mapping) else None)
         )
+        from .mcp_domains.multi_competition_and_pulse import get_cbanet_healthz_fields
+
         health_payload = {
             "status": "ok",
             "engine_version": _engine_version,
@@ -134,6 +136,7 @@ def handle_mcp_http_request(
             "club_count": club_count,
             "historical_archive_mounted": _hist_mounted,
             "history_manifest_sha256": _hist_sha,
+            **get_cbanet_healthz_fields(dataset),
             "upstream_collector_health": upstream_health,
             "domain_slo": upstream_health.get("domain_slo"),
             "domain_freshness": domain_freshness,

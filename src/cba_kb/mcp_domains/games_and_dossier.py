@@ -40,6 +40,12 @@ class _GamesAndDossierMixin:
         if mode not in ("season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders"):
             raise ValueError(f"Invalid mode: {mode!r}")
 
+        if arguments.get("competition_scope") or arguments.get("subsystem"):
+            from .multi_competition_and_pulse import normalize_competition_scope, query_cbanet_stats_and_games
+
+            if normalize_competition_scope(arguments.get("competition_scope"), arguments.get("subsystem")) != "CBA":
+                return query_cbanet_stats_and_games(self, arguments, tier=tier)
+
         applicable_domain = str(arguments.get("applicable_domain") or "").strip() or None
         active_on_date = str(arguments.get("active_on_date") or "").strip() or None
 
@@ -631,17 +637,28 @@ class _GamesAndDossierMixin:
         effective_auth_tier = "public" if effective_recipient_tier == "public" else auth_tier
 
         gid = str(arguments.get("game_id") or "").strip()
-        if not bool(arguments.get("bypass_materialized")) and effective_recipient_tier == "public" and getattr(self, "_cutoff", None) is None and gid:
+        if not bool(arguments.get("bypass_materialized")) and effective_recipient_tier == "public" and getattr(self, "_cutoff", None) is None and not arguments.get("as_of") and gid:
             mat = getattr(self, "materialized_analytics", None)
             mat_gd = mat.get("game_dossier") if isinstance(mat, Mapping) else None
             if isinstance(mat_gd, Mapping) and gid in mat_gd and isinstance(mat_gd.get(gid), Mapping):
                 from .causal_views import can_reuse_public_materialized_for_tier
                 if can_reuse_public_materialized_for_tier(self, effective_auth_tier, domains=("match_results", "game_logs", "season_stats", "club_season_standings", "injury_availability_events")):
-                    return copy.deepcopy(mat_gd[gid])
+                    cached_gd = copy.deepcopy(mat_gd[gid])
+                    from .multi_competition_and_pulse import get_game_fan_pulse_summary
+
+                    cached_gd["fan_pulse_summary"] = get_game_fan_pulse_summary(self, gid, as_of=arguments.get("as_of"))
+                    return cached_gd
         tcache = self._get_or_build_dossier_tier_cache(effective_auth_tier, effective_recipient_tier)
         all_matches = tcache["all_matches"]
         target_match = tcache["matches_by_gid"].get(gid)
         if target_match is None:
+            from .multi_competition_and_pulse import build_cbanet_game_dossier
+
+            cbanet_fallback = build_cbanet_game_dossier(
+                self, gid, effective_recipient_tier=effective_recipient_tier, as_of=arguments.get("as_of"),
+            )
+            if cbanet_fallback is not None:
+                return cbanet_fallback
             return {
                 "tool": "get_game_dossier",
                 "version": __version__,
@@ -661,6 +678,7 @@ class _GamesAndDossierMixin:
                 "news_value_signals": [],
                 "angle_candidates": [],
                 "linked_content": [],
+                "fan_pulse_summary": [],
                 "authoritative_claims_index": {},
             }
 
@@ -859,5 +877,8 @@ class _GamesAndDossierMixin:
             home_name=match_header["home_team_name"], away_name=match_header["away_team_name"],
             visible_matches=all_matches, visible_logs=visible_logs, visible_season_stats=visible_season_stats, tier=effective_auth_tier,
         )
+        from .multi_competition_and_pulse import get_game_fan_pulse_summary
+
+        raw_dossier["fan_pulse_summary"] = get_game_fan_pulse_summary(self, gid, as_of=arguments.get("as_of"))
         filtered = filter_by_recipient_tier(raw_dossier, effective_recipient_tier)
         return _sanitize_value_for_tier(filtered, "public" if effective_recipient_tier == "public" else auth_tier)

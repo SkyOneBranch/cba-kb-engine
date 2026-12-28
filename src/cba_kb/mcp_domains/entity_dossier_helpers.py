@@ -118,6 +118,18 @@ def build_person_dossier_payload(
     )
     if person is None:
         st_err = (meta_or_err or {}).get("status", "NOT_FOUND")
+        if st_err == "NOT_FOUND" and (arguments.get("name") or arguments.get("person_uid")):
+            from .multi_competition_and_pulse import build_cbanet_person_dossier
+
+            cbanet_fallback = build_cbanet_person_dossier(
+                self,
+                name=arguments.get("name"),
+                person_uid=arguments.get("person_uid"),
+                recipient_tier=tier,
+                as_of=arguments.get("as_of"),
+            )
+            if cbanet_fallback is not None:
+                return cbanet_fallback
         rm_err = (meta_or_err or {}).get("resolution_meta") or {
             "mode": "AMBIGUOUS_REJECTED" if st_err == "AMBIGUOUS" else "NOT_FOUND_REJECTED",
             "queried_name": str(arguments.get("name") or arguments.get("person_uid") or ""),
@@ -588,5 +600,13 @@ def build_person_dossier_payload(
         "roster_change_events": _matched_rce_dossier,
         "injury_events": list(_inj_events_dossier),
     }
+    from .multi_competition_and_pulse import get_person_recent_fan_pulse, lookup_person_cross_trajectories
+
+    result["cross_competition_trajectories"] = lookup_person_cross_trajectories(
+        self, person_uid=uid, name=person.get("canonical_name"), as_of=arguments.get("as_of"),
+    )
+    result["recent_fan_pulse"] = get_person_recent_fan_pulse(
+        self, person_uid=uid, name=person.get("canonical_name"), as_of=arguments.get("as_of"),
+    )
 
     return _sanitize_value_for_tier(result, tier)

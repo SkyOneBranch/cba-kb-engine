@@ -211,6 +211,13 @@ def normalize_content_envelopes(
                     *(str(c).strip() for c in (raw.get("revoked_channels") or ()) if str(c).strip()),
                 ]))
                 existing["revoked_channels"] = merged_ch
+            if raw.get("capture_channels"):
+                existing["capture_channels"] = list(dict.fromkeys([
+                    *(str(c).strip() for c in (existing.get("capture_channels") or ()) if str(c).strip()),
+                    *(str(c).strip() for c in (raw.get("capture_channels") or ()) if str(c).strip()),
+                ]))
+            if "independent_witness_count" in raw and "independent_witness_count" not in existing:
+                existing["independent_witness_count"] = copy.deepcopy(raw["independent_witness_count"])
             if "raw_full_text" in raw and "raw_full_text" not in existing:
                 existing["raw_full_text"] = copy.deepcopy(raw["raw_full_text"])
             if norm_quotes and not existing.get("attributed_quotes"):
@@ -253,7 +260,9 @@ def normalize_content_envelopes(
             "revoked_channels",
             "raw_full_text",
             "origin_source_key",
+            "independent_witness_count",
             "corroborating_repost_count",
+            "capture_channels",
             "repost_urls",
             "usage_rights_stage",
             "person_uids",

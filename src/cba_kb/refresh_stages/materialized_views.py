@@ -117,6 +117,7 @@ _FINGERPRINT_EXACT_NAMES = frozenset({
     "source_health.json",
     "quarantined_games.jsonl",
     "quarantined_games.json",
+    "fan_pulse.jsonl",
 })
 _CHECKPOINT_SEMANTIC_KEYS = (
     "target_season",
@@ -177,6 +178,7 @@ def compute_materialized_views_fingerprint(
     staging_dir: Path,
     *,
     history_manifest_sha256: Optional[str] = None,
+    cbanet_manifest_sha256: Optional[str] = None,
 ) -> str:
     """Compute deterministic SHA-256 fingerprint over all allowed dataset dependency files in staging_dir."""
     from .. import __version__ as _mv_pkg_ver
@@ -184,7 +186,7 @@ def compute_materialized_views_fingerprint(
 
     root = Path(staging_dir)
     h = hashlib.sha256()
-    h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}:eng={_mv_pkg_ver}:hist={history_manifest_sha256 or 'unmounted'}\n".encode("utf-8"))
+    h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}:eng={_mv_pkg_ver}:hist={history_manifest_sha256 or 'unmounted'}:cbanet={cbanet_manifest_sha256 or 'unmounted'}\n".encode("utf-8"))
     if root.is_dir() or root.is_symlink():
         pinned = pin_snapshot(root)
         paths = sorted(snapshot_paths(pinned))
@@ -279,6 +281,7 @@ def build_materialized_analytics(
     previous_content_sha256: Optional[str] = None,
     max_slate_dates: int = 30,
     history_snapshot_dir: Optional[Path | str] = None,
+    cbanet_snapshot_dir: Optional[Path | str] = None,
     instance_dir: Optional[Path | str] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Build or reuse `materialized_analytics_v1.json` in `staging_dir`.
@@ -286,6 +289,7 @@ def build_materialized_analytics(
     Returns `(summary_dict, reused_bool)`.
     """
     from .. import __version__ as _mv_pkg_ver
+    from .cbanet_multi_mount import build_cbanet_mv_state, cbanet_mv_fingerprint_token, extract_cbanet_summary_fields, probe_approved_cbanet_mount
     from .historical_mount_bridge import (
         HISTORICAL_PROJECTION_VERSION,
         build_historical_archive_projection,
@@ -296,9 +300,11 @@ def build_materialized_analytics(
         instance_dir=instance_dir or staging_dir,
         history_snapshot_dir=history_snapshot_dir,
     )
+    cbanet_probe = probe_approved_cbanet_mount(instance_dir=instance_dir or staging_dir, cbanet_snapshot_dir=cbanet_snapshot_dir)
     fp = compute_materialized_views_fingerprint(
         staging_dir,
         history_manifest_sha256=hist_probe.get("history_manifest_sha256"),
+        cbanet_manifest_sha256=cbanet_mv_fingerprint_token(cbanet_probe),
     )
     out_path = staging_dir / MATERIALIZED_VIEWS_FILENAME
 
@@ -341,6 +347,7 @@ def build_materialized_analytics(
                 "history_manifest_sha256": _ha_sha,
                 "historical_archive_cutoff_season": _ha_cut,
                 "historical_archive_quality_counts": _ha_qc,
+                **extract_cbanet_summary_fields(parsed_prev, cbanet_probe),
             }, True
 
     from ..file_handoff import (
@@ -467,6 +474,8 @@ def build_materialized_analytics(
         )
         hist_proj_san = _sanitize_value_for_tier(hist_proj, "public")
     ds._live_historical_archive_cache = hist_proj_san
+    cbanet_proj_san, fan_pulse_idx = build_cbanet_mv_state(staging_dir, instance_dir or staging_dir, cbanet_snapshot_dir, cbanet_probe, prev_mat_doc, _mv_pkg_ver, _sanitize_value_for_tier)
+    ds._live_cbanet_archive_cache, ds._live_fan_pulse_index_cache = cbanet_proj_san, fan_pulse_idx
 
     _b_matches: Dict[str, List[Mapping[str, Any]]] = {}
     for _m in ds.match_results or ():
@@ -817,6 +826,7 @@ def build_materialized_analytics(
                     "club_fps": {o: club_fingerprints_static.get(o) for o in g_clubs},
                     "corr": _stat_corrections_by_gid.get(gid_s),
                     "env": _env_digest,
+                    "fp": (fan_pulse_idx.get("by_game_id") or {}).get(gid_s),
                     "gs": _global_sched_fp,
                     "wl_all": _wl_by_season if any(not _b_st.get(o) for o in g_clubs) else None,
                 })
@@ -848,6 +858,8 @@ def build_materialized_analytics(
         "fingerprint": fp,
         "input_fingerprint": fp,
         "historical_archive": hist_proj_san,
+        "cbanet_archive": cbanet_proj_san,
+        "fan_pulse_index": fan_pulse_idx,
         "club_fingerprints": club_fingerprints,
         "club_fingerprints_static": club_fingerprints_static,
         "daily_slate_fingerprints": daily_slate_fingerprints,
@@ -877,6 +889,7 @@ def build_materialized_analytics(
         "history_manifest_sha256": hist_proj_san.get("history_manifest_sha256"),
         "historical_archive_cutoff_season": hist_proj_san.get("cutoff_season"),
         "historical_archive_quality_counts": dict(hist_proj_san.get("quality_counts") or {}),
+        **extract_cbanet_summary_fields({"cbanet_archive": cbanet_proj_san, "fan_pulse_index": fan_pulse_idx}, cbanet_probe),
     }, False
 
 

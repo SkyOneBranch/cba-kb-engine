@@ -522,6 +522,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         previous_fingerprint=str(_prev_mat_fp) if _prev_mat_fp else None,
         previous_content_sha256=str(_prev_mat_sha) if _prev_mat_sha else None,
         history_snapshot_dir=ctx.get("history_snapshot_dir"),
+        cbanet_snapshot_dir=ctx.get("cbanet_snapshot_dir"),
         instance_dir=getattr(source, "path", None),
     )
     _cp_hist_path = staging / "operational_checkpoint.json"
@@ -530,6 +531,13 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         if isinstance(_cp_hist_doc, dict):
             _cp_hist_doc["historical_archive_mounted"] = bool(_mat_summary.get("historical_archive_mounted"))
             _cp_hist_doc["history_manifest_sha256"] = _mat_summary.get("history_manifest_sha256")
+            _cp_hist_doc["cbanet_archive_mounted"] = bool(_mat_summary.get("cbanet_archive_mounted"))
+            _cp_hist_doc["cbanet_manifest_sha256"] = _mat_summary.get("cbanet_manifest_sha256")
+            _cp_hist_doc["cbanet_db_path"] = _mat_summary.get("cbanet_db_path")
+            _cp_hist_doc["cbanet_dir"] = _mat_summary.get("cbanet_dir")
+            _cp_hist_doc["cbanet_subsystem_match_counts"] = dict(_mat_summary.get("cbanet_subsystem_match_counts") or {})
+            _cp_hist_doc["cbanet_cross_person_trajectory_count"] = int(_mat_summary.get("cbanet_cross_person_trajectory_count") or 0)
+            _cp_hist_doc["fan_pulse_count"] = int(_mat_summary.get("fan_pulse_count") or 0)
             write_json(_cp_hist_path, _cp_hist_doc)
     _cur_dirty_hashes["_materialized_views_fingerprint"] = _mat_summary["input_fingerprint"]
     _cur_dirty_hashes["_materialized_views_content_sha256"] = _mat_summary["content_sha256"]
@@ -867,6 +875,13 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "history_manifest_sha256": _mat_summary.get("history_manifest_sha256"),
         "historical_archive_cutoff_season": _mat_summary.get("historical_archive_cutoff_season"),
         "historical_archive_quality_counts": dict(_mat_summary.get("historical_archive_quality_counts") or {}),
+        "cbanet_archive_mounted": bool(_mat_summary.get("cbanet_archive_mounted")),
+        "cbanet_manifest_sha256": _mat_summary.get("cbanet_manifest_sha256"),
+        "cbanet_db_path": _mat_summary.get("cbanet_db_path"),
+        "cbanet_dir": _mat_summary.get("cbanet_dir"),
+        "cbanet_subsystem_match_counts": dict(_mat_summary.get("cbanet_subsystem_match_counts") or {}),
+        "cbanet_cross_person_trajectory_count": int(_mat_summary.get("cbanet_cross_person_trajectory_count") or 0),
+        "fan_pulse_count": int(_mat_summary.get("fan_pulse_count") or 0),
         "collector_version": _sq_collector_version,
         "domain_freshness": _sq_domain_freshness,
         "has_partial_domain_degradation": _sq_has_partial_deg,

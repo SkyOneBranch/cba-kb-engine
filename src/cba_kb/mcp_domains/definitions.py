@@ -183,6 +183,14 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "enum": ["season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders"],
                     "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）、matches（场次赛果与赛程）、standings（俱乐部积分榜）、daily_slate（指定比赛日全量盘面）或 team_leaders（球队在册球员多指标榜单）。",
                 },
+                "competition_scope": {
+                    "type": "string",
+                    "description": "可选赛事范围：CBA（默认）、WCBA、NBL、SDZQ（全国三大球运动会）、YOUTH_U_SERIES（全国青少年U系列）、3X3（超三联赛）或 ALL。",
+                },
+                "subsystem": {
+                    "type": "string",
+                    "description": "可选非 CBA 子系统别名（与 competition_scope 等价，如 three_big_ball / youth_u_series / three_on_three）。",
+                },
                 "person_uid": {
                     "type": "string",
                     "description": "按人物 person_uid 筛选。",

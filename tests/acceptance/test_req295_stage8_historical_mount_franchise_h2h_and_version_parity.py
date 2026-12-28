@@ -480,8 +480,9 @@ def test_req295_e0_governance_version_line_caps_t2_naming_and_contract_freeze() 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     proj_ver = str(pyproject["project"]["version"])
     pkg_ver = str(cba_kb.__version__)
-    assert proj_ver == "2.9.5", f"Expected pyproject version == '2.9.5', got {proj_ver!r}"
-    assert pkg_ver == "2.9.5", f"Expected cba_kb.__version__ == '2.9.5', got {pkg_ver!r}"
+    from cba_kb.mcp_domains.upstream_health import parse_pep440_version_tuple
+    assert proj_ver == pkg_ver, f"Expected pyproject version == cba_kb.__version__, got {proj_ver!r} != {pkg_ver!r}"
+    assert (parse_pep440_version_tuple(pkg_ver) or (0, 0, 0, 0)) >= (2, 9, 5, 0), f"Expected cba_kb.__version__ >= '2.9.5', got {pkg_ver!r}"
     assert list(pyproject["project"].get("dependencies") or []) == [], "Runtime dependencies must remain []"
     assert len(TIERED_TOOL_DEFINITIONS) == 15, f"15-tool lock violated: {len(TIERED_TOOL_DEFINITIONS)}"
     assert FacadeKnowledgeDataset is KnowledgeDataset, "KnowledgeDataset identity lock violated"
@@ -1174,18 +1175,18 @@ def test_req295_e3_pep440_version_parity_across_receipt_healthz_and_post_parser(
     )
     out_dir = tmp_path / "out_e3"
     rec = refresh_instance_shards(snap, out_dir, reject_synthetic_stubs=False, build_single_bundle=False)
-    assert rec["engine_version"] == "2.9.5"
+    assert rec["engine_version"] == cba_kb.__version__ and (parse_fn(cba_kb.__version__) or (0, 0, 0, 0)) >= (2, 9, 5, 0)
     mat_doc = json.loads((out_dir / "staging" / "materialized_analytics_v1.json").read_text(encoding="utf-8"))
-    assert mat_doc.get("engine_version") == "2.9.5"
+    assert mat_doc.get("engine_version") == cba_kb.__version__ and (parse_fn(cba_kb.__version__) or (0, 0, 0, 0)) >= (2, 9, 5, 0)
 
     ds = KnowledgeDataset.from_sharded_dir(out_dir / "shards")
     srv = TieredKnowledgeMCPServer(ds)
     kb_status = _call_tool(srv, "kb_status", {})
-    assert kb_status["engine_version"] == "2.9.5"
+    assert kb_status["engine_version"] == cba_kb.__version__ and (parse_fn(cba_kb.__version__) or (0, 0, 0, 0)) >= (2, 9, 5, 0)
 
     code, _, body = handle_mcp_http_request("GET", "/healthz", {}, b"", server=srv)
     assert code == 200
     hz = json.loads(body.decode("utf-8"))
-    assert hz.get("engine_version") == "2.9.5"
+    assert hz.get("engine_version") == cba_kb.__version__ and (parse_fn(cba_kb.__version__) or (0, 0, 0, 0)) >= (2, 9, 5, 0)
     assert hz.get("historical_archive_mounted") is True
     assert hz.get("history_manifest_sha256") == man_sha

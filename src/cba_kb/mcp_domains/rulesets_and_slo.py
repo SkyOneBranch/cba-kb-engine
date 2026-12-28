@@ -440,7 +440,8 @@ def build_kb_status_payload(dataset: Any, auth_context: Any) -> Dict[str, Any]:
             "full_game_logs_filter": tier != "public",
         },
     }
-    return payload
+    from .multi_competition_and_pulse import enrich_kb_status_with_cbanet_and_pulse
+    return enrich_kb_status_with_cbanet_and_pulse(payload, dataset)
 
 
 def _parse_ver_tuple(ver: Any) -> Optional[tuple[int, ...]]:

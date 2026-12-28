@@ -119,7 +119,7 @@ def compute_source_snapshot_fingerprint(instance_dir: Path | str) -> Optional[Di
             h.update(tok.encode("ascii"))
             h.update(b"\n")
 
-    for subname in ("game_logs", "game_logs_by_season", "clubs"):
+    for subname in ("game_logs", "game_logs_by_season", "clubs", "data"):
         sub = snap_root / subname
         if not sub.is_dir() or sub.is_symlink():
             continue
@@ -197,6 +197,7 @@ def check_unchanged_batch_short_circuit(
     current_engine_version: str,
     history_dirs: Sequence[Path | str] = (),
     history_snapshot_dir: Optional[Path | str] = None,
+    cbanet_snapshot_dir: Optional[Path | str] = None,
     reference_year: int = 2026,
     local_archive_viewer: bool = True,
     reject_synthetic_stubs: bool = True,
@@ -283,12 +284,17 @@ def check_unchanged_batch_short_circuit(
     if str(rec_doc.get("history_dirs_fingerprint") or "") != hist_fp:
         return None
 
+    from .cbanet_multi_mount import cbanet_mount_matches_published, probe_approved_cbanet_mount
     from .historical_mount_bridge import probe_approved_history_mount
 
     hist_mount = probe_approved_history_mount(instance_dir, history_snapshot_dir=history_snapshot_dir)
     if bool(rec_doc.get("historical_archive_mounted", False)) != bool(hist_mount["historical_archive_mounted"]):
         return None
     if str(rec_doc.get("history_manifest_sha256") or "") != str(hist_mount.get("history_manifest_sha256") or ""):
+        return None
+
+    cbanet_mount = probe_approved_cbanet_mount(instance_dir, cbanet_snapshot_dir=cbanet_snapshot_dir)
+    if not cbanet_mount_matches_published(rec_doc, cbanet_mount, prev_output_dir=pdir_res, prev_mv_doc=mv_doc):
         return None
 
     if counter_baselines or enforce_production_floors:
@@ -329,6 +335,13 @@ def check_unchanged_batch_short_circuit(
         "history_dirs_fingerprint": hist_fp,
         "historical_archive_mounted": bool(hist_mount["historical_archive_mounted"]),
         "history_manifest_sha256": hist_mount.get("history_manifest_sha256"),
+        "cbanet_archive_mounted": bool(cbanet_mount["cbanet_archive_mounted"]),
+        "cbanet_manifest_sha256": cbanet_mount.get("cbanet_manifest_sha256"),
+        "cbanet_db_path": cbanet_mount.get("cbanet_db_path") if cbanet_mount["cbanet_archive_mounted"] else None,
+        "cbanet_dir": cbanet_mount.get("cbanet_dir") if cbanet_mount["cbanet_archive_mounted"] else None,
+        "cbanet_subsystem_match_counts": dict(cbanet_mount.get("cbanet_subsystem_match_counts") or {}),
+        "cbanet_cross_person_trajectory_count": int(cbanet_mount.get("cbanet_cross_person_trajectory_count") or 0),
+        "fan_pulse_count": int(rec_doc.get("fan_pulse_count") or 0),
         "refresh_kind": "noop_same_batch_short_circuit",
         "noop_business_short_circuit": True,
         "reused_generation_id": reused_gen_id,

@@ -291,6 +291,12 @@ class _EntityAndRosterMixin:
         if mismatch_resp is not None:
             return mismatch_resp
 
+        if not matches and entity_kind in ("any", "person"):
+            r4_matches = self._resolve_cbanet_multi_fallback(query, club_hint=club_hint, as_of=arguments.get("as_of"))
+            if r4_matches:
+                matches = r4_matches
+                matched_mode = "CBANET_MULTI_EXACT"
+
         resp = self._resolve_response(matches, query, club_hint)
         resp["matched"] = resp.get("status") == "RESOLVED"
         if resp.get("status") == "AMBIGUOUS":
@@ -381,6 +387,83 @@ class _EntityAndRosterMixin:
         except (OSError, ValueError):
             # Graceful read-only or corrupt-file fallback
             pass
+
+    def _resolve_cbanet_multi_fallback(
+        self, query: str, *, club_hint: str = "", as_of: Any = None,
+    ) -> List[Dict[str, Any]]:
+        from .multi_competition_and_pulse import lookup_person_cross_trajectories
+
+        trajs = lookup_person_cross_trajectories(self, person_uid=query, name=query, as_of=as_of)
+        if not trajs:
+            return []
+        hint_cf = str(club_hint or "").strip().casefold()
+        if hint_cf:
+            trajs = [
+                {**e, "trajectories": segs}
+                for e in trajs
+                if (segs := [sc for sc in (e.get("trajectories") or ()) if hint_cf in str(sc.get("team_name") or "").casefold()])
+            ]
+            if not trajs:
+                return []
+
+        def _join_dedup(segs: Sequence[Mapping[str, Any]], *keys: str) -> str:
+            vals = [str(v).strip() for sc in segs for v in (next((sc.get(k) for k in keys if sc.get(k)), None),) if v and str(v).strip()]
+            return " → ".join(dict.fromkeys(vals))
+
+        if len(trajs) == 1 and not trajs[0].get("needs_human_disambiguation"):
+            t0, segs = trajs[0], list(trajs[0].get("trajectories") or ())
+            subs = list(dict.fromkeys(str(sc.get("subsystem") or "") for sc in segs if sc.get("subsystem"))) or list(t0.get("subsystems") or ())
+            tname = _join_dedup(segs, "team_name") if hint_cf else str(t0.get("team_name") or _join_dedup(segs, "team_name"))
+            cname = _join_dedup(segs, "competition_name", "competition_label") if hint_cf else str(t0.get("competition_name") or _join_dedup(segs, "competition_name", "competition_label"))
+            sea = _join_dedup(segs, "season", "season_year") if hint_cf else str(t0.get("season") or _join_dedup(segs, "season", "season_year"))
+            cand: Dict[str, Any] = {
+                "entity_id": str(t0.get("candidate_key") or ""), "entity_kind": "person",
+                "canonical_name": str(t0.get("normalized_name") or query), "competition_scope": "CBANET_MULTI",
+                "subsystem": " / ".join(subs), "subsystems": subs, "competition_name": cname,
+                "team_name": tname, "club": tname, "season": sea, "role": "PLAYER", "aliases": [],
+                "rights_classification": "PUBLIC_FACTUAL_STATS", "needs_human_disambiguation": False,
+                "disambiguation_required": False, "aggregated_totals_allowed": True,
+            }
+            if t0.get("birth_date"):
+                cand["birth_date"] = t0["birth_date"]
+            return [cand]
+
+        cands: List[Dict[str, Any]] = []
+        for entry in trajs:
+            ck, nm, segs = str(entry.get("candidate_key") or ""), str(entry.get("normalized_name") or query), list(entry.get("trajectories") or ())
+            groups: List[Tuple[str, str, List[Mapping[str, Any]]]] = []
+            by_pair: Dict[Tuple[str, str], List[Mapping[str, Any]]] = {}
+            for sc in segs:
+                pair = (str(sc.get("subsystem") or ""), str(sc.get("team_name") or ""))
+                if pair not in by_pair:
+                    by_pair[pair] = []
+                    groups.append((pair[0], pair[1], by_pair[pair]))
+                by_pair[pair].append(sc)
+            if len(trajs) == 1 and len(groups) == 1 and len(segs) >= 2:
+                groups = [(str(sc.get("subsystem") or ""), str(sc.get("team_name") or ""), [sc]) for sc in segs]
+            if not groups:
+                cands.append({
+                    "entity_id": ck, "candidate_key": ck, "entity_kind": "person", "canonical_name": nm,
+                    "competition_scope": "CBANET_MULTI", "subsystem": " / ".join(entry.get("subsystems") or ()),
+                    "competition_name": "", "team_name": "", "club": "", "season": "", "games_played": None, "ppg": None,
+                    "role": "PLAYER", "aliases": [], "rights_classification": "PUBLIC_FACTUAL_STATS",
+                    "needs_human_disambiguation": True, "disambiguation_required": True, "aggregated_totals_allowed": False,
+                })
+                continue
+            for idx, (sub, tname, grp) in enumerate(groups, 1):
+                rep = grp[-1]
+                rep_eid = next((str(e) for sc in grp for e in (sc.get("player_entity_ids") or ()) if e), "")
+                gp = rep.get("games_played") if rep.get("games_played") is not None else rep.get("games")
+                cands.append({
+                    "entity_id": rep_eid or f"{ck}#{idx}", "candidate_key": ck, "entity_kind": "person",
+                    "canonical_name": nm, "competition_scope": "CBANET_MULTI", "subsystem": sub,
+                    "competition_name": _join_dedup(grp, "competition_name", "competition_label"),
+                    "team_name": tname, "club": tname, "season": _join_dedup(grp, "season", "season_year"),
+                    "games_played": gp, "ppg": rep.get("ppg"), "role": "PLAYER", "aliases": [],
+                    "rights_classification": "PUBLIC_FACTUAL_STATS", "needs_human_disambiguation": True,
+                    "disambiguation_required": True, "aggregated_totals_allowed": False,
+                })
+        return cands
 
     def _resolve_response(self, matches: list[dict], query: str, club_hint: str) -> dict:
         if not matches:
