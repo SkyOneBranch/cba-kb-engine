@@ -20,7 +20,7 @@ from ..refresh_stages.cbanet_multi_mount import (
 )
 
 __all__ = [
-    "CANONICAL_CBANET_SUBSYSTEMS", "build_cbanet_game_dossier",
+    "CANONICAL_CBANET_SUBSYSTEMS", "build_cbanet_game_dossier", "build_cbanet_person_dossier",
     "enrich_kb_status_with_cbanet_and_pulse", "get_cbanet_archive_context",
     "get_cbanet_healthz_fields", "get_game_fan_pulse_summary",
     "get_person_recent_fan_pulse", "lookup_person_cross_trajectories",
@@ -28,19 +28,13 @@ __all__ = [
 ]
 
 _BQ_MAP: Dict[str, str] = {
-    "CONSERVED": "CONSERVED", "CONSERVED_3WAY": "CONSERVED",
-    "NO_BOXSCORE_OR_FORFEIT": "NO_BOXSCORE_OR_FORFEIT",
-    "MISSING_BOXSCORE_UPSTREAM": "NO_BOXSCORE_OR_FORFEIT",
-    "HISTORICAL_BOX_DIFF": "HISTORICAL_BOX_DIFF",
-    "HISTORICAL_SCORE_DISCREPANCY": "HISTORICAL_BOX_DIFF",
-    "SCHEDULED": "SCHEDULED",
+    "CONSERVED": "CONSERVED", "CONSERVED_3WAY": "CONSERVED", "SCHEDULED": "SCHEDULED",
+    "NO_BOXSCORE_OR_FORFEIT": "NO_BOXSCORE_OR_FORFEIT", "MISSING_BOXSCORE_UPSTREAM": "NO_BOXSCORE_OR_FORFEIT",
+    "HISTORICAL_BOX_DIFF": "HISTORICAL_BOX_DIFF", "HISTORICAL_SCORE_DISCREPANCY": "HISTORICAL_BOX_DIFF",
 }
 _HUMAN_BRIDGE_STATUSES = frozenset({"LINK_APPROVED_HUMAN", "APPROVED_HUMAN"})
 _UPCOMING_STATUSES = frozenset({"SCHEDULED", "UPCOMING", "PREGAME", "NOT_STARTED"})
-
-
-def _norm_key(raw: Any) -> str:
-    return "".join(str(raw or "").strip().split()).casefold()
+_norm_key = lambda raw: "".join(str(raw or "").strip().split()).casefold()  # noqa: E731
 
 
 def normalize_competition_scope(competition_scope: Any = None, subsystem: Any = None) -> str:
@@ -60,8 +54,7 @@ def normalize_competition_scope(competition_scope: Any = None, subsystem: Any = 
 
 
 def _norm_sub(raw: Any) -> str:
-    s = str(raw or "").strip()
-    return (normalize_cbanet_subsystem(s) or s.upper()) if s else ""
+    return (normalize_cbanet_subsystem(s) or s.upper()) if (s := str(raw or "").strip()) else ""
 
 
 def _norm_counts(raw: Any) -> Dict[str, int]:
@@ -69,47 +62,35 @@ def _norm_counts(raw: Any) -> Dict[str, int]:
     if isinstance(raw, Mapping):
         for k, v in raw.items():
             if (canon := _norm_sub(k)) in out:
-                try:
-                    out[canon] += int(v or 0)
-                except (TypeError, ValueError):
-                    pass
+                out[canon] += _safe_int(v, 0) or 0
     return out
 
 
 def _parse_json(raw: Any, default: Any) -> Any:
     if isinstance(raw, (list, dict)):
         return copy.deepcopy(raw)
-    s = str(raw or "").strip()
-    if not s:
-        return copy.deepcopy(default)
     try:
-        return json.loads(s)
+        return json.loads(s) if (s := str(raw or "").strip()) else copy.deepcopy(default)
     except ValueError:
         return copy.deepcopy(default)
 
 
 def _safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
-    if isinstance(val, bool) or val is None or val == "":
-        return default
     try:
-        return int(round(float(val)))
+        return int(round(float(val))) if (not isinstance(val, bool) and val not in (None, "")) else default
     except (TypeError, ValueError):
         return default
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
-    if isinstance(val, bool) or val is None or val == "":
-        return default
     try:
-        return float(val)
+        return float(val) if (not isinstance(val, bool) and val not in (None, "")) else default
     except (TypeError, ValueError):
         return default
 
 
 def _safe_bool(val: Any) -> bool:
-    if isinstance(val, bool):
-        return val
-    return (int(val) != 0) if isinstance(val, (int, float)) else str(val or "").strip().lower() in ("1", "true", "yes", "y")
+    return val if isinstance(val, bool) else ((int(val) != 0) if isinstance(val, (int, float)) else str(val or "").strip().lower() in ("1", "true", "yes", "y"))
 
 
 def _extract_db_path(ctx: Mapping[str, Any]) -> Optional[Path]:
@@ -147,12 +128,9 @@ def get_cbanet_archive_context(dataset: Any, *, cbanet_snapshot_dir: Optional[Pa
             return _build_ctx_from_map(mat["cbanet_archive"])
         if isinstance(cached := getattr(dataset, "_live_cbanet_archive_cache", None), Mapping):
             return dict(cached)
-    probe = _probe_for_dataset(dataset, cbanet_snapshot_dir)
-    cp = getattr(dataset, "operational_checkpoint", None)
-    if not probe.get("cbanet_archive_mounted") and cbanet_snapshot_dir is None and isinstance(cp, Mapping) and cp.get("cbanet_archive_mounted"):
-        ctx = _build_ctx_from_map(cp, fallback_db=probe.get("cbanet_db_path"))
-    else:
-        ctx = _build_ctx_from_map(probe)
+    probe, cp = _probe_for_dataset(dataset, cbanet_snapshot_dir), getattr(dataset, "operational_checkpoint", None)
+    use_cp = not probe.get("cbanet_archive_mounted") and cbanet_snapshot_dir is None and isinstance(cp, Mapping) and cp.get("cbanet_archive_mounted")
+    ctx = _build_ctx_from_map(cp, fallback_db=probe.get("cbanet_db_path")) if use_cp else _build_ctx_from_map(probe)
     if cbanet_snapshot_dir is None:
         try:
             setattr(dataset, "_live_cbanet_archive_cache", ctx)
@@ -167,25 +145,20 @@ def _open_cbanet_conn(dataset: Any, *, cbanet_snapshot_dir: Optional[Path | str]
         return None, ctx
     db_path = _extract_db_path(ctx)
     if db_path is None or not db_path.is_file():
-        probe = _probe_for_dataset(dataset, cbanet_snapshot_dir)
-        raw_p = probe.get("cbanet_db_path") or probe.get("db_path")
+        raw_p = (p := _probe_for_dataset(dataset, cbanet_snapshot_dir)).get("cbanet_db_path") or p.get("db_path")
         db_path = Path(str(raw_p)) if raw_p else None
-    if db_path is None:
-        return None, ctx
     try:
-        return open_cbanet_sqlite_ro(db_path), ctx
+        return (open_cbanet_sqlite_ro(db_path), ctx) if db_path is not None else (None, ctx)
     except (sqlite3.Error, OSError, ValueError):
         return None, ctx
 
 
 def _team_match(fq: str, *cands: Any) -> bool:
-    nq = _norm_key(fq)
-    return not nq or any((nc := _norm_key(c)) and (nq in nc or nc in nq) for c in cands)
+    return not (nq := _norm_key(fq)) or any((nc := _norm_key(c)) and (nq in nc or nc in nq) for c in cands)
 
 
 def _season_match(fq: str, *cands: Any) -> bool:
-    sq = str(fq or "").strip()
-    return not sq or any((sc := str(c or "").strip()) and (sc == sq or sq in sc) for c in cands)
+    return not (sq := str(fq or "").strip()) or any((sc := str(c or "").strip()) and (sc == sq or sq in sc) for c in cands)
 
 
 def _norm_match_row(row: sqlite3.Row, cols: Set[str]) -> Dict[str, Any]:
@@ -211,6 +184,25 @@ def _norm_match_row(row: sqlite3.Row, cols: Set[str]) -> Dict[str, Any]:
         "status": st, "game_status": st, "boxscore_quality": _BQ_MAP.get(raw_bq, raw_bq or "CONSERVED"),
         "match_gender": pick_col(row, cols, "match_gender"), "match_area": pick_col(row, cols, "match_area"),
         "is_national_final": _safe_bool(pick_col(row, cols, "is_national_final", default=0)),
+        "rights_classification": RIGHTS_PUBLIC_FACTUAL_STATS, "visibility": "public",
+    }
+
+
+def _norm_stat_row(raw: sqlite3.Row, cols: Set[str]) -> Dict[str, Any]:
+    sub, sea = _norm_sub(pick_col(raw, cols, "subsystem", default="")), str(pick_col(raw, cols, "season_year", "season_id", "season", default="") or "").strip()
+    bdate_raw = pick_col(raw, cols, "birth_date")
+    return {
+        "subsystem": sub, "competition_scope": sub, "season_year": sea, "season": sea,
+        "player_entity_id": str(pick_col(raw, cols, "player_entity_id", "player_id", default="") or "").strip(),
+        "player_name": str(pick_col(raw, cols, "player_name", default="") or "").strip(),
+        "team_name": str(pick_col(raw, cols, "team_name", "team_id", default="") or "").strip(),
+        "competition_name": str(pick_col(raw, cols, "competition_name", "phase_id", default="") or "").strip(),
+        "games": _safe_int(pick_col(raw, cols, "games", "gp", default=0), 0) or 0,
+        "ppg": _safe_float(pick_col(raw, cols, "ppg", "points", default=0.0)), "rpg": _safe_float(pick_col(raw, cols, "rpg", "rebounds", default=0.0)),
+        "apg": _safe_float(pick_col(raw, cols, "apg", "assists", default=0.0)), "spg": _safe_float(pick_col(raw, cols, "spg", default=0.0)),
+        "bpg": _safe_float(pick_col(raw, cols, "bpg", default=0.0)),
+        "birth_date": str(bdate_raw).strip() if bdate_raw is not None and str(bdate_raw).strip() else None,
+        "stats": _parse_json(pick_col(raw, cols, "stats_json", "stats"), {}),
         "rights_classification": RIGHTS_PUBLIC_FACTUAL_STATS, "visibility": "public",
     }
 
@@ -283,37 +275,16 @@ def query_cbanet_stats_and_games(
         elif mode in ("season_stats", "team_leaders") and "cbanet_player_season_stats" in tables:
             cols = table_cols(conn, "cbanet_player_season_stats")
             for raw in conn.execute("SELECT * FROM cbanet_player_season_stats").fetchall():
-                sub = _norm_sub(pick_col(raw, cols, "subsystem", default=""))
-                pid = str(pick_col(raw, cols, "player_entity_id", "player_id", default="") or "").strip()
-                pname = str(pick_col(raw, cols, "player_name", default="") or "").strip()
-                tname = str(pick_col(raw, cols, "team_name", "team_id", default="") or "").strip()
-                sea = str(pick_col(raw, cols, "season_year", "season_id", "season", default="") or "").strip()
-                gp = _safe_int(pick_col(raw, cols, "games", "gp", default=0), 0) or 0
-                if (scope != "ALL" and sub != scope) or not _season_match(season_q, sea) or not _team_match(club_q, tname):
+                it = _norm_stat_row(raw, cols)
+                if (scope != "ALL" and it["subsystem"] != scope) or not _season_match(season_q, it["season_year"]) or not _team_match(club_q, it["team_name"]):
                     continue
-                if (name_q and _norm_key(name_q) not in _norm_key(pname)) or (puid_q and not name_q and puid_q != pid):
+                if (name_q and _norm_key(name_q) not in _norm_key(it["player_name"])) or (puid_q and not name_q and puid_q != it["player_entity_id"]):
                     continue
-                if isinstance(min_games, int) and not isinstance(min_games, bool) and gp < min_games:
+                if isinstance(min_games, int) and not isinstance(min_games, bool) and it["games"] < min_games:
                     continue
-                bdate_raw = pick_col(raw, cols, "birth_date")
-                rows.append({
-                    "subsystem": sub, "competition_scope": sub, "player_entity_id": pid, "player_name": pname,
-                    "team_name": tname, "season_year": sea, "season": sea,
-                    "competition_name": str(pick_col(raw, cols, "competition_name", "phase_id", default="") or "").strip(),
-                    "games": gp, "ppg": _safe_float(pick_col(raw, cols, "ppg", "points", default=0.0)),
-                    "rpg": _safe_float(pick_col(raw, cols, "rpg", "rebounds", default=0.0)),
-                    "apg": _safe_float(pick_col(raw, cols, "apg", "assists", default=0.0)),
-                    "spg": _safe_float(pick_col(raw, cols, "spg", default=0.0)),
-                    "bpg": _safe_float(pick_col(raw, cols, "bpg", default=0.0)),
-                    "birth_date": str(bdate_raw).strip() if bdate_raw is not None and str(bdate_raw).strip() else None,
-                    "stats": _parse_json(pick_col(raw, cols, "stats_json", "stats"), {}),
-                    "rights_classification": RIGHTS_PUBLIC_FACTUAL_STATS, "visibility": "public",
-                })
+                rows.append(it)
             sf = {"points": "ppg", "rebounds": "rpg", "assists": "apg", "steals": "spg", "blocks": "bpg"}.get(sort_by, sort_by)
-            if sf in ("ppg", "rpg", "apg", "spg", "bpg"):
-                rows.sort(key=lambda r: (-float(r[sf]), r["player_name"], r["season_year"]))
-            else:
-                rows.sort(key=lambda r: (r["season_year"], float(r["ppg"]), r["player_name"]), reverse=True)
+            rows.sort(key=(lambda r: (-float(r[sf]), r["player_name"], r["season_year"])) if sf in ("ppg", "rpg", "apg", "spg", "bpg") else (lambda r: (r["season_year"], float(r["ppg"]), r["player_name"])), reverse=sf not in ("ppg", "rpg", "apg", "spg", "bpg"))
     finally:
         conn.close()
 
@@ -366,7 +337,7 @@ def lookup_person_cross_trajectories(
             r_lst = str(pick_col(row, t_cols, "link_status", default="") or "").strip().upper()
             if ck in curated_links:
                 r_uid, r_lst = curated_links[ck]
-            if not ((puid and r_uid == puid) or (norm_name and _norm_key(r_name) == norm_name)):
+            if not ((puid and (r_uid == puid or ck == puid)) or (norm_name and _norm_key(r_name) == norm_name)):
                 continue
             norm_subs = [_norm_sub(s) for s in (_parse_json(pick_col(row, t_cols, "subsystems"), []) or ()) if str(s or "").strip()]
             norm_trajs: List[Dict[str, Any]] = []
@@ -401,16 +372,14 @@ def build_cbanet_game_dossier(
     dataset: Any, game_id: str, *, effective_recipient_tier: str = "public", cbanet_snapshot_dir: Optional[Path | str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Read-only Round 4 fallback game dossier when game_id is not in CBA hot matches."""
-    gid = str(game_id or "").strip()
-    if not gid:
+    if not (gid := str(game_id or "").strip()):
         return None
     conn, _ctx = _open_cbanet_conn(dataset, cbanet_snapshot_dir=cbanet_snapshot_dir)
     if conn is None:
         return None
     hit: Optional[Dict[str, Any]] = None
     try:
-        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        if "cbanet_matches" in tables:
+        if "cbanet_matches" in {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}:
             cols = table_cols(conn, "cbanet_matches")
             if id_col := next((c for c in ("game_id", "raw_provider_id", "entity_id") if c in cols), None):
                 if (row := conn.execute(f"SELECT * FROM cbanet_matches WHERE {id_col} = ? LIMIT 1", (gid,)).fetchone()) is not None:
@@ -420,21 +389,63 @@ def build_cbanet_game_dossier(
     if hit is None:
         return None
     from .. import __version__
-
     return {
-        "tool": "get_game_dossier", "version": __version__, "found": True,
-        "recipient_tier": effective_recipient_tier, "game_id": gid,
-        "competition_scope": hit["subsystem"], "subsystem": hit["subsystem"],
+        "tool": "get_game_dossier", "version": __version__, "found": True, "recipient_tier": effective_recipient_tier,
+        "game_id": gid, "competition_scope": hit["subsystem"], "subsystem": hit["subsystem"],
         "rights_classification": RIGHTS_PUBLIC_FACTUAL_STATS, "all_age_parity": True,
         "match_header": {
-            "game_id": hit["game_id"], "season": hit["season_year"], "phase": hit["phase"],
-            "match_date": hit["game_date"], "status": hit["status"],
-            "home_team_name": hit["home_team_name"], "home_score": hit["home_score"],
+            "game_id": hit["game_id"], "season": hit["season_year"], "phase": hit["phase"], "match_date": hit["game_date"],
+            "status": hit["status"], "home_team_name": hit["home_team_name"], "home_score": hit["home_score"],
             "away_team_name": hit["away_team_name"], "away_score": hit["away_score"],
             "boxscore_quality": hit["boxscore_quality"], "competition_name": hit["competition_name"],
         },
-        "fan_pulse_summary": get_game_fan_pulse_summary(dataset, gid),
-        "linked_content": [], "atomic_fact_units": [],
+        "fan_pulse_summary": get_game_fan_pulse_summary(dataset, gid), "linked_content": [], "atomic_fact_units": [],
+    }
+
+
+def build_cbanet_person_dossier(
+    dataset: Any, *, name: Optional[str] = None, person_uid: Optional[str] = None,
+    recipient_tier: str = "public", cbanet_snapshot_dir: Optional[Path | str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Read-only Round 4 fallback person dossier for pure non-CBA athletes (4-tier All-Age Parity)."""
+    raw_name, raw_uid = str(name or "").strip(), str(person_uid or "").strip()
+    nkey = _norm_key(raw_name)
+    if not nkey and not raw_uid:
+        return None
+    conn, _ctx = _open_cbanet_conn(dataset, cbanet_snapshot_dir=cbanet_snapshot_dir)
+    if conn is None:
+        return None
+    trajs = lookup_person_cross_trajectories(dataset, person_uid=raw_uid or None, name=raw_name or None, cbanet_snapshot_dir=cbanet_snapshot_dir)
+    traj_eids = {e for t in trajs for e in (t.get("observed_entity_ids") or ()) if e}
+    traj_nkeys = {_norm_key(t.get("normalized_name")) for t in trajs if t.get("normalized_name")}
+    stats_rows: List[Dict[str, Any]] = []
+    try:
+        if "cbanet_player_season_stats" in {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}:
+            cols = table_cols(conn, "cbanet_player_season_stats")
+            for raw in conn.execute("SELECT * FROM cbanet_player_season_stats").fetchall():
+                it = _norm_stat_row(raw, cols)
+                pk = _norm_key(it["player_name"])
+                if (nkey and pk == nkey) or (raw_uid and it["player_entity_id"] == raw_uid) or (it["player_entity_id"] in traj_eids) or (pk and pk in traj_nkeys):
+                    stats_rows.append(it)
+    finally:
+        conn.close()
+    if not trajs and stats_rows and stats_rows[0].get("player_name"):
+        trajs = lookup_person_cross_trajectories(dataset, name=stats_rows[0]["player_name"], cbanet_snapshot_dir=cbanet_snapshot_dir)
+    if not trajs and not stats_rows:
+        return None
+    stats_rows.sort(key=lambda r: (r["season_year"], float(r["ppg"]), r["player_name"]), reverse=True)
+    canon_name = str(next((s for s in [*(t.get("normalized_name") for t in trajs), *(r.get("player_name") for r in stats_rows), raw_name, raw_uid] if str(s or "").strip()), raw_name or raw_uid)).strip()
+    birth_date = next((r["birth_date"] for r in stats_rows if r.get("birth_date")), None) or next((t.get("birth_date") for t in trajs if t.get("birth_date")), None)
+    subsystems = list(dict.fromkeys([*(s for t in trajs for s in (t.get("subsystems") or ()) if s), *(r["subsystem"] for r in stats_rows if r.get("subsystem"))]))
+    cand_keys = list(dict.fromkeys(t["candidate_key"] for t in trajs if t.get("candidate_key")))
+    disamb_req = any(bool(t.get("disambiguation_required")) for t in trajs)
+    return {
+        "status": "OK", "not_found": False, "source": "cbanet_non_cba_archive", "recipient_tier": recipient_tier,
+        "effective_tier": recipient_tier, "rights_classification": RIGHTS_PUBLIC_FACTUAL_STATS, "all_age_parity": True,
+        "person": {"canonical_name": canon_name, "birth_date": birth_date, "subsystems": subsystems, "candidate_keys": cand_keys},
+        "cross_competition_trajectories": trajs, "cbanet_season_stats": stats_rows,
+        "disambiguation_required": disamb_req, "aggregated_totals_allowed": not disamb_req,
+        "recent_fan_pulse": get_person_recent_fan_pulse(dataset, person_uid=raw_uid or None, name=canon_name),
     }
 
 
@@ -524,19 +535,14 @@ def _get_fan_pulse_count(dataset: Any) -> int:
 def get_cbanet_healthz_fields(dataset: Any) -> Dict[str, Any]:
     """Return Round 4 mount readiness fields for GET /healthz."""
     ctx = get_cbanet_archive_context(dataset)
-    mounted = bool(ctx.get("cbanet_archive_mounted"))
-    return {
-        "cbanet_archive_mounted": mounted,
-        "cbanet_manifest_sha256": ctx.get("cbanet_manifest_sha256") if mounted else None,
-        "cbanet_subsystem_match_counts": dict(ctx.get("cbanet_subsystem_match_counts") or {}) if mounted else {},
-    }
+    m = bool(ctx.get("cbanet_archive_mounted"))
+    return {"cbanet_archive_mounted": m, "cbanet_manifest_sha256": ctx.get("cbanet_manifest_sha256") if m else None, "cbanet_subsystem_match_counts": dict(ctx.get("cbanet_subsystem_match_counts") or {}) if m else {}}
 
 
 def enrich_kb_status_with_cbanet_and_pulse(payload: Dict[str, Any], dataset: Any) -> Dict[str, Any]:
     """Attach Round 4 multi-competition mount & fan_pulse telemetry to kb_status payload."""
     ctx = get_cbanet_archive_context(dataset)
-    mounted = bool(ctx.get("cbanet_archive_mounted"))
     payload.update(get_cbanet_healthz_fields(dataset))
-    payload["cbanet_cross_person_trajectory_count"] = int(ctx.get("cbanet_cross_person_trajectory_count") or 0) if mounted else 0
+    payload["cbanet_cross_person_trajectory_count"] = int(ctx.get("cbanet_cross_person_trajectory_count") or 0) if ctx.get("cbanet_archive_mounted") else 0
     payload["fan_pulse_count"] = _get_fan_pulse_count(dataset)
     return payload

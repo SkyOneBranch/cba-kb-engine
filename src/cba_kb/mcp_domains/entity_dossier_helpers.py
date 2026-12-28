@@ -118,6 +118,17 @@ def build_person_dossier_payload(
     )
     if person is None:
         st_err = (meta_or_err or {}).get("status", "NOT_FOUND")
+        if st_err == "NOT_FOUND" and (arguments.get("name") or arguments.get("person_uid")):
+            from .multi_competition_and_pulse import build_cbanet_person_dossier
+
+            cbanet_fallback = build_cbanet_person_dossier(
+                self,
+                name=arguments.get("name"),
+                person_uid=arguments.get("person_uid"),
+                recipient_tier=tier,
+            )
+            if cbanet_fallback is not None:
+                return cbanet_fallback
         rm_err = (meta_or_err or {}).get("resolution_meta") or {
             "mode": "AMBIGUOUS_REJECTED" if st_err == "AMBIGUOUS" else "NOT_FOUND_REJECTED",
             "queried_name": str(arguments.get("name") or arguments.get("person_uid") or ""),
