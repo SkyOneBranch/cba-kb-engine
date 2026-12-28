@@ -347,6 +347,28 @@ CONSUMABLE_DOMAIN_CONTRACTS: dict[str, dict[str, Any]] = {
         "key_field": "envelope_id",
         "historical": True,
     },
+    "fan_pulse.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": (
+            "pulse_id", "record_id", "game_id", "person_uid", "subject_name", "player_name",
+            "organization_id", "club", "season", "phase", "card_tag_zh", "summary_zh",
+            "sentiment", "fan_rating", "channel", "observed_at", "epistemic_status", "evidence_grade",
+        ),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "data/fan_pulse.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": (
+            "pulse_id", "record_id", "game_id", "person_uid", "subject_name", "player_name",
+            "organization_id", "club", "season", "phase", "card_tag_zh", "summary_zh",
+            "sentiment", "fan_rating", "channel", "observed_at", "epistemic_status", "evidence_grade",
+        ),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
     "news_articles.jsonl": {
         "contract_family": "0.2.x",
         "required_fields": (),

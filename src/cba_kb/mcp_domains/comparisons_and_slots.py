@@ -640,6 +640,14 @@ def fold_envelopes_by_origin_source_key(
         primary_idx, primary = members_sorted[0]
         reposts = [m for _, m in members_sorted[1:]]
         primary["corroborating_repost_count"] = len(reposts)
+        if primary.get("independent_witness_count") is None:
+            raw_iwc = next((m.get("independent_witness_count") for m in reposts if m.get("independent_witness_count") is not None), 1)
+            primary["independent_witness_count"] = int(raw_iwc) if isinstance(raw_iwc, (int, float)) and not isinstance(raw_iwc, bool) else 1
+        merged_cap = list(dict.fromkeys(
+            str(ch).strip() for _, m in members_sorted for ch in (m.get("capture_channels") or ()) if str(ch or "").strip()
+        ))
+        if merged_cap:
+            primary["capture_channels"] = merged_cap
         primary["repost_sources"] = [
             {
                 "envelope_id": r.get("envelope_id") or r.get("source_id"),

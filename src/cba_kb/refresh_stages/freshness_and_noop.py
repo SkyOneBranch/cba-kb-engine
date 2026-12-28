@@ -602,6 +602,7 @@ def _can_short_circuit_noop(
     enforce_production_floors: bool,
     reject_synthetic_stubs: bool = True,
     history_snapshot_dir: Optional[Path | str] = None,
+    cbanet_snapshot_dir: Optional[Path | str] = None,
 ) -> bool:
     """Return True iff only upstream freshness heartbeat advanced while business/control/admission unchanged."""
     if not previous.is_dir() or not has_upstream_freshness:
@@ -638,12 +639,18 @@ def _can_short_circuit_noop(
         return False
     if not (isinstance(prior_receipt.get("materialized_views_impl_version"), str) and prior_receipt.get("materialized_views_impl_version") == _MV_IMPL):
         return False
+    from .cbanet_multi_mount import probe_approved_cbanet_mount
     from .historical_mount_bridge import probe_approved_history_mount
 
     _hm_noop = probe_approved_history_mount(getattr(source, "path", None), history_snapshot_dir=history_snapshot_dir)
     if bool(prior_receipt.get("historical_archive_mounted", False)) != bool(_hm_noop["historical_archive_mounted"]):
         return False
     if str(prior_receipt.get("history_manifest_sha256") or "") != str(_hm_noop.get("history_manifest_sha256") or ""):
+        return False
+    _cm_noop = probe_approved_cbanet_mount(getattr(source, "path", None), cbanet_snapshot_dir=cbanet_snapshot_dir)
+    if bool(prior_receipt.get("cbanet_archive_mounted", False)) != bool(_cm_noop["cbanet_archive_mounted"]):
+        return False
+    if str(prior_receipt.get("cbanet_manifest_sha256") or "") != str(_cm_noop.get("cbanet_manifest_sha256") or ""):
         return False
     prev_mv_p = previous / "staging" / _MV_FNAME
     if not (prev_mv_p.is_file() and not prev_mv_p.is_symlink()):
@@ -900,6 +907,11 @@ def _apply_noop_heartbeat_short_circuit(
         "materialized_views_reused": True,
         "historical_archive_mounted": bool(prior_receipt.get("historical_archive_mounted", False)),
         "history_manifest_sha256": prior_receipt.get("history_manifest_sha256"),
+        "cbanet_archive_mounted": bool(prior_receipt.get("cbanet_archive_mounted", False)),
+        "cbanet_manifest_sha256": prior_receipt.get("cbanet_manifest_sha256"),
+        "cbanet_subsystem_match_counts": dict(prior_receipt.get("cbanet_subsystem_match_counts") or {}),
+        "cbanet_cross_person_trajectory_count": int(prior_receipt.get("cbanet_cross_person_trajectory_count") or 0),
+        "fan_pulse_count": int(prior_receipt.get("fan_pulse_count") or 0),
         "stage_timings_ms": dict(_noop_timings),
         "business_content_digest": business_digest,
         "control_operations_digest": control_digest,

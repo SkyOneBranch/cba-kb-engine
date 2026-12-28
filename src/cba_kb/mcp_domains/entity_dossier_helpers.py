@@ -588,5 +588,13 @@ def build_person_dossier_payload(
         "roster_change_events": _matched_rce_dossier,
         "injury_events": list(_inj_events_dossier),
     }
+    from .multi_competition_and_pulse import get_person_recent_fan_pulse, lookup_person_cross_trajectories
+
+    result["cross_competition_trajectories"] = lookup_person_cross_trajectories(
+        self, person_uid=uid, name=person.get("canonical_name"),
+    )
+    result["recent_fan_pulse"] = get_person_recent_fan_pulse(
+        self, person_uid=uid, name=person.get("canonical_name"),
+    )
 
     return _sanitize_value_for_tier(result, tier)

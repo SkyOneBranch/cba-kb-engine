@@ -608,6 +608,7 @@ def main(argv=None):
     q.add_argument('--profile-config',type=Path,default=None)
     q.add_argument('--attestation-key-file',type=Path,default=None)
     q.add_argument('--history-snapshot-dir',type=Path,default=None)
+    q.add_argument('--cbanet-snapshot-dir',type=Path,default=None)
     q=sub.add_parser('export-scored-identity-candidates')
     q.add_argument('--input-dir', type=Path, required=True)
     q.add_argument('--output', type=Path, required=True)
@@ -2677,6 +2678,7 @@ def main(argv=None):
                 force_rebuild=bool(getattr(a, 'force_rebuild', False)),
                 profile_config=getattr(a, 'profile_config', None),
                 history_snapshot_dir=getattr(a, 'history_snapshot_dir', None),
+                cbanet_snapshot_dir=getattr(a, 'cbanet_snapshot_dir', None),
                 **({"attestation_key_file": a.attestation_key_file} if getattr(a, "attestation_key_file", None) is not None else {}),
             )
         elif a.command == 'prune-instance-runtime':
