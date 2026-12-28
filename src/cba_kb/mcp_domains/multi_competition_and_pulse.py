@@ -259,7 +259,7 @@ def _query_trajectories(
                 continue
             ck, luid, lst = _col_s(lr, l_cols, "candidate_key"), _col_s(lr, l_cols, "person_uid", "target_person_uid"), _col_s(lr, l_cols, "link_status", "status").upper()
             if ck and luid:
-                beids = _json_str_list(pick_col(lr, l_cols, "observed_entity_ids")) if lst in _HUMAN_BRIDGE_STATUSES else []
+                beids = _json_str_list(pick_col(lr, l_cols, "observed_entity_ids", "observed_entity_ids_json")) if lst in _HUMAN_BRIDGE_STATUSES else []
                 if lst in _HUMAN_BRIDGE_STATUSES and (e1 := _col_s(lr, l_cols, "player_entity_id", "entity_id")):
                     beids.append(e1)
                 curated_links[ck] = (luid, lst, beids)
@@ -267,14 +267,22 @@ def _query_trajectories(
     uid_hits, name_hits = [], []
     for row in conn.execute("SELECT * FROM cbanet_cross_person_trajectories").fetchall():
         ck, r_name = _col_s(row, t_cols, "candidate_key"), _col_s(row, t_cols, "normalized_name", "player_name")
-        r_uid, r_lst, bridged_eids = _col_s(row, t_cols, "person_uid"), _col_s(row, t_cols, "link_status").upper(), []
+        r_uid, r_lst, bridged_eids = _col_s(row, t_cols, "person_uid", "linked_person_uid"), _col_s(row, t_cols, "link_status").upper(), []
         if ck in curated_links:
             r_uid, r_lst, bridged_eids = curated_links[ck]
         by_uid, by_name = bool(puid and (r_uid == puid or ck == puid)), bool(norm_name and _norm_key(r_name) == norm_name)
         if not (by_uid or by_name):
             continue
-        norm_subs = [ns for s in _json_str_list(pick_col(row, t_cols, "subsystems")) if (ns := _norm_sub(s))]
-        norm_trajs = [{**sc, "subsystem": _norm_sub(sc["subsystem"])} if "subsystem" in sc else sc for sc in _json_dict_list(pick_col(row, t_cols, "trajectories"))]
+        norm_subs = [ns for s in _json_str_list(pick_col(row, t_cols, "subsystems", "subsystems_json")) if (ns := _norm_sub(s))]
+        norm_trajs: List[Dict[str, Any]] = []
+        for sc in _json_dict_list(pick_col(row, t_cols, "trajectories", "trajectories_json")):
+            seg = {**sc, "subsystem": _norm_sub(sc["subsystem"])} if "subsystem" in sc else dict(sc)
+            if not seg.get("competition_name") and seg.get("competition_label"): seg["competition_name"] = seg["competition_label"]
+            if not seg.get("season") and seg.get("season_year"): seg["season"] = seg["season_year"]
+            if seg.get("games_played") is None and seg.get("games") is not None: seg["games_played"] = seg["games"]
+            norm_trajs.append(seg)
+        if not norm_subs and norm_trajs:
+            norm_subs = list(dict.fromkeys(ns for sc in norm_trajs if (ns := _norm_sub(sc.get("subsystem")))))
         if cut is not None:
             rts = row_ts_dict(row, t_cols)
             if norm_trajs:
@@ -288,18 +296,22 @@ def _query_trajectories(
                 if gap_flag is not None:
                     gap_flag[0] = True
                 continue
-        reasons = _json_str_list(pick_col(row, t_cols, "disambiguation_reasons"))
-        eids = list(dict.fromkeys([*_json_str_list(pick_col(row, t_cols, "observed_entity_ids")), *bridged_eids]))
+        reasons = _json_str_list(pick_col(row, t_cols, "disambiguation_reasons", "disambiguation_reasons_json"))
+        eids = list(dict.fromkeys([*_json_str_list(pick_col(row, t_cols, "observed_entity_ids", "observed_entity_ids_json")), *bridged_eids]))
         needs_disamb = bool(_safe_bool(pick_col(row, t_cols, "needs_human_disambiguation", default=0)) and not (r_uid and r_lst in _HUMAN_BRIDGE_STATUSES))
         entry: Dict[str, Any] = {
             "candidate_key": ck, "normalized_name": r_name, "subsystems": norm_subs,
-            "subsystem_count": len(set(norm_subs)) if cut is not None else (_safe_int(pick_col(row, t_cols, "subsystem_count", default=len(set(norm_subs))), len(set(norm_subs))) or 0),
+            "subsystem_count": len(set(norm_subs)) if cut is not None else max(_safe_int(pick_col(row, t_cols, "subsystem_count", default=len(set(norm_subs))), len(set(norm_subs))) or 0, len(set(norm_subs))),
             "competition_count": len(norm_trajs) if cut is not None else (_safe_int(pick_col(row, t_cols, "competition_count", default=len(norm_trajs)), len(norm_trajs)) or 0),
             "observed_entity_ids": eids, "needs_human_disambiguation": needs_disamb, "disambiguation_required": needs_disamb,
             "disambiguation_reasons": reasons, "linked_person_uid": r_uid or None,
             "aggregated_totals_allowed": not needs_disamb, "trajectories": norm_trajs,
             "rights_classification": RIGHTS_PUBLIC_FACTUAL_STATS, "visibility": "public",
         }
+        if not needs_disamb and norm_trajs:
+            entry["subsystem"] = " / ".join(norm_subs)
+            for ak in ("competition_name", "team_name", "season"):
+                entry[ak] = " → ".join(dict.fromkeys(_s(sc.get(ak)) for sc in norm_trajs if _s(sc.get(ak))))
         if bdate := _col_s(row, t_cols, "birth_date"):
             entry["birth_date"] = bdate
         (uid_hits if by_uid else name_hits).append(entry)
@@ -432,11 +444,13 @@ def build_cbanet_person_dossier(
 
 def _force_fan_pulse_item(raw: Mapping[str, Any]) -> Dict[str, Any]:
     item = copy.deepcopy(dict(raw))
-    item["epistemic_status"], item["evidence_grade"] = FAN_PULSE_EPISTEMIC_STATUS, FAN_PULSE_EVIDENCE_GRADE
+    item["epistemic_status"], item["evidence_grade"], item["visibility"] = FAN_PULSE_EPISTEMIC_STATUS, FAN_PULSE_EVIDENCE_GRADE, "public_safe"
     item.setdefault("schema", "cba-kb.fan-pulse.v1")
-    for dst, src in (("pulse_id", "record_id"), ("subject_name", "player_name"), ("observed_at", "published_at")):
-        if not item.get(dst) and item.get(src):
-            item[dst] = str(item[src])
+    for dst, srcs in (("pulse_id", ("record_id",)), ("subject_name", ("player_name", "entity_name")), ("observed_at", ("captured_at", "published_at")), ("club", ("team_name",))):
+        if not item.get(dst) and (v := next((item.get(s) for s in srcs if item.get(s)), None)) is not None:
+            item[dst] = str(v)
+    if item.get("fan_rating") is None and (v := next((item[s] for s in ("rating_avg", "score") if item.get(s) is not None), None)) is not None:
+        item["fan_rating"] = v
     return item
 
 

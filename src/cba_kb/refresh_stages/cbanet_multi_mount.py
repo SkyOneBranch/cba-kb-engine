@@ -45,9 +45,10 @@ _RESTRICTED_VISIBILITIES = frozenset({
 })
 _FAN_PULSE_ALLOWED_KEYS = (
     "schema", "pulse_id", "record_id", "game_id", "person_uid",
-    "subject_name", "player_name", "organization_id", "club", "season",
-    "phase", "card_tag_zh", "summary_zh", "sentiment", "attitude",
-    "fan_rating", "score", "channel", "observed_at", "published_at", "locker_room_safe",
+    "subject_name", "player_name", "entity_name", "player_label_zh", "entity_type",
+    "organization_id", "club", "team_name", "season", "phase", "card_tag_zh", "summary_zh",
+    "sentiment", "attitude", "fan_rating", "rating_avg", "score", "channel",
+    "observed_at", "captured_at", "published_at", "locker_room_safe",
 )
 
 def _empty_subsystem_counts() -> Dict[str, int]:
@@ -268,8 +269,11 @@ def normalize_fan_pulse_row(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     out: Dict[str, Any] = {k: raw[k] for k in _FAN_PULSE_ALLOWED_KEYS if k in raw and raw[k] is not None}
     out.setdefault("schema", "cba-kb.fan-pulse.v1")
-    if not out.get("subject_name") and out.get("player_name"):
-        out["subject_name"] = out["player_name"]
+    for dst, srcs in (("subject_name", ("player_name", "entity_name")), ("observed_at", ("captured_at", "published_at")), ("club", ("team_name",))):
+        if not out.get(dst) and (v := next((out.get(s) for s in srcs if out.get(s)), None)) is not None:
+            out[dst] = v
+    if out.get("fan_rating") is None and (v := next((out[s] for s in ("rating_avg", "score") if out.get(s) is not None), None)) is not None:
+        out["fan_rating"] = v
     out.update({"epistemic_status": FAN_PULSE_EPISTEMIC_STATUS, "evidence_grade": FAN_PULSE_EVIDENCE_GRADE, "visibility": "public_safe"})
     return out
 
