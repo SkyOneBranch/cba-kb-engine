@@ -296,6 +296,10 @@ def check_unchanged_batch_short_circuit(
     cbanet_mount = probe_approved_cbanet_mount(instance_dir, cbanet_snapshot_dir=cbanet_snapshot_dir)
     if not cbanet_mount_matches_published(rec_doc, cbanet_mount, prev_output_dir=pdir_res, prev_mv_doc=mv_doc):
         return None
+    from .milestone_calibration_bridge import calibration_matches_published, probe_career_calibration_ledger
+    cal_probe = probe_career_calibration_ledger(instance_dir, history_snapshot_dir=history_snapshot_dir)
+    if not calibration_matches_published(rec_doc, cal_probe):
+        return None
 
     if counter_baselines or enforce_production_floors:
         inv_path = _safe_regular_file_inside(pdir_res / "semantic_invariant_report.json", pdir_res)
@@ -342,6 +346,8 @@ def check_unchanged_batch_short_circuit(
         "cbanet_subsystem_match_counts": dict(cbanet_mount.get("cbanet_subsystem_match_counts") or {}),
         "cbanet_cross_person_trajectory_count": int(cbanet_mount.get("cbanet_cross_person_trajectory_count") or 0),
         "fan_pulse_count": int(rec_doc.get("fan_pulse_count") or 0),
+        "career_calibration_ledger_sha256": cal_probe.get("sha256"),
+        "career_calibration_entry_count": int(cal_probe.get("entry_count") or 0),
         "refresh_kind": "noop_same_batch_short_circuit",
         "noop_business_short_circuit": True,
         "reused_generation_id": reused_gen_id,

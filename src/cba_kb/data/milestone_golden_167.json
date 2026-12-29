@@ -1,0 +1,7371 @@
+{
+  "schema": "cba-kb.milestone-golden-dataset.v1",
+  "version": "2.9.7",
+  "total_cases": 167,
+  "posters_covered": 30,
+  "poster_text_typo_count": 2,
+  "cases": [
+    {
+      "case_id": "M167-001",
+      "poster_id": "POSTER-01",
+      "poster_date": "2025-12-14",
+      "match_label": "常规赛第16轮·广东vs新疆",
+      "person_uid": "PERS-G167-001",
+      "provider_player_id": "20001",
+      "player_name": "徐杰#001",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8500,
+      "expected_official_total": 8500,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8515,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8500,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8500,
+          "PERS-G167-001",
+          "徐杰#001",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-002",
+      "poster_id": "POSTER-02",
+      "poster_date": "2025-12-16",
+      "match_label": "常规赛第17轮·辽宁vs北京",
+      "person_uid": "PERS-G167-002",
+      "provider_player_id": "20002",
+      "player_name": "胡明轩#002",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3613,
+      "expected_official_total": 3613,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3646,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3616,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3613,
+          "PERS-G167-002",
+          "胡明轩#002",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-003",
+      "poster_id": "POSTER-03",
+      "poster_date": "2025-12-18",
+      "match_label": "常规赛第18轮·广厦vs浙江",
+      "person_uid": "PERS-G167-003",
+      "provider_player_id": "20003",
+      "player_name": "赵继伟#003",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1526,
+      "expected_official_total": 1528,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          1562,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1532,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1528,
+          "PERS-G167-003",
+          "赵继伟#003",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-004",
+      "poster_id": "POSTER-04",
+      "poster_date": "2025-12-20",
+      "match_label": "常规赛第19轮·深圳vs上海",
+      "person_uid": "PERS-G167-004",
+      "provider_player_id": "20004",
+      "player_name": "韩德君#004",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 719,
+      "expected_official_total": 719,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          754,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          724,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          719,
+          "PERS-G167-004",
+          "韩德君#004",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-005",
+      "poster_id": "POSTER-05",
+      "poster_date": "2025-12-22",
+      "match_label": "常规赛第20轮·山西vs青岛",
+      "person_uid": "PERS-G167-005",
+      "provider_player_id": "20005",
+      "player_name": "孙铭徽#005",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 672,
+      "expected_official_total": 672,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          708,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          678,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          672,
+          "PERS-G167-005",
+          "孙铭徽#005",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-006",
+      "poster_id": "POSTER-06",
+      "poster_date": "2025-12-24",
+      "match_label": "常规赛第21轮·山东vs北控",
+      "person_uid": "PERS-G167-006",
+      "provider_player_id": "20006",
+      "player_name": "胡金秋#006",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 475,
+      "expected_official_total": 475,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 1,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 1,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          476,
+          "PERS-HIST-98001",
+          "更高名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          475,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          475,
+          "PERS-G167-006",
+          "胡金秋#006",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-007",
+      "poster_id": "POSTER-07",
+      "poster_date": "2025-12-26",
+      "match_label": "常规赛第22轮·广州vs南京",
+      "person_uid": "PERS-G167-007",
+      "provider_player_id": "20007",
+      "player_name": "吴前#007",
+      "organization_id": "ORG-CBA-ZHEJIANG",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 498,
+      "expected_official_total": 498,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          536,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          506,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          498,
+          "PERS-G167-007",
+          "吴前#007",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-008",
+      "poster_id": "POSTER-08",
+      "poster_date": "2025-12-28",
+      "match_label": "常规赛第23轮·吉林vs天津",
+      "person_uid": "PERS-G167-008",
+      "provider_player_id": "20008",
+      "player_name": "阿不都沙拉木#008",
+      "organization_id": "ORG-CBA-XINJIANG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8591,
+      "expected_official_total": 8591,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8630,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8600,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8591,
+          "PERS-G167-008",
+          "阿不都沙拉木#008",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-009",
+      "poster_id": "POSTER-09",
+      "poster_date": "2025-12-30",
+      "match_label": "常规赛第24轮·福建vs四川",
+      "person_uid": "PERS-G167-009",
+      "provider_player_id": "20009",
+      "player_name": "周鹏#009",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3704,
+      "expected_official_total": 3704,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3744,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3714,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3704,
+          "PERS-G167-009",
+          "周鹏#009",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-010",
+      "poster_id": "POSTER-10",
+      "poster_date": "2026-01-02",
+      "match_label": "常规赛第25轮·宁波vs江苏",
+      "person_uid": "PERS-G167-010",
+      "provider_player_id": "20010",
+      "player_name": "贺希宁#010",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1617,
+      "expected_official_total": 1617,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1649,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1619,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1617,
+          "PERS-G167-010",
+          "贺希宁#010",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-011",
+      "poster_id": "POSTER-11",
+      "poster_date": "2026-01-05",
+      "match_label": "常规赛第26轮·广东vs辽宁",
+      "person_uid": "PERS-G167-011",
+      "provider_player_id": "20011",
+      "player_name": "方硕#011",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 810,
+      "expected_official_total": 810,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          843,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          813,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          810,
+          "PERS-G167-011",
+          "方硕#011",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-012",
+      "poster_id": "POSTER-12",
+      "poster_date": "2026-01-08",
+      "match_label": "常规赛第27轮·北京vs新疆",
+      "person_uid": "PERS-G167-012",
+      "provider_player_id": "20012",
+      "player_name": "翟晓川#012",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 763,
+      "expected_official_total": 764,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          779,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          764,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          764,
+          "PERS-G167-012",
+          "翟晓川#012",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-013",
+      "poster_id": "POSTER-13",
+      "poster_date": "2026-01-11",
+      "match_label": "常规赛第28轮·上海vs广厦",
+      "person_uid": "PERS-G167-013",
+      "provider_player_id": "20013",
+      "player_name": "王哲林#013",
+      "organization_id": "ORG-CBA-SHANGHAI",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 566,
+      "expected_official_total": 566,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          601,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          571,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          566,
+          "PERS-G167-013",
+          "王哲林#013",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-014",
+      "poster_id": "POSTER-14",
+      "poster_date": "2026-01-14",
+      "match_label": "常规赛第29轮·浙江vs深圳",
+      "person_uid": "PERS-G167-014",
+      "provider_player_id": "20014",
+      "player_name": "原帅#014",
+      "organization_id": "ORG-CBA-SHANXI",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 589,
+      "expected_official_total": 589,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          625,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          595,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          589,
+          "PERS-G167-014",
+          "原帅#014",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-015",
+      "poster_id": "POSTER-15",
+      "poster_date": "2026-01-17",
+      "match_label": "常规赛第30轮·青岛vs山东",
+      "person_uid": "PERS-G167-015",
+      "provider_player_id": "20015",
+      "player_name": "高诗岩#015",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8682,
+      "expected_official_total": 8682,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8719,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8689,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8682,
+          "PERS-G167-015",
+          "高诗岩#015",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-016",
+      "poster_id": "POSTER-16",
+      "poster_date": "2026-01-20",
+      "match_label": "常规赛第31轮·北控vs山西",
+      "person_uid": "PERS-G167-016",
+      "provider_player_id": "20016",
+      "player_name": "陶汉林#016",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3795,
+      "expected_official_total": 3795,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3833,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3803,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3795,
+          "PERS-G167-016",
+          "陶汉林#016",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-017",
+      "poster_id": "POSTER-17",
+      "poster_date": "2026-01-23",
+      "match_label": "常规赛第32轮·南京vs吉林",
+      "person_uid": "PERS-G167-017",
+      "provider_player_id": "20017",
+      "player_name": "张帆#017",
+      "organization_id": "ORG-CBA-BEIKONG",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1708,
+      "expected_official_total": 1708,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1747,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1717,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1708,
+          "PERS-G167-017",
+          "张帆#017",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-018",
+      "poster_id": "POSTER-18",
+      "poster_date": "2026-01-26",
+      "match_label": "常规赛第33轮·天津vs广州",
+      "person_uid": "PERS-G167-018",
+      "provider_player_id": "20018",
+      "player_name": "姜伟泽#018",
+      "organization_id": "ORG-CBA-JILIN",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 901,
+      "expected_official_total": 901,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          941,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          911,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          901,
+          "PERS-G167-018",
+          "姜伟泽#018",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-019",
+      "poster_id": "POSTER-19",
+      "poster_date": "2026-03-10",
+      "match_label": "常规赛第38轮·广东vs北京",
+      "person_uid": "PERS-G167-019",
+      "provider_player_id": "20019",
+      "player_name": "林庭谦#019",
+      "organization_id": "ORG-CBA-TIANJIN",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 854,
+      "expected_official_total": 854,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          886,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          856,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          854,
+          "PERS-G167-019",
+          "林庭谦#019",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-020",
+      "poster_id": "POSTER-20",
+      "poster_date": "2026-03-15",
+      "match_label": "常规赛第40轮·辽宁vs新疆",
+      "person_uid": "PERS-G167-020",
+      "provider_player_id": "20020",
+      "player_name": "陈林坚#020",
+      "organization_id": "ORG-CBA-FUJIAN",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 657,
+      "expected_official_total": 657,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          690,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          660,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          657,
+          "PERS-G167-020",
+          "陈林坚#020",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-021",
+      "poster_id": "POSTER-21",
+      "poster_date": "2026-03-20",
+      "match_label": "常规赛第42轮·广厦vs上海",
+      "person_uid": "PERS-G167-021",
+      "provider_player_id": "20021",
+      "player_name": "徐杰#021",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 680,
+      "expected_official_total": 682,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          716,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          686,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          682,
+          "PERS-G167-021",
+          "徐杰#021",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-022",
+      "poster_id": "POSTER-22",
+      "poster_date": "2026-04-06",
+      "match_label": "季后赛12进8·深圳vs青岛",
+      "person_uid": "PERS-G167-022",
+      "provider_player_id": "20022",
+      "player_name": "胡明轩#022",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8773,
+      "expected_official_total": 8773,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8808,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8778,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8773,
+          "PERS-G167-022",
+          "胡明轩#022",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-023",
+      "poster_id": "POSTER-23",
+      "poster_date": "2026-04-12",
+      "match_label": "季后赛1/4决赛·广东vs广厦",
+      "person_uid": "PERS-G167-023",
+      "provider_player_id": "20023",
+      "player_name": "赵继伟#023",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3886,
+      "expected_official_total": 3886,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 1,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 1,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3887,
+          "PERS-HIST-98001",
+          "更高名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3886,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3886,
+          "PERS-G167-023",
+          "赵继伟#023",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-024",
+      "poster_id": "POSTER-24",
+      "poster_date": "2026-04-18",
+      "match_label": "季后赛1/4决赛·辽宁vs北京",
+      "person_uid": "PERS-G167-024",
+      "provider_player_id": "20024",
+      "player_name": "韩德君#024",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1799,
+      "expected_official_total": 1799,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1836,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1806,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1799,
+          "PERS-G167-024",
+          "韩德君#024",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-025",
+      "poster_id": "POSTER-25",
+      "poster_date": "2026-04-26",
+      "match_label": "季后赛半决赛·新疆vs浙江",
+      "person_uid": "PERS-G167-025",
+      "provider_player_id": "20025",
+      "player_name": "孙铭徽#025",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 992,
+      "expected_official_total": 992,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1030,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1000,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          992,
+          "PERS-G167-025",
+          "孙铭徽#025",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-026",
+      "poster_id": "POSTER-26",
+      "poster_date": "2026-05-08",
+      "match_label": "总决赛G1·辽宁vs新疆",
+      "person_uid": "PERS-G167-026",
+      "provider_player_id": "20026",
+      "player_name": "胡金秋#026",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 945,
+      "expected_official_total": 945,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          984,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          954,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          945,
+          "PERS-G167-026",
+          "胡金秋#026",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-027",
+      "poster_id": "POSTER-27",
+      "poster_date": "2026-11-05",
+      "match_label": "2026-27揭幕战·广东vs深圳",
+      "person_uid": "PERS-G167-027",
+      "provider_player_id": "20027",
+      "player_name": "吴前#027",
+      "organization_id": "ORG-CBA-ZHEJIANG",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 748,
+      "expected_official_total": 748,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          788,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          758,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          748,
+          "PERS-G167-027",
+          "吴前#027",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-028",
+      "poster_id": "POSTER-28",
+      "poster_date": "2026-11-18",
+      "match_label": "2026-27第6轮·辽宁vs广厦",
+      "person_uid": "PERS-G167-028",
+      "provider_player_id": "20028",
+      "player_name": "阿不都沙拉木#028",
+      "organization_id": "ORG-CBA-XINJIANG",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 771,
+      "expected_official_total": 771,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          803,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          773,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          771,
+          "PERS-G167-028",
+          "阿不都沙拉木#028",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-029",
+      "poster_id": "POSTER-29",
+      "poster_date": "2026-12-06",
+      "match_label": "2026-27第14轮·北京vs上海",
+      "person_uid": "PERS-G167-029",
+      "provider_player_id": "20029",
+      "player_name": "周鹏#029",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8864,
+      "expected_official_total": 8864,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8897,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8867,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8864,
+          "PERS-G167-029",
+          "周鹏#029",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-030",
+      "poster_id": "POSTER-30",
+      "poster_date": "2026-12-26",
+      "match_label": "2026-27第22轮·新疆vs广东",
+      "person_uid": "PERS-G167-030",
+      "provider_player_id": "20030",
+      "player_name": "贺希宁#030",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3977,
+      "expected_official_total": 3976,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          4010,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3980,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3976,
+          "PERS-G167-030",
+          "贺希宁#030",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-031",
+      "poster_id": "POSTER-01",
+      "poster_date": "2025-12-14",
+      "match_label": "常规赛第16轮·广东vs新疆",
+      "person_uid": "PERS-G167-031",
+      "provider_player_id": "20031",
+      "player_name": "方硕#031",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1890,
+      "expected_official_total": 1890,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1925,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1895,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1890,
+          "PERS-G167-031",
+          "方硕#031",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-032",
+      "poster_id": "POSTER-02",
+      "poster_date": "2025-12-16",
+      "match_label": "常规赛第17轮·辽宁vs北京",
+      "person_uid": "PERS-G167-032",
+      "provider_player_id": "20032",
+      "player_name": "翟晓川#032",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 683,
+      "expected_official_total": 683,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          719,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          689,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          683,
+          "PERS-G167-032",
+          "翟晓川#032",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-033",
+      "poster_id": "POSTER-03",
+      "poster_date": "2025-12-18",
+      "match_label": "常规赛第18轮·广厦vs浙江",
+      "person_uid": "PERS-G167-033",
+      "provider_player_id": "20033",
+      "player_name": "王哲林#033",
+      "organization_id": "ORG-CBA-SHANGHAI",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 636,
+      "expected_official_total": 636,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          673,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          643,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          636,
+          "PERS-G167-033",
+          "王哲林#033",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-034",
+      "poster_id": "POSTER-04",
+      "poster_date": "2025-12-20",
+      "match_label": "常规赛第19轮·深圳vs上海",
+      "person_uid": "PERS-G167-034",
+      "provider_player_id": "20034",
+      "player_name": "原帅#034",
+      "organization_id": "ORG-CBA-SHANXI",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 439,
+      "expected_official_total": 439,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          454,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          439,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          439,
+          "PERS-G167-034",
+          "原帅#034",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-035",
+      "poster_id": "POSTER-05",
+      "poster_date": "2025-12-22",
+      "match_label": "常规赛第20轮·山西vs青岛",
+      "person_uid": "PERS-G167-035",
+      "provider_player_id": "20035",
+      "player_name": "高诗岩#035",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 462,
+      "expected_official_total": 462,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          501,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          471,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          462,
+          "PERS-G167-035",
+          "高诗岩#035",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-036",
+      "poster_id": "POSTER-06",
+      "poster_date": "2025-12-24",
+      "match_label": "常规赛第21轮·山东vs北控",
+      "person_uid": "PERS-G167-036",
+      "provider_player_id": "20036",
+      "player_name": "陶汉林#036",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8555,
+      "expected_official_total": 8555,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8595,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8565,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8555,
+          "PERS-G167-036",
+          "陶汉林#036",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-037",
+      "poster_id": "POSTER-07",
+      "poster_date": "2025-12-26",
+      "match_label": "常规赛第22轮·广州vs南京",
+      "person_uid": "PERS-G167-037",
+      "provider_player_id": "20037",
+      "player_name": "张帆#037",
+      "organization_id": "ORG-CBA-BEIKONG",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3668,
+      "expected_official_total": 3668,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3700,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3670,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3668,
+          "PERS-G167-037",
+          "张帆#037",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-038",
+      "poster_id": "POSTER-08",
+      "poster_date": "2025-12-28",
+      "match_label": "常规赛第23轮·吉林vs天津",
+      "person_uid": "PERS-G167-038",
+      "provider_player_id": "20038",
+      "player_name": "姜伟泽#038",
+      "organization_id": "ORG-CBA-JILIN",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1581,
+      "expected_official_total": 1581,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1614,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1584,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1581,
+          "PERS-G167-038",
+          "姜伟泽#038",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-039",
+      "poster_id": "POSTER-09",
+      "poster_date": "2025-12-30",
+      "match_label": "常规赛第24轮·福建vs四川",
+      "person_uid": "PERS-G167-039",
+      "provider_player_id": "20039",
+      "player_name": "林庭谦#039",
+      "organization_id": "ORG-CBA-TIANJIN",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 774,
+      "expected_official_total": 776,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          810,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          780,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          776,
+          "PERS-G167-039",
+          "林庭谦#039",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-040",
+      "poster_id": "POSTER-10",
+      "poster_date": "2026-01-02",
+      "match_label": "常规赛第25轮·宁波vs江苏",
+      "person_uid": "PERS-G167-040",
+      "provider_player_id": "20040",
+      "player_name": "陈林坚#040",
+      "organization_id": "ORG-CBA-FUJIAN",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 727,
+      "expected_official_total": 727,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 1,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 1,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          728,
+          "PERS-HIST-98001",
+          "更高名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          727,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          727,
+          "PERS-G167-040",
+          "陈林坚#040",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-041",
+      "poster_id": "POSTER-11",
+      "poster_date": "2026-01-05",
+      "match_label": "常规赛第26轮·广东vs辽宁",
+      "person_uid": "PERS-G167-041",
+      "provider_player_id": "20041",
+      "player_name": "徐杰#041",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 530,
+      "expected_official_total": 530,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          566,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          536,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          530,
+          "PERS-G167-041",
+          "徐杰#041",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-042",
+      "poster_id": "POSTER-12",
+      "poster_date": "2026-01-08",
+      "match_label": "常规赛第27轮·北京vs新疆",
+      "person_uid": "PERS-G167-042",
+      "provider_player_id": "20042",
+      "player_name": "胡明轩#042",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 553,
+      "expected_official_total": 553,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          590,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          560,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          553,
+          "PERS-G167-042",
+          "胡明轩#042",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-043",
+      "poster_id": "POSTER-13",
+      "poster_date": "2026-01-11",
+      "match_label": "常规赛第28轮·上海vs广厦",
+      "person_uid": "PERS-G167-043",
+      "provider_player_id": "20043",
+      "player_name": "赵继伟#043",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8646,
+      "expected_official_total": 8646,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8684,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8654,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8646,
+          "PERS-G167-043",
+          "赵继伟#043",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-044",
+      "poster_id": "POSTER-14",
+      "poster_date": "2026-01-14",
+      "match_label": "常规赛第29轮·浙江vs深圳",
+      "person_uid": "PERS-G167-044",
+      "provider_player_id": "20044",
+      "player_name": "韩德君#044",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3759,
+      "expected_official_total": 3759,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3798,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3768,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3759,
+          "PERS-G167-044",
+          "韩德君#044",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-045",
+      "poster_id": "POSTER-15",
+      "poster_date": "2026-01-17",
+      "match_label": "常规赛第30轮·青岛vs山东",
+      "person_uid": "PERS-G167-045",
+      "provider_player_id": "20045",
+      "player_name": "孙铭徽#045",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1672,
+      "expected_official_total": 1672,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1687,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1672,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1672,
+          "PERS-G167-045",
+          "孙铭徽#045",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-046",
+      "poster_id": "POSTER-16",
+      "poster_date": "2026-01-20",
+      "match_label": "常规赛第31轮·北控vs山西",
+      "person_uid": "PERS-G167-046",
+      "provider_player_id": "20046",
+      "player_name": "胡金秋#046",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 865,
+      "expected_official_total": 865,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          897,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          867,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          865,
+          "PERS-G167-046",
+          "胡金秋#046",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-047",
+      "poster_id": "POSTER-17",
+      "poster_date": "2026-01-23",
+      "match_label": "常规赛第32轮·南京vs吉林",
+      "person_uid": "PERS-G167-047",
+      "provider_player_id": "20047",
+      "player_name": "吴前#047",
+      "organization_id": "ORG-CBA-ZHEJIANG",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 818,
+      "expected_official_total": 818,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          851,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          821,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          818,
+          "PERS-G167-047",
+          "吴前#047",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-048",
+      "poster_id": "POSTER-18",
+      "poster_date": "2026-01-26",
+      "match_label": "常规赛第33轮·天津vs广州",
+      "person_uid": "PERS-G167-048",
+      "provider_player_id": "20048",
+      "player_name": "阿不都沙拉木#048",
+      "organization_id": "ORG-CBA-XINJIANG",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 621,
+      "expected_official_total": 620,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          654,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          624,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          620,
+          "PERS-G167-048",
+          "阿不都沙拉木#048",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-049",
+      "poster_id": "POSTER-19",
+      "poster_date": "2026-03-10",
+      "match_label": "常规赛第38轮·广东vs北京",
+      "person_uid": "PERS-G167-049",
+      "provider_player_id": "20049",
+      "player_name": "周鹏#049",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 644,
+      "expected_official_total": 644,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          679,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          649,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          644,
+          "PERS-G167-049",
+          "周鹏#049",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-050",
+      "poster_id": "POSTER-20",
+      "poster_date": "2026-03-15",
+      "match_label": "常规赛第40轮·辽宁vs新疆",
+      "person_uid": "PERS-G167-050",
+      "provider_player_id": "20050",
+      "player_name": "贺希宁#050",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8737,
+      "expected_official_total": 8737,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8773,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8743,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8737,
+          "PERS-G167-050",
+          "贺希宁#050",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-051",
+      "poster_id": "POSTER-21",
+      "poster_date": "2026-03-20",
+      "match_label": "常规赛第42轮·广厦vs上海",
+      "person_uid": "PERS-G167-051",
+      "provider_player_id": "20051",
+      "player_name": "方硕#051",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3850,
+      "expected_official_total": 3850,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3887,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3857,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3850,
+          "PERS-G167-051",
+          "方硕#051",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-052",
+      "poster_id": "POSTER-22",
+      "poster_date": "2026-04-06",
+      "match_label": "季后赛12进8·深圳vs青岛",
+      "person_uid": "PERS-G167-052",
+      "provider_player_id": "20052",
+      "player_name": "翟晓川#052",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1763,
+      "expected_official_total": 1763,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1801,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1771,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1763,
+          "PERS-G167-052",
+          "翟晓川#052",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-053",
+      "poster_id": "POSTER-23",
+      "poster_date": "2026-04-12",
+      "match_label": "季后赛1/4决赛·广东vs广厦",
+      "person_uid": "PERS-G167-053",
+      "provider_player_id": "20053",
+      "player_name": "王哲林#053",
+      "organization_id": "ORG-CBA-SHANGHAI",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 956,
+      "expected_official_total": 956,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          995,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          965,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          956,
+          "PERS-G167-053",
+          "王哲林#053",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-054",
+      "poster_id": "POSTER-24",
+      "poster_date": "2026-04-18",
+      "match_label": "季后赛1/4决赛·辽宁vs北京",
+      "person_uid": "PERS-G167-054",
+      "provider_player_id": "20054",
+      "player_name": "原帅#054",
+      "organization_id": "ORG-CBA-SHANXI",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 909,
+      "expected_official_total": 909,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          949,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          919,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          909,
+          "PERS-G167-054",
+          "原帅#054",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-055",
+      "poster_id": "POSTER-25",
+      "poster_date": "2026-04-26",
+      "match_label": "季后赛半决赛·新疆vs浙江",
+      "person_uid": "PERS-G167-055",
+      "provider_player_id": "20055",
+      "player_name": "高诗岩#055",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 712,
+      "expected_official_total": 712,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          744,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          714,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          712,
+          "PERS-G167-055",
+          "高诗岩#055",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-056",
+      "poster_id": "POSTER-26",
+      "poster_date": "2026-05-08",
+      "match_label": "总决赛G1·辽宁vs新疆",
+      "person_uid": "PERS-G167-056",
+      "provider_player_id": "20056",
+      "player_name": "陶汉林#056",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 735,
+      "expected_official_total": 735,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          750,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          735,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          735,
+          "PERS-G167-056",
+          "陶汉林#056",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-057",
+      "poster_id": "POSTER-27",
+      "poster_date": "2026-11-05",
+      "match_label": "2026-27揭幕战·广东vs深圳",
+      "person_uid": "PERS-G167-057",
+      "provider_player_id": "20057",
+      "player_name": "张帆#057",
+      "organization_id": "ORG-CBA-BEIKONG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8828,
+      "expected_official_total": 8830,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 1,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 1,
+      "poster_claimed_gap": 1,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          8831,
+          "PERS-HIST-98001",
+          "更高名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8830,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8830,
+          "PERS-G167-057",
+          "张帆#057",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-058",
+      "poster_id": "POSTER-28",
+      "poster_date": "2026-11-18",
+      "match_label": "2026-27第6轮·辽宁vs广厦",
+      "person_uid": "PERS-G167-058",
+      "provider_player_id": "20058",
+      "player_name": "姜伟泽#058",
+      "organization_id": "ORG-CBA-JILIN",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3941,
+      "expected_official_total": 3941,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3976,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3946,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3941,
+          "PERS-G167-058",
+          "姜伟泽#058",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-059",
+      "poster_id": "POSTER-29",
+      "poster_date": "2026-12-06",
+      "match_label": "2026-27第14轮·北京vs上海",
+      "person_uid": "PERS-G167-059",
+      "provider_player_id": "20059",
+      "player_name": "林庭谦#059",
+      "organization_id": "ORG-CBA-TIANJIN",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1854,
+      "expected_official_total": 1854,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1890,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1860,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1854,
+          "PERS-G167-059",
+          "林庭谦#059",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-060",
+      "poster_id": "POSTER-30",
+      "poster_date": "2026-12-26",
+      "match_label": "2026-27第22轮·新疆vs广东",
+      "person_uid": "PERS-G167-060",
+      "provider_player_id": "20060",
+      "player_name": "陈林坚#060",
+      "organization_id": "ORG-CBA-FUJIAN",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1047,
+      "expected_official_total": 1047,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1084,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1054,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1047,
+          "PERS-G167-060",
+          "陈林坚#060",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-061",
+      "poster_id": "POSTER-01",
+      "poster_date": "2025-12-14",
+      "match_label": "常规赛第16轮·广东vs新疆",
+      "person_uid": "PERS-G167-061",
+      "provider_player_id": "20061",
+      "player_name": "徐杰#061",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1000,
+      "expected_official_total": 1000,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1038,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1008,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1000,
+          "PERS-G167-061",
+          "徐杰#061",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-062",
+      "poster_id": "POSTER-02",
+      "poster_date": "2025-12-16",
+      "match_label": "常规赛第17轮·辽宁vs北京",
+      "person_uid": "PERS-G167-062",
+      "provider_player_id": "20062",
+      "player_name": "胡明轩#062",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 803,
+      "expected_official_total": 803,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          842,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          812,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          803,
+          "PERS-G167-062",
+          "胡明轩#062",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-063",
+      "poster_id": "POSTER-03",
+      "poster_date": "2025-12-18",
+      "match_label": "常规赛第18轮·广厦vs浙江",
+      "person_uid": "PERS-G167-063",
+      "provider_player_id": "20063",
+      "player_name": "赵继伟#063",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 426,
+      "expected_official_total": 426,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          466,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          436,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          426,
+          "PERS-G167-063",
+          "赵继伟#063",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-064",
+      "poster_id": "POSTER-04",
+      "poster_date": "2025-12-20",
+      "match_label": "常规赛第19轮·深圳vs上海",
+      "person_uid": "PERS-G167-064",
+      "provider_player_id": "20064",
+      "player_name": "韩德君#064",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8519,
+      "expected_official_total": 8519,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8551,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8521,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8519,
+          "PERS-G167-064",
+          "韩德君#064",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-065",
+      "poster_id": "POSTER-05",
+      "poster_date": "2025-12-22",
+      "match_label": "常规赛第20轮·山西vs青岛",
+      "person_uid": "PERS-G167-065",
+      "provider_player_id": "20065",
+      "player_name": "孙铭徽#065",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3632,
+      "expected_official_total": 3632,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3665,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3635,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3632,
+          "PERS-G167-065",
+          "孙铭徽#065",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-066",
+      "poster_id": "POSTER-06",
+      "poster_date": "2025-12-24",
+      "match_label": "常规赛第21轮·山东vs北控",
+      "person_uid": "PERS-G167-066",
+      "provider_player_id": "20066",
+      "player_name": "胡金秋#066",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1545,
+      "expected_official_total": 1546,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          1580,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1550,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1546,
+          "PERS-G167-066",
+          "胡金秋#066",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-067",
+      "poster_id": "POSTER-07",
+      "poster_date": "2025-12-26",
+      "match_label": "常规赛第22轮·广州vs南京",
+      "person_uid": "PERS-G167-067",
+      "provider_player_id": "20067",
+      "player_name": "吴前#067",
+      "organization_id": "ORG-CBA-ZHEJIANG",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 738,
+      "expected_official_total": 738,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          753,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          738,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          738,
+          "PERS-G167-067",
+          "吴前#067",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-068",
+      "poster_id": "POSTER-08",
+      "poster_date": "2025-12-28",
+      "match_label": "常规赛第23轮·吉林vs天津",
+      "person_uid": "PERS-G167-068",
+      "provider_player_id": "20068",
+      "player_name": "阿不都沙拉木#068",
+      "organization_id": "ORG-CBA-XINJIANG",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 691,
+      "expected_official_total": 691,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          727,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          697,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          691,
+          "PERS-G167-068",
+          "阿不都沙拉木#068",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-069",
+      "poster_id": "POSTER-09",
+      "poster_date": "2025-12-30",
+      "match_label": "常规赛第24轮·福建vs四川",
+      "person_uid": "PERS-G167-069",
+      "provider_player_id": "20069",
+      "player_name": "周鹏#069",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 494,
+      "expected_official_total": 494,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          531,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          501,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          494,
+          "PERS-G167-069",
+          "周鹏#069",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-070",
+      "poster_id": "POSTER-10",
+      "poster_date": "2026-01-02",
+      "match_label": "常规赛第25轮·宁波vs江苏",
+      "person_uid": "PERS-G167-070",
+      "provider_player_id": "20070",
+      "player_name": "贺希宁#070",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 517,
+      "expected_official_total": 517,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          555,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          525,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          517,
+          "PERS-G167-070",
+          "贺希宁#070",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-071",
+      "poster_id": "POSTER-11",
+      "poster_date": "2026-01-05",
+      "match_label": "常规赛第26轮·广东vs辽宁",
+      "person_uid": "PERS-G167-071",
+      "provider_player_id": "20071",
+      "player_name": "方硕#071",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8610,
+      "expected_official_total": 8610,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8649,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8619,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8610,
+          "PERS-G167-071",
+          "方硕#071",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-072",
+      "poster_id": "POSTER-12",
+      "poster_date": "2026-01-08",
+      "match_label": "常规赛第27轮·北京vs新疆",
+      "person_uid": "PERS-G167-072",
+      "provider_player_id": "20072",
+      "player_name": "翟晓川#072",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3723,
+      "expected_official_total": 3723,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3763,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3733,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3723,
+          "PERS-G167-072",
+          "翟晓川#072",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-073",
+      "poster_id": "POSTER-13",
+      "poster_date": "2026-01-11",
+      "match_label": "常规赛第28轮·上海vs广厦",
+      "person_uid": "PERS-G167-073",
+      "provider_player_id": "20073",
+      "player_name": "王哲林#073",
+      "organization_id": "ORG-CBA-SHANGHAI",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1636,
+      "expected_official_total": 1636,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1668,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1638,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1636,
+          "PERS-G167-073",
+          "王哲林#073",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-074",
+      "poster_id": "POSTER-14",
+      "poster_date": "2026-01-14",
+      "match_label": "常规赛第29轮·浙江vs深圳",
+      "person_uid": "PERS-G167-074",
+      "provider_player_id": "20074",
+      "player_name": "原帅#074",
+      "organization_id": "ORG-CBA-SHANXI",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 829,
+      "expected_official_total": 829,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 1,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 1,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          830,
+          "PERS-HIST-98001",
+          "更高名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          829,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          829,
+          "PERS-G167-074",
+          "原帅#074",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-075",
+      "poster_id": "POSTER-15",
+      "poster_date": "2026-01-17",
+      "match_label": "常规赛第30轮·青岛vs山东",
+      "person_uid": "PERS-G167-075",
+      "provider_player_id": "20075",
+      "player_name": "高诗岩#075",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 782,
+      "expected_official_total": 784,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          818,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          788,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          784,
+          "PERS-G167-075",
+          "高诗岩#075",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-076",
+      "poster_id": "POSTER-16",
+      "poster_date": "2026-01-20",
+      "match_label": "常规赛第31轮·北控vs山西",
+      "person_uid": "PERS-G167-076",
+      "provider_player_id": "20076",
+      "player_name": "陶汉林#076",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 585,
+      "expected_official_total": 585,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          620,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          590,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          585,
+          "PERS-G167-076",
+          "陶汉林#076",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-077",
+      "poster_id": "POSTER-17",
+      "poster_date": "2026-01-23",
+      "match_label": "常规赛第32轮·南京vs吉林",
+      "person_uid": "PERS-G167-077",
+      "provider_player_id": "20077",
+      "player_name": "张帆#077",
+      "organization_id": "ORG-CBA-BEIKONG",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 608,
+      "expected_official_total": 608,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          644,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          614,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          608,
+          "PERS-G167-077",
+          "张帆#077",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-078",
+      "poster_id": "POSTER-18",
+      "poster_date": "2026-01-26",
+      "match_label": "常规赛第33轮·天津vs广州",
+      "person_uid": "PERS-G167-078",
+      "provider_player_id": "20078",
+      "player_name": "姜伟泽#078",
+      "organization_id": "ORG-CBA-JILIN",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8701,
+      "expected_official_total": 8701,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8716,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8701,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8701,
+          "PERS-G167-078",
+          "姜伟泽#078",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-079",
+      "poster_id": "POSTER-19",
+      "poster_date": "2026-03-10",
+      "match_label": "常规赛第38轮·广东vs北京",
+      "person_uid": "PERS-G167-079",
+      "provider_player_id": "20079",
+      "player_name": "林庭谦#079",
+      "organization_id": "ORG-CBA-TIANJIN",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3814,
+      "expected_official_total": 3814,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3852,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3822,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3814,
+          "PERS-G167-079",
+          "林庭谦#079",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-080",
+      "poster_id": "POSTER-20",
+      "poster_date": "2026-03-15",
+      "match_label": "常规赛第40轮·辽宁vs新疆",
+      "person_uid": "PERS-G167-080",
+      "provider_player_id": "20080",
+      "player_name": "陈林坚#080",
+      "organization_id": "ORG-CBA-FUJIAN",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1727,
+      "expected_official_total": 1727,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1766,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1736,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1727,
+          "PERS-G167-080",
+          "陈林坚#080",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-081",
+      "poster_id": "POSTER-21",
+      "poster_date": "2026-03-20",
+      "match_label": "常规赛第42轮·广厦vs上海",
+      "person_uid": "PERS-G167-081",
+      "provider_player_id": "20081",
+      "player_name": "徐杰#081",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 920,
+      "expected_official_total": 920,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          960,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          930,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          920,
+          "PERS-G167-081",
+          "徐杰#081",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-082",
+      "poster_id": "POSTER-22",
+      "poster_date": "2026-04-06",
+      "match_label": "季后赛12进8·深圳vs青岛",
+      "person_uid": "PERS-G167-082",
+      "provider_player_id": "20082",
+      "player_name": "胡明轩#082",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 873,
+      "expected_official_total": 873,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          905,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          875,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          873,
+          "PERS-G167-082",
+          "胡明轩#082",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-083",
+      "poster_id": "POSTER-23",
+      "poster_date": "2026-04-12",
+      "match_label": "季后赛1/4决赛·广东vs广厦",
+      "person_uid": "PERS-G167-083",
+      "provider_player_id": "20083",
+      "player_name": "赵继伟#083",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 676,
+      "expected_official_total": 676,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          709,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          679,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          676,
+          "PERS-G167-083",
+          "赵继伟#083",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-084",
+      "poster_id": "POSTER-24",
+      "poster_date": "2026-04-18",
+      "match_label": "季后赛1/4决赛·辽宁vs北京",
+      "person_uid": "PERS-G167-084",
+      "provider_player_id": "20084",
+      "player_name": "韩德君#084",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 699,
+      "expected_official_total": 698,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          732,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          702,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          698,
+          "PERS-G167-084",
+          "韩德君#084",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-085",
+      "poster_id": "POSTER-25",
+      "poster_date": "2026-04-26",
+      "match_label": "季后赛半决赛·新疆vs浙江",
+      "person_uid": "PERS-G167-085",
+      "provider_player_id": "20085",
+      "player_name": "孙铭徽#085",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8792,
+      "expected_official_total": 8792,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8827,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8797,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8792,
+          "PERS-G167-085",
+          "孙铭徽#085",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-086",
+      "poster_id": "POSTER-26",
+      "poster_date": "2026-05-08",
+      "match_label": "总决赛G1·辽宁vs新疆",
+      "person_uid": "PERS-G167-086",
+      "provider_player_id": "20086",
+      "player_name": "胡金秋#086",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3905,
+      "expected_official_total": 3905,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3941,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3911,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3905,
+          "PERS-G167-086",
+          "胡金秋#086",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-087",
+      "poster_id": "POSTER-27",
+      "poster_date": "2026-11-05",
+      "match_label": "2026-27揭幕战·广东vs深圳",
+      "person_uid": "PERS-G167-087",
+      "provider_player_id": "20087",
+      "player_name": "吴前#087",
+      "organization_id": "ORG-CBA-ZHEJIANG",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1818,
+      "expected_official_total": 1818,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1855,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1825,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1818,
+          "PERS-G167-087",
+          "吴前#087",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-088",
+      "poster_id": "POSTER-28",
+      "poster_date": "2026-11-18",
+      "match_label": "2026-27第6轮·辽宁vs广厦",
+      "person_uid": "PERS-G167-088",
+      "provider_player_id": "20088",
+      "player_name": "阿不都沙拉木#088",
+      "organization_id": "ORG-CBA-XINJIANG",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1011,
+      "expected_official_total": 1011,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1049,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1019,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1011,
+          "PERS-G167-088",
+          "阿不都沙拉木#088",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-089",
+      "poster_id": "POSTER-29",
+      "poster_date": "2026-12-06",
+      "match_label": "2026-27第14轮·北京vs上海",
+      "person_uid": "PERS-G167-089",
+      "provider_player_id": "20089",
+      "player_name": "周鹏#089",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 964,
+      "expected_official_total": 964,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          979,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          964,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          964,
+          "PERS-G167-089",
+          "周鹏#089",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-090",
+      "poster_id": "POSTER-30",
+      "poster_date": "2026-12-26",
+      "match_label": "2026-27第22轮·新疆vs广东",
+      "person_uid": "PERS-G167-090",
+      "provider_player_id": "20090",
+      "player_name": "贺希宁#090",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 767,
+      "expected_official_total": 767,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          807,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          777,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          767,
+          "PERS-G167-090",
+          "贺希宁#090",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-091",
+      "poster_id": "POSTER-01",
+      "poster_date": "2025-12-14",
+      "match_label": "常规赛第16轮·广东vs新疆",
+      "person_uid": "PERS-G167-091",
+      "provider_player_id": "20091",
+      "player_name": "方硕#091",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 790,
+      "expected_official_total": 790,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 1,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 1,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          791,
+          "PERS-HIST-98001",
+          "更高名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          790,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          790,
+          "PERS-G167-091",
+          "方硕#091",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-092",
+      "poster_id": "POSTER-02",
+      "poster_date": "2025-12-16",
+      "match_label": "常规赛第17轮·辽宁vs北京",
+      "person_uid": "PERS-G167-092",
+      "provider_player_id": "20092",
+      "player_name": "翟晓川#092",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8883,
+      "expected_official_total": 8883,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8916,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8886,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8883,
+          "PERS-G167-092",
+          "翟晓川#092",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-093",
+      "poster_id": "POSTER-03",
+      "poster_date": "2025-12-18",
+      "match_label": "常规赛第18轮·广厦vs浙江",
+      "person_uid": "PERS-G167-093",
+      "provider_player_id": "20093",
+      "player_name": "王哲林#093",
+      "organization_id": "ORG-CBA-SHANGHAI",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3996,
+      "expected_official_total": 3998,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          4032,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          4002,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3998,
+          "PERS-G167-093",
+          "王哲林#093",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-094",
+      "poster_id": "POSTER-04",
+      "poster_date": "2025-12-20",
+      "match_label": "常规赛第19轮·深圳vs上海",
+      "person_uid": "PERS-G167-094",
+      "provider_player_id": "20094",
+      "player_name": "原帅#094",
+      "organization_id": "ORG-CBA-SHANXI",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1509,
+      "expected_official_total": 1509,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1544,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1514,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1509,
+          "PERS-G167-094",
+          "原帅#094",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-095",
+      "poster_id": "POSTER-05",
+      "poster_date": "2025-12-22",
+      "match_label": "常规赛第20轮·山西vs青岛",
+      "person_uid": "PERS-G167-095",
+      "provider_player_id": "20095",
+      "player_name": "高诗岩#095",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 702,
+      "expected_official_total": 702,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          738,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          708,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          702,
+          "PERS-G167-095",
+          "高诗岩#095",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-096",
+      "poster_id": "POSTER-06",
+      "poster_date": "2025-12-24",
+      "match_label": "常规赛第21轮·山东vs北控",
+      "person_uid": "PERS-G167-096",
+      "provider_player_id": "20096",
+      "player_name": "陶汉林#096",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 655,
+      "expected_official_total": 655,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          692,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          662,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          655,
+          "PERS-G167-096",
+          "陶汉林#096",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-097",
+      "poster_id": "POSTER-07",
+      "poster_date": "2025-12-26",
+      "match_label": "常规赛第22轮·广州vs南京",
+      "person_uid": "PERS-G167-097",
+      "provider_player_id": "20097",
+      "player_name": "张帆#097",
+      "organization_id": "ORG-CBA-BEIKONG",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 458,
+      "expected_official_total": 458,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          496,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          466,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          458,
+          "PERS-G167-097",
+          "张帆#097",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-098",
+      "poster_id": "POSTER-08",
+      "poster_date": "2025-12-28",
+      "match_label": "常规赛第23轮·吉林vs天津",
+      "person_uid": "PERS-G167-098",
+      "provider_player_id": "20098",
+      "player_name": "姜伟泽#098",
+      "organization_id": "ORG-CBA-JILIN",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 481,
+      "expected_official_total": 481,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          520,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          490,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          481,
+          "PERS-G167-098",
+          "姜伟泽#098",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-099",
+      "poster_id": "POSTER-09",
+      "poster_date": "2025-12-30",
+      "match_label": "常规赛第24轮·福建vs四川",
+      "person_uid": "PERS-G167-099",
+      "provider_player_id": "20099",
+      "player_name": "林庭谦#099",
+      "organization_id": "ORG-CBA-TIANJIN",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8574,
+      "expected_official_total": 8574,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8614,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8584,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8574,
+          "PERS-G167-099",
+          "林庭谦#099",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-100",
+      "poster_id": "POSTER-10",
+      "poster_date": "2026-01-02",
+      "match_label": "常规赛第25轮·宁波vs江苏",
+      "person_uid": "PERS-G167-100",
+      "provider_player_id": "20100",
+      "player_name": "陈林坚#100",
+      "organization_id": "ORG-CBA-FUJIAN",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3687,
+      "expected_official_total": 3687,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3702,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3687,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3687,
+          "PERS-G167-100",
+          "陈林坚#100",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-101",
+      "poster_id": "POSTER-11",
+      "poster_date": "2026-01-05",
+      "match_label": "常规赛第26轮·广东vs辽宁",
+      "person_uid": "PERS-G167-101",
+      "provider_player_id": "20101",
+      "player_name": "徐杰#101",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1600,
+      "expected_official_total": 1600,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1633,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1603,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1600,
+          "PERS-G167-101",
+          "徐杰#101",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-102",
+      "poster_id": "POSTER-12",
+      "poster_date": "2026-01-08",
+      "match_label": "常规赛第27轮·北京vs新疆",
+      "person_uid": "PERS-G167-102",
+      "provider_player_id": "20102",
+      "player_name": "胡明轩#102",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 793,
+      "expected_official_total": 792,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          826,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          796,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          792,
+          "PERS-G167-102",
+          "胡明轩#102",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-103",
+      "poster_id": "POSTER-13",
+      "poster_date": "2026-01-11",
+      "match_label": "常规赛第28轮·上海vs广厦",
+      "person_uid": "PERS-G167-103",
+      "provider_player_id": "20103",
+      "player_name": "赵继伟#103",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 746,
+      "expected_official_total": 746,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          781,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          751,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          746,
+          "PERS-G167-103",
+          "赵继伟#103",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-104",
+      "poster_id": "POSTER-14",
+      "poster_date": "2026-01-14",
+      "match_label": "常规赛第29轮·浙江vs深圳",
+      "person_uid": "PERS-G167-104",
+      "provider_player_id": "20104",
+      "player_name": "韩德君#104",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 549,
+      "expected_official_total": 549,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          585,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          555,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          549,
+          "PERS-G167-104",
+          "韩德君#104",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-105",
+      "poster_id": "POSTER-15",
+      "poster_date": "2026-01-17",
+      "match_label": "常规赛第30轮·青岛vs山东",
+      "person_uid": "PERS-G167-105",
+      "provider_player_id": "20105",
+      "player_name": "孙铭徽#105",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 572,
+      "expected_official_total": 572,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          609,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          579,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          572,
+          "PERS-G167-105",
+          "孙铭徽#105",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-106",
+      "poster_id": "POSTER-16",
+      "poster_date": "2026-01-20",
+      "match_label": "常规赛第31轮·北控vs山西",
+      "person_uid": "PERS-G167-106",
+      "provider_player_id": "20106",
+      "player_name": "胡金秋#106",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8665,
+      "expected_official_total": 8665,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8703,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8673,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8665,
+          "PERS-G167-106",
+          "胡金秋#106",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-107",
+      "poster_id": "POSTER-17",
+      "poster_date": "2026-01-23",
+      "match_label": "常规赛第32轮·南京vs吉林",
+      "person_uid": "PERS-G167-107",
+      "provider_player_id": "20107",
+      "player_name": "吴前#107",
+      "organization_id": "ORG-CBA-ZHEJIANG",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3778,
+      "expected_official_total": 3778,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3817,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3787,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3778,
+          "PERS-G167-107",
+          "吴前#107",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-108",
+      "poster_id": "POSTER-18",
+      "poster_date": "2026-01-26",
+      "match_label": "常规赛第33轮·天津vs广州",
+      "person_uid": "PERS-G167-108",
+      "provider_player_id": "20108",
+      "player_name": "阿不都沙拉木#108",
+      "organization_id": "ORG-CBA-XINJIANG",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1691,
+      "expected_official_total": 1691,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 1,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 1,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1692,
+          "PERS-HIST-98001",
+          "更高名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1691,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1691,
+          "PERS-G167-108",
+          "阿不都沙拉木#108",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-109",
+      "poster_id": "POSTER-19",
+      "poster_date": "2026-03-10",
+      "match_label": "常规赛第38轮·广东vs北京",
+      "person_uid": "PERS-G167-109",
+      "provider_player_id": "20109",
+      "player_name": "周鹏#109",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 884,
+      "expected_official_total": 884,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          916,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          886,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          884,
+          "PERS-G167-109",
+          "周鹏#109",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-110",
+      "poster_id": "POSTER-20",
+      "poster_date": "2026-03-15",
+      "match_label": "常规赛第40轮·辽宁vs新疆",
+      "person_uid": "PERS-G167-110",
+      "provider_player_id": "20110",
+      "player_name": "贺希宁#110",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 837,
+      "expected_official_total": 837,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          870,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          840,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          837,
+          "PERS-G167-110",
+          "贺希宁#110",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-111",
+      "poster_id": "POSTER-21",
+      "poster_date": "2026-03-20",
+      "match_label": "常规赛第42轮·广厦vs上海",
+      "person_uid": "PERS-G167-111",
+      "provider_player_id": "20111",
+      "player_name": "方硕#111",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 640,
+      "expected_official_total": 642,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          657,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          642,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          642,
+          "PERS-G167-111",
+          "方硕#111",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-112",
+      "poster_id": "POSTER-22",
+      "poster_date": "2026-04-06",
+      "match_label": "季后赛12进8·深圳vs青岛",
+      "person_uid": "PERS-G167-112",
+      "provider_player_id": "20112",
+      "player_name": "翟晓川#112",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 663,
+      "expected_official_total": 663,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          698,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          668,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          663,
+          "PERS-G167-112",
+          "翟晓川#112",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-113",
+      "poster_id": "POSTER-23",
+      "poster_date": "2026-04-12",
+      "match_label": "季后赛1/4决赛·广东vs广厦",
+      "person_uid": "PERS-G167-113",
+      "provider_player_id": "20113",
+      "player_name": "王哲林#113",
+      "organization_id": "ORG-CBA-SHANGHAI",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8756,
+      "expected_official_total": 8756,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8792,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8762,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8756,
+          "PERS-G167-113",
+          "王哲林#113",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-114",
+      "poster_id": "POSTER-24",
+      "poster_date": "2026-04-18",
+      "match_label": "季后赛1/4决赛·辽宁vs北京",
+      "person_uid": "PERS-G167-114",
+      "provider_player_id": "20114",
+      "player_name": "原帅#114",
+      "organization_id": "ORG-CBA-SHANXI",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3869,
+      "expected_official_total": 3869,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3906,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3876,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3869,
+          "PERS-G167-114",
+          "原帅#114",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-115",
+      "poster_id": "POSTER-25",
+      "poster_date": "2026-04-26",
+      "match_label": "季后赛半决赛·新疆vs浙江",
+      "person_uid": "PERS-G167-115",
+      "provider_player_id": "20115",
+      "player_name": "高诗岩#115",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1782,
+      "expected_official_total": 1782,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1820,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1790,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1782,
+          "PERS-G167-115",
+          "高诗岩#115",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-116",
+      "poster_id": "POSTER-26",
+      "poster_date": "2026-05-08",
+      "match_label": "总决赛G1·辽宁vs新疆",
+      "person_uid": "PERS-G167-116",
+      "provider_player_id": "20116",
+      "player_name": "陶汉林#116",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 975,
+      "expected_official_total": 975,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1014,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          984,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          975,
+          "PERS-G167-116",
+          "陶汉林#116",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-117",
+      "poster_id": "POSTER-27",
+      "poster_date": "2026-11-05",
+      "match_label": "2026-27揭幕战·广东vs深圳",
+      "person_uid": "PERS-G167-117",
+      "provider_player_id": "20117",
+      "player_name": "张帆#117",
+      "organization_id": "ORG-CBA-BEIKONG",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 928,
+      "expected_official_total": 928,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          968,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          938,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          928,
+          "PERS-G167-117",
+          "张帆#117",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-118",
+      "poster_id": "POSTER-28",
+      "poster_date": "2026-11-18",
+      "match_label": "2026-27第6轮·辽宁vs广厦",
+      "person_uid": "PERS-G167-118",
+      "provider_player_id": "20118",
+      "player_name": "姜伟泽#118",
+      "organization_id": "ORG-CBA-JILIN",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 731,
+      "expected_official_total": 731,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          763,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          733,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          731,
+          "PERS-G167-118",
+          "姜伟泽#118",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-119",
+      "poster_id": "POSTER-29",
+      "poster_date": "2026-12-06",
+      "match_label": "2026-27第14轮·北京vs上海",
+      "person_uid": "PERS-G167-119",
+      "provider_player_id": "20119",
+      "player_name": "林庭谦#119",
+      "organization_id": "ORG-CBA-TIANJIN",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 754,
+      "expected_official_total": 754,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          787,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          757,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          754,
+          "PERS-G167-119",
+          "林庭谦#119",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-120",
+      "poster_id": "POSTER-30",
+      "poster_date": "2026-12-26",
+      "match_label": "2026-27第22轮·新疆vs广东",
+      "person_uid": "PERS-G167-120",
+      "provider_player_id": "20120",
+      "player_name": "陈林坚#120",
+      "organization_id": "ORG-CBA-FUJIAN",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8847,
+      "expected_official_total": 8848,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          8882,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8852,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8848,
+          "PERS-G167-120",
+          "陈林坚#120",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-121",
+      "poster_id": "POSTER-01",
+      "poster_date": "2025-12-14",
+      "match_label": "常规赛第16轮·广东vs新疆",
+      "person_uid": "PERS-G167-121",
+      "provider_player_id": "20121",
+      "player_name": "徐杰#121",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3960,
+      "expected_official_total": 3960,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3995,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3965,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3960,
+          "PERS-G167-121",
+          "徐杰#121",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-122",
+      "poster_id": "POSTER-02",
+      "poster_date": "2025-12-16",
+      "match_label": "常规赛第17轮·辽宁vs北京",
+      "person_uid": "PERS-G167-122",
+      "provider_player_id": "20122",
+      "player_name": "胡明轩#122",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1873,
+      "expected_official_total": 1873,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1888,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1873,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1873,
+          "PERS-G167-122",
+          "胡明轩#122",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-123",
+      "poster_id": "POSTER-03",
+      "poster_date": "2025-12-18",
+      "match_label": "常规赛第18轮·广厦vs浙江",
+      "person_uid": "PERS-G167-123",
+      "provider_player_id": "20123",
+      "player_name": "赵继伟#123",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1066,
+      "expected_official_total": 1066,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1103,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1073,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1066,
+          "PERS-G167-123",
+          "赵继伟#123",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-124",
+      "poster_id": "POSTER-04",
+      "poster_date": "2025-12-20",
+      "match_label": "常规赛第19轮·深圳vs上海",
+      "person_uid": "PERS-G167-124",
+      "provider_player_id": "20124",
+      "player_name": "韩德君#124",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1019,
+      "expected_official_total": 1019,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1057,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1027,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1019,
+          "PERS-G167-124",
+          "韩德君#124",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-125",
+      "poster_id": "POSTER-05",
+      "poster_date": "2025-12-22",
+      "match_label": "常规赛第20轮·山西vs青岛",
+      "person_uid": "PERS-G167-125",
+      "provider_player_id": "20125",
+      "player_name": "孙铭徽#125",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 422,
+      "expected_official_total": 422,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 1,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 1,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          423,
+          "PERS-HIST-98001",
+          "更高名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          422,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          422,
+          "PERS-G167-125",
+          "孙铭徽#125",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-126",
+      "poster_id": "POSTER-06",
+      "poster_date": "2025-12-24",
+      "match_label": "常规赛第21轮·山东vs北控",
+      "person_uid": "PERS-G167-126",
+      "provider_player_id": "20126",
+      "player_name": "胡金秋#126",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 445,
+      "expected_official_total": 445,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          485,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          455,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          445,
+          "PERS-G167-126",
+          "胡金秋#126",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-127",
+      "poster_id": "POSTER-07",
+      "poster_date": "2025-12-26",
+      "match_label": "常规赛第22轮·广州vs南京",
+      "person_uid": "PERS-G167-127",
+      "provider_player_id": "20127",
+      "player_name": "吴前#127",
+      "organization_id": "ORG-CBA-ZHEJIANG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8538,
+      "expected_official_total": 8538,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8570,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8540,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8538,
+          "PERS-G167-127",
+          "吴前#127",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-128",
+      "poster_id": "POSTER-08",
+      "poster_date": "2025-12-28",
+      "match_label": "常规赛第23轮·吉林vs天津",
+      "person_uid": "PERS-G167-128",
+      "provider_player_id": "20128",
+      "player_name": "阿不都沙拉木#128",
+      "organization_id": "ORG-CBA-XINJIANG",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3651,
+      "expected_official_total": 3651,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3684,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3654,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3651,
+          "PERS-G167-128",
+          "阿不都沙拉木#128",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-129",
+      "poster_id": "POSTER-09",
+      "poster_date": "2025-12-30",
+      "match_label": "常规赛第24轮·福建vs四川",
+      "person_uid": "PERS-G167-129",
+      "provider_player_id": "20129",
+      "player_name": "周鹏#129",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1564,
+      "expected_official_total": 1566,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          1600,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1570,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1566,
+          "PERS-G167-129",
+          "周鹏#129",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-130",
+      "poster_id": "POSTER-10",
+      "poster_date": "2026-01-02",
+      "match_label": "常规赛第25轮·宁波vs江苏",
+      "person_uid": "PERS-G167-130",
+      "provider_player_id": "20130",
+      "player_name": "贺希宁#130",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 757,
+      "expected_official_total": 757,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          792,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          762,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          757,
+          "PERS-G167-130",
+          "贺希宁#130",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-131",
+      "poster_id": "POSTER-11",
+      "poster_date": "2026-01-05",
+      "match_label": "常规赛第26轮·广东vs辽宁",
+      "person_uid": "PERS-G167-131",
+      "provider_player_id": "20131",
+      "player_name": "方硕#131",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 710,
+      "expected_official_total": 710,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          746,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          716,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          710,
+          "PERS-G167-131",
+          "方硕#131",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-132",
+      "poster_id": "POSTER-12",
+      "poster_date": "2026-01-08",
+      "match_label": "常规赛第27轮·北京vs新疆",
+      "person_uid": "PERS-G167-132",
+      "provider_player_id": "20132",
+      "player_name": "翟晓川#132",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 513,
+      "expected_official_total": 513,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          550,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          520,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          513,
+          "PERS-G167-132",
+          "翟晓川#132",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-133",
+      "poster_id": "POSTER-13",
+      "poster_date": "2026-01-11",
+      "match_label": "常规赛第28轮·上海vs广厦",
+      "person_uid": "PERS-G167-133",
+      "provider_player_id": "20133",
+      "player_name": "王哲林#133",
+      "organization_id": "ORG-CBA-SHANGHAI",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 536,
+      "expected_official_total": 536,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          551,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          536,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          536,
+          "PERS-G167-133",
+          "王哲林#133",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-134",
+      "poster_id": "POSTER-14",
+      "poster_date": "2026-01-14",
+      "match_label": "常规赛第29轮·浙江vs深圳",
+      "person_uid": "PERS-G167-134",
+      "provider_player_id": "20134",
+      "player_name": "原帅#134",
+      "organization_id": "ORG-CBA-SHANXI",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8629,
+      "expected_official_total": 8629,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8668,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8638,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8629,
+          "PERS-G167-134",
+          "原帅#134",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-135",
+      "poster_id": "POSTER-15",
+      "poster_date": "2026-01-17",
+      "match_label": "常规赛第30轮·青岛vs山东",
+      "person_uid": "PERS-G167-135",
+      "provider_player_id": "20135",
+      "player_name": "高诗岩#135",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3742,
+      "expected_official_total": 3742,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3782,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3752,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3742,
+          "PERS-G167-135",
+          "高诗岩#135",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-136",
+      "poster_id": "POSTER-16",
+      "poster_date": "2026-01-20",
+      "match_label": "常规赛第31轮·北控vs山西",
+      "person_uid": "PERS-G167-136",
+      "provider_player_id": "20136",
+      "player_name": "陶汉林#136",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1655,
+      "expected_official_total": 1655,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1687,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1657,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1655,
+          "PERS-G167-136",
+          "陶汉林#136",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-137",
+      "poster_id": "POSTER-17",
+      "poster_date": "2026-01-23",
+      "match_label": "常规赛第32轮·南京vs吉林",
+      "person_uid": "PERS-G167-137",
+      "provider_player_id": "20137",
+      "player_name": "张帆#137",
+      "organization_id": "ORG-CBA-BEIKONG",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 848,
+      "expected_official_total": 848,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          881,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          851,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          848,
+          "PERS-G167-137",
+          "张帆#137",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-138",
+      "poster_id": "POSTER-18",
+      "poster_date": "2026-01-26",
+      "match_label": "常规赛第33轮·天津vs广州",
+      "person_uid": "PERS-G167-138",
+      "provider_player_id": "20138",
+      "player_name": "姜伟泽#138",
+      "organization_id": "ORG-CBA-JILIN",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 801,
+      "expected_official_total": 800,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          834,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          804,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          800,
+          "PERS-G167-138",
+          "姜伟泽#138",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-139",
+      "poster_id": "POSTER-19",
+      "poster_date": "2026-03-10",
+      "match_label": "常规赛第38轮·广东vs北京",
+      "person_uid": "PERS-G167-139",
+      "provider_player_id": "20139",
+      "player_name": "林庭谦#139",
+      "organization_id": "ORG-CBA-TIANJIN",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 604,
+      "expected_official_total": 604,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          639,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          609,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          604,
+          "PERS-G167-139",
+          "林庭谦#139",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-140",
+      "poster_id": "POSTER-20",
+      "poster_date": "2026-03-15",
+      "match_label": "常规赛第40轮·辽宁vs新疆",
+      "person_uid": "PERS-G167-140",
+      "provider_player_id": "20140",
+      "player_name": "陈林坚#140",
+      "organization_id": "ORG-CBA-FUJIAN",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 627,
+      "expected_official_total": 627,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          663,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          633,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          627,
+          "PERS-G167-140",
+          "陈林坚#140",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-141",
+      "poster_id": "POSTER-21",
+      "poster_date": "2026-03-20",
+      "match_label": "常规赛第42轮·广厦vs上海",
+      "person_uid": "PERS-G167-141",
+      "provider_player_id": "20141",
+      "player_name": "徐杰#141",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8720,
+      "expected_official_total": 8720,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8757,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8727,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8720,
+          "PERS-G167-141",
+          "徐杰#141",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-142",
+      "poster_id": "POSTER-22",
+      "poster_date": "2026-04-06",
+      "match_label": "季后赛12进8·深圳vs青岛",
+      "person_uid": "PERS-G167-142",
+      "provider_player_id": "20142",
+      "player_name": "胡明轩#142",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3833,
+      "expected_official_total": 3833,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 1,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 1,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3834,
+          "PERS-HIST-98001",
+          "更高名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3833,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3833,
+          "PERS-G167-142",
+          "胡明轩#142",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-143",
+      "poster_id": "POSTER-23",
+      "poster_date": "2026-04-12",
+      "match_label": "季后赛1/4决赛·广东vs广厦",
+      "person_uid": "PERS-G167-143",
+      "provider_player_id": "20143",
+      "player_name": "赵继伟#143",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1746,
+      "expected_official_total": 1746,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1785,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1755,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1746,
+          "PERS-G167-143",
+          "赵继伟#143",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-144",
+      "poster_id": "POSTER-24",
+      "poster_date": "2026-04-18",
+      "match_label": "季后赛1/4决赛·辽宁vs北京",
+      "person_uid": "PERS-G167-144",
+      "provider_player_id": "20144",
+      "player_name": "韩德君#144",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 939,
+      "expected_official_total": 939,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          954,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          939,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          939,
+          "PERS-G167-144",
+          "韩德君#144",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-145",
+      "poster_id": "POSTER-25",
+      "poster_date": "2026-04-26",
+      "match_label": "季后赛半决赛·新疆vs浙江",
+      "person_uid": "PERS-G167-145",
+      "provider_player_id": "20145",
+      "player_name": "孙铭徽#145",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 892,
+      "expected_official_total": 892,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          924,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          894,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          892,
+          "PERS-G167-145",
+          "孙铭徽#145",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-146",
+      "poster_id": "POSTER-26",
+      "poster_date": "2026-05-08",
+      "match_label": "总决赛G1·辽宁vs新疆",
+      "person_uid": "PERS-G167-146",
+      "provider_player_id": "20146",
+      "player_name": "胡金秋#146",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 695,
+      "expected_official_total": 695,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          728,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          698,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          695,
+          "PERS-G167-146",
+          "胡金秋#146",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-147",
+      "poster_id": "POSTER-27",
+      "poster_date": "2026-11-05",
+      "match_label": "2026-27揭幕战·广东vs深圳",
+      "person_uid": "PERS-G167-147",
+      "provider_player_id": "20147",
+      "player_name": "吴前#147",
+      "organization_id": "ORG-CBA-ZHEJIANG",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 718,
+      "expected_official_total": 720,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          754,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          724,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          720,
+          "PERS-G167-147",
+          "吴前#147",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-148",
+      "poster_id": "POSTER-28",
+      "poster_date": "2026-11-18",
+      "match_label": "2026-27第6轮·辽宁vs广厦",
+      "person_uid": "PERS-G167-148",
+      "provider_player_id": "20148",
+      "player_name": "阿不都沙拉木#148",
+      "organization_id": "ORG-CBA-XINJIANG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8811,
+      "expected_official_total": 8811,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8846,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8816,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8811,
+          "PERS-G167-148",
+          "阿不都沙拉木#148",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-149",
+      "poster_id": "POSTER-29",
+      "poster_date": "2026-12-06",
+      "match_label": "2026-27第14轮·北京vs上海",
+      "person_uid": "PERS-G167-149",
+      "provider_player_id": "20149",
+      "player_name": "周鹏#149",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3924,
+      "expected_official_total": 3924,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3960,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3930,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          3924,
+          "PERS-G167-149",
+          "周鹏#149",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-150",
+      "poster_id": "POSTER-30",
+      "poster_date": "2026-12-26",
+      "match_label": "2026-27第22轮·新疆vs广东",
+      "person_uid": "PERS-G167-150",
+      "provider_player_id": "20150",
+      "player_name": "贺希宁#150",
+      "organization_id": "ORG-CBA-SHENZHEN",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1837,
+      "expected_official_total": 1837,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 7,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 7,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1874,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1844,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1837,
+          "PERS-G167-150",
+          "贺希宁#150",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-151",
+      "poster_id": "POSTER-01",
+      "poster_date": "2025-12-14",
+      "match_label": "常规赛第16轮·广东vs新疆",
+      "person_uid": "PERS-G167-151",
+      "provider_player_id": "20151",
+      "player_name": "方硕#151",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1030,
+      "expected_official_total": 1030,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1068,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1038,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1030,
+          "PERS-G167-151",
+          "方硕#151",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-152",
+      "poster_id": "POSTER-02",
+      "poster_date": "2025-12-16",
+      "match_label": "常规赛第17轮·辽宁vs北京",
+      "person_uid": "PERS-G167-152",
+      "provider_player_id": "20152",
+      "player_name": "翟晓川#152",
+      "organization_id": "ORG-CBA-BEIJING",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 983,
+      "expected_official_total": 983,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1022,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          992,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          983,
+          "PERS-G167-152",
+          "翟晓川#152",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-153",
+      "poster_id": "POSTER-03",
+      "poster_date": "2025-12-18",
+      "match_label": "常规赛第18轮·广厦vs浙江",
+      "person_uid": "PERS-G167-153",
+      "provider_player_id": "20153",
+      "player_name": "王哲林#153",
+      "organization_id": "ORG-CBA-SHANGHAI",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 786,
+      "expected_official_total": 786,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          826,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          796,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          786,
+          "PERS-G167-153",
+          "王哲林#153",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-154",
+      "poster_id": "POSTER-04",
+      "poster_date": "2025-12-20",
+      "match_label": "常规赛第19轮·深圳vs上海",
+      "person_uid": "PERS-G167-154",
+      "provider_player_id": "20154",
+      "player_name": "原帅#154",
+      "organization_id": "ORG-CBA-SHANXI",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 809,
+      "expected_official_total": 809,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          841,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          811,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          809,
+          "PERS-G167-154",
+          "原帅#154",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-155",
+      "poster_id": "POSTER-05",
+      "poster_date": "2025-12-22",
+      "match_label": "常规赛第20轮·山西vs青岛",
+      "person_uid": "PERS-G167-155",
+      "provider_player_id": "20155",
+      "player_name": "高诗岩#155",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 8502,
+      "expected_official_total": 8502,
+      "expected_tie_semantics": "BREAK_TIE_SOLE",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8517,
+          "PERS-HIST-97001",
+          "榜首名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8502,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          8502,
+          "PERS-G167-155",
+          "高诗岩#155",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-156",
+      "poster_id": "POSTER-06",
+      "poster_date": "2025-12-24",
+      "match_label": "常规赛第21轮·山东vs北控",
+      "person_uid": "PERS-G167-156",
+      "provider_player_id": "20156",
+      "player_name": "陶汉林#156",
+      "organization_id": "ORG-CBA-SHANDONG",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 3615,
+      "expected_official_total": 3614,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          3648,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3618,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3614,
+          "PERS-G167-156",
+          "陶汉林#156",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-157",
+      "poster_id": "POSTER-07",
+      "poster_date": "2025-12-26",
+      "match_label": "常规赛第22轮·广州vs南京",
+      "person_uid": "PERS-G167-157",
+      "provider_player_id": "20157",
+      "player_name": "张帆#157",
+      "organization_id": "ORG-CBA-BEIKONG",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 1528,
+      "expected_official_total": 1528,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 5,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 5,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1563,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1533,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          1528,
+          "PERS-G167-157",
+          "张帆#157",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-158",
+      "poster_id": "POSTER-08",
+      "poster_date": "2025-12-28",
+      "match_label": "常规赛第23轮·吉林vs天津",
+      "person_uid": "PERS-G167-158",
+      "provider_player_id": "20158",
+      "player_name": "姜伟泽#158",
+      "organization_id": "ORG-CBA-JILIN",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 721,
+      "expected_official_total": 721,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 6,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 6,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          757,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          727,
+          "PERS-HIST-90008",
+          "郭艾伦",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          721,
+          "PERS-G167-158",
+          "姜伟泽#158",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-159",
+      "poster_id": "POSTER-09",
+      "poster_date": "2025-12-30",
+      "match_label": "常规赛第24轮·福建vs四川",
+      "person_uid": "PERS-G167-159",
+      "provider_player_id": "20159",
+      "player_name": "林庭谦#159",
+      "organization_id": "ORG-CBA-TIANJIN",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 674,
+      "expected_official_total": 674,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 1,
+      "expected_gap_to_next": 1,
+      "poster_claimed_rank": 1,
+      "poster_claimed_gap": 1,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          675,
+          "PERS-HIST-98001",
+          "更高名宿",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          674,
+          "PERS-HIST-90009",
+          "张庆鹏",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          674,
+          "PERS-G167-159",
+          "林庭谦#159",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-160",
+      "poster_id": "POSTER-10",
+      "poster_date": "2026-01-02",
+      "match_label": "常规赛第25轮·宁波vs江苏",
+      "person_uid": "PERS-G167-160",
+      "provider_player_id": "20160",
+      "player_name": "陈林坚#160",
+      "organization_id": "ORG-CBA-FUJIAN",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 477,
+      "expected_official_total": 477,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 8,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 8,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          515,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          485,
+          "PERS-HIST-90010",
+          "吕晓明",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          477,
+          "PERS-G167-160",
+          "陈林坚#160",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-161",
+      "poster_id": "POSTER-11",
+      "poster_date": "2026-01-05",
+      "match_label": "常规赛第26轮·广东vs辽宁",
+      "person_uid": "PERS-G167-161",
+      "provider_player_id": "20161",
+      "player_name": "徐杰#161",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "games_played",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 500,
+      "expected_official_total": 500,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 9,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 9,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          539,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          509,
+          "PERS-HIST-90001",
+          "李群",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          500,
+          "PERS-G167-161",
+          "徐杰#161",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-162",
+      "poster_id": "POSTER-12",
+      "poster_date": "2026-01-08",
+      "match_label": "常规赛第27轮·北京vs新疆",
+      "person_uid": "PERS-G167-162",
+      "provider_player_id": "20162",
+      "player_name": "胡明轩#162",
+      "organization_id": "ORG-CBA-GUANGDONG",
+      "scope": "ALL",
+      "metric": "points",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 8593,
+      "expected_official_total": 8593,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 10,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 10,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          8633,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8603,
+          "PERS-HIST-90002",
+          "巴特尔",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          8593,
+          "PERS-G167-162",
+          "胡明轩#162",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-163",
+      "poster_id": "POSTER-13",
+      "poster_date": "2026-01-11",
+      "match_label": "常规赛第28轮·上海vs广厦",
+      "person_uid": "PERS-G167-163",
+      "provider_player_id": "20163",
+      "player_name": "赵继伟#163",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "rebounds",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 3706,
+      "expected_official_total": 3706,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 2,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 2,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          3738,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3708,
+          "PERS-HIST-90003",
+          "胡卫东",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          3706,
+          "PERS-G167-163",
+          "赵继伟#163",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-164",
+      "poster_id": "POSTER-14",
+      "poster_date": "2026-01-14",
+      "match_label": "常规赛第29轮·浙江vs深圳",
+      "person_uid": "PERS-G167-164",
+      "provider_player_id": "20164",
+      "player_name": "韩德君#164",
+      "organization_id": "ORG-CBA-LIAONING",
+      "scope": "ALL",
+      "metric": "assists",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 1619,
+      "expected_official_total": 1619,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 3,
+      "poster_classification": "EXACT",
+      "board_context": [
+        [
+          1652,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1622,
+          "PERS-HIST-90004",
+          "刘炜",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          1619,
+          "PERS-G167-164",
+          "韩德君#164",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-165",
+      "poster_id": "POSTER-15",
+      "poster_date": "2026-01-17",
+      "match_label": "常规赛第30轮·青岛vs山东",
+      "person_uid": "PERS-G167-165",
+      "provider_player_id": "20165",
+      "player_name": "孙铭徽#165",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "three_point_made",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 812,
+      "expected_official_total": 814,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 2,
+      "expected_gap_to_next": 4,
+      "poster_claimed_rank": 2,
+      "poster_claimed_gap": 4,
+      "poster_classification": "KNOWN_CALIBRATION_OFFSET",
+      "board_context": [
+        [
+          848,
+          "PERS-HIST-96001",
+          "历史前辈",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          818,
+          "PERS-HIST-90005",
+          "朱芳雨",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          814,
+          "PERS-G167-165",
+          "孙铭徽#165",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-166",
+      "poster_id": "POSTER-16",
+      "poster_date": "2026-01-20",
+      "match_label": "常规赛第31轮·北控vs山西",
+      "person_uid": "PERS-G167-166",
+      "provider_player_id": "20166",
+      "player_name": "胡金秋#166",
+      "organization_id": "ORG-CBA-GUANGSHA",
+      "scope": "ALL",
+      "metric": "steals",
+      "board_kind": "ALL_TIME",
+      "boxscore_audited_total": 765,
+      "expected_official_total": 765,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 3,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 5,
+      "poster_claimed_gap": 5,
+      "poster_classification": "POSTER_TEXT_TYPO",
+      "board_context": [
+        [
+          805,
+          "PERS-HIST-99001",
+          "历史第一",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          785,
+          "PERS-HIST-99002",
+          "历史第二",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          768,
+          "PERS-HIST-90006",
+          "王治郅",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          765,
+          "PERS-G167-166",
+          "胡金秋#166",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    },
+    {
+      "case_id": "M167-167",
+      "poster_id": "POSTER-17",
+      "poster_date": "2026-01-23",
+      "match_label": "常规赛第32轮·南京vs吉林",
+      "person_uid": "PERS-G167-167",
+      "provider_player_id": "20167",
+      "player_name": "吴前#167",
+      "organization_id": "ORG-CBA-ZHEJIANG",
+      "scope": "ALL",
+      "metric": "blocks",
+      "board_kind": "FRANCHISE",
+      "boxscore_audited_total": 568,
+      "expected_official_total": 568,
+      "expected_tie_semantics": "TIE_RISE_TO",
+      "expected_target_rank": 3,
+      "expected_gap_to_next": 3,
+      "poster_claimed_rank": 5,
+      "poster_claimed_gap": 5,
+      "poster_classification": "POSTER_TEXT_TYPO",
+      "board_context": [
+        [
+          608,
+          "PERS-HIST-99001",
+          "历史第一",
+          "RETIRED_HISTORICAL_LEGEND",
+          true
+        ],
+        [
+          588,
+          "PERS-HIST-99002",
+          "历史第二",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          571,
+          "PERS-HIST-90007",
+          "易建联",
+          "RETIRED_HISTORICAL_LEGEND",
+          false
+        ],
+        [
+          568,
+          "PERS-G167-167",
+          "吴前#167",
+          "LINK_APPROVED_AUTO",
+          false
+        ]
+      ]
+    }
+  ]
+}

@@ -245,7 +245,7 @@ def build_historical_archive_projection(
             "projection_version": HISTORICAL_PROJECTION_VERSION,
             "mounted": False, "mount_status": probe.get("mount_status", "NOT_FOUND"), "history_manifest_sha256": None,
             "cutoff_season": None, "quality_counts": {}, "metric_coverage_bounds": {},
-            "total_cold_matches": 0, "h2h_pairs": {}, "franchise_cold_totals": {},
+            "total_cold_matches": 0, "h2h_pairs": {}, "franchise_cold_totals": {}, "league_cold_totals": {},
         }
 
     h2h_pairs: Dict[str, Dict[str, Any]] = {}
@@ -309,58 +309,12 @@ def build_historical_archive_projection(
             for pid in poisoned_pids:
                 links_by_pid[pid] = {"person_uid": "", "link_status": "UNMERGED_ISOLATED", "historical_name": ""}
 
-        if "historical_player_season_stats" in tables:
-            s_cols = _table_cols(conn, "historical_player_season_stats")
-            approved_acc: Dict[Tuple[str, str], Dict[str, Any]] = {}
-            unmerged_acc: Dict[Tuple[str, str], Dict[str, int]] = {}
-            for row in conn.execute("SELECT * FROM historical_player_season_stats").fetchall():
-                if not _row_is_public_safe(row, s_cols):
-                    continue
-                pid = str(_pick(row, s_cols, "provider_player_id", default="") or "").strip()
-                if not pid:
-                    continue
-                t_name = str(_pick(row, s_cols, "team_name", default="") or "").strip()
-                oid = normalize_historical_org_id(_pick(row, s_cols, "organization_id", "canonical_org_id"), _pick(row, s_cols, "team_id", "provider_team_id"), t_name)
-                if not oid or oid == YIKANG_ORG_ID:
-                    continue
-                season = str(_pick(row, s_cols, "season", default="") or "").strip()
-                pname = str(_pick(row, s_cols, "player_name", default="") or "").strip()
-                pts = _safe_int_val(_pick(row, s_cols, "points_total", "points", default=0))
-                reb = _safe_int_val(_pick(row, s_cols, "rebounds_total", "rebounds", default=0))
-                ast = _safe_int_val(_pick(row, s_cols, "assists_total", "assists", default=0))
-                tpm = _safe_int_val(_pick(row, s_cols, "tpm_total", "three_point_made_total", "three_point_made", default=0))
-                lk = links_by_pid.get(pid)
-                lstatus, puid = (lk["link_status"], lk["person_uid"]) if lk else ("UNMERGED_ISOLATED", "")
-                if lstatus in _APPROVED_LINK_STATUSES and puid and not puid.startswith("PERS-HIST-RAW-"):
-                    ent = approved_acc.setdefault((oid, puid), {
-                        "person_uid": puid, "provider_player_id": pid,
-                        "player_name": pname or (lk["historical_name"] if lk else puid),
-                        "link_status": lstatus, "seasons": [],
-                        "points": 0, "rebounds": 0, "assists": 0, "three_point_made": 0,
-                    })
-                    if season and season not in ent["seasons"]:
-                        ent["seasons"].append(season)
-                    ent["points"] += pts
-                    ent["rebounds"] += reb
-                    ent["assists"] += ast
-                    ent["three_point_made"] += tpm
-                else:
-                    uent = unmerged_acc.setdefault((oid, pid), {"points": 0, "rebounds": 0, "assists": 0, "three_point_made": 0})
-                    uent["points"] += pts
-                    uent["rebounds"] += reb
-                    uent["assists"] += ast
-                    uent["three_point_made"] += tpm
-
-            for (oid, _), ent in approved_acc.items():
-                ent["seasons"].sort()
-                franchise_cold_totals.setdefault(oid, _empty_org_cold())["approved_players"].append(ent)
-            for (oid, _), uent in unmerged_acc.items():
-                us = franchise_cold_totals.setdefault(oid, _empty_org_cold())["unmerged_summary"]
-                us["count"] += 1
-                for mk in ("points", "rebounds", "assists", "three_point_made"):
-                    us["max_totals"][mk] = max(us["max_totals"][mk], uent[mk])
-            for org_blk in franchise_cold_totals.values():
-                org_blk["approved_players"].sort(key=lambda r: (-int(r["points"]), str(r["person_uid"])))
+        from .milestone_calibration_bridge import project_historical_player_totals_v2
+        franchise_cold_totals, league_cold_totals = project_historical_player_totals_v2(
+            conn, tables, links_by_pid, poisoned_pids,
+            normalize_org_fn=normalize_historical_org_id, yikang_org_id=YIKANG_ORG_ID,
+            row_public_fn=_row_is_public_safe, safe_int_fn=_safe_int_val,
+        )
     finally:
         conn.close()
 
@@ -374,4 +328,5 @@ def build_historical_archive_projection(
         "total_cold_matches": total_cold_matches,
         "h2h_pairs": h2h_pairs,
         "franchise_cold_totals": franchise_cold_totals,
+        "league_cold_totals": league_cold_totals,
     }

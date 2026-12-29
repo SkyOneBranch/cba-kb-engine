@@ -920,6 +920,8 @@ def _apply_noop_heartbeat_short_circuit(
         "cbanet_subsystem_match_counts": dict(prior_receipt.get("cbanet_subsystem_match_counts") or {}),
         "cbanet_cross_person_trajectory_count": int(prior_receipt.get("cbanet_cross_person_trajectory_count") or 0),
         "fan_pulse_count": int(prior_receipt.get("fan_pulse_count") or 0),
+        "career_calibration_ledger_sha256": prior_receipt.get("career_calibration_ledger_sha256"),
+        "career_calibration_entry_count": int(prior_receipt.get("career_calibration_entry_count") or 0),
         "stage_timings_ms": dict(_noop_timings),
         "business_content_digest": business_digest,
         "control_operations_digest": control_digest,

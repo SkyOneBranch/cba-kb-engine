@@ -882,6 +882,8 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "cbanet_subsystem_match_counts": dict(_mat_summary.get("cbanet_subsystem_match_counts") or {}),
         "cbanet_cross_person_trajectory_count": int(_mat_summary.get("cbanet_cross_person_trajectory_count") or 0),
         "fan_pulse_count": int(_mat_summary.get("fan_pulse_count") or 0),
+        "career_calibration_ledger_sha256": _mat_summary.get("career_calibration_ledger_sha256"),
+        "career_calibration_entry_count": int(_mat_summary.get("career_calibration_entry_count") or 0),
         "collector_version": _sq_collector_version,
         "domain_freshness": _sq_domain_freshness,
         "has_partial_domain_degradation": _sq_has_partial_deg,
