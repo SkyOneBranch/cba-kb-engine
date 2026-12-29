@@ -365,7 +365,7 @@ def _read_tar_gz_verified(tar_path: Path, expected_sha256: Optional[str] = None)
                 size += member.size
                 if not clean_rel or clean_rel in files:
                     raise ValueError("DUPLICATE_SHARD_MEMBER")
-                if size > 128 * 1024 * 1024 or len(files) >= 20_000:
+                if size > 256 * 1024 * 1024 or len(files) >= 20_000:
                     raise ValueError("SHARD_EXPANDED_SIZE_LIMIT")
                 fobj = tf.extractfile(member)
                 files[clean_rel] = fobj.read() if fobj is not None else b""
