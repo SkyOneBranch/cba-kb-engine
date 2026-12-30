@@ -21,7 +21,7 @@ from .postgame_recap_and_injury_quality import _finite_float_or_none, _metric_of
 from .tier_guardrails import stat_visible_to_tier
 
 __all__ = [
-    "build_game_historical_h2h_and_chase", "compare_entities",
+    "build_game_historical_h2h_and_chase", "collect_game_focus_person_uids", "compare_entities",
     "compute_franchise_leaderboard_chase", "compute_historical_h2h_summary",
     "get_historical_archive_context",
 ]
@@ -322,6 +322,33 @@ def compare_entities(
     }
 
 
+def collect_game_focus_person_uids(
+    dataset: Any, *, home_oid: str, away_oid: str, game_id: str, visible_logs: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> List[str]:
+    """Collect active players of the two matchup clubs plus game participants, Shenzhen-first."""
+    from .alltime_rank_and_calibration import resolve_person_active_org_id
+    lookup = build_team_org_resolver(getattr(dataset, "organizations", ()) or () if dataset is not None else ())
+    h_oid = normalize_historical_org_id(resolve_team_org_id(home_oid, resolver=lookup) or home_oid, home_oid, home_oid)
+    a_oid = normalize_historical_org_id(resolve_team_org_id(away_oid, resolver=lookup) or away_oid, away_oid, away_oid)
+    subj_oid = SHENZHEN_ORG_ID if SHENZHEN_ORG_ID in (h_oid, a_oid) else h_oid
+    opp_oid = a_oid if subj_oid == h_oid else h_oid
+    team_order = [o for o in dict.fromkeys((subj_oid, opp_oid)) if o and o != YIKANG_ORG_ID]
+    by_team: Dict[str, List[str]] = {o: [] for o in team_order}
+    for p in getattr(dataset, "persons", ()) or () if dataset is not None else ():
+        if not isinstance(p, Mapping) or not p.get("person_uid"):
+            continue
+        p_oid = resolve_person_active_org_id(dataset, p, org_resolver=lookup)
+        if p_oid in by_team:
+            by_team[p_oid].append(str(p["person_uid"]).strip())
+    uids = [u for o in team_order for u in by_team[o]]
+    eff_logs = visible_logs if visible_logs is not None else (getattr(dataset, "game_logs", ()) or () if dataset is not None else ())
+    for gl in eff_logs:
+        if isinstance(gl, Mapping) and str(gl.get("game_id") or "").strip() == game_id:
+            if u := str(gl.get("person_uid") or gl.get("player_uid") or "").strip():
+                uids.append(u)
+    return list(dict.fromkeys(u for u in uids if u))
+
+
 def build_game_historical_h2h_and_chase(
     dataset: Any,
     match: Mapping[str, Any],
@@ -347,12 +374,13 @@ def build_game_historical_h2h_and_chase(
         target_status=t_status, target_timestamp=t_ts, visible_matches=visible_matches, tier=tier,
     )
     chase: List[Dict[str, Any]] = []
-    for oid in (home_oid, away_oid):
-        if oid:
-            chase.extend(compute_franchise_leaderboard_chase(
-                dataset, oid, cutoff_date=target_date, target_game_id=target_game_id,
-                target_status=t_status, target_timestamp=t_ts, visible_season_stats=visible_season_stats, visible_logs=visible_logs, tier=tier,
-            ))
+    for oid in dict.fromkeys(o for o in (subj_oid, opp_oid) if o):
+        team_chase = compute_franchise_leaderboard_chase(
+            dataset, oid, cutoff_date=target_date, target_game_id=target_game_id,
+            target_status=t_status, target_timestamp=t_ts, visible_season_stats=visible_season_stats, visible_logs=visible_logs, tier=tier,
+        )
+        team_chase.sort(key=lambda c: (c.get("gap_to_next") is None, 0 if c.get("gap_to_next") is None else int(c["gap_to_next"]), str(c.get("metric") or "")))
+        chase.extend(team_chase)
     afus: List[Dict[str, Any]] = []
     all_b = h2h.get("all_franchise_h2h") or {}
     if int(all_b.get("total_games") or 0) > 0:

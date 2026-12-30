@@ -17,33 +17,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 __all__ = [
-    "CALIBRATION_LEDGER_FILENAMES",
-    "EARLY_ERA_COVERAGE_NOTE_ZH",
-    "EARLY_ERA_CUTOFF_SEASON",
-    "MILESTONE_METRICS",
-    "RETIRED_LEGEND_PREFIX",
-    "build_calibration_mv_state",
-    "build_career_calibration_index",
-    "calibration_matches_published",
-    "discover_calibration_ledger_path",
-    "load_career_calibration_ledger",
-    "probe_career_calibration_ledger",
-    "project_historical_player_totals_v2",
+    "CALIBRATION_LEDGER_FILENAMES", "EARLY_ERA_COVERAGE_NOTE_ZH", "EARLY_ERA_CUTOFF_SEASON",
+    "MILESTONE_METRICS", "RETIRED_LEGEND_PREFIX", "build_calibration_mv_state",
+    "build_career_calibration_index", "calibration_matches_published", "discover_calibration_ledger_path",
+    "load_career_calibration_ledger", "probe_career_calibration_ledger", "project_historical_player_totals_v2",
 ]
 
-MILESTONE_METRICS: Tuple[str, ...] = (
-    "points",
-    "rebounds",
-    "assists",
-    "three_point_made",
-    "steals",
-    "blocks",
-    "games_played",
-)
-CALIBRATION_LEDGER_FILENAMES: Tuple[str, ...] = (
-    "data/career_calibration_ledger.jsonl",
-    "career_calibration_ledger.jsonl",
-)
+MILESTONE_METRICS: Tuple[str, ...] = ("points", "rebounds", "assists", "three_point_made", "steals", "blocks", "games_played")
+CALIBRATION_LEDGER_FILENAMES: Tuple[str, ...] = ("data/career_calibration_ledger.jsonl", "career_calibration_ledger.jsonl")
 RETIRED_LEGEND_PREFIX = "PERS-HIST-"
 EARLY_ERA_CUTOFF_SEASON = "2004-2005"
 EARLY_ERA_COVERAGE_NOTE_ZH = "含常规赛与季后赛；1995-2005 早期保级/排位附加赛未计入原始盒分"
@@ -61,7 +42,10 @@ def _empty_org_cold_v2() -> Dict[str, Any]:
     return {
         "approved_players": [],
         "retired_legends": [],
-        "unmerged_summary": {"count": 0, "max_totals": _zero_metrics()},
+        "unmerged_summary": {
+            "count": 0, "max_totals": _zero_metrics(),
+            "max_regular_totals": _zero_metrics(), "max_playoff_totals": _zero_metrics(),
+        },
     }
 
 
@@ -166,17 +150,17 @@ def project_historical_player_totals_v2(
 
     f_approved: Dict[Tuple[str, str], Dict[str, Any]] = {}
     f_retired: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    f_unmerged: Dict[Tuple[str, str], Dict[str, int]] = {}
-
+    f_unmerged: Dict[Tuple[str, str], Dict[str, Dict[str, int]]] = {}
     l_approved: Dict[str, Dict[str, Any]] = {}
     l_retired: Dict[str, Dict[str, Any]] = {}
-    l_unmerged: Dict[str, Dict[str, int]] = {}
+    l_unmerged: Dict[str, Dict[str, Dict[str, int]]] = {}
 
-    def _add_player(bucket: Dict[Any, Dict[str, Any]], key: Any, *, puid: str, pid: str, pname: str, lstatus: str, season: str, metrics: Mapping[str, int]) -> None:
+    def _add_player(bucket: Dict[Any, Dict[str, Any]], key: Any, *, puid: str, pid: str, pname: str, lstatus: str, season: str, mt: str, metrics: Mapping[str, int]) -> None:
         ent = bucket.setdefault(key, {
             "person_uid": puid, "provider_player_id": pid,
             "player_name": pname or puid, "link_status": lstatus,
             "seasons": [], "has_early_era_1995_2005": False,
+            "regular_totals": _zero_metrics(), "playoff_totals": _zero_metrics(),
             **_zero_metrics(),
         })
         if pname and (not ent["player_name"] or ent["player_name"] == puid):
@@ -185,11 +169,22 @@ def project_historical_player_totals_v2(
             ent["seasons"].append(season)
         if _is_early_era(season):
             ent["has_early_era_1995_2005"] = True
+        scope_bucket = ent["playoff_totals" if mt == "PLAYOFF" else "regular_totals"]
         for m in MILESTONE_METRICS:
-            ent[m] += int(metrics.get(m) or 0)
+            val = int(metrics.get(m) or 0)
+            ent[m] += val
+            scope_bucket[m] += val
+
+    def _add_unmerged(bucket: Dict[Any, Dict[str, Dict[str, int]]], key: Any, mt: str, metrics: Mapping[str, int]) -> None:
+        uent = bucket.setdefault(key, {"ALL": _zero_metrics(), "REGULAR": _zero_metrics(), "PLAYOFF": _zero_metrics()})
+        sk = "PLAYOFF" if mt == "PLAYOFF" else "REGULAR"
+        for m in MILESTONE_METRICS:
+            val = int(metrics.get(m) or 0)
+            uent["ALL"][m] += val
+            uent[sk][m] += val
 
     for r in clean_rows:
-        pid, oid, season, pname, metrics = r["pid"], r["oid"], r["season"], r["pname"], r["metrics"]
+        pid, oid, season, mt, pname, metrics = r["pid"], r["oid"], r["season"], r["mt"], r["pname"], r["metrics"]
         lk = links_by_pid.get(pid)
         lstatus = lk["link_status"] if lk else ""
         puid = lk["person_uid"] if lk else ""
@@ -199,22 +194,18 @@ def project_historical_player_totals_v2(
         if is_approved:
             disp = pname or (lk.get("historical_name") if lk else "") or puid
             if oid:
-                _add_player(f_approved, (oid, puid), puid=puid, pid=pid, pname=disp, lstatus=lstatus, season=season, metrics=metrics)
-            _add_player(l_approved, puid, puid=puid, pid=pid, pname=disp, lstatus=lstatus, season=season, metrics=metrics)
+                _add_player(f_approved, (oid, puid), puid=puid, pid=pid, pname=disp, lstatus=lstatus, season=season, mt=mt, metrics=metrics)
+            _add_player(l_approved, puid, puid=puid, pid=pid, pname=disp, lstatus=lstatus, season=season, mt=mt, metrics=metrics)
         elif is_conflict:
             if oid:
-                uent = f_unmerged.setdefault((oid, pid), _zero_metrics())
-                for m in MILESTONE_METRICS:
-                    uent[m] += int(metrics.get(m) or 0)
-            lu = l_unmerged.setdefault(pid, _zero_metrics())
-            for m in MILESTONE_METRICS:
-                lu[m] += int(metrics.get(m) or 0)
+                _add_unmerged(f_unmerged, (oid, pid), mt, metrics)
+            _add_unmerged(l_unmerged, pid, mt, metrics)
         else:
             hist_uid = f"{RETIRED_LEGEND_PREFIX}{pid}"
             disp = pname or hist_uid
             if oid:
-                _add_player(f_retired, (oid, hist_uid), puid=hist_uid, pid=pid, pname=disp, lstatus="RETIRED_HISTORICAL_LEGEND", season=season, metrics=metrics)
-            _add_player(l_retired, hist_uid, puid=hist_uid, pid=pid, pname=disp, lstatus="RETIRED_HISTORICAL_LEGEND", season=season, metrics=metrics)
+                _add_player(f_retired, (oid, hist_uid), puid=hist_uid, pid=pid, pname=disp, lstatus="RETIRED_HISTORICAL_LEGEND", season=season, mt=mt, metrics=metrics)
+            _add_player(l_retired, hist_uid, puid=hist_uid, pid=pid, pname=disp, lstatus="RETIRED_HISTORICAL_LEGEND", season=season, mt=mt, metrics=metrics)
 
     for (oid, _), ent in f_approved.items():
         ent["seasons"].sort()
@@ -226,7 +217,9 @@ def project_historical_player_totals_v2(
         us = franchise_cold_totals.setdefault(oid, _empty_org_cold_v2())["unmerged_summary"]
         us["count"] += 1
         for m in MILESTONE_METRICS:
-            us["max_totals"][m] = max(us["max_totals"][m], uent[m])
+            us["max_totals"][m] = max(us["max_totals"][m], uent["ALL"][m])
+            us["max_regular_totals"][m] = max(us["max_regular_totals"][m], uent["REGULAR"][m])
+            us["max_playoff_totals"][m] = max(us["max_playoff_totals"][m], uent["PLAYOFF"][m])
     for org_blk in franchise_cold_totals.values():
         org_blk["approved_players"].sort(key=lambda r: (-int(r["points"]), str(r["person_uid"])))
         org_blk["retired_legends"].sort(key=lambda r: (-int(r["points"]), str(r["person_uid"])))
@@ -238,11 +231,12 @@ def project_historical_player_totals_v2(
         ent["seasons"].sort()
         league_cold_totals["retired_legends"].append(ent)
     for uent in l_unmerged.values():
-        league_cold_totals["unmerged_summary"]["count"] += 1
+        lus = league_cold_totals["unmerged_summary"]
+        lus["count"] += 1
         for m in MILESTONE_METRICS:
-            league_cold_totals["unmerged_summary"]["max_totals"][m] = max(
-                league_cold_totals["unmerged_summary"]["max_totals"][m], uent[m]
-            )
+            lus["max_totals"][m] = max(lus["max_totals"][m], uent["ALL"][m])
+            lus["max_regular_totals"][m] = max(lus["max_regular_totals"][m], uent["REGULAR"][m])
+            lus["max_playoff_totals"][m] = max(lus["max_playoff_totals"][m], uent["PLAYOFF"][m])
     league_cold_totals["approved_players"].sort(key=lambda r: (-int(r["points"]), str(r["person_uid"])))
     league_cold_totals["retired_legends"].sort(key=lambda r: (-int(r["points"]), str(r["person_uid"])))
     league_cold_totals["source_table"] = src_table
@@ -411,11 +405,7 @@ def probe_career_calibration_ledger(
     return {"present": True, "path": str(path), "sha256": sha, "entry_count": len(entries)}
 
 
-def build_career_calibration_index(
-    entries: Sequence[Mapping[str, Any]],
-    *,
-    ledger_sha256: Optional[str] = None,
-) -> Dict[str, Any]:
+def build_career_calibration_index(entries: Sequence[Mapping[str, Any]], *, ledger_sha256: Optional[str] = None) -> Dict[str, Any]:
     """Build deterministic read-only lookup index for materialized_analytics_v1.json."""
     norm_entries: List[Dict[str, Any]] = []
     by_uid: Dict[str, List[Dict[str, Any]]] = {}
@@ -466,10 +456,7 @@ def build_calibration_mv_state(
     return idx, summary
 
 
-def calibration_matches_published(
-    prev_doc: Optional[Mapping[str, Any]],
-    cur_probe: Optional[Mapping[str, Any]],
-) -> bool:
+def calibration_matches_published(prev_doc: Optional[Mapping[str, Any]], cur_probe: Optional[Mapping[str, Any]]) -> bool:
     """Return True iff published receipt's calibration ledger SHA matches current probe."""
     prev_sha = str((prev_doc or {}).get("career_calibration_ledger_sha256") or "").strip()
     cur_sha = str((cur_probe or {}).get("sha256") or "").strip()

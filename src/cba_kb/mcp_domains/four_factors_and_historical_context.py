@@ -591,7 +591,7 @@ def enrich_game_with_stage61_context(
     absent_items = [it for sig in (game_row.get("news_value_signals") or ()) if isinstance(sig, Mapping) and sig.get("code") == "KEY_INJURY_MATCHUP" for it in ((sig.get("details") or {}).get("injuries_and_absences") or ()) if isinstance(it, Mapping)]
     redist, redist_afus = compute_without_star_redistribution(dataset, match, target_date=target_date, target_game_id=gid, season=season, absent_items=absent_items, home_name=h_disp, away_name=a_disp, visible_matches=eff_matches, visible_logs=eff_logs, tier=tier)
     hist_sigs = compute_historical_context_signals(dataset, match, target_date=target_date, target_game_id=gid, season=season, home_name=h_disp, away_name=a_disp, visible_matches=eff_matches, visible_logs=eff_logs, visible_season_stats=eff_ss, tier=tier)
-    from .franchise_h2h_and_records import build_game_historical_h2h_and_chase
+    from .franchise_h2h_and_records import build_game_historical_h2h_and_chase, collect_game_focus_person_uids
     _hist_h2h, _franchise_chase, _h2h_afus = build_game_historical_h2h_and_chase(
         dataset, match, target_date=target_date, target_game_id=gid, home_oid=h_oid, away_oid=a_oid,
         home_name=h_disp, away_name=a_disp, visible_matches=eff_matches, visible_logs=eff_logs,
@@ -610,8 +610,9 @@ def enrich_game_with_stage61_context(
     game_row["historical_h2h_summary"] = _hist_h2h
     game_row["franchise_leaderboard_chase"] = _franchise_chase
     from .alltime_rank_and_calibration import build_milestone_chase_afus, compute_alltime_league_leaderboard_chase
-    _alltime_chase = compute_alltime_league_leaderboard_chase(dataset, cutoff_date=target_date, target_game_id=gid, target_status=str(match.get("status") or "").strip().upper(), visible_season_stats=eff_ss, visible_logs=eff_logs, tier=tier)
-    game_row["alltime_league_leaderboard_chase"] = _alltime_chase
+    _focus_uids = collect_game_focus_person_uids(dataset, home_oid=h_oid, away_oid=a_oid, game_id=gid, visible_logs=eff_logs)
+    _alltime_chase = compute_alltime_league_leaderboard_chase(dataset, person_uids=_focus_uids, cutoff_date=target_date, target_game_id=gid, target_status=str(match.get("status") or "").strip().upper(), visible_season_stats=eff_ss, visible_logs=eff_logs, tier=tier)
+    game_row["alltime_league_leaderboard_chase"] = _alltime_chase; game_row["alltime_leaderboard_chase"] = list(_alltime_chase)
     _h2h_afus = [*_h2h_afus, *build_milestone_chase_afus((), _alltime_chase, game_id=gid)]
     if str(match.get("status") or game_row.get("status") or "").strip().upper() != "FINAL":
         nv_sigs = game_row.get("news_value_signals") or ()

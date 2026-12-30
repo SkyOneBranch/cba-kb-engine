@@ -609,9 +609,9 @@ def build_person_dossier_payload(
         self, person_uid=uid, name=person.get("canonical_name"), as_of=arguments.get("as_of"),
     )
 
-    from .alltime_rank_and_calibration import build_person_alltime_and_franchise_chase
+    from .alltime_rank_and_calibration import build_person_alltime_and_franchise_chase, resolve_person_active_org_id
     _f_chase, _a_chase = build_person_alltime_and_franchise_chase(
-        self, uid, org_id=person.get("primary_organization_id") or person.get("organization_id"), as_of=arguments.get("as_of"), tier=tier,
+        self, uid, org_id=resolve_person_active_org_id(self, person), as_of=arguments.get("as_of"), tier=tier,
     )
     result["franchise_leaderboard_chase"] = _f_chase
     result["alltime_league_leaderboard_chase"] = _a_chase
