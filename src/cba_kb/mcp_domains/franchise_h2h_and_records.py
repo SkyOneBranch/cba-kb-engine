@@ -21,7 +21,7 @@ from .postgame_recap_and_injury_quality import _finite_float_or_none, _metric_of
 from .tier_guardrails import stat_visible_to_tier
 
 __all__ = [
-    "build_game_historical_h2h_and_chase", "compare_entities",
+    "build_game_historical_h2h_and_chase", "collect_game_focus_person_uids", "compare_entities",
     "compute_franchise_leaderboard_chase", "compute_historical_h2h_summary",
     "get_historical_archive_context",
 ]
@@ -283,121 +283,16 @@ def compute_franchise_leaderboard_chase(
     visible_logs: Optional[Sequence[Mapping[str, Any]]] = None,
     tier: str = "public",
     history_snapshot_dir: Optional[Any] = None,
+    career_scope: str = "ALL",
 ) -> List[Dict[str, Any]]:
-    """Compute controlled franchise leaderboard chase signals for LINK_APPROVED_* players."""
-    oid = normalize_historical_org_id(org_id, org_id, org_id)
-    if not oid or oid == YIKANG_ORG_ID:
-        return []
-    hist_ctx = get_historical_archive_context(dataset, history_snapshot_dir=history_snapshot_dir)
-    if not hist_ctx.get("mounted"):
-        return []
-    org_cold = (hist_ctx.get("franchise_cold_totals") or {}).get(oid)
-    if not isinstance(org_cold, Mapping):
-        return []
-    approved_rows = [r for r in (org_cold.get("approved_players") or ()) if isinstance(r, Mapping)]
-    if not approved_rows:
-        return []
-
-    cutoff_season = str(hist_ctx.get("cutoff_season") or "2024-2025").strip()
-    cov_bounds = hist_ctx.get("metric_coverage_bounds") or {}
-    unmerged_max_map = (org_cold.get("unmerged_summary") or {}).get("max_totals") or {}
-    eff_logs = visible_logs if visible_logs is not None else [r for r in (getattr(dataset, "game_logs", ()) or ()) if isinstance(r, Mapping) and stat_visible_to_tier(r, tier)]
-    eff_ss = visible_season_stats if visible_season_stats is not None else [r for r in (getattr(dataset, "season_stats", ()) or ()) if isinstance(r, Mapping) and stat_visible_to_tier(r, tier)]
-
-    approved_by_uid = {str(r["person_uid"]): r for r in approved_rows if r.get("person_uid")}
-    match_ts_by_gid = {
-        str(m.get("game_id") or "").strip(): _match_ts_raw(m)
-        for m in (getattr(dataset, "match_results", ()) or ())
-        if isinstance(m, Mapping) and m.get("game_id") and _match_ts_raw(m)
-    }
-    hot_by_uid: Dict[str, Dict[str, int]] = {}
-    logged_seasons: Dict[str, Set[str]] = {}
-    seen_gids: Dict[str, Set[str]] = {}
-
-    for gl in eff_logs:
-        uid = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
-        if uid not in approved_by_uid:
-            continue
-        g_oid = normalize_historical_org_id(gl.get("organization_id") or gl.get("team_id"))
-        season = str(gl.get("season") or "").strip()
-        gid = str(gl.get("game_id") or "").strip()
-        gdate = str(gl.get("game_date") or gl.get("date") or "").strip()[:10]
-        if (g_oid and g_oid != oid) or not season or season <= cutoff_season or not gid or gid in seen_gids.setdefault(uid, set()):
-            continue
-        gl_ts = match_ts_by_gid.get(gid) or _match_ts_raw(gl)
-        if not _is_game_included(gdate, gid, cutoff_date=cutoff_date, target_game_id=target_game_id, target_status=target_status, match_ts=gl_ts, target_timestamp=target_timestamp):
-            continue
-        seen_gids[uid].add(gid)
-        logged_seasons.setdefault(uid, set()).add(season)
-        acc = hot_by_uid.setdefault(uid, {m: 0 for m, _, _ in _METRICS})
-        for m, _, aliases in _METRICS:
-            for a in aliases:
-                if (fv := _finite_float_or_none(_metric_of(gl, a))) is not None:
-                    acc[m] += int(round(fv))
-                    break
-
-    for ss in eff_ss:
-        uid = str(ss.get("person_uid") or ss.get("player_uid") or "").strip()
-        s_oid = normalize_historical_org_id(ss.get("organization_id") or ss.get("team_id"))
-        season = str(ss.get("season") or "").strip()
-        st = ss.get("season_totals")
-        if uid not in approved_by_uid or (s_oid and s_oid != oid) or not season or season <= cutoff_season or season in logged_seasons.get(uid, ()) or target_game_id or cutoff_date or not isinstance(st, Mapping):
-            continue
-        acc = hot_by_uid.setdefault(uid, {m: 0 for m, _, _ in _METRICS})
-        for m, _, aliases in _METRICS:
-            for a in aliases:
-                if (fv := _finite_float_or_none(st.get(f"{a}_total") if f"{a}_total" in st else st.get(a))) is not None:
-                    acc[m] += int(round(fv))
-                    break
-
-    active_set = {str(u).strip() for u in active_person_uids if str(u).strip()} if active_person_uids is not None else {
-        str(p.get("person_uid") or "").strip()
-        for p in getattr(dataset, "persons", ()) or ()
-        if isinstance(p, Mapping) and p.get("person_uid") and p.get("current_club")
-        and normalize_historical_org_id(p.get("primary_organization_id") or p.get("organization_id")) == oid
-    }
-
-    out: List[Dict[str, Any]] = []
-    expected_start = "2005-2006" if oid == SHENZHEN_ORG_ID else "1995-1996"
-    for m, m_zh, _ in _METRICS:
-        board = sorted(
-            [(int(cr.get(m) or 0) + int((hot_by_uid.get(uid) or {}).get(m) or 0), uid, str(cr.get("player_name") or uid), str(cr.get("link_status") or "")) for uid, cr in approved_by_uid.items()],
-            key=lambda x: (-x[0], x[1]),
-        )
-        m_cov = cov_bounds.get(m) if isinstance(cov_bounds, Mapping) and isinstance(cov_bounds.get(m), Mapping) else {}
-        cov_from = str(m_cov.get("from_season") or "").strip()
-        cov_to = str(m_cov.get("to_season") or "").strip()
-        complete_since = str(m_cov.get("complete_for_franchise_since") or cov_from).strip()
-        coverage_complete = (
-            _is_valid_season(cutoff_season) and _is_valid_season(cov_from)
-            and _is_valid_season(cov_to) and _is_valid_season(complete_since)
-            and m_cov.get("is_complete") is not False and m_cov.get("partial") is not True
-            and cov_from <= expected_start and complete_since <= expected_start and cov_to >= cutoff_season
-        )
-        unmerged_max = int(unmerged_max_map.get(m) or 0)
-
-        for idx, (cur_tot, uid, pname, lstatus) in enumerate(board):
-            if uid not in active_set:
-                continue
-            next_entry = next((item for item in reversed(board[:idx]) if item[0] > cur_tot), None)
-            rank_allowed = bool(coverage_complete and unmerged_max < cur_tot)
-            base_cov = (
-                f"已核实口径覆盖{expected_start}至{cov_to or '未知'}冷归档及2025-2027热层（深圳队史含东莞新世纪时期，已隔离100002945）"
-                if oid == SHENZHEN_ORG_ID else f"已核实口径覆盖{cov_from or '未知'}至{cov_to or '未知'}冷归档及热层"
-            )
-            cov_note = base_cov if rank_allowed else f"{base_cov}；因存在未消歧历史同队高分候选或早期数据缺口（Unknown != 0），暂不输出队史绝对名次"
-            out.append({
-                "organization_id": oid, "person_uid": uid, "player_name": pname, "link_status": lstatus,
-                "metric": m, "metric_zh": m_zh, "current_total": cur_tot,
-                "target_person_uid": next_entry[1] if next_entry else None,
-                "target_player_name": next_entry[2] if next_entry else None,
-                "target_total": next_entry[0] if next_entry else None,
-                "gap_to_next": (next_entry[0] - cur_tot) if next_entry else None,
-                "rank_claim_allowed": rank_allowed,
-                "verified_franchise_rank": (idx + 1) if rank_allowed else None,
-                "coverage_note_zh": cov_note,
-            })
-    return out
+    """Compute 7-metric franchise leaderboard chase admitting retired legends & dual-track calibration."""
+    from .alltime_rank_and_calibration import compute_franchise_leaderboard_chase_v2
+    return compute_franchise_leaderboard_chase_v2(
+        dataset, org_id, active_person_uids=active_person_uids, cutoff_date=cutoff_date,
+        target_game_id=target_game_id, target_status=target_status, target_timestamp=target_timestamp,
+        visible_season_stats=visible_season_stats, visible_logs=visible_logs, tier=tier,
+        history_snapshot_dir=history_snapshot_dir, career_scope=career_scope,
+    )
 
 
 def compare_entities(
@@ -421,7 +316,37 @@ def compare_entities(
             *compute_franchise_leaderboard_chase(dataset, oid_a, cutoff_date=as_of, tier=tier, history_snapshot_dir=history_snapshot_dir),
             *compute_franchise_leaderboard_chase(dataset, oid_b, cutoff_date=as_of, tier=tier, history_snapshot_dir=history_snapshot_dir),
         ],
+        "alltime_league_leaderboard_chase": __import__("cba_kb.mcp_domains.alltime_rank_and_calibration", fromlist=["compute_alltime_league_leaderboard_chase"]).compute_alltime_league_leaderboard_chase(
+            dataset, cutoff_date=as_of, tier=tier, history_snapshot_dir=history_snapshot_dir,
+        ),
     }
+
+
+def collect_game_focus_person_uids(
+    dataset: Any, *, home_oid: str, away_oid: str, game_id: str, visible_logs: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> List[str]:
+    """Collect active players of the two matchup clubs plus game participants, Shenzhen-first."""
+    from .alltime_rank_and_calibration import resolve_person_active_org_id
+    lookup = build_team_org_resolver(getattr(dataset, "organizations", ()) or () if dataset is not None else ())
+    h_oid = normalize_historical_org_id(resolve_team_org_id(home_oid, resolver=lookup) or home_oid, home_oid, home_oid)
+    a_oid = normalize_historical_org_id(resolve_team_org_id(away_oid, resolver=lookup) or away_oid, away_oid, away_oid)
+    subj_oid = SHENZHEN_ORG_ID if SHENZHEN_ORG_ID in (h_oid, a_oid) else h_oid
+    opp_oid = a_oid if subj_oid == h_oid else h_oid
+    team_order = [o for o in dict.fromkeys((subj_oid, opp_oid)) if o and o != YIKANG_ORG_ID]
+    by_team: Dict[str, List[str]] = {o: [] for o in team_order}
+    for p in getattr(dataset, "persons", ()) or () if dataset is not None else ():
+        if not isinstance(p, Mapping) or not p.get("person_uid"):
+            continue
+        p_oid = resolve_person_active_org_id(dataset, p, org_resolver=lookup)
+        if p_oid in by_team:
+            by_team[p_oid].append(str(p["person_uid"]).strip())
+    uids = [u for o in team_order for u in by_team[o]]
+    eff_logs = visible_logs if visible_logs is not None else (getattr(dataset, "game_logs", ()) or () if dataset is not None else ())
+    for gl in eff_logs:
+        if isinstance(gl, Mapping) and str(gl.get("game_id") or "").strip() == game_id:
+            if u := str(gl.get("person_uid") or gl.get("player_uid") or "").strip():
+                uids.append(u)
+    return list(dict.fromkeys(u for u in uids if u))
 
 
 def build_game_historical_h2h_and_chase(
@@ -449,12 +374,13 @@ def build_game_historical_h2h_and_chase(
         target_status=t_status, target_timestamp=t_ts, visible_matches=visible_matches, tier=tier,
     )
     chase: List[Dict[str, Any]] = []
-    for oid in (home_oid, away_oid):
-        if oid:
-            chase.extend(compute_franchise_leaderboard_chase(
-                dataset, oid, cutoff_date=target_date, target_game_id=target_game_id,
-                target_status=t_status, target_timestamp=t_ts, visible_season_stats=visible_season_stats, visible_logs=visible_logs, tier=tier,
-            ))
+    for oid in dict.fromkeys(o for o in (subj_oid, opp_oid) if o):
+        team_chase = compute_franchise_leaderboard_chase(
+            dataset, oid, cutoff_date=target_date, target_game_id=target_game_id,
+            target_status=t_status, target_timestamp=t_ts, visible_season_stats=visible_season_stats, visible_logs=visible_logs, tier=tier,
+        )
+        team_chase.sort(key=lambda c: (c.get("gap_to_next") is None, 0 if c.get("gap_to_next") is None else int(c["gap_to_next"]), str(c.get("metric") or "")))
+        chase.extend(team_chase)
     afus: List[Dict[str, Any]] = []
     all_b = h2h.get("all_franchise_h2h") or {}
     if int(all_b.get("total_games") or 0) > 0:
@@ -468,4 +394,6 @@ def build_game_historical_h2h_and_chase(
             "accepted_variants_zh": [f"交锋{all_b['total_games']}场{all_b['subject_wins']}胜{all_b['opponent_wins']}负"],
             "game_id": target_game_id,
         })
+    from .alltime_rank_and_calibration import build_milestone_chase_afus
+    afus.extend(build_milestone_chase_afus(chase, game_id=target_game_id))
     return h2h, chase, afus

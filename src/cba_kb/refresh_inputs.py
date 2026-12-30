@@ -369,6 +369,20 @@ CONSUMABLE_DOMAIN_CONTRACTS: dict[str, dict[str, Any]] = {
         "merge_strategy": "replace",
         "historical": False,
     },
+    "career_calibration_ledger.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("person_uid", "provider_player_id", "player_id", "player_name", "organization_id", "scope", "career_scope", "metric", "delta", "calibration_delta", "status", "evidence_status", "note_zh", "calibration_note_zh", "reason"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
+    "data/career_calibration_ledger.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("person_uid", "provider_player_id", "player_id", "player_name", "organization_id", "scope", "career_scope", "metric", "delta", "calibration_delta", "status", "evidence_status", "note_zh", "calibration_note_zh", "reason"),
+        "merge_strategy": "replace",
+        "historical": False,
+    },
     "news_articles.jsonl": {
         "contract_family": "0.2.x",
         "required_fields": (),

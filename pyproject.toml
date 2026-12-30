@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cba-kb-engine"
-version = "2.9.6"
+version = "2.9.7"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
 dependencies = []
@@ -14,6 +14,9 @@ cba-kb = "cba_kb.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+cba_kb = ["data/*.json", "data/*.jsonl"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

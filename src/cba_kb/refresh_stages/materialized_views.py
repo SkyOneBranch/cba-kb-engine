@@ -118,6 +118,7 @@ _FINGERPRINT_EXACT_NAMES = frozenset({
     "quarantined_games.jsonl",
     "quarantined_games.json",
     "fan_pulse.jsonl",
+    "career_calibration_ledger.jsonl",
 })
 _CHECKPOINT_SEMANTIC_KEYS = (
     "target_season",
@@ -179,6 +180,7 @@ def compute_materialized_views_fingerprint(
     *,
     history_manifest_sha256: Optional[str] = None,
     cbanet_manifest_sha256: Optional[str] = None,
+    calibration_ledger_sha256: Optional[str] = None,
 ) -> str:
     """Compute deterministic SHA-256 fingerprint over all allowed dataset dependency files in staging_dir."""
     from .. import __version__ as _mv_pkg_ver
@@ -186,7 +188,7 @@ def compute_materialized_views_fingerprint(
 
     root = Path(staging_dir)
     h = hashlib.sha256()
-    h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}:eng={_mv_pkg_ver}:hist={history_manifest_sha256 or 'unmounted'}:cbanet={cbanet_manifest_sha256 or 'unmounted'}\n".encode("utf-8"))
+    h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}:eng={_mv_pkg_ver}:hist={history_manifest_sha256 or 'unmounted'}:cbanet={cbanet_manifest_sha256 or 'unmounted'}:cal={calibration_ledger_sha256 or 'unmounted'}\n".encode("utf-8"))
     if root.is_dir() or root.is_symlink():
         pinned = pin_snapshot(root)
         paths = sorted(snapshot_paths(pinned))
@@ -301,10 +303,15 @@ def build_materialized_analytics(
         history_snapshot_dir=history_snapshot_dir,
     )
     cbanet_probe = probe_approved_cbanet_mount(instance_dir=instance_dir or staging_dir, cbanet_snapshot_dir=cbanet_snapshot_dir)
+    from .milestone_calibration_bridge import probe_career_calibration_ledger
+    cal_probe = probe_career_calibration_ledger(staging_dir, history_snapshot_dir=history_snapshot_dir)
+    if not cal_probe["present"] and instance_dir is not None and Path(instance_dir) != staging_dir:
+        cal_probe = probe_career_calibration_ledger(instance_dir, history_snapshot_dir=history_snapshot_dir)
     fp = compute_materialized_views_fingerprint(
         staging_dir,
         history_manifest_sha256=hist_probe.get("history_manifest_sha256"),
         cbanet_manifest_sha256=cbanet_mv_fingerprint_token(cbanet_probe),
+        calibration_ledger_sha256=cal_probe.get("sha256"),
     )
     out_path = staging_dir / MATERIALIZED_VIEWS_FILENAME
 
@@ -348,6 +355,8 @@ def build_materialized_analytics(
                 "historical_archive_cutoff_season": _ha_cut,
                 "historical_archive_quality_counts": _ha_qc,
                 **extract_cbanet_summary_fields(parsed_prev, cbanet_probe),
+                "career_calibration_ledger_sha256": (parsed_prev.get("career_calibration_index") or {}).get("ledger_sha256") if isinstance(parsed_prev.get("career_calibration_index"), Mapping) else None,
+                "career_calibration_entry_count": int((parsed_prev.get("career_calibration_index") or {}).get("entry_count") or 0) if isinstance(parsed_prev.get("career_calibration_index"), Mapping) else 0,
             }, True
 
     from ..file_handoff import (
@@ -476,6 +485,9 @@ def build_materialized_analytics(
     ds._live_historical_archive_cache = hist_proj_san
     cbanet_proj_san, fan_pulse_idx = build_cbanet_mv_state(staging_dir, instance_dir or staging_dir, cbanet_snapshot_dir, cbanet_probe, prev_mat_doc, _mv_pkg_ver, _sanitize_value_for_tier)
     ds._live_cbanet_archive_cache, ds._live_fan_pulse_index_cache = cbanet_proj_san, fan_pulse_idx
+    from .milestone_calibration_bridge import build_calibration_mv_state
+    cal_idx_san, cal_summary = build_calibration_mv_state(staging_dir, instance_dir or staging_dir, history_snapshot_dir, _sanitize_value_for_tier)
+    ds._live_career_calibration_cache = cal_idx_san
 
     _b_matches: Dict[str, List[Mapping[str, Any]]] = {}
     for _m in ds.match_results or ():
@@ -757,6 +769,7 @@ def build_materialized_analytics(
                     "corr": d_corr,
                     "env": _env_digest,
                     "gs": _global_sched_fp,
+                    "cal_sha": cal_summary.get("career_calibration_ledger_sha256"),
                     "wl_all": _wl_by_season if any(not _b_st.get(o) for o in d_clubs) else None,
                 })
             ).hexdigest()
@@ -821,6 +834,7 @@ def build_materialized_analytics(
                     "impl": MATERIALIZED_VIEWS_IMPL_VERSION,
                     "eng_ver": _mv_pkg_ver,
                     "hist_sha": hist_proj_san.get("history_manifest_sha256"),
+                    "cal_sha": cal_summary.get("career_calibration_ledger_sha256"),
                     "gid": gid_s,
                     "match": m_row,
                     "club_fps": {o: club_fingerprints_static.get(o) for o in g_clubs},
@@ -860,6 +874,7 @@ def build_materialized_analytics(
         "historical_archive": hist_proj_san,
         "cbanet_archive": cbanet_proj_san,
         "fan_pulse_index": fan_pulse_idx,
+        "career_calibration_index": cal_idx_san,
         "club_fingerprints": club_fingerprints,
         "club_fingerprints_static": club_fingerprints_static,
         "daily_slate_fingerprints": daily_slate_fingerprints,
@@ -890,6 +905,7 @@ def build_materialized_analytics(
         "historical_archive_cutoff_season": hist_proj_san.get("cutoff_season"),
         "historical_archive_quality_counts": dict(hist_proj_san.get("quality_counts") or {}),
         **extract_cbanet_summary_fields({"cbanet_archive": cbanet_proj_san, "fan_pulse_index": fan_pulse_idx}, cbanet_probe),
+        **cal_summary,
     }, False
 
 

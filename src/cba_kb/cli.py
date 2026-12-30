@@ -568,6 +568,8 @@ def main(argv=None):
     q.add_argument('--account-status',default='HUMAN_VERIFIED')
     q.add_argument('--club',default='')
     q.add_argument('--focus',default='')
+    q=sub.add_parser('run-milestone-parity-eval')
+    q.add_argument('--calibration-ledger',type=Path,default=None)
     q=sub.add_parser('b5-eval')
     q.add_argument('--questions',type=Path,required=True)
     q.add_argument('--responses',type=Path,required=True)
@@ -2609,6 +2611,11 @@ def main(argv=None):
                 club=a.club,
                 content_focus_summary=a.focus,
             )
+        elif a.command == 'run-milestone-parity-eval':
+            from .mcp_domains.alltime_rank_and_calibration import evaluate_milestone_parity_suite
+            res = evaluate_milestone_parity_suite(calibration_ledger_path=a.calibration_ledger)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get('passed') else 1
         elif a.command == 'b5-eval':
             from .b5_blind_eval import run_b5_eval_from_files
             min_q = a.min_questions if a.min_questions is not None else (50 if a.strict_production else 1)
