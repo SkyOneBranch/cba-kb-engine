@@ -300,9 +300,12 @@ def build_historical_archive_projection(
                 lstatus = "UNMERGED_ISOLATED" if is_rev else str(_pick(row, l_cols, "link_status", "status", default="UNMERGED_ISOLATED") or "UNMERGED_ISOLATED").strip().upper()
                 puid = str(_pick(row, l_cols, "person_uid", "candidate_person_uid", "target_person_uid", default="") or "").strip()
                 hname = str(_pick(row, l_cols, "historical_name", "player_name", default="") or "").strip()
-                if is_rev or lstatus not in _APPROVED_LINK_STATUSES or not puid or puid.startswith("PERS-HIST-RAW-"):
+                if not is_rev and lstatus == "CONFIRMED_DISTINCT_RETIRED":
+                    if pid not in poisoned_pids:
+                        links_by_pid[pid] = {"person_uid": "", "link_status": "CONFIRMED_DISTINCT_RETIRED", "historical_name": hname}
+                elif is_rev or lstatus not in _APPROVED_LINK_STATUSES or not puid or puid.startswith("PERS-HIST-RAW-"):
                     poisoned_pids.add(pid)
-                elif pid in links_by_pid and links_by_pid[pid]["person_uid"] != puid:
+                elif pid in links_by_pid and links_by_pid[pid]["person_uid"] and links_by_pid[pid]["person_uid"] != puid:
                     poisoned_pids.add(pid)
                 else:
                     links_by_pid[pid] = {"person_uid": puid, "link_status": lstatus, "historical_name": hname}

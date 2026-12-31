@@ -37,7 +37,6 @@ _INACTIVE_PERSON_STATUSES = frozenset({"RETIRED", "INACTIVE", "DECEASED", "FORME
 _CBA_TZ = timezone(timedelta(hours=8))
 _SEASON_SPAN_RE = re.compile(r"^(19|20)\d{2}-(19|20)\d{2}$")
 
-
 def resolve_person_active_org_id(dataset: Any, person: Mapping[str, Any], *, org_resolver: Any = None) -> str:
     """Resolve an active person's canonical ORG-CBA-* from explicit org fields, role_tenures, or current_club."""
     if not isinstance(person, Mapping) or str(person.get("status") or "").strip().upper() in _INACTIVE_PERSON_STATUSES:
@@ -70,14 +69,11 @@ def resolve_person_active_org_id(dataset: Any, person: Mapping[str, Any], *, org
             return oid
     return _norm_org(person.get("current_club"))
 
-
 def _is_valid_season(s: str) -> bool:
     return bool(_SEASON_SPAN_RE.match(s) and int(s[5:]) == int(s[:4]) + 1)
 
-
 def _match_ts_raw(m: Mapping[str, Any]) -> str:
     return str(m.get("tipoff_at") or m.get("scheduled_at") or m.get("schedule_time") or m.get("start_time") or m.get("game_time") or "").strip()
-
 
 def _parse_match_ts(val: Any) -> Optional[float]:
     s = str(val or "").strip()
@@ -91,7 +87,6 @@ def _parse_match_ts(val: Any) -> Optional[float]:
         return None
     return (dt.replace(tzinfo=_CBA_TZ) if dt.tzinfo is None else dt).timestamp()
 
-
 def _is_game_included(gdate: str, gid: str, *, cutoff_date: Optional[str], target_game_id: Optional[str], target_status: Optional[str], match_ts: Optional[str] = None, target_timestamp: Optional[str] = None) -> bool:
     if target_game_id and gid == target_game_id:
         return str(target_status or "").strip().upper() == "FINAL"
@@ -104,13 +99,11 @@ def _is_game_included(gdate: str, gid: str, *, cutoff_date: Optional[str], targe
     m_ep, t_ep = _parse_match_ts(match_ts), _parse_match_ts(target_timestamp)
     return (m_ep, gid) < (t_ep, target_game_id) if (m_ep is not None and t_ep is not None) else False
 
-
 def is_synthetic_season_sum_row(row: Mapping[str, Any]) -> bool:
     """Return True if a season_stats row is a synthetic cross-team season summary row ('总和')."""
     if row.get("is_synthetic_season_sum") is True:
         return True
     return str(row.get("team_name") or row.get("team") or "").strip().upper() in SYNTHETIC_SUM_TEAM_NAMES
-
 
 def filter_synthetic_season_sum_rows(rows: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
     """Drop synthetic '总和' rows when concrete team rows exist for the same (person_uid, season, match_type)."""
@@ -129,14 +122,12 @@ def filter_synthetic_season_sum_rows(rows: Sequence[Mapping[str, Any]]) -> List[
         ) in concrete_keys)
     ]
 
-
 def _scope_allows_mt(career_scope: str, raw_mt: Any, match_type_id: Any = None) -> bool:
     sc = str(career_scope or "ALL").strip().upper()
     if sc == "ALL":
         return True
     mt = normalize_match_type(raw_mt, match_type_id)
     return (mt == "PLAYOFF") if sc in ("PLAYOFF", "PLAYOFFS") else (mt == "REGULAR")
-
 
 def get_career_calibration_index(dataset: Any, *, calibration_ledger_path: Optional[Any] = None) -> Dict[str, Any]:
     """Return materialized career_calibration_index or load read-only once."""
@@ -162,7 +153,6 @@ def get_career_calibration_index(dataset: Any, *, calibration_ledger_path: Optio
         return idx
     return build_career_calibration_index(())
 
-
 def lookup_career_calibration(cal_index: Mapping[str, Any], *, person_uid: str = "", provider_player_id: str = "", player_name: str = "", scope: str = "ALL", metric: str = "points", org_id: str = "") -> Dict[str, Any]:
     """Look up verified calibration delta for (player, scope, metric) without mutating source stats."""
     m_low, sc_up, oid_up = str(metric or "").strip().lower(), str(scope or "ALL").strip().upper(), str(org_id or "").strip().upper()
@@ -170,7 +160,7 @@ def lookup_career_calibration(cal_index: Mapping[str, Any], *, person_uid: str =
     for k, val in (("by_person_uid", person_uid), ("by_provider_player_id", provider_player_id), ("by_player_name", player_name)):
         if not cands and val and isinstance(cal_index.get(k), Mapping):
             cands.extend(cal_index[k].get(val) or ())
-    total_delta, notes, matched = 0, [], False
+    total_delta, notes, cause_codes, cause_expls, matched = 0, [], [], [], False
     for ent in cands:
         if not isinstance(ent, Mapping) or str(ent.get("metric") or "").lower() != m_low:
             continue
@@ -184,12 +174,17 @@ def lookup_career_calibration(cal_index: Mapping[str, Any], *, person_uid: str =
         matched = True
         if ent.get("note_zh"):
             notes.append(str(ent["note_zh"]))
+        if ent.get("cause_code"):
+            cause_codes.append(str(ent["cause_code"]))
+        if ent.get("cause_explanation_zh"):
+            cause_expls.append(str(ent["cause_explanation_zh"]))
     return {
         "calibration_applied": matched and total_delta != 0,
         "calibration_delta": total_delta if matched else 0,
         "calibration_note_zh": "；".join(dict.fromkeys(notes)) if notes else None,
+        "cause_code": cause_codes[0] if cause_codes else None,
+        "cause_explanation_zh": "；".join(dict.fromkeys(cause_expls)) if cause_expls else None,
     }
-
 
 def apply_dual_track_calibration(boxscore_audited_total: int, cal_info: Mapping[str, Any]) -> Dict[str, Any]:
     """Return dual-track totals (official_display_total + boxscore_audited_total)."""
@@ -201,8 +196,9 @@ def apply_dual_track_calibration(boxscore_audited_total: int, cal_info: Mapping[
         "calibration_applied": applied,
         "calibration_delta": delta if applied else 0,
         "calibration_note_zh": cal_info.get("calibration_note_zh") if applied else None,
+        "cause_code": cal_info.get("cause_code") if applied else None,
+        "cause_explanation_zh": cal_info.get("cause_explanation_zh") if applied else None,
     }
-
 
 def classify_tie_semantics(cur_val: int, board: Sequence[Tuple[int, str, str, str, bool]], cur_uid: str, *, unit: str = "") -> Dict[str, Any]:
     """Distinguish TIE_RISE_TO (追平升至) vs BREAK_TIE_SOLE (已并列、差1独占) vs SOLE_LEADER."""
@@ -245,12 +241,13 @@ def classify_tie_semantics(cur_val: int, board: Sequence[Tuple[int, str, str, st
         "chase_phrase_zh": f"独占第1位（{cur_val}{unit}）",
     }
 
-
 def _get_hist_ctx(dataset: Any, *, history_snapshot_dir: Optional[Any] = None) -> Dict[str, Any]:
     if history_snapshot_dir is None and dataset is not None:
         mat = getattr(dataset, "materialized_analytics", None)
-        if isinstance(mat, Mapping) and isinstance(mat.get("historical_archive"), Mapping):
-            return dict(mat["historical_archive"])
+        if isinstance(mat, Mapping):
+            ha = mat.get("historical_archive") or mat.get("historical_archive_projection")
+            if isinstance(ha, Mapping):
+                return dict(ha)
         cached = getattr(dataset, "_live_historical_archive_cache", None)
         if isinstance(cached, Mapping):
             return dict(cached)
@@ -264,7 +261,6 @@ def _get_hist_ctx(dataset: Any, *, history_snapshot_dir: Optional[Any] = None) -
         except Exception:
             pass
     return proj
-
 
 def _infer_active_season(dataset: Any, target_game_id: Optional[str], cutoff_date: Optional[str], eff_logs: Sequence[Mapping[str, Any]], eff_ss: Sequence[Mapping[str, Any]]) -> str:
     if target_game_id and dataset is not None:
@@ -280,7 +276,6 @@ def _infer_active_season(dataset: Any, target_game_id: Optional[str], cutoff_dat
     seasons = [str(r.get("season") or "").strip() for r in (*(eff_logs or ()), *(eff_ss or ())) if isinstance(r, Mapping) and str(r.get("season") or "").strip()]
     return max(seasons) if seasons else "2026-2027"
 
-
 def _log_is_effective_gp(gl: Mapping[str, Any]) -> bool:
     for mk in ("minutes_played", "minutes"):
         if (v := _finite_float_or_none(_metric_of(gl, mk))) is not None and v > 0:
@@ -289,7 +284,6 @@ def _log_is_effective_gp(gl: Mapping[str, Any]) -> bool:
         (v := _finite_float_or_none(_metric_of(gl, a))) is not None and v > 0
         for _, _, _, _, aliases, _ in ALLTIME_METRICS[:6] for a in aliases
     )
-
 
 def _aggregate_hot_metrics_by_uid(dataset: Any, *, allowed_uids: Set[str], org_filter: Optional[str], cutoff_season: str, active_season: str, cutoff_date: Optional[str], target_game_id: Optional[str], target_status: Optional[str], target_timestamp: Optional[str], eff_logs: Sequence[Mapping[str, Any]], eff_ss: Sequence[Mapping[str, Any]], career_scope: str) -> Dict[str, Dict[str, int]]:
     match_ts_by_gid = {
@@ -335,10 +329,14 @@ def _aggregate_hot_metrics_by_uid(dataset: Any, *, allowed_uids: Set[str], org_f
             continue
         acc = ss_by_us.setdefault((uid, season), {m: 0 for m in MILESTONE_METRICS})
         for m, _, _, _, _, s_aliases in ALLTIME_METRICS:
-            for a in s_aliases:
-                if (fv := _finite_float_or_none(st.get(a))) is not None:
-                    acc[m] += int(round(fv))
-                    break
+            fv = next((v for a in s_aliases if (v := _finite_float_or_none(st.get(a))) is not None), None)
+            if fv is None and m == "games_played":
+                m_sub = ss.get("metrics") if isinstance(ss.get("metrics"), Mapping) else {}
+                fv = _finite_float_or_none(ss.get("games_played"))
+                if fv is None:
+                    fv = _finite_float_or_none(m_sub.get("games_played"))
+            if fv is not None:
+                acc[m] += int(round(fv))
 
     hot_totals: Dict[str, Dict[str, int]] = {}
     for uid, season in sorted(set(log_by_us) | set(ss_by_us)):
@@ -354,11 +352,9 @@ def _aggregate_hot_metrics_by_uid(dataset: Any, *, allowed_uids: Set[str], org_f
                 dest[m] += int(chosen.get(m) or 0)
     return hot_totals
 
-
 def _norm_career_scope(career_scope: str) -> str:
     sc = str(career_scope or "ALL").strip().upper()
     return "PLAYOFF" if sc in ("PLAYOFF", "PLAYOFFS") else ("REGULAR" if sc == "REGULAR" else "ALL")
-
 
 def _pick_unmerged_max_map(unmerged_summary: Mapping[str, Any], eff_scope: str) -> Mapping[str, Any]:
     if not isinstance(unmerged_summary, Mapping):
@@ -366,7 +362,6 @@ def _pick_unmerged_max_map(unmerged_summary: Mapping[str, Any], eff_scope: str) 
     key = "max_regular_totals" if eff_scope == "REGULAR" else ("max_playoff_totals" if eff_scope == "PLAYOFF" else "max_totals")
     cand = unmerged_summary.get(key)
     return cand if isinstance(cand, Mapping) else (unmerged_summary.get("max_totals") or {})
-
 
 def _resolve_cov_bounds(cov_bounds: Mapping[str, Any], m: str, cutoff_season: str) -> Tuple[str, str, str, Mapping[str, Any]]:
     m_cov = (cov_bounds[m] if isinstance(cov_bounds.get(m), Mapping) else (cov_bounds[f"{m}_total"] if isinstance(cov_bounds.get(f"{m}_total"), Mapping) else {})) if isinstance(cov_bounds, Mapping) else {}
@@ -379,14 +374,12 @@ def _resolve_cov_bounds(cov_bounds: Mapping[str, Any], m: str, cutoff_season: st
         return "1995-1996", cutoff_season, "1995-1996", m_cov
     return "", "", "", m_cov
 
-
 def _scope_note_zh(eff_scope: str, has_early: bool) -> str:
     if eff_scope == "REGULAR":
         return "仅常规赛口径（1995-2005 早期保级/排位附加赛未计入原始盒分）" if has_early else "仅常规赛口径"
     if eff_scope == "PLAYOFF":
         return "仅季后赛口径（1995-2005 早期保级/排位附加赛未计入原始盒分）" if has_early else "仅季后赛口径"
     return EARLY_ERA_COVERAGE_NOTE_ZH if has_early else "含常规赛与季后赛合并口径"
-
 
 def _build_chase_entries(
     *, board_players: Mapping[str, Mapping[str, Any]], hot_by_uid: Mapping[str, Mapping[str, int]],
@@ -439,11 +432,13 @@ def _build_chase_entries(
                 "current_total": dual["official_display_total"], "official_display_total": dual["official_display_total"],
                 "boxscore_audited_total": dual["boxscore_audited_total"], "calibration_applied": dual["calibration_applied"],
                 "calibration_delta": dual["calibration_delta"], "calibration_note_zh": dual["calibration_note_zh"],
+                "cause_code": dual.get("cause_code"), "cause_explanation_zh": dual.get("cause_explanation_zh"),
                 "target_person_uid": tie_info["target_person_uid"], "target_player_name": tie_info["target_player_name"],
                 "target_total": tie_info["target_total"], "gap_to_next": tie_info["gap_to_next"], "tie_semantics": tie_info["tie_semantics"],
                 "target_rank": tie_info["target_rank"] if rank_allowed else None,
                 "chase_phrase_zh": tie_info["chase_phrase_zh"] if rank_allowed else f"当前累计{dual['official_display_total']}{unit}（存在未消歧历史候选或数据缺口，暂不输出绝对名次）",
-                "rank_claim_allowed": rank_allowed,
+                "rank_claim_allowed": rank_allowed, "rank_verified": rank_allowed,
+                "current_rank": tie_info["current_rank"] if rank_allowed else None,
                 "coverage_note_zh": base_cov if rank_allowed else f"{base_cov}；因存在未消歧历史同队高分候选或早期数据缺口（Unknown != 0），暂不输出绝对名次",
                 "coverage_scope_note_zh": _scope_note_zh(eff_scope, bool(subj_early or tie_info["target_has_early_era"])),
             }
@@ -456,7 +451,6 @@ def _build_chase_entries(
                 row["signal_code"] = "ALL_TIME_RANK_CHASE"
             out.append(row)
     return out
-
 
 def _default_subject_uids(
     dataset: Any, org_id: Optional[str], active_season: str, approved_uids: Set[str],
@@ -482,7 +476,6 @@ def _default_subject_uids(
             if uid in approved_uids and normalize_historical_org_id(r_raw, row.get("team_id"), row.get("team_name")) == org_id:
                 active_set.add(uid)
     return active_set
-
 
 def _compute_chase_core(
     dataset: Any, org_id: Optional[str], subject_uids: Optional[Sequence[str]], *,
@@ -523,42 +516,45 @@ def _compute_chase_core(
         career_scope=career_scope, org_id=oid, top_n=top_n,
     )
 
-
 def compute_franchise_leaderboard_chase_v2(
-    dataset: Any, org_id: Any, *, active_person_uids: Optional[Sequence[str]] = None,
+    dataset: Any, org_id: Any = None, *, organization_id: Optional[str] = None,
+    active_person_uids: Optional[Sequence[str]] = None, person_uid: Optional[str] = None,
     cutoff_date: Optional[str] = None, target_game_id: Optional[str] = None,
     target_status: Optional[str] = None, target_timestamp: Optional[str] = None,
     visible_season_stats: Optional[Sequence[Mapping[str, Any]]] = None,
     visible_logs: Optional[Sequence[Mapping[str, Any]]] = None, tier: str = "public",
     history_snapshot_dir: Optional[Any] = None, career_scope: str = "ALL",
     top_n: int = 15, calibration_ledger_path: Optional[Any] = None,
-) -> List[Dict[str, Any]]:
+) -> Any:
     """Compute 7-metric franchise leaderboard chase admitting retired legends & dual-track calibration."""
-    return _compute_chase_core(
-        dataset, org_id, active_person_uids, cutoff_date=cutoff_date, target_game_id=target_game_id,
+    eff_org = org_id if org_id is not None else organization_id
+    eff_uids = active_person_uids if active_person_uids is not None else ([person_uid] if person_uid else None)
+    rows = _compute_chase_core(
+        dataset, eff_org, eff_uids, cutoff_date=cutoff_date, target_game_id=target_game_id,
         target_status=target_status, target_timestamp=target_timestamp, visible_season_stats=visible_season_stats,
         visible_logs=visible_logs, tier=tier, history_snapshot_dir=history_snapshot_dir,
         career_scope=career_scope, top_n=top_n, calibration_ledger_path=calibration_ledger_path,
     )
-
+    return {"person_uid": person_uid, "organization_id": eff_org, "career_scope": career_scope, "metrics": rows} if (person_uid and active_person_uids is None) else rows
 
 def compute_alltime_league_leaderboard_chase(
-    dataset: Any, *, person_uids: Optional[Sequence[str]] = None,
+    dataset: Any, *, person_uids: Optional[Sequence[str]] = None, person_uid: Optional[str] = None,
     cutoff_date: Optional[str] = None, target_game_id: Optional[str] = None,
     target_status: Optional[str] = None, target_timestamp: Optional[str] = None,
     visible_season_stats: Optional[Sequence[Mapping[str, Any]]] = None,
     visible_logs: Optional[Sequence[Mapping[str, Any]]] = None, tier: str = "public",
     history_snapshot_dir: Optional[Any] = None, career_scope: str = "ALL",
     top_n: int = 30, calibration_ledger_path: Optional[Any] = None,
-) -> List[Dict[str, Any]]:
+) -> Any:
     """Compute 7-metric CBA all-time league Top-30 chase admitting retired legends & dual-track calibration."""
-    return _compute_chase_core(
-        dataset, None, person_uids, cutoff_date=cutoff_date, target_game_id=target_game_id,
+    eff_uids = person_uids if person_uids is not None else ([person_uid] if person_uid else None)
+    rows = _compute_chase_core(
+        dataset, None, eff_uids, cutoff_date=cutoff_date, target_game_id=target_game_id,
         target_status=target_status, target_timestamp=target_timestamp, visible_season_stats=visible_season_stats,
         visible_logs=visible_logs, tier=tier, history_snapshot_dir=history_snapshot_dir,
         career_scope=career_scope, top_n=top_n, calibration_ledger_path=calibration_ledger_path,
     )
-
+    return {"person_uid": person_uid, "career_scope": career_scope, "metrics": rows} if (person_uid and person_uids is None) else rows
 
 def build_milestone_chase_afus(franchise_chase: Sequence[Mapping[str, Any]], alltime_chase: Sequence[Mapping[str, Any]] = (), *, game_id: str = "") -> List[Dict[str, Any]]:
     """Register official_display_total, boxscore_audited_total, gap & target_rank into AFUs."""
@@ -582,13 +578,11 @@ def build_milestone_chase_afus(franchise_chase: Sequence[Mapping[str, Any]], all
             })
     return afus
 
-
 def build_person_alltime_and_franchise_chase(dataset: Any, person_uid: str, *, org_id: Optional[str] = None, as_of: Optional[str] = None, tier: str = "public") -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Read-only helper attaching franchise & all-time league chase to get_person_dossier."""
     f_chase = compute_franchise_leaderboard_chase_v2(dataset, org_id, active_person_uids=[person_uid], cutoff_date=as_of, tier=tier) if org_id else []
     a_chase = compute_alltime_league_leaderboard_chase(dataset, person_uids=[person_uid], cutoff_date=as_of, tier=tier)
     return f_chase, a_chase
-
 
 def apply_calibration_to_career_agg(dataset: Any, *, person_uid: str, player_name: str, before_totals: Mapping[str, int], after_totals: Mapping[str, int], scope: str = "ALL") -> Tuple[Dict[str, int], Dict[str, int], Dict[str, Dict[str, Any]]]:
     """Apply confirmed career calibration deltas read-only to pre/post-game milestone totals."""
@@ -601,7 +595,6 @@ def apply_calibration_to_career_agg(dataset: Any, *, person_uid: str, player_nam
         a_out[m] = int(after_totals.get(m, before_totals[m])) + delta
         meta[m] = {"calibration_applied": delta != 0, "calibration_delta": delta, "boxscore_audited_before": int(before_totals[m]), "boxscore_audited_after": int(after_totals.get(m, before_totals[m]))}
     return b_out, a_out, meta
-
 
 def evaluate_milestone_parity_suite(*, calibration_ledger_path: Optional[Any] = None, golden_dataset_path: Optional[Any] = None) -> Dict[str, Any]:
     """Evaluate 167 frozen milestone golden cases across 30 posters using the real calibration ledger."""

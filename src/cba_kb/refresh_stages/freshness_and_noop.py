@@ -603,6 +603,7 @@ def _can_short_circuit_noop(
     reject_synthetic_stubs: bool = True,
     history_snapshot_dir: Optional[Path | str] = None,
     cbanet_snapshot_dir: Optional[Path | str] = None,
+    fiba_snapshot_dir: Optional[Path | str] = None,
 ) -> bool:
     """Return True iff only upstream freshness heartbeat advanced while business/control/admission unchanged."""
     if not previous.is_dir() or not has_upstream_freshness:
@@ -648,6 +649,9 @@ def _can_short_circuit_noop(
     if str(prior_receipt.get("history_manifest_sha256") or "") != str(_hm_noop.get("history_manifest_sha256") or ""):
         return False
     _cm_noop = probe_approved_cbanet_mount(getattr(source, "path", None), cbanet_snapshot_dir=cbanet_snapshot_dir)
+    from .fiba_national_mount import fiba_mount_matches_published as _fiba_match_noop, probe_approved_fiba_mount as _probe_fiba_noop
+    if not _fiba_match_noop(prior_receipt, _probe_fiba_noop(getattr(source, "path", None), fiba_snapshot_dir=fiba_snapshot_dir)):
+        return False
     prev_mv_p = previous / "staging" / _MV_FNAME
     if not (prev_mv_p.is_file() and not prev_mv_p.is_symlink()):
         return False
@@ -920,6 +924,10 @@ def _apply_noop_heartbeat_short_circuit(
         "cbanet_subsystem_match_counts": dict(prior_receipt.get("cbanet_subsystem_match_counts") or {}),
         "cbanet_cross_person_trajectory_count": int(prior_receipt.get("cbanet_cross_person_trajectory_count") or 0),
         "fan_pulse_count": int(prior_receipt.get("fan_pulse_count") or 0),
+        "fiba_archive_mounted": bool(prior_receipt.get("fiba_archive_mounted", False)),
+        "fiba_manifest_sha256": prior_receipt.get("fiba_manifest_sha256") if prior_receipt.get("fiba_archive_mounted") else None,
+        "fiba_db_path": prior_receipt.get("fiba_db_path") if prior_receipt.get("fiba_archive_mounted") else None,
+        "fiba_dir": prior_receipt.get("fiba_dir") if prior_receipt.get("fiba_archive_mounted") else None,
         "career_calibration_ledger_sha256": prior_receipt.get("career_calibration_ledger_sha256"),
         "career_calibration_entry_count": int(prior_receipt.get("career_calibration_entry_count") or 0),
         "stage_timings_ms": dict(_noop_timings),

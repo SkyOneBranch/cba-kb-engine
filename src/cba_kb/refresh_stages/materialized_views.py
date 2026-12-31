@@ -180,6 +180,7 @@ def compute_materialized_views_fingerprint(
     *,
     history_manifest_sha256: Optional[str] = None,
     cbanet_manifest_sha256: Optional[str] = None,
+    fiba_manifest_sha256: Optional[str] = None,
     calibration_ledger_sha256: Optional[str] = None,
 ) -> str:
     """Compute deterministic SHA-256 fingerprint over all allowed dataset dependency files in staging_dir."""
@@ -188,7 +189,7 @@ def compute_materialized_views_fingerprint(
 
     root = Path(staging_dir)
     h = hashlib.sha256()
-    h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}:eng={_mv_pkg_ver}:hist={history_manifest_sha256 or 'unmounted'}:cbanet={cbanet_manifest_sha256 or 'unmounted'}:cal={calibration_ledger_sha256 or 'unmounted'}\n".encode("utf-8"))
+    h.update(f"materialized_analytics_v1:{MATERIALIZED_VIEWS_IMPL_VERSION}:eng={_mv_pkg_ver}:hist={history_manifest_sha256 or 'unmounted'}:cbanet={cbanet_manifest_sha256 or 'unmounted'}:fiba={fiba_manifest_sha256 or 'unmounted'}:cal={calibration_ledger_sha256 or 'unmounted'}\n".encode("utf-8"))
     if root.is_dir() or root.is_symlink():
         pinned = pin_snapshot(root)
         paths = sorted(snapshot_paths(pinned))
@@ -284,6 +285,7 @@ def build_materialized_analytics(
     max_slate_dates: int = 30,
     history_snapshot_dir: Optional[Path | str] = None,
     cbanet_snapshot_dir: Optional[Path | str] = None,
+    fiba_snapshot_dir: Optional[Path | str] = None,
     instance_dir: Optional[Path | str] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Build or reuse `materialized_analytics_v1.json` in `staging_dir`.
@@ -303,6 +305,8 @@ def build_materialized_analytics(
         history_snapshot_dir=history_snapshot_dir,
     )
     cbanet_probe = probe_approved_cbanet_mount(instance_dir=instance_dir or staging_dir, cbanet_snapshot_dir=cbanet_snapshot_dir)
+    from .fiba_national_mount import build_fiba_mv_state, extract_fiba_summary_fields, probe_approved_fiba_mount
+    fiba_probe = probe_approved_fiba_mount(instance_dir=instance_dir or staging_dir, fiba_snapshot_dir=fiba_snapshot_dir)
     from .milestone_calibration_bridge import probe_career_calibration_ledger
     cal_probe = probe_career_calibration_ledger(staging_dir, history_snapshot_dir=history_snapshot_dir)
     if not cal_probe["present"] and instance_dir is not None and Path(instance_dir) != staging_dir:
@@ -311,6 +315,7 @@ def build_materialized_analytics(
         staging_dir,
         history_manifest_sha256=hist_probe.get("history_manifest_sha256"),
         cbanet_manifest_sha256=cbanet_mv_fingerprint_token(cbanet_probe),
+        fiba_manifest_sha256=fiba_probe.get("fiba_manifest_sha256"),
         calibration_ledger_sha256=cal_probe.get("sha256"),
     )
     out_path = staging_dir / MATERIALIZED_VIEWS_FILENAME
@@ -355,6 +360,7 @@ def build_materialized_analytics(
                 "historical_archive_cutoff_season": _ha_cut,
                 "historical_archive_quality_counts": _ha_qc,
                 **extract_cbanet_summary_fields(parsed_prev, cbanet_probe),
+                **extract_fiba_summary_fields(parsed_prev, fiba_probe),
                 "career_calibration_ledger_sha256": (parsed_prev.get("career_calibration_index") or {}).get("ledger_sha256") if isinstance(parsed_prev.get("career_calibration_index"), Mapping) else None,
                 "career_calibration_entry_count": int((parsed_prev.get("career_calibration_index") or {}).get("entry_count") or 0) if isinstance(parsed_prev.get("career_calibration_index"), Mapping) else 0,
             }, True
@@ -485,6 +491,8 @@ def build_materialized_analytics(
     ds._live_historical_archive_cache = hist_proj_san
     cbanet_proj_san, fan_pulse_idx = build_cbanet_mv_state(staging_dir, instance_dir or staging_dir, cbanet_snapshot_dir, cbanet_probe, prev_mat_doc, _mv_pkg_ver, _sanitize_value_for_tier)
     ds._live_cbanet_archive_cache, ds._live_fan_pulse_index_cache = cbanet_proj_san, fan_pulse_idx
+    fiba_proj_san = build_fiba_mv_state(staging_dir, instance_dir or staging_dir, fiba_snapshot_dir, fiba_probe, prev_mat_doc, _mv_pkg_ver, _sanitize_value_for_tier)
+    ds._live_fiba_national_cache = fiba_proj_san
     from .milestone_calibration_bridge import build_calibration_mv_state
     cal_idx_san, cal_summary = build_calibration_mv_state(staging_dir, instance_dir or staging_dir, history_snapshot_dir, _sanitize_value_for_tier)
     ds._live_career_calibration_cache = cal_idx_san
@@ -873,6 +881,7 @@ def build_materialized_analytics(
         "input_fingerprint": fp,
         "historical_archive": hist_proj_san,
         "cbanet_archive": cbanet_proj_san,
+        "fiba_national_archive": fiba_proj_san,
         "fan_pulse_index": fan_pulse_idx,
         "career_calibration_index": cal_idx_san,
         "club_fingerprints": club_fingerprints,
@@ -905,6 +914,7 @@ def build_materialized_analytics(
         "historical_archive_cutoff_season": hist_proj_san.get("cutoff_season"),
         "historical_archive_quality_counts": dict(hist_proj_san.get("quality_counts") or {}),
         **extract_cbanet_summary_fields({"cbanet_archive": cbanet_proj_san, "fan_pulse_index": fan_pulse_idx}, cbanet_probe),
+        **extract_fiba_summary_fields({"fiba_national_archive": fiba_proj_san}, fiba_probe),
         **cal_summary,
     }, False
 

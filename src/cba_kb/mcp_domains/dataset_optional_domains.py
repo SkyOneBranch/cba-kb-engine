@@ -220,6 +220,10 @@ def extract_optional_domain_rows(
     raw_injury_rows: List[Dict[str, Any]] = []
     cross_season_game_logs: List[Dict[str, Any]] = []
     person_relationships: List[Dict[str, Any]] = []
+    foreigner_origins: List[Dict[str, Any]] = []
+    retired_jerseys_sourced: List[Dict[str, Any]] = []
+    historical_head_coaches_sourced: List[Dict[str, Any]] = []
+    unified_captures: List[Dict[str, Any]] = []
     resolver_decisions: List[Dict[str, Any]] = []
     unmerge_rows: List[Dict[str, Any]] = []
     withheld_anomalies: List[Dict[str, Any]] = []
@@ -259,6 +263,14 @@ def extract_optional_domain_rows(
             cross_season_game_logs.extend(_parse_json_or_jsonl_bytes(data))
         elif fname_low in ("person_relationships.jsonl", "person_relationships.json"):
             person_relationships.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("foreigner_origins.jsonl", "foreigner_origins.json"):
+            foreigner_origins.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("retired_jerseys_sourced.jsonl", "retired_jerseys_sourced.json"):
+            retired_jerseys_sourced.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("historical_head_coaches_sourced.jsonl", "historical_head_coaches_sourced.json"):
+            historical_head_coaches_sourced.extend(_parse_json_or_jsonl_bytes(data))
+        elif fname_low in ("unified_captures.jsonl", "unified_captures.json"):
+            unified_captures.extend(_parse_json_or_jsonl_bytes(data))
         elif fname_low in ("resolver_decisions.jsonl", "resolver_decisions.json"):
             resolver_decisions.extend(_parse_json_or_jsonl_bytes(data))
         elif fname_low in ("identity_unmerge_ledger.jsonl", "identity_unmerge_ledger.json"):
@@ -308,6 +320,10 @@ def extract_optional_domain_rows(
         "has_v33_injury_extension": has_v33_injury_extension,
         "cross_season_game_logs": cross_season_game_logs,
         "person_relationships": person_relationships,
+        "foreigner_origins": foreigner_origins,
+        "retired_jerseys_sourced": retired_jerseys_sourced,
+        "historical_head_coaches_sourced": historical_head_coaches_sourced,
+        "unified_captures": unified_captures,
         "resolver_decisions": resolver_decisions,
         "unmerge_rows": unmerge_rows,
         "withheld_anomalies": withheld_anomalies,

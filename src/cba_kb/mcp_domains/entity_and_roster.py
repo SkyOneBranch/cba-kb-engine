@@ -172,6 +172,15 @@ class _EntityAndRosterMixin:
                     if uid not in seen_ids:
                         seen_ids.add(uid)
                         alias_or_partial_matches.append(self._person_match_dict(p))
+            from .multi_competition_and_pulse import search_fiba_person_candidates
+            for fc in search_fiba_person_candidates(self, query):
+                fuid = str(fc.get('entity_id') or '')
+                if fuid and fuid not in seen_ids:
+                    seen_ids.add(fuid)
+                    if _normalize_text(fc.get('canonical_name')) == q_cf or _normalize_text(fuid) == q_cf:
+                        exact_name_matches.append(fc)
+                    else:
+                        alias_or_partial_matches.append(fc)
 
         correction_notice: Optional[str] = None
         if entity_kind in ("any", "organization"):
@@ -299,7 +308,7 @@ class _EntityAndRosterMixin:
 
         resp = self._resolve_response(matches, query, club_hint)
         resp["matched"] = resp.get("status") == "RESOLVED"
-        if resp.get("status") == "AMBIGUOUS":
+        if resp.get("status") in ("AMBIGUOUS", "RESOLVED"):
             resp["candidates"] = list(matches)
         elif resp.get("status") == "NOT_FOUND":
             resp["candidates"] = []

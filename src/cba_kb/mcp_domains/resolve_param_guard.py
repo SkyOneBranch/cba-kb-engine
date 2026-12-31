@@ -18,6 +18,7 @@ from .stats_bridge import _normalize_text
 RESOLVE_STANDARD_KEYS: frozenset[str] = frozenset({
     "query",
     "entity_kind",
+    "entity_type",
     "club_hint",
     "expected_generation_id",
     "as_of",
@@ -109,7 +110,7 @@ def parse_resolve_entity_arguments(
     if not eff_query:
         raise ValueError("Missing required argument: query")
 
-    entity_kind = str(arguments.get("entity_kind") or "any").strip() or "any"
+    entity_kind = str(arguments.get("entity_kind") or arguments.get("entity_type") or "any").strip() or "any"
     club_hint = str(arguments.get("club_hint") or "").strip()
     explicit_club_vals: List[Tuple[str, str]] = []
     for ck in ("club", "team", "organization_id"):

@@ -123,20 +123,55 @@ def build_game_atomic_fact_units(
     h_name = str((tn_h.get("competition_name") if isinstance(tn_h, Mapping) else None) or match_header.get("home_team_name") or h_oid).strip()
     a_name = str((tn_a.get("competition_name") if isinstance(tn_a, Mapping) else None) or match_header.get("away_team_name") or a_oid).strip()
 
+    def _collect_team_aliases(meta: Optional[Mapping[str, Any]], display_name: str) -> List[str]:
+        seen: List[str] = []
+        def _add(v: Any) -> None:
+            s = str(v or "").strip()
+            if s and s not in seen:
+                seen.append(s)
+        _add(display_name)
+        if isinstance(meta, Mapping):
+            for k in ("competition_name", "canonical_name", "short_name"):
+                _add(meta.get(k))
+            for al in (meta.get("aliases") or ()):
+                _add(al)
+        return seen
+
+    h_aliases = _collect_team_aliases(tn_h if isinstance(tn_h, Mapping) else None, h_name)
+    a_aliases = _collect_team_aliases(tn_a if isinstance(tn_a, Mapping) else None, a_name)
+
     hs = _exact_int_or_none(match_header.get("home_score"))
     aws = _exact_int_or_none(match_header.get("away_score"))
     if hs is not None and h_oid:
+        h_vars: List[str] = []
+        for nm in h_aliases:
+            for cand in (f"{nm}全场{hs}分", f"{nm}{hs}分"):
+                if cand not in h_vars:
+                    h_vars.append(cand)
+        for cand in (f"全场仅得{hs}分", f"全场{hs}分"):
+            if cand not in h_vars:
+                h_vars.append(cand)
         units.append({
             "entity_id": h_oid, "entity_name": h_name, "metric_family": "team_score",
+            "team_name_aliases": list(h_aliases),
             "canonical_phrase_zh": f"{h_name}全场{hs}分",
-            "accepted_variants_zh": [f"{h_name}全场{hs}分", f"{h_name}{hs}分", f"全场仅得{hs}分", f"全场{hs}分"],
+            "accepted_variants_zh": h_vars,
             "numbers": [hs],
         })
     if aws is not None and a_oid:
+        a_vars: List[str] = []
+        for nm in a_aliases:
+            for cand in (f"{nm}全场{aws}分", f"{nm}{aws}分"):
+                if cand not in a_vars:
+                    a_vars.append(cand)
+        for cand in (f"全场仅得{aws}分", f"全场{aws}分"):
+            if cand not in a_vars:
+                a_vars.append(cand)
         units.append({
             "entity_id": a_oid, "entity_name": a_name, "metric_family": "team_score",
+            "team_name_aliases": list(a_aliases),
             "canonical_phrase_zh": f"{a_name}全场{aws}分",
-            "accepted_variants_zh": [f"{a_name}全场{aws}分", f"{a_name}{aws}分", f"全场仅得{aws}分", f"全场{aws}分"],
+            "accepted_variants_zh": a_vars,
             "numbers": [aws],
         })
     if hs is not None and aws is not None and h_oid and a_oid:
