@@ -812,7 +812,7 @@ def _synthesize_retired_jerseys_into_honors(
     organizations: Sequence[Mapping[str, Any]],
 ) -> Optional[Dict[str, Any]]:
     """Incrementally merge verified retired_jerseys_sourced.jsonl rows into club_honors.json."""
-    sourced_path = staging / "retired_jerseys_sourced.jsonl"
+    sourced_path = next((p for p in (staging / "retired_jerseys_sourced.jsonl", staging / "data" / "retired_jerseys_sourced.jsonl") if p.is_file()), staging / "retired_jerseys_sourced.jsonl")
     if not sourced_path.is_file():
         return club_honors_doc
     rows = _parse_json_or_jsonl_bytes(sourced_path.read_bytes())
@@ -907,7 +907,7 @@ def _synthesize_historical_head_coaches_into_honors(
     organizations: Sequence[Mapping[str, Any]],
 ) -> Optional[Dict[str, Any]]:
     """Incrementally merge verified historical_head_coaches_sourced.jsonl rows into club_honors.json."""
-    sourced_path = staging / "historical_head_coaches_sourced.jsonl"
+    sourced_path = next((p for p in (staging / "historical_head_coaches_sourced.jsonl", staging / "data" / "historical_head_coaches_sourced.jsonl") if p.is_file()), staging / "historical_head_coaches_sourced.jsonl")
     if not sourced_path.is_file():
         return club_honors_doc
     rows = _parse_json_or_jsonl_bytes(sourced_path.read_bytes())

@@ -616,16 +616,29 @@ def build_person_dossier_payload(
     result["fiba_national_trajectories"] = lookup_person_fiba_trajectories(
         self, person_uid=uid, name=person.get("canonical_name"), as_of=arguments.get("as_of"),
     )
+    def _capture_visible(row_m: Mapping[str, Any]) -> bool:
+        if not record_visible_to_tier(row_m, tier):
+            return False
+        if tier == "public":
+            if row_m.get("public_export_allowed") is False:
+                return False
+            exp_pol = str(row_m.get("export_policy") or row_m.get("rights_policy") or "").strip().lower()
+            if exp_pol in ("no_public_export", "internal_only", "restricted", "do_not_export", "private"):
+                return False
+        return True
+
     _cname_s = str(person.get("canonical_name") or "").strip()
     _uc_rows = [
-        dict(r) for r in (getattr(self, "unified_captures", ()) or ())
-        if isinstance(r, Mapping) and (str(r.get("person_uid") or "").strip() == uid or (_cname_s and str(r.get("player_name") or "").strip() == _cname_s))
+        _sanitize_value_for_tier(dict(r), tier) for r in (getattr(self, "unified_captures", ()) or ())
+        if isinstance(r, Mapping) and _capture_visible(r)
+        and (str(r.get("person_uid") or "").strip() == uid or (_cname_s and str(r.get("player_name") or "").strip() == _cname_s))
     ]
     if _uc_rows:
         result["unified_captures"] = _uc_rows
     _fo_rows = [
-        dict(r) for r in (getattr(self, "foreigner_origins", ()) or ())
-        if isinstance(r, Mapping) and (str(r.get("person_uid") or "").strip() == uid or (_cname_s and str(r.get("player_name") or "").strip() == _cname_s))
+        _sanitize_value_for_tier(dict(r), tier) for r in (getattr(self, "foreigner_origins", ()) or ())
+        if isinstance(r, Mapping) and _capture_visible(r)
+        and (str(r.get("person_uid") or "").strip() == uid or (_cname_s and str(r.get("player_name") or "").strip() == _cname_s))
     ]
     if _fo_rows:
         result["foreigner_origins"] = _fo_rows

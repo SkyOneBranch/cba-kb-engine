@@ -256,6 +256,31 @@ def get_fiba_archive_context(dataset: Any, *, fiba_snapshot_dir: Optional[Path |
     return proj
 
 
+def _fiba_season_matches(row: Mapping[str, Any], season_f: str) -> bool:
+    sf = _s(season_f)
+    if not sf:
+        return True
+    r_sea = _s(row.get("season"))
+    r_yr = _s(row.get("season_year"))
+    r_gd = _s(row.get("game_date"))
+    if r_sea and r_sea == sf:
+        return True
+    if r_yr and r_yr == sf:
+        return True
+    if "-" in sf and len(sf) == 9 and sf[:4].isdigit() and sf[5:].isdigit():
+        span_years = {sf[:4], sf[5:]}
+        if r_yr and r_yr[:4] in span_years:
+            return True
+        if not r_sea and not r_yr and len(r_gd) >= 4 and r_gd[:4] in span_years:
+            return True
+    if len(sf) == 4 and sf.isdigit():
+        if r_sea and sf in r_sea.split("-"):
+            return True
+        if not r_sea and not r_yr and len(r_gd) >= 4 and r_gd[:4] == sf:
+            return True
+    return False
+
+
 def query_fiba_stats_and_games(
     dataset: Any,
     arguments: Mapping[str, Any],
@@ -304,7 +329,7 @@ def query_fiba_stats_and_games(
             continue
         if fmt_filter and str(r.get("format") or "").strip().upper() != fmt_filter:
             continue
-        if season_f and str(r.get("season") or "").strip() != season_f:
+        if season_f and not _fiba_season_matches(r, season_f):
             continue
         gd = str(r.get("game_date") or "").strip()
         if date_from and gd and gd < date_from:

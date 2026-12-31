@@ -180,7 +180,7 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders", "registration_summary", "situational_splits", "streaks", "milestone_watchlist", "scouting_watchlist_digest"],
+                    "enum": ["season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders", "registration_summary", "situational_splits", "streaks", "milestone_watchlist", "scouting_watchlist_digest", "player_trajectory", "get_player_trajectory"],
                     "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）、matches（场次赛果与赛程）、standings（俱乐部积分榜）、daily_slate（指定比赛日全量盘面）或 team_leaders（球队在册球员多指标榜单）。",
                 },
                 "competition_scope": {

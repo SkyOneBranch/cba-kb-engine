@@ -114,6 +114,7 @@ def _game_summary_ref(g: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 from .franchise_record_helpers import (  # noqa: E402
+    _scope_note_zh,
     _summarize_bucket,
     compute_historical_h2h_summary,
 )

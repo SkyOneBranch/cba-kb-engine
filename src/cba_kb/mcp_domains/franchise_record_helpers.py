@@ -87,7 +87,7 @@ def compute_historical_h2h_summary(
         return {
             "mounted": mounted, "subject_org_id": subj_oid, "opponent_org_id": opp_oid,
             "cutoff_date": cutoff_date, "cutoff_season": cutoff_season, "yikang_100002945_isolated": True,
-            "excluded_forfeit_or_disputed_count": 0, "franchise_scope_note_zh": _scope_note_zh(subj_oid, opp_oid),
+            "excluded_forfeit_or_disputed_count": 0, "franchise_scope_note_zh": __import__("cba_kb.mcp_domains.franchise_h2h_and_records", fromlist=["_scope_note_zh"])._scope_note_zh(subj_oid, opp_oid),
             "all_franchise_h2h": empty_b, "since_2015_shenzhen_era_h2h": None,
             "regular_season_total": dict(empty_b), "playoff_total": dict(empty_b),
             "last_5_meetings": [], "most_recent_road_meeting": None, "summary_zh": "暂无有效交锋数据",
@@ -167,7 +167,7 @@ def compute_historical_h2h_summary(
         "mounted": mounted, "subject_org_id": subj_oid, "opponent_org_id": opp_oid,
         "cutoff_date": cutoff_date, "cutoff_season": cutoff_season, "yikang_100002945_isolated": True,
         "excluded_forfeit_or_disputed_count": excluded_cnt,
-        "franchise_scope_note_zh": _scope_note_zh(subj_oid, opp_oid),
+        "franchise_scope_note_zh": __import__("cba_kb.mcp_domains.franchise_h2h_and_records", fromlist=["_scope_note_zh"])._scope_note_zh(subj_oid, opp_oid),
         "all_franchise_h2h": all_b, "since_2015_shenzhen_era_h2h": sz_2015_b,
         "regular_season_total": reg_b, "playoff_total": po_b,
         "last_5_meetings": [_game_summary_ref(g) for g in reversed(ordered[-5:])],

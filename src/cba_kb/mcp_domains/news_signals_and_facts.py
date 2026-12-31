@@ -197,7 +197,19 @@ def build_game_atomic_fact_units(
                     "numbers": [hv, av],
                 })
 
-    for side, oid, tname, side_sc in (("home", h_oid, h_name, hs), ("away", a_oid, a_name, aws)):
+    def _enrich_team_afu(u: Dict[str, Any], base_nm: str, aliases: Sequence[str]) -> Dict[str, Any]:
+        u["team_name_aliases"] = list(aliases)
+        vars_out = list(u.get("accepted_variants_zh") or ())
+        canon_p = str(u.get("canonical_phrase_zh") or "")
+        for al in aliases:
+            if al and base_nm and al != base_nm and base_nm in canon_p:
+                cand = canon_p.replace(base_nm, al)
+                if cand not in vars_out:
+                    vars_out.append(cand)
+        u["accepted_variants_zh"] = vars_out
+        return u
+
+    for side, oid, tname, side_sc, t_aliases in (("home", h_oid, h_name, hs, h_aliases), ("away", a_oid, a_name, aws, a_aliases)):
         tt = (team_totals or {}).get(side) if isinstance(team_totals, Mapping) else None
         if not isinstance(tt, Mapping) and isinstance(boxscore, Mapping) and side_sc is not None:
             b_rows = [r for r in (boxscore.get(side) or ()) if isinstance(r, Mapping)]
@@ -217,11 +229,11 @@ def build_game_atomic_fact_units(
             ):
                 su = _make_shooting_unit(oid, tname, fam, lab, verb, tt.get(mk), tt.get(ak))
                 if su is not None:
-                    units.append(su)
+                    units.append(_enrich_team_afu(su, tname, t_aliases))
             for fam, key_n, suf in (("team_rebounds", "reb", "篮板"), ("team_offensive_rebounds", "oreb", "前场篮板"), ("team_defensive_rebounds", "dreb", "后场篮板"), ("team_assists", "ast", "助攻"), ("team_turnovers", "tov", "失误")):
                 cu = _make_count_unit(oid, tname, fam, tt.get(key_n), suf)
                 if cu is not None:
-                    units.append(cu)
+                    units.append(_enrich_team_afu(cu, tname, t_aliases))
 
     for side in ("home", "away"):
         rows = (boxscore or {}).get(side) if isinstance(boxscore, Mapping) else None

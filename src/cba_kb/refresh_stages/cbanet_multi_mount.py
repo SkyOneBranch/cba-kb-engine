@@ -262,6 +262,8 @@ def build_cbanet_multi_projection(
 
 
 from .cbanet_mount_helpers import (  # noqa: E402
+    _read_prev_mv_cbanet_archive,
+    _same_existing_path,
     build_cbanet_mv_state,
     build_fan_pulse_index,
     cbanet_mount_locator_key,

@@ -133,22 +133,23 @@ def cbanet_mount_matches_published(
     cur_m, cur_sha, cur_db = cbanet_mount_locator_key(cur_probe)
     if prev_m != cur_m or prev_sha != cur_sha:
         return False
-    mv_ca = _read_prev_mv_cbanet_archive(prev_output_dir, prev_mv_doc)
+    from . import cbanet_multi_mount as _cmm
+    mv_ca = _cmm._read_prev_mv_cbanet_archive(prev_output_dir, prev_mv_doc)
     if not cur_m:
         return mv_ca is None or not cbanet_mount_locator_key(mv_ca)[0]
     if not (cur_db_res := _resolve_regular_file(cur_db)):
         return False
     if mv_ca is not None:
         mv_m, mv_sha, mv_db = cbanet_mount_locator_key(mv_ca)
-        if not mv_m or mv_sha != cur_sha or not _same_existing_path(mv_db, cur_db_res):
+        if not mv_m or mv_sha != cur_sha or not _cmm._same_existing_path(mv_db, cur_db_res):
             return False
         prev_db = prev_db or mv_db
-    if not _same_existing_path(prev_db, cur_db_res):
+    if not _cmm._same_existing_path(prev_db, cur_db_res):
         return False
     prev_dir = _norm_opt_str((prev_doc or {}).get("cbanet_dir")) if isinstance(prev_doc, Mapping) else None
     cur_dir = _norm_opt_str((cur_probe or {}).get("cbanet_dir")) if isinstance(cur_probe, Mapping) else None
     if prev_dir and cur_dir:
-        return (cur_dir_res := _safe_resolve_path(Path(cur_dir))) is not None and _same_existing_path(prev_dir, str(cur_dir_res))
+        return (cur_dir_res := _safe_resolve_path(Path(cur_dir))) is not None and _cmm._same_existing_path(prev_dir, str(cur_dir_res))
     return True
 
 

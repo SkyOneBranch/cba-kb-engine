@@ -37,10 +37,11 @@ class _GamesAndDossierMixin:
     ) -> Dict[str, Any]:
         tier = auth_context.effective_tier
         mode = str(arguments.get("mode") or "").strip()
-        if mode in ("registration_summary", "situational_splits", "streaks", "milestone_watchlist", "scouting_watchlist_digest"):
+        if mode in ("registration_summary", "situational_splits", "streaks", "milestone_watchlist", "scouting_watchlist_digest", "player_trajectory", "get_player_trajectory"):
             from .situational_splits_and_scouting import (
                 compute_milestone_watchlist,
                 compute_player_and_team_streaks,
+                compute_player_trajectory,
                 compute_registration_summary,
                 compute_scouting_watchlist_digest,
                 compute_situational_splits,
@@ -51,6 +52,8 @@ class _GamesAndDossierMixin:
                 "streaks": compute_player_and_team_streaks,
                 "milestone_watchlist": compute_milestone_watchlist,
                 "scouting_watchlist_digest": compute_scouting_watchlist_digest,
+                "player_trajectory": compute_player_trajectory,
+                "get_player_trajectory": compute_player_trajectory,
             }
             return _dispatch_v298[mode](self, arguments, tier=tier)
         if mode not in ("season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders"):
