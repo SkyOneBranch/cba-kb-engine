@@ -123,20 +123,55 @@ def build_game_atomic_fact_units(
     h_name = str((tn_h.get("competition_name") if isinstance(tn_h, Mapping) else None) or match_header.get("home_team_name") or h_oid).strip()
     a_name = str((tn_a.get("competition_name") if isinstance(tn_a, Mapping) else None) or match_header.get("away_team_name") or a_oid).strip()
 
+    def _collect_team_aliases(meta: Optional[Mapping[str, Any]], display_name: str) -> List[str]:
+        seen: List[str] = []
+        def _add(v: Any) -> None:
+            s = str(v or "").strip()
+            if s and s not in seen:
+                seen.append(s)
+        _add(display_name)
+        if isinstance(meta, Mapping):
+            for k in ("competition_name", "canonical_name", "short_name"):
+                _add(meta.get(k))
+            for al in (meta.get("aliases") or ()):
+                _add(al)
+        return seen
+
+    h_aliases = _collect_team_aliases(tn_h if isinstance(tn_h, Mapping) else None, h_name)
+    a_aliases = _collect_team_aliases(tn_a if isinstance(tn_a, Mapping) else None, a_name)
+
     hs = _exact_int_or_none(match_header.get("home_score"))
     aws = _exact_int_or_none(match_header.get("away_score"))
     if hs is not None and h_oid:
+        h_vars: List[str] = []
+        for nm in h_aliases:
+            for cand in (f"{nm}全场{hs}分", f"{nm}{hs}分"):
+                if cand not in h_vars:
+                    h_vars.append(cand)
+        for cand in (f"全场仅得{hs}分", f"全场{hs}分"):
+            if cand not in h_vars:
+                h_vars.append(cand)
         units.append({
             "entity_id": h_oid, "entity_name": h_name, "metric_family": "team_score",
+            "team_name_aliases": list(h_aliases),
             "canonical_phrase_zh": f"{h_name}全场{hs}分",
-            "accepted_variants_zh": [f"{h_name}全场{hs}分", f"{h_name}{hs}分", f"全场仅得{hs}分", f"全场{hs}分"],
+            "accepted_variants_zh": h_vars,
             "numbers": [hs],
         })
     if aws is not None and a_oid:
+        a_vars: List[str] = []
+        for nm in a_aliases:
+            for cand in (f"{nm}全场{aws}分", f"{nm}{aws}分"):
+                if cand not in a_vars:
+                    a_vars.append(cand)
+        for cand in (f"全场仅得{aws}分", f"全场{aws}分"):
+            if cand not in a_vars:
+                a_vars.append(cand)
         units.append({
             "entity_id": a_oid, "entity_name": a_name, "metric_family": "team_score",
+            "team_name_aliases": list(a_aliases),
             "canonical_phrase_zh": f"{a_name}全场{aws}分",
-            "accepted_variants_zh": [f"{a_name}全场{aws}分", f"{a_name}{aws}分", f"全场仅得{aws}分", f"全场{aws}分"],
+            "accepted_variants_zh": a_vars,
             "numbers": [aws],
         })
     if hs is not None and aws is not None and h_oid and a_oid:
@@ -162,7 +197,19 @@ def build_game_atomic_fact_units(
                     "numbers": [hv, av],
                 })
 
-    for side, oid, tname, side_sc in (("home", h_oid, h_name, hs), ("away", a_oid, a_name, aws)):
+    def _enrich_team_afu(u: Dict[str, Any], base_nm: str, aliases: Sequence[str]) -> Dict[str, Any]:
+        u["team_name_aliases"] = list(aliases)
+        vars_out = list(u.get("accepted_variants_zh") or ())
+        canon_p = str(u.get("canonical_phrase_zh") or "")
+        for al in aliases:
+            if al and base_nm and al != base_nm and base_nm in canon_p:
+                cand = canon_p.replace(base_nm, al)
+                if cand not in vars_out:
+                    vars_out.append(cand)
+        u["accepted_variants_zh"] = vars_out
+        return u
+
+    for side, oid, tname, side_sc, t_aliases in (("home", h_oid, h_name, hs, h_aliases), ("away", a_oid, a_name, aws, a_aliases)):
         tt = (team_totals or {}).get(side) if isinstance(team_totals, Mapping) else None
         if not isinstance(tt, Mapping) and isinstance(boxscore, Mapping) and side_sc is not None:
             b_rows = [r for r in (boxscore.get(side) or ()) if isinstance(r, Mapping)]
@@ -182,11 +229,11 @@ def build_game_atomic_fact_units(
             ):
                 su = _make_shooting_unit(oid, tname, fam, lab, verb, tt.get(mk), tt.get(ak))
                 if su is not None:
-                    units.append(su)
+                    units.append(_enrich_team_afu(su, tname, t_aliases))
             for fam, key_n, suf in (("team_rebounds", "reb", "篮板"), ("team_offensive_rebounds", "oreb", "前场篮板"), ("team_defensive_rebounds", "dreb", "后场篮板"), ("team_assists", "ast", "助攻"), ("team_turnovers", "tov", "失误")):
                 cu = _make_count_unit(oid, tname, fam, tt.get(key_n), suf)
                 if cu is not None:
-                    units.append(cu)
+                    units.append(_enrich_team_afu(cu, tname, t_aliases))
 
     for side in ("home", "away"):
         rows = (boxscore or {}).get(side) if isinstance(boxscore, Mapping) else None

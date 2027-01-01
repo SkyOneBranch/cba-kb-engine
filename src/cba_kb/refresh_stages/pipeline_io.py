@@ -662,6 +662,7 @@ def _run_refresh_instance_shards(
     force_rebuild: bool = False,
     history_snapshot_dir: Optional[Path | str] = None,
     cbanet_snapshot_dir: Optional[Path | str] = None,
+    fiba_snapshot_dir: Optional[Path | str] = None,
     _build_output_fn: Any = None,
 ) -> Dict[str, Any]:
     """Build, audit, and read back a complete local publication."""
@@ -682,6 +683,7 @@ def _run_refresh_instance_shards(
             history_dirs=history_dirs,
             history_snapshot_dir=history_snapshot_dir,
             cbanet_snapshot_dir=cbanet_snapshot_dir,
+            fiba_snapshot_dir=fiba_snapshot_dir,
             reference_year=reference_year,
             local_archive_viewer=local_archive_viewer,
             reject_synthetic_stubs=reject_synthetic_stubs,
@@ -753,6 +755,8 @@ def _run_refresh_instance_shards(
                     _build_kw["history_snapshot_dir"] = history_snapshot_dir
                 if cbanet_snapshot_dir is not None:
                     _build_kw["cbanet_snapshot_dir"] = cbanet_snapshot_dir
+                if fiba_snapshot_dir is not None:
+                    _build_kw["fiba_snapshot_dir"] = fiba_snapshot_dir
                 build_out = build_fn(source, files, candidate, **_build_kw)
                 if isinstance(build_out, Mapping):
                     return dict(build_out)

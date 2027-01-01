@@ -18,6 +18,7 @@ from .stats_bridge import _normalize_text
 RESOLVE_STANDARD_KEYS: frozenset[str] = frozenset({
     "query",
     "entity_kind",
+    "entity_type",
     "club_hint",
     "expected_generation_id",
     "as_of",
@@ -109,7 +110,7 @@ def parse_resolve_entity_arguments(
     if not eff_query:
         raise ValueError("Missing required argument: query")
 
-    entity_kind = str(arguments.get("entity_kind") or "any").strip() or "any"
+    entity_kind = str(arguments.get("entity_kind") or arguments.get("entity_type") or "any").strip() or "any"
     club_hint = str(arguments.get("club_hint") or "").strip()
     explicit_club_vals: List[Tuple[str, str]] = []
     for ck in ("club", "team", "organization_id"):
@@ -337,13 +338,29 @@ def normalize_season_param(raw: Any) -> Any:
     return s
 
 
-def validate_and_normalize_season(raw: Any, *, field_name: str = "season") -> Any:
+_YEAR_4_RE = re.compile(r"^\d{4}$")
+
+
+def _is_fiba_or_single_year_scope(args: Mapping[str, Any]) -> bool:
+    scope = str(args.get("competition_scope") or args.get("competition") or args.get("subsystem") or "").strip().upper()
+    if scope in ("FIBA", "FIBA_NATIONAL", "NATIONAL_TEAM", "ALL", "MULTI", "CROSS_COMPETITION", "CBANET") or scope.startswith("FIBA"):
+        return True
+    mode = str(args.get("mode") or "").strip().lower()
+    return mode in ("player_trajectory", "get_player_trajectory", "fiba_game_logs", "fiba_boxscores", "fiba_stats")
+
+
+def validate_and_normalize_season(raw: Any, *, field_name: str = "season", allow_single_year: bool = False) -> Any:
     """Normalize shorthand seasons and fail-closed on ANY invalid type, format, span, or year range."""
     if not isinstance(raw, str):
         raise ValueError(f"INVALID_SEASON_SPAN: {field_name} must be a string, got {type(raw).__name__}")
     s = raw.strip()
     if not s:
         return raw
+    if allow_single_year and _YEAR_4_RE.match(s):
+        yr = int(s)
+        if 1950 <= yr <= 2100:
+            return s
+        raise ValueError(f"INVALID_SEASON_SPAN: out-of-range year {field_name}={raw!r}")
     norm = normalize_season_param(s)
     m44 = _SEASON_4_4_RE.match(norm) if isinstance(norm, str) else None
     if not m44:
@@ -357,10 +374,11 @@ def validate_and_normalize_season(raw: Any, *, field_name: str = "season") -> An
 def normalize_tool_season_arguments(args: Mapping[str, Any]) -> Dict[str, Any]:
     """Return shallow copy of MCP tool arguments with season/seasons strictly validated & normalized."""
     out = dict(args)
+    allow_single = _is_fiba_or_single_year_scope(out)
     if "season" in out and out["season"] is not None:
-        out["season"] = validate_and_normalize_season(out["season"], field_name="season")
+        out["season"] = validate_and_normalize_season(out["season"], field_name="season", allow_single_year=allow_single)
     if "seasons" in out and out["seasons"] is not None:
         if not isinstance(out["seasons"], list):
             raise ValueError(f"INVALID_SEASON_SPAN: seasons must be a list of strings, got {type(out['seasons']).__name__}")
-        out["seasons"] = [validate_and_normalize_season(x, field_name="seasons") for x in out["seasons"]]
+        out["seasons"] = [validate_and_normalize_season(x, field_name="seasons", allow_single_year=allow_single) for x in out["seasons"]]
     return out

@@ -130,6 +130,12 @@ def build_person_dossier_payload(
             )
             if cbanet_fallback is not None:
                 return cbanet_fallback
+            from .multi_competition_and_pulse import build_fiba_person_dossier
+            fiba_fallback = build_fiba_person_dossier(
+                self, name=arguments.get("name"), person_uid=arguments.get("person_uid"), recipient_tier=tier, as_of=arguments.get("as_of"),
+            )
+            if fiba_fallback is not None:
+                return fiba_fallback
         rm_err = (meta_or_err or {}).get("resolution_meta") or {
             "mode": "AMBIGUOUS_REJECTED" if st_err == "AMBIGUOUS" else "NOT_FOUND_REJECTED",
             "queried_name": str(arguments.get("name") or arguments.get("person_uid") or ""),
@@ -155,7 +161,9 @@ def build_person_dossier_payload(
     obs_until, gen_id, _p_fresh, warn_zh = build_freshness_envelope(self)
     result: Dict[str, Any] = {
         "status": "FOUND",
+        "found": True,
         "not_found": False,
+        "all_age_parity": True,
         "person_uid": uid,
         "canonical_name": person.get("canonical_name"),
         "observed_until": obs_until,
@@ -600,11 +608,40 @@ def build_person_dossier_payload(
         "roster_change_events": _matched_rce_dossier,
         "injury_events": list(_inj_events_dossier),
     }
-    from .multi_competition_and_pulse import get_person_recent_fan_pulse, lookup_person_cross_trajectories
+    from .multi_competition_and_pulse import get_person_recent_fan_pulse, lookup_person_cross_trajectories, lookup_person_fiba_trajectories
 
     result["cross_competition_trajectories"] = lookup_person_cross_trajectories(
         self, person_uid=uid, name=person.get("canonical_name"), as_of=arguments.get("as_of"),
     )
+    result["fiba_national_trajectories"] = lookup_person_fiba_trajectories(
+        self, person_uid=uid, name=person.get("canonical_name"), as_of=arguments.get("as_of"),
+    )
+    def _capture_visible(row_m: Mapping[str, Any]) -> bool:
+        if not record_visible_to_tier(row_m, tier):
+            return False
+        if tier == "public":
+            if row_m.get("public_export_allowed") is False:
+                return False
+            exp_pol = str(row_m.get("export_policy") or row_m.get("rights_policy") or "").strip().lower()
+            if exp_pol in ("no_public_export", "internal_only", "restricted", "do_not_export", "private"):
+                return False
+        return True
+
+    _cname_s = str(person.get("canonical_name") or "").strip()
+    _uc_rows = [
+        _sanitize_value_for_tier(dict(r), tier) for r in (getattr(self, "unified_captures", ()) or ())
+        if isinstance(r, Mapping) and _capture_visible(r)
+        and (str(r.get("person_uid") or "").strip() == uid or (_cname_s and str(r.get("player_name") or "").strip() == _cname_s))
+    ]
+    if _uc_rows:
+        result["unified_captures"] = _uc_rows
+    _fo_rows = [
+        _sanitize_value_for_tier(dict(r), tier) for r in (getattr(self, "foreigner_origins", ()) or ())
+        if isinstance(r, Mapping) and _capture_visible(r)
+        and (str(r.get("person_uid") or "").strip() == uid or (_cname_s and str(r.get("player_name") or "").strip() == _cname_s))
+    ]
+    if _fo_rows:
+        result["foreigner_origins"] = _fo_rows
     result["recent_fan_pulse"] = get_person_recent_fan_pulse(
         self, person_uid=uid, name=person.get("canonical_name"), as_of=arguments.get("as_of"),
     )

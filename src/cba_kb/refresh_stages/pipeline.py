@@ -159,6 +159,7 @@ def _build_refresh_output(
     force_rebuild: bool = False,
     history_snapshot_dir: Optional[Path | str] = None,
     cbanet_snapshot_dir: Optional[Path | str] = None,
+    fiba_snapshot_dir: Optional[Path | str] = None,
 ) -> tuple[dict, list, dict]:
     _t_refresh_start = time.monotonic()
     _t_stage_mark = _t_refresh_start
@@ -187,6 +188,7 @@ def _build_refresh_output(
         reject_synthetic_stubs=reject_synthetic_stubs,
         history_snapshot_dir=history_snapshot_dir,
         cbanet_snapshot_dir=cbanet_snapshot_dir,
+        fiba_snapshot_dir=fiba_snapshot_dir,
     ):
         return _apply_noop_heartbeat_short_circuit(
             source,

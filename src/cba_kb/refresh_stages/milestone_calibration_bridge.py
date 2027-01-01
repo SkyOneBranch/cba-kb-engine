@@ -1,20 +1,32 @@
-"""Read-only 7-metric retired-legend projection & dual-track calibration bridge (REQ-297 ENG-297-E2/E3).
+"""Read-only 7-metric retired-legend projection & dual-track calibration bridge (REQ-297/REQ-298).
 
 100% Python stdlib. Strictly read-only:
 - Projects 7 metrics (points, rebounds, assists, three_point_made, steals, blocks, games_played)
   from Round 3 SQLite (preferring historical_player_boxscore_rollup, falling back to
   historical_player_season_stats).
-- Admits non-conflicting retired legends as stable ``PERS-HIST-<provider_player_id>`` seats into
-  franchise & all-time league boards instead of trapping them in ``unmerged_summary``.
-- Loads optional ``data/career_calibration_ledger.jsonl`` read-only without mutating raw boxscores.
+- Admits non-conflicting retired legends & CONFIRMED_DISTINCT_RETIRED rows as stable
+  ``PERS-HIST-<canonical_pid>`` seats into franchise & all-time league boards instead of
+  trapping them in ``unmerged_summary``.
+- Resolves D3 split-ID merges from ``historical_split_id_merges`` so split provider IDs
+  collapse into a single canonical seat.
+- Re-exports calibration ledger helpers from ``milestone_ledger_helpers``.
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import sqlite3
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from .milestone_ledger_helpers import (
+    CALIBRATION_LEDGER_FILENAMES,
+    MILESTONE_METRICS,
+    _normalize_calibration_entry,
+    build_calibration_mv_state,
+    build_career_calibration_index,
+    calibration_matches_published,
+    discover_calibration_ledger_path,
+    load_career_calibration_ledger,
+    probe_career_calibration_ledger,
+)
 
 __all__ = [
     "CALIBRATION_LEDGER_FILENAMES", "EARLY_ERA_COVERAGE_NOTE_ZH", "EARLY_ERA_CUTOFF_SEASON",
@@ -23,15 +35,12 @@ __all__ = [
     "load_career_calibration_ledger", "probe_career_calibration_ledger", "project_historical_player_totals_v2",
 ]
 
-MILESTONE_METRICS: Tuple[str, ...] = ("points", "rebounds", "assists", "three_point_made", "steals", "blocks", "games_played")
-CALIBRATION_LEDGER_FILENAMES: Tuple[str, ...] = ("data/career_calibration_ledger.jsonl", "career_calibration_ledger.jsonl")
 RETIRED_LEGEND_PREFIX = "PERS-HIST-"
 EARLY_ERA_CUTOFF_SEASON = "2004-2005"
 EARLY_ERA_COVERAGE_NOTE_ZH = "含常规赛与季后赛；1995-2005 早期保级/排位附加赛未计入原始盒分"
 
 _APPROVED_LINK_STATUSES = frozenset({"LINK_APPROVED_AUTO", "LINK_APPROVED_HUMAN"})
 _SYNTHETIC_SUM_TEAMS = frozenset({"总和", "合计", "总计", "TOTAL", "ALL"})
-_BLOCKED_CAL_STATUSES = frozenset({"REVOKED", "REJECTED", "DISPUTED", "RETRACTED", "INVALID"})
 
 
 def _zero_metrics() -> Dict[str, int]:
@@ -90,6 +99,33 @@ def _filter_cold_sum_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]
     return [r for r in rows if not (r["is_sum"] and (r["pid"], r["season"], r["mt"]) in has_concrete)]
 
 
+def _load_split_id_alias_map(conn: sqlite3.Connection, tables: Set[str]) -> Dict[str, str]:
+    """Load optional D3 split-ID merge table mapping alias_provider_player_id -> canonical_provider_player_id."""
+    if "historical_split_id_merges" not in tables:
+        return {}
+    cols = _table_cols(conn, "historical_split_id_merges")
+    if "alias_provider_player_id" not in cols or "canonical_provider_player_id" not in cols:
+        return {}
+    raw_map: Dict[str, str] = {}
+    for row in conn.execute("SELECT * FROM historical_split_id_merges").fetchall():
+        alias = str(_pick(row, cols, "alias_provider_player_id", default="") or "").strip()
+        canon = str(_pick(row, cols, "canonical_provider_player_id", default="") or "").strip()
+        if alias and canon and alias != canon:
+            raw_map[alias] = canon
+    resolved: Dict[str, str] = {}
+    for alias in raw_map:
+        cur = alias
+        seen: Set[str] = {cur}
+        while cur in raw_map:
+            nxt = raw_map[cur]
+            if nxt in seen:
+                break
+            seen.add(nxt)
+            cur = nxt
+        resolved[alias] = cur
+    return resolved
+
+
 def project_historical_player_totals_v2(
     conn: sqlite3.Connection,
     tables: Set[str],
@@ -101,7 +137,7 @@ def project_historical_player_totals_v2(
     row_public_fn: Callable[[sqlite3.Row, Set[str]], bool],
     safe_int_fn: Callable[[Any], int],
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
-    """Project 7-metric franchise & league cold totals admitting non-conflicting retired legends."""
+    """Project 7-metric franchise & league cold totals admitting retired legends & D3 split-ID merges."""
     franchise_cold_totals: Dict[str, Dict[str, Any]] = {}
     league_cold_totals: Dict[str, Any] = _empty_org_cold_v2()
 
@@ -118,14 +154,16 @@ def project_historical_player_totals_v2(
     if src_table is None:
         return franchise_cold_totals, league_cold_totals
 
+    split_alias_map = _load_split_id_alias_map(conn, tables)
     s_cols = _table_cols(conn, src_table)
     parsed: List[Dict[str, Any]] = []
     for row in raw_rows:
         if not row_public_fn(row, s_cols):
             continue
-        pid = str(_pick(row, s_cols, "provider_player_id", default="") or "").strip()
-        if not pid:
+        raw_pid = str(_pick(row, s_cols, "provider_player_id", default="") or "").strip()
+        if not raw_pid:
             continue
+        pid = split_alias_map.get(raw_pid, raw_pid)
         t_name = str(_pick(row, s_cols, "team_name", default="") or "").strip()
         oid = normalize_org_fn(
             _pick(row, s_cols, "organization_id", "canonical_org_id"),
@@ -202,10 +240,11 @@ def project_historical_player_totals_v2(
             _add_unmerged(l_unmerged, pid, mt, metrics)
         else:
             hist_uid = f"{RETIRED_LEGEND_PREFIX}{pid}"
-            disp = pname or hist_uid
+            disp = pname or (lk.get("historical_name") if lk else "") or hist_uid
+            eff_lstatus = "CONFIRMED_DISTINCT_RETIRED" if lstatus == "CONFIRMED_DISTINCT_RETIRED" else "RETIRED_HISTORICAL_LEGEND"
             if oid:
-                _add_player(f_retired, (oid, hist_uid), puid=hist_uid, pid=pid, pname=disp, lstatus="RETIRED_HISTORICAL_LEGEND", season=season, mt=mt, metrics=metrics)
-            _add_player(l_retired, hist_uid, puid=hist_uid, pid=pid, pname=disp, lstatus="RETIRED_HISTORICAL_LEGEND", season=season, mt=mt, metrics=metrics)
+                _add_player(f_retired, (oid, hist_uid), puid=hist_uid, pid=pid, pname=disp, lstatus=eff_lstatus, season=season, mt=mt, metrics=metrics)
+            _add_player(l_retired, hist_uid, puid=hist_uid, pid=pid, pname=disp, lstatus=eff_lstatus, season=season, mt=mt, metrics=metrics)
 
     for (oid, _), ent in f_approved.items():
         ent["seasons"].sort()
@@ -241,223 +280,3 @@ def project_historical_player_totals_v2(
     league_cold_totals["retired_legends"].sort(key=lambda r: (-int(r["points"]), str(r["person_uid"])))
     league_cold_totals["source_table"] = src_table
     return franchise_cold_totals, league_cold_totals
-
-
-def _safe_regular_file(cand: Path, root_res: Path) -> Optional[Path]:
-    if cand.is_symlink() or not cand.is_file():
-        return None
-    try:
-        res = cand.resolve(strict=True)
-    except OSError:
-        return None
-    return res if res.is_relative_to(root_res) else None
-
-
-def _resolve_snap_candidates(raw: Optional[Path | str]) -> List[Path]:
-    if raw is None or not str(raw).strip():
-        return []
-    p = Path(raw)
-    if not p.exists():
-        return []
-    if p.is_file() and not p.is_symlink():
-        return [p]
-    try:
-        root_res = p.resolve(strict=True)
-    except OSError:
-        return []
-    out: List[Path] = []
-    cur_link = root_res / "current"
-    if cur_link.is_symlink() or cur_link.is_dir():
-        try:
-            cand = cur_link.resolve(strict=True)
-            if cand.is_dir() and cand.is_relative_to(root_res):
-                out.append(cand)
-        except OSError:
-            pass
-    snaps = root_res / "snapshots"
-    if snaps.is_dir() and not snaps.is_symlink():
-        batches = sorted(
-            (d for d in snaps.iterdir() if d.is_dir() and not d.is_symlink() and d.name.startswith("batch-")),
-            key=lambda x: x.name,
-        )
-        if batches:
-            try:
-                out.append(batches[-1].resolve(strict=True))
-            except OSError:
-                pass
-    out.append(root_res)
-    return out
-
-
-def discover_calibration_ledger_path(
-    root_dir: Optional[Path | str] = None,
-    *,
-    ledger_path: Optional[Path | str] = None,
-    history_snapshot_dir: Optional[Path | str] = None,
-    shard_dir: Optional[Path | str] = None,
-) -> Optional[Path]:
-    """Locate optional career_calibration_ledger.jsonl strictly read-only without symlink escape."""
-    if ledger_path is not None and str(ledger_path).strip():
-        lp = Path(ledger_path)
-        if not lp.is_symlink() and lp.is_file():
-            try:
-                return lp.resolve(strict=True)
-            except OSError:
-                return None
-        return None
-    from .historical_mount_bridge import discover_approved_history_dir
-    eff_hist = history_snapshot_dir or discover_approved_history_dir(root_dir, shard_dir=shard_dir)
-    for src in (root_dir, eff_hist, shard_dir):
-        for base in _resolve_snap_candidates(src):
-            if base.is_file():
-                return base
-            for rel in CALIBRATION_LEDGER_FILENAMES:
-                hit = _safe_regular_file(base / rel, base)
-                if hit is not None:
-                    return hit
-    return None
-
-
-def _normalize_calibration_entry(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-    status = str(raw.get("status") or raw.get("evidence_status") or "CONFIRMED").strip().upper()
-    if status in _BLOCKED_CAL_STATUSES:
-        return None
-    metric = str(raw.get("metric") or "").strip().lower()
-    if metric not in MILESTONE_METRICS:
-        return None
-    raw_delta = raw.get("delta") if "delta" in raw else raw.get("calibration_delta")
-    if isinstance(raw_delta, bool) or raw_delta is None:
-        return None
-    try:
-        delta = int(round(float(raw_delta)))
-    except (TypeError, ValueError):
-        return None
-    puid = str(raw.get("person_uid") or "").strip()
-    pid = str(raw.get("provider_player_id") or raw.get("player_id") or "").strip()
-    pname = str(raw.get("player_name") or "").strip()
-    if not (puid or pid or pname):
-        return None
-    scope = str(raw.get("scope") or raw.get("career_scope") or "ALL").strip().upper()
-    if scope not in ("ALL", "REGULAR", "PLAYOFFS", "PLAYOFF", "FRANCHISE"):
-        scope = "ALL"
-    if scope == "PLAYOFF":
-        scope = "PLAYOFFS"
-    org_id = str(raw.get("organization_id") or "").strip().upper()
-    note_zh = str(raw.get("note_zh") or raw.get("calibration_note_zh") or raw.get("reason") or f"官方取证历史校准偏移{delta:+d}").strip()
-    return {
-        "person_uid": puid, "provider_player_id": pid, "player_name": pname,
-        "organization_id": org_id, "scope": scope, "metric": metric,
-        "delta": delta, "status": status, "note_zh": note_zh,
-    }
-
-
-def load_career_calibration_ledger(
-    root_dir: Optional[Path | str] = None,
-    *,
-    ledger_path: Optional[Path | str] = None,
-    history_snapshot_dir: Optional[Path | str] = None,
-    shard_dir: Optional[Path | str] = None,
-) -> List[Dict[str, Any]]:
-    """Read-only JSONL loader for optional career_calibration_ledger.jsonl."""
-    path = discover_calibration_ledger_path(
-        root_dir, ledger_path=ledger_path, history_snapshot_dir=history_snapshot_dir, shard_dir=shard_dir,
-    )
-    if path is None:
-        return []
-    entries: List[Dict[str, Any]] = []
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            try:
-                obj = json.loads(s)
-            except ValueError:
-                continue
-            if isinstance(obj, Mapping):
-                norm = _normalize_calibration_entry(obj)
-                if norm is not None:
-                    entries.append(norm)
-    except OSError:
-        return []
-    return entries
-
-
-def probe_career_calibration_ledger(
-    instance_dir: Optional[Path | str] = None,
-    *,
-    ledger_path: Optional[Path | str] = None,
-    history_snapshot_dir: Optional[Path | str] = None,
-    shard_dir: Optional[Path | str] = None,
-) -> Dict[str, Any]:
-    """Fast <5ms probe returning sha256 and valid entry count for short-circuit fingerprinting."""
-    path = discover_calibration_ledger_path(
-        instance_dir, ledger_path=ledger_path, history_snapshot_dir=history_snapshot_dir, shard_dir=shard_dir,
-    )
-    if path is None:
-        return {"present": False, "path": None, "sha256": None, "entry_count": 0}
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return {"present": False, "path": None, "sha256": None, "entry_count": 0}
-    sha = hashlib.sha256(raw).hexdigest()
-    entries = load_career_calibration_ledger(ledger_path=path)
-    return {"present": True, "path": str(path), "sha256": sha, "entry_count": len(entries)}
-
-
-def build_career_calibration_index(entries: Sequence[Mapping[str, Any]], *, ledger_sha256: Optional[str] = None) -> Dict[str, Any]:
-    """Build deterministic read-only lookup index for materialized_analytics_v1.json."""
-    norm_entries: List[Dict[str, Any]] = []
-    by_uid: Dict[str, List[Dict[str, Any]]] = {}
-    by_pid: Dict[str, List[Dict[str, Any]]] = {}
-    by_name: Dict[str, List[Dict[str, Any]]] = {}
-    for raw in entries or ():
-        if not isinstance(raw, Mapping):
-            continue
-        ent = _normalize_calibration_entry(raw)
-        if ent is None:
-            continue
-        norm_entries.append(ent)
-        if ent["person_uid"]:
-            by_uid.setdefault(ent["person_uid"], []).append(ent)
-        if ent["provider_player_id"]:
-            by_pid.setdefault(ent["provider_player_id"], []).append(ent)
-        if ent["player_name"]:
-            by_name.setdefault(ent["player_name"], []).append(ent)
-    return {
-        "schema": "cba-kb.career-calibration-index.v1",
-        "ledger_sha256": ledger_sha256,
-        "entry_count": len(norm_entries),
-        "entries": norm_entries,
-        "by_person_uid": by_uid,
-        "by_provider_player_id": by_pid,
-        "by_player_name": by_name,
-    }
-
-
-def build_calibration_mv_state(
-    staging_dir: Path,
-    instance_dir: Optional[Path | str],
-    history_snapshot_dir: Optional[Path | str],
-    sanitize_fn: Callable[[Any, str], Any],
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Load calibration ledger for materialized_views and return (sanitized_index, summary_fields)."""
-    probe = probe_career_calibration_ledger(staging_dir)
-    if not probe["present"] and instance_dir is not None and Path(instance_dir) != staging_dir:
-        probe = probe_career_calibration_ledger(instance_dir, history_snapshot_dir=history_snapshot_dir)
-    elif not probe["present"] and history_snapshot_dir is not None:
-        probe = probe_career_calibration_ledger(history_snapshot_dir=history_snapshot_dir)
-    entries = load_career_calibration_ledger(ledger_path=probe["path"]) if probe["present"] else []
-    idx = sanitize_fn(build_career_calibration_index(entries, ledger_sha256=probe["sha256"]), "public")
-    summary = {
-        "career_calibration_ledger_sha256": probe["sha256"],
-        "career_calibration_entry_count": len(entries),
-    }
-    return idx, summary
-
-
-def calibration_matches_published(prev_doc: Optional[Mapping[str, Any]], cur_probe: Optional[Mapping[str, Any]]) -> bool:
-    """Return True iff published receipt's calibration ledger SHA matches current probe."""
-    prev_sha = str((prev_doc or {}).get("career_calibration_ledger_sha256") or "").strip()
-    cur_sha = str((cur_probe or {}).get("sha256") or "").strip()
-    return prev_sha == cur_sha

@@ -16,8 +16,9 @@ __all__ = ["aggregate_career_totals_dedup", "compute_advanced_team_factors", "co
 _CAREER_MILESTONES: Dict[str, Tuple[int, ...]] = {"points": (5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000), "rebounds": (2000, 3000, 4000, 5000), "assists": (1000, 1500, 2000, 2500), "three_point_made": (500, 800, 1000, 1200)}
 _COUNTDOWN_WINDOWS = {"points": 25, "rebounds": 12, "assists": 10, "three_point_made": 5}
 _METRIC_ZH = {"points": ("生涯总得分", "分"), "rebounds": ("生涯总篮板", "篮板"), "assists": ("生涯总助攻", "助攻"), "three_point_made": ("生涯三分命中数", "记三分"),}
-_SEASON_TOTAL_KEYS = {"points": ("points_total", "points"), "rebounds": ("rebounds_total", "rebounds"), "assists": ("assists_total", "assists"), "three_point_made": ("three_point_made_total", "three_point_made"),}
-_LOG_METRIC_KEYS = {"points": ("points",), "rebounds": ("rebounds",), "assists": ("assists",), "three_point_made": ("three_point_made", "fg3m"),}
+_CORE_COMPLETE_METRICS = ("points", "rebounds", "assists", "three_point_made")
+_SEASON_TOTAL_KEYS = {"points": ("points_total", "points"), "rebounds": ("rebounds_total", "rebounds"), "assists": ("assists_total", "assists"), "three_point_made": ("tpm_total", "three_point_made_total", "three_point_made"), "steals": ("steals_total", "steals"), "blocks": ("blocks_total", "blocks"), "games_played": ("games_played", "games")}
+_LOG_METRIC_KEYS = {"points": ("points",), "rebounds": ("rebounds",), "assists": ("assists",), "three_point_made": ("three_point_made", "fg3m", "tpm"), "steals": ("steals", "stl"), "blocks": ("blocks", "blk")}
 _BOX_FIELDS = {"pts": ("points",), "fgm": ("field_goals_made", "fgm"), "fga": ("field_goals_attempted", "fga"), "fg3m": ("three_point_made", "fg3m"), "fta": ("free_throws_attempted", "fta"), "oreb": ("offensive_rebounds", "oreb"), "dreb": ("defensive_rebounds", "dreb"), "tov": ("turnovers", "tov")}
 _HIST_WEIGHTS = {"CAREER_MILESTONE_REACHED": 18, "TEAM_HISTORICAL_EXTREME": 14, "CAREER_MILESTONE_COUNTDOWN": 12, "PLAYER_SEASON_HIGH": 10, "TEAM_SEASON_EXTREME": 8,}
 
@@ -334,24 +335,24 @@ def aggregate_career_totals_dedup(season_stats: Sequence[Mapping[str, Any]], gam
         key = (r_season, r_mt, str(row.get("organization_id") or row.get("team_id") or row.get("team_name") or "").strip())
         if key not in prior_by_key or (prior_by_key[key].get("season_totals") is None and row.get("season_totals") is not None):
             prior_by_key[key] = row
-    prior_totals = {m: 0 for m in _SEASON_TOTAL_KEYS}
-    career_complete = True
-    prior_seasons_counted: List[str] = []
+    def _season_metric_val(row_obj: Mapping[str, Any], st_obj: Mapping[str, Any], m_name: str, aliases: Sequence[str]) -> Optional[float]:
+        fv = next((v for a in aliases if (v := _finite_float_or_none(st_obj.get(a))) is not None), None)
+        if fv is None and m_name == "games_played":
+            ms = row_obj.get("metrics") if isinstance(row_obj.get("metrics"), Mapping) else {}
+            fv = v0 if (v0 := _finite_float_or_none(row_obj.get("games_played"))) is not None else _finite_float_or_none(ms.get("games_played"))
+        return fv
+    prior_totals, metric_completeness, prior_seasons_counted = {m: 0 for m in _SEASON_TOTAL_KEYS}, {m: True for m in _SEASON_TOTAL_KEYS}, []
     for (r_season, _, _), row in sorted(prior_by_key.items()):
         st = row.get("season_totals")
         if not isinstance(st, Mapping):
-            career_complete = False
+            metric_completeness.update({m: False for m in _SEASON_TOTAL_KEYS})
             continue
-        vals: Dict[str, int] = {}
+        row_had_any = False
         for m, aliases in _SEASON_TOTAL_KEYS.items():
-            fv = next((v for a in aliases if (v := _finite_float_or_none(st.get(a))) is not None), None)
-            if fv is None:
-                career_complete, vals = False, {}
-                break
-            vals[m] = int(round(fv))
-        if vals:
-            for m, v in vals.items():
-                prior_totals[m] += v
+            fv = _season_metric_val(row, st, m, aliases)
+            if fv is None: metric_completeness[m] = False
+            else: prior_totals[m] += int(round(fv)); row_had_any = True
+        if row_had_any:
             prior_seasons_counted.append(r_season)
     before_cur, in_cur = {m: 0 for m in _SEASON_TOTAL_KEYS}, {m: 0 for m in _SEASON_TOTAL_KEYS}
     seen_gids: Set[str] = set()
@@ -369,23 +370,21 @@ def aggregate_career_totals_dedup(season_stats: Sequence[Mapping[str, Any]], gam
         if bucket is None:
             continue
         cur_logs_matched += 1
+        bucket["games_played"] += 1
         for m, aliases in _LOG_METRIC_KEYS.items():
             v = _log_num(gl, *aliases)
-            if v is None:
-                career_complete = False
-            else:
-                bucket[m] += int(round(v))
+            if v is None: metric_completeness[m] = False
+            else: bucket[m] += int(round(v))
     # Spec fallback: only when no current-season logs exist AND no as_of / cutoff_game_id
     st_cur = cur_season_row.get("season_totals") if (cur_logs_matched == 0 and as_of is None and not cutoff_game_id and isinstance(cur_season_row, Mapping)) else None
-    if isinstance(st_cur, Mapping):
-            for m, aliases in _SEASON_TOTAL_KEYS.items():
-                fv = next((v for a in aliases if (v := _finite_float_or_none(st_cur.get(a))) is not None), None)
-                if fv is None:
-                    career_complete = False
-                else:
-                    before_cur[m] += int(round(fv))
+    if isinstance(st_cur, Mapping) and isinstance(cur_season_row, Mapping):
+        for m, aliases in _SEASON_TOTAL_KEYS.items():
+            fv = _season_metric_val(cur_season_row, st_cur, m, aliases)
+            if fv is None: metric_completeness[m] = False
+            else: before_cur[m] += int(round(fv))
+    career_complete = all(metric_completeness[m] for m in _CORE_COMPLETE_METRICS)
     before_totals = {m: prior_totals[m] + before_cur[m] for m in _SEASON_TOTAL_KEYS}
-    return {"person_uid": person_uid, "career_totals_complete": career_complete, "prior_seasons_counted": prior_seasons_counted, "before_totals": before_totals, "after_totals": {m: before_totals[m] + in_cur[m] for m in _SEASON_TOTAL_KEYS}, "current_game_totals": in_cur}
+    return {"person_uid": person_uid, "career_totals_complete": career_complete, "metric_completeness": metric_completeness, "prior_seasons_counted": prior_seasons_counted, "before_totals": before_totals, "after_totals": {m: before_totals[m] + in_cur[m] for m in _SEASON_TOTAL_KEYS}, "current_game_totals": in_cur}
 
 def compute_historical_context_signals(
     dataset: Any, match: Mapping[str, Any], *, target_date: str, target_game_id: str,

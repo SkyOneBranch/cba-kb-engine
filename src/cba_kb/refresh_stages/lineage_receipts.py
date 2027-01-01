@@ -523,6 +523,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         previous_content_sha256=str(_prev_mat_sha) if _prev_mat_sha else None,
         history_snapshot_dir=ctx.get("history_snapshot_dir"),
         cbanet_snapshot_dir=ctx.get("cbanet_snapshot_dir"),
+        fiba_snapshot_dir=ctx.get("fiba_snapshot_dir"),
         instance_dir=getattr(source, "path", None),
     )
     _cp_hist_path = staging / "operational_checkpoint.json"
@@ -538,6 +539,12 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
             _cp_hist_doc["cbanet_subsystem_match_counts"] = dict(_mat_summary.get("cbanet_subsystem_match_counts") or {})
             _cp_hist_doc["cbanet_cross_person_trajectory_count"] = int(_mat_summary.get("cbanet_cross_person_trajectory_count") or 0)
             _cp_hist_doc["fan_pulse_count"] = int(_mat_summary.get("fan_pulse_count") or 0)
+            _cp_hist_doc["fiba_archive_mounted"] = bool(_mat_summary.get("fiba_archive_mounted"))
+            _cp_hist_doc["fiba_manifest_sha256"] = _mat_summary.get("fiba_manifest_sha256")
+            _cp_hist_doc["fiba_db_path"] = _mat_summary.get("fiba_db_path")
+            _cp_hist_doc["fiba_dir"] = _mat_summary.get("fiba_dir")
+            _cp_hist_doc["fiba_age_group_match_counts"] = dict(_mat_summary.get("fiba_age_group_match_counts") or {})
+            _cp_hist_doc["fiba_format_match_counts"] = dict(_mat_summary.get("fiba_format_match_counts") or {})
             write_json(_cp_hist_path, _cp_hist_doc)
     _cur_dirty_hashes["_materialized_views_fingerprint"] = _mat_summary["input_fingerprint"]
     _cur_dirty_hashes["_materialized_views_content_sha256"] = _mat_summary["content_sha256"]
@@ -826,8 +833,13 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
     _refresh_kind_meta = classify_refresh_kind(
         _eff_prev_for_kind, current_engine_version=_pkg_ver_rec, total_ms=_total_ms_final,
     )
+    from .lineage_site_helpers import evaluate_shared_core_capacity_telemetry, measure_shared_core_extracted_bytes
+    _sc_cap_telemetry = evaluate_shared_core_capacity_telemetry(measure_shared_core_extracted_bytes(shards_dir))
     # 8. Redacted refresh receipt
     receipt = {
+        "shared_core_extracted_bytes": _sc_cap_telemetry["shared_core_extracted_bytes"],
+        "shared_core_cap_ratio": _sc_cap_telemetry["shared_core_cap_ratio"],
+        "capacity_warning": _sc_cap_telemetry["capacity_warning"],
         **_refresh_kind_meta,
         "release_id": _eff_rec_rel,
         "observed_until": observed_until,
@@ -882,6 +894,12 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "cbanet_subsystem_match_counts": dict(_mat_summary.get("cbanet_subsystem_match_counts") or {}),
         "cbanet_cross_person_trajectory_count": int(_mat_summary.get("cbanet_cross_person_trajectory_count") or 0),
         "fan_pulse_count": int(_mat_summary.get("fan_pulse_count") or 0),
+        "fiba_archive_mounted": bool(_mat_summary.get("fiba_archive_mounted")),
+        "fiba_manifest_sha256": _mat_summary.get("fiba_manifest_sha256"),
+        "fiba_db_path": _mat_summary.get("fiba_db_path"),
+        "fiba_dir": _mat_summary.get("fiba_dir"),
+        "fiba_age_group_match_counts": dict(_mat_summary.get("fiba_age_group_match_counts") or {}),
+        "fiba_format_match_counts": dict(_mat_summary.get("fiba_format_match_counts") or {}),
         "career_calibration_ledger_sha256": _mat_summary.get("career_calibration_ledger_sha256"),
         "career_calibration_entry_count": int(_mat_summary.get("career_calibration_entry_count") or 0),
         "collector_version": _sq_collector_version,

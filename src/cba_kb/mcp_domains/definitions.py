@@ -180,7 +180,7 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders"],
+                    "enum": ["season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders", "registration_summary", "situational_splits", "streaks", "milestone_watchlist", "scouting_watchlist_digest", "player_trajectory", "get_player_trajectory"],
                     "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）、matches（场次赛果与赛程）、standings（俱乐部积分榜）、daily_slate（指定比赛日全量盘面）或 team_leaders（球队在册球员多指标榜单）。",
                 },
                 "competition_scope": {
@@ -236,6 +236,10 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "按生效日期 YYYY-MM-DD 筛选政策。",
                 },
+                "game_date": {
+                    "type": "string",
+                    "description": "按比赛日期筛选（YYYY-MM-DD，与 active_on_date 等价）。",
+                },
                 "opponent": {
                     "type": "string",
                     "description": "按对手俱乐部筛选（game_logs 模式）。",
@@ -268,6 +272,42 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "as_of_game": {
                     "type": "string",
                     "description": "按指定比赛 game_id 截断因果视野（team_leaders / daily_slate 模式，未知场次将拒绝）。",
+                },
+                "seasons": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选多赛季列表（registration_summary 模式）。",
+                },
+                "registration_types": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选注册类型筛选列表（registration_summary 模式，如 选秀 / 自行培养）。",
+                },
+                "registration_type": {
+                    "type": "string",
+                    "description": "可选单个注册类型筛选（registration_summary 模式）。",
+                },
+                "opponent_org_id": {
+                    "type": "string",
+                    "description": "按对手俱乐部 organization_id 筛选（situational_splits 模式）。",
+                },
+                "game_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选指定 game_id 列表（situational_splits 模式）。",
+                },
+                "person_uids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选关注球员 person_uid 列表（scouting_watchlist_digest 模式）。",
+                },
+                "age_group": {
+                    "type": "string",
+                    "description": "可选年龄段筛选（FIBA / 青少年赛事，如 U16 / U17 / U18 / U19 / SENIOR）。",
+                },
+                "format": {
+                    "type": "string",
+                    "description": "可选赛制筛选（如 5V5 / 3X3）。",
                 },
                 "limit": {
                     "type": "integer",

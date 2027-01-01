@@ -570,6 +570,13 @@ CONSUMABLE_DOMAIN_CONTRACTS: dict[str, dict[str, Any]] = {
         "merge_strategy": "replace",
         "historical": True,
     },
+    "unified_captures.jsonl": {
+        "contract_family": "0.2.x",
+        "required_fields": (),
+        "optional_fields": ("capture_id", "person_uid", "source_url", "raw_sha256"),
+        "merge_strategy": "replace",
+        "historical": True,
+    },
     "unresolved_registrations.jsonl": {
         "contract_family": "0.2.x",
         "required_fields": (),
