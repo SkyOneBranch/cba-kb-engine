@@ -236,6 +236,10 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "按生效日期 YYYY-MM-DD 筛选政策。",
                 },
+                "game_date": {
+                    "type": "string",
+                    "description": "按比赛日期筛选（YYYY-MM-DD，与 active_on_date 等价）。",
+                },
                 "opponent": {
                     "type": "string",
                     "description": "按对手俱乐部筛选（game_logs 模式）。",

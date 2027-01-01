@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from ..game_stats import build_team_org_resolver, resolve_team_org_id
 from .four_factors_and_historical_context import _SEASON_TOTAL_KEYS
 from .tier_guardrails import _sanitize_value_for_tier, record_visible_to_tier, stat_visible_to_tier
 
@@ -32,6 +33,14 @@ def _s(v: Any) -> str:
     return str(v or "").strip()
 
 
+def _log_uid(row: Mapping[str, Any]) -> str:
+    return _s(row.get("person_uid") or row.get("player_uid"))
+
+
+def _log_org_id(row: Mapping[str, Any], org_res: Mapping[str, str]) -> str:
+    return _s(row.get("organization_id")) or resolve_team_org_id(None, row.get("team_id"), row.get("team_name"), resolver=org_res) or _s(row.get("team_id"))
+
+
 def _num(v: Any) -> Optional[float]:
     if v is None or isinstance(v, bool):
         return None
@@ -42,11 +51,11 @@ def _num(v: Any) -> Optional[float]:
 
 
 def _pick_num(row: Mapping[str, Any], *keys: str) -> Optional[float]:
-    for k in keys:
-        if k in row and row[k] is not None:
-            v = _num(row[k])
-            if v is not None:
-                return v
+    for src in (row, row.get("metrics"), row.get("stats")):
+        if isinstance(src, Mapping):
+            for k in keys:
+                if k in src and src[k] is not None and (v := _num(src[k])) is not None:
+                    return v
     return None
 
 
@@ -135,7 +144,7 @@ def _compute_efficiency(logs: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     known_mins = [v for v in min_vals if v is not None]
     min_tot = round(sum(known_mins), 2) if known_mins else None
     min_pg = round(sum(known_mins) / len(known_mins), 2) if known_mins else None
-    q4_vals = [_num(r.get("q4_points")) for r in logs if r.get("q4_points") is not None]
+    q4_vals = [v for r in logs if (v := _pick_num(r, "q4_points")) is not None]
     return {
         "games": games, "points_total": int(round(pts)), "points_per_game": round(pts / games, 2) if games else 0.0,
         "minutes_total": min_tot, "minutes_per_game": min_pg,
@@ -146,23 +155,23 @@ def _compute_efficiency(logs: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
 
 
 def _parse_minutes(row: Mapping[str, Any]) -> Optional[float]:
-    for k in ("minutes", "minutes_played", "playing_time_minutes", "mins", "min"):
-        raw = row.get(k)
-        if raw is None or isinstance(raw, bool):
-            continue
-        if isinstance(raw, (int, float)):
-            return float(raw)
-        s = str(raw).strip()
-        if not s:
-            continue
-        if ":" in s:
-            parts = s.split(":")
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                return round(int(parts[0]) + int(parts[1]) / 60.0, 2)
-        v = _num(s)
-        if v is not None:
-            return v
-    return None
+    srcs = [s for s in (row, row.get("metrics"), row.get("stats")) if isinstance(s, Mapping)]
+    for src in srcs:
+        for k in ("minutes", "minutes_played", "playing_time_minutes", "mins", "min"):
+            raw = src.get(k)
+            if raw is None or isinstance(raw, bool):
+                continue
+            if isinstance(raw, (int, float)):
+                return float(raw)
+            s = str(raw).strip()
+            if ":" in s:
+                parts = s.split(":")
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    return round(int(parts[0]) + int(parts[1]) / 60.0, 2)
+            if s and (v := _num(s)) is not None:
+                return v
+    sec = _pick_num(row, "seconds_played")
+    return round(sec / 60.0, 2) if sec is not None else None
 
 
 def _aggregate_team_game_logs(logs: Sequence[Mapping[str, Any]], club_oid: str) -> List[Dict[str, Any]]:
@@ -194,7 +203,7 @@ def _aggregate_team_game_logs(logs: Sequence[Mapping[str, Any]], club_oid: str) 
         for out_k, aliases in sum_specs:
             vals = [_pick_num(r, *aliases) for r in grp]
             t_row[out_k] = sum(vals) if all(v is not None for v in vals) else None
-        q4s = [_num(r.get("q4_points")) for r in grp if r.get("q4_points") is not None]
+        q4s = [v for r in grp if (v := _pick_num(r, "q4_points")) is not None]
         if q4s:
             t_row["q4_points"] = sum(q4s)
         team_rows.append(t_row)
@@ -292,12 +301,13 @@ def compute_situational_splits(dataset: Any, arguments: Mapping[str, Any], *, ti
         for m in (getattr(dataset, "match_results", ()) or ())
         if isinstance(m, Mapping) and record_visible_to_tier(m, tier) and _s(m.get("game_id"))
     }
+    org_res = build_team_org_resolver(getattr(dataset, "organizations", ()) or ())
     raw_logs = [
         g for g in (getattr(dataset, "game_logs", ()) or ())
         if isinstance(g, Mapping)
         and stat_visible_to_tier(g, tier)
-        and (not uid or _s(g.get("person_uid")) == uid)
-        and (not club_oid or _s(g.get("organization_id") or g.get("team_id")) == club_oid)
+        and (not uid or _log_uid(g) == uid)
+        and (not club_oid or _log_org_id(g, org_res) == club_oid)
         and (not season or _s(g.get("season")) == season)
         and (not game_ids_f or _s(g.get("game_id")) in game_ids_f)
     ]
@@ -306,7 +316,7 @@ def compute_situational_splits(dataset: Any, arguments: Mapping[str, Any], *, ti
     home_logs, away_logs, win_logs, loss_logs, opp_logs = [], [], [], [], []
     for g in logs:
         m = match_by_id.get(_s(g.get("game_id")))
-        g_oid = _s(g.get("organization_id") or g.get("team_id"))
+        g_oid = _log_org_id(g, org_res)
         if m:
             h_oid = _s(m.get("home_org_id"))
             a_oid = _s(m.get("away_org_id"))
@@ -323,8 +333,8 @@ def compute_situational_splits(dataset: Any, arguments: Mapping[str, Any], *, ti
             if opp_oid and other_oid == opp_oid:
                 opp_logs.append(g)
     overall = _compute_efficiency(logs)
-    q4_total = sum(int(_num(g.get("q4_points")) or 0) for g in logs if g.get("q4_points") is not None)
-    q4_games = sum(1 for g in logs if g.get("q4_points") is not None)
+    q4_vals = [v for g in logs if (v := _pick_num(g, "q4_points")) is not None]
+    q4_total, q4_games = int(round(sum(q4_vals))), len(q4_vals)
     return _sanitize_value_for_tier({
         "status": "FOUND" if logs else "NOT_FOUND", "mode": "situational_splits",
         "person_uid": uid or None, "organization_id": club_oid, "season": season or None, "overall": overall,
@@ -343,12 +353,14 @@ def compute_player_and_team_streaks(dataset: Any, arguments: Mapping[str, Any], 
     season = _s(arguments.get("season"))
     club_oid = _resolve_org_id(dataset, arguments.get("club") or arguments.get("organization_id"))
 
+    org_res = build_team_org_resolver(getattr(dataset, "organizations", ()) or ())
     p_logs = sorted(
         [
             g for g in (getattr(dataset, "game_logs", ()) or ())
             if isinstance(g, Mapping)
             and stat_visible_to_tier(g, tier)
-            and (not uid or _s(g.get("person_uid")) == uid)
+            and (not uid or _log_uid(g) == uid)
+            and (not club_oid or _log_org_id(g, org_res) == club_oid)
             and (not season or _s(g.get("season")) == season)
         ],
         key=lambda g: (_s(g.get("game_date")), _s(g.get("game_id"))),
@@ -452,7 +464,7 @@ def compute_milestone_watchlist(dataset: Any, arguments: Mapping[str, Any], *, t
     for ss in getattr(dataset, "season_stats", ()) or ():
         if not isinstance(ss, Mapping) or not stat_visible_to_tier(ss, tier):
             continue
-        uid = _s(ss.get("person_uid"))
+        uid = _log_uid(ss)
         if not uid:
             continue
         seasons_covered[uid].add(_s(ss.get("season")))
@@ -462,7 +474,7 @@ def compute_milestone_watchlist(dataset: Any, arguments: Mapping[str, Any], *, t
     for g in getattr(dataset, "game_logs", ()) or ():
         if not isinstance(g, Mapping) or not stat_visible_to_tier(g, tier):
             continue
-        uid = _s(g.get("person_uid"))
+        uid = _log_uid(g)
         sea = _s(g.get("season"))
         if not uid or (sea and sea in seasons_covered[uid]):
             continue
@@ -616,6 +628,8 @@ def compute_scouting_watchlist_digest(
     if not uids and _s(arguments.get("person_uid")):
         uids = [_s(arguments.get("person_uid"))]
     date_from, date_to = _s(arguments.get("date_from")), _s(arguments.get("date_to"))
+    club_oid = _resolve_org_id(dataset, arguments.get("club") or arguments.get("organization_id"))
+    org_res = build_team_org_resolver(getattr(dataset, "organizations", ()) or ())
     person_by_uid = {
         _s(p.get("person_uid")): p
         for p in (getattr(dataset, "persons", ()) or ()) if isinstance(p, Mapping) and _s(p.get("person_uid"))
@@ -628,7 +642,10 @@ def compute_scouting_watchlist_digest(
         _s(m.get("game_id")): (_s(m.get("game_date")), _s(m.get("competition_code") or m.get("competition") or "FIBA"))
         for m in (fiba_ctx.get("matches") or ()) if isinstance(m, Mapping) and _s(m.get("game_id"))
     }
-    vis_cba = [g for g in (getattr(dataset, "game_logs", ()) or ()) if isinstance(g, Mapping) and stat_visible_to_tier(g, tier)]
+    vis_cba = [
+        g for g in (getattr(dataset, "game_logs", ()) or ())
+        if isinstance(g, Mapping) and stat_visible_to_tier(g, tier) and (not club_oid or _log_org_id(g, org_res) == club_oid)
+    ]
     vis_fiba: List[Dict[str, Any]] = []
     for fb in (fiba_ctx.get("player_boxscores") or ()):
         if not isinstance(fb, Mapping) or not record_visible_to_tier(fb, tier):
@@ -658,10 +675,10 @@ def compute_scouting_watchlist_digest(
             for r in pool:
                 if restrict_win and (date_from or date_to) and not _in_win(_s(r.get("game_date"))):
                     continue
-                pk = _s(r.get("person_uid")) or _s(r.get("player_name"))
+                pk = _log_uid(r) or _s(r.get("player_name"))
                 if not pk:
                     continue
-                rpos = _norm_pos(r.get("position") or (person_by_uid.get(_s(r.get("person_uid"))) or {}).get("position"))
+                rpos = _norm_pos(r.get("position") or (person_by_uid.get(_log_uid(r)) or {}).get("position"))
                 if rpos == pos:
                     by_peer[pk].append(r)
             if len(by_peer) >= 2:
@@ -681,8 +698,8 @@ def compute_scouting_watchlist_digest(
     for uid in uids:
         p = person_by_uid.get(uid, {})
         cname = _s(p.get("canonical_name")) or uid
-        all_cba = [g for g in vis_cba if _s(g.get("person_uid")) == uid]
-        all_fiba = [fb for fb in vis_fiba if (_s(fb.get("person_uid")) == uid) or (cname and _s(fb.get("player_name")) == cname)]
+        all_cba = [g for g in vis_cba if _log_uid(g) == uid]
+        all_fiba = [fb for fb in vis_fiba if (_log_uid(fb) == uid) or (cname and _s(fb.get("player_name")) == cname)]
         cba_win = [g for g in all_cba if _in_win(_s(g.get("game_date")))]
         fiba_win = [fb for fb in all_fiba if _in_win(_s(fb.get("game_date")))]
         all_window_logs = list(cba_win) + list(fiba_win)
@@ -711,6 +728,7 @@ def compute_scouting_watchlist_digest(
             "person_uid": uid, "canonical_name": cname, "position": pos or None, "primary_competition": comp,
             "games_in_window": len(all_window_logs), "cba_games_in_window": len(cba_win), "fiba_games_in_window": len(fiba_win),
             "evidence_game_ids": ev_gids, "window_summary": win_eff, "efficiency_delta": eff_delta,
+            "window_games": [{"game_id": _s(g.get("game_id")), "game_date": _s(g.get("game_date"))[:10], "points": _pick_num(g, "points", "pts"), "rebounds": _pick_num(g, "rebounds", "reb"), "assists": _pick_num(g, "assists", "ast")} for g in all_window_logs[:10]],
             "position_percentiles": _peer_percentiles(uid, cname, pos, comp, win_eff),
             "confirmed_trajectories": confirmed, "candidate_trajectories": candidate,
         })

@@ -285,7 +285,8 @@ def _log_is_effective_gp(gl: Mapping[str, Any]) -> bool:
         for _, _, _, _, aliases, _ in ALLTIME_METRICS[:6] for a in aliases
     )
 
-def _aggregate_hot_metrics_by_uid(dataset: Any, *, allowed_uids: Set[str], org_filter: Optional[str], cutoff_season: str, active_season: str, cutoff_date: Optional[str], target_game_id: Optional[str], target_status: Optional[str], target_timestamp: Optional[str], eff_logs: Sequence[Mapping[str, Any]], eff_ss: Sequence[Mapping[str, Any]], career_scope: str) -> Dict[str, Dict[str, int]]:
+def _aggregate_hot_metrics_by_uid(dataset: Any, *, allowed_uids: Set[str], org_filter: Optional[str], cutoff_season: str, active_season: str, cutoff_date: Optional[str], target_game_id: Optional[str], target_status: Optional[str], target_timestamp: Optional[str], eff_logs: Sequence[Mapping[str, Any]], eff_ss: Sequence[Mapping[str, Any]], career_scope: str, org_resolver: Optional[Any] = None) -> Dict[str, Dict[str, int]]:
+    eff_res = org_resolver if org_resolver is not None else build_team_org_resolver(getattr(dataset, "organizations", ()) or () if dataset is not None else ())
     match_ts_by_gid = {
         str(m.get("game_id") or "").strip(): _match_ts_raw(m)
         for m in (getattr(dataset, "match_results", ()) or ())
@@ -299,7 +300,8 @@ def _aggregate_hot_metrics_by_uid(dataset: Any, *, allowed_uids: Set[str], org_f
         uid = str(gl.get("person_uid") or gl.get("player_uid") or "").strip()
         if uid not in allowed_uids or not _scope_allows_mt(career_scope, gl.get("match_type"), gl.get("match_type_id")):
             continue
-        g_oid = normalize_historical_org_id(gl.get("organization_id") or gl.get("team_id"))
+        g_raw = resolve_team_org_id(gl.get("organization_id"), gl.get("team_id"), gl.get("team_name"), resolver=eff_res) or gl.get("organization_id") or gl.get("team_id")
+        g_oid = normalize_historical_org_id(g_raw, gl.get("team_id"), gl.get("team_name"))
         season, gid, gdate = str(gl.get("season") or "").strip(), str(gl.get("game_id") or "").strip(), str(gl.get("game_date") or gl.get("date") or "").strip()[:10]
         if g_oid == YIKANG_ORG_ID or (org_filter and g_oid and g_oid != org_filter) or not season or season <= cutoff_season or season > active_season or not gid:
             continue
@@ -323,7 +325,8 @@ def _aggregate_hot_metrics_by_uid(dataset: Any, *, allowed_uids: Set[str], org_f
         uid = str(ss.get("person_uid") or ss.get("player_uid") or "").strip()
         if uid not in allowed_uids or not _scope_allows_mt(career_scope, ss.get("match_type"), ss.get("match_type_id")):
             continue
-        s_oid = normalize_historical_org_id(ss.get("organization_id") or ss.get("team_id"), ss.get("team_id"), ss.get("team_name"))
+        s_raw = resolve_team_org_id(ss.get("organization_id"), ss.get("team_id"), ss.get("team_name"), resolver=eff_res) or ss.get("organization_id") or ss.get("team_id")
+        s_oid = normalize_historical_org_id(s_raw, ss.get("team_id"), ss.get("team_name"))
         season, st = str(ss.get("season") or "").strip(), ss.get("season_totals")
         if s_oid == YIKANG_ORG_ID or (org_filter and s_oid and s_oid != org_filter) or not season or season <= cutoff_season or season > active_season or not isinstance(st, Mapping):
             continue
@@ -505,6 +508,7 @@ def _compute_chase_core(
         dataset, allowed_uids=approved_uids, org_filter=oid, cutoff_season=cutoff_season, active_season=active_season,
         cutoff_date=cutoff_date, target_game_id=target_game_id, target_status=target_status,
         target_timestamp=target_timestamp, eff_logs=eff_logs, eff_ss=eff_ss, career_scope=career_scope,
+        org_resolver=build_team_org_resolver(getattr(dataset, "organizations", ()) or () if dataset is not None else ()),
     )
     subj_set = {str(u).strip() for u in subject_uids if str(u).strip()} if subject_uids is not None else _default_subject_uids(dataset, oid, active_season, approved_uids, eff_logs, eff_ss)
     return _build_chase_entries(
