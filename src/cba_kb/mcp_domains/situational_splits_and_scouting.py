@@ -406,7 +406,7 @@ def compute_player_and_team_streaks(dataset: Any, arguments: Mapping[str, Any], 
 def compute_milestone_watchlist(dataset: Any, arguments: Mapping[str, Any], *, tier: str = "public") -> Dict[str, Any]:
     """Scan scheduled games/date or target clubs for players approaching career/leaderboard milestones."""
     game_ids = {_s(x) for x in (arguments.get("game_ids") or ()) if _s(x)}
-    date_f = _s(arguments.get("active_on_date") or arguments.get("date") or arguments.get("as_of"))[:10]
+    date_f = _s(arguments.get("active_on_date") or arguments.get("date") or arguments.get("game_date") or arguments.get("as_of"))[:10]
     club_oid = _resolve_org_id(dataset, arguments.get("club") or arguments.get("organization_id"))
 
     visible_matches = [

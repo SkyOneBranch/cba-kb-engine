@@ -155,11 +155,33 @@ def probe_approved_fiba_mount(
         return _empty_probe("CORRUPT")
     if "sqlite_sha256" in man_doc and not isinstance(man_doc.get("sqlite_sha256"), str):
         return _empty_probe("CORRUPT")
-    ag_counts = man_doc.get("age_group_match_counts")
-    fmt_counts = man_doc.get("format_match_counts")
-    if ag_counts is not None and not isinstance(ag_counts, Mapping):
+    ag_raw = man_doc.get("age_group_match_counts")
+    ag_fb = ag_raw is None
+    if ag_fb:
+        ag_raw = man_doc.get("age_group_counts")
+    fmt_raw = man_doc.get("format_match_counts")
+    if (ag_raw is not None and not isinstance(ag_raw, Mapping)) or (fmt_raw is not None and not isinstance(fmt_raw, Mapping)):
         return _empty_probe("CORRUPT")
-    if fmt_counts is not None and not isinstance(fmt_counts, Mapping):
+    norm_ag: Dict[str, int] = {}
+    norm_fmt: Dict[str, int] = {}
+    try:
+        for k, v in (ag_raw or {}).items():
+            if isinstance(v, bool):
+                continue
+            iv = int(v)
+            ks = str(k)
+            if ag_fb:
+                ks = ks[4:] if ks.lower().startswith("3x3:") else ks
+                ks = ks.strip().upper()
+            norm_ag[ks] = norm_ag.get(ks, 0) + iv
+        if fmt_raw is not None:
+            norm_fmt = {str(k): int(v) for k, v in fmt_raw.items() if not isinstance(v, bool)}
+        elif isinstance(man_doc.get("table_row_counts"), Mapping):
+            trc = man_doc["table_row_counts"]
+            for tbl, fmt_k in (("fiba_5v5_matches", "5V5"), ("fiba_3x3_matches", "3X3")):
+                if tbl in trc and not isinstance(trc[tbl], bool):
+                    norm_fmt[fmt_k] = int(trc[tbl])
+    except (TypeError, ValueError):
         return _empty_probe("CORRUPT")
     return {
         "fiba_archive_mounted": True,
@@ -167,8 +189,8 @@ def probe_approved_fiba_mount(
         "fiba_dir": str(fiba_dir),
         "fiba_db_path": str(db_path),
         "fiba_manifest_sha256": man_sha,
-        "fiba_age_group_match_counts": {str(k): int(v) for k, v in (ag_counts or {}).items() if not isinstance(v, bool)},
-        "fiba_format_match_counts": {str(k): int(v) for k, v in (fmt_counts or {}).items() if not isinstance(v, bool)},
+        "fiba_age_group_match_counts": norm_ag,
+        "fiba_format_match_counts": norm_fmt,
         "all_age_parity_verified": bool(man_doc.get("all_age_parity_verified", True)),
     }
 
@@ -227,39 +249,68 @@ def build_fiba_national_projection(
     try:
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 
+        def _iter_public(tbl: str) -> List[Dict[str, Any]]:
+            cols = _table_cols(conn, tbl)
+            out: List[Dict[str, Any]] = []
+            for row in conn.execute(f"SELECT * FROM {tbl}").fetchall():
+                if _row_is_public(row, cols):
+                    d = _row_dict(row, cols)
+                    d["visibility"] = "public_safe"
+                    d.setdefault("competition_scope", "FIBA")
+                    out.append(d)
+            return out
+
+        def _add_match(d: Dict[str, Any]) -> None:
+            d["all_age_parity"] = True
+            matches.append(d)
+            ag = str(d.get("age_group") or "UNKNOWN").strip().upper()
+            fmt = str(d.get("format") or "5V5").strip().upper()
+            ag_counts[ag] = ag_counts.get(ag, 0) + 1
+            fmt_counts[fmt] = fmt_counts.get(fmt, 0) + 1
+
         if "fiba_matches" in tables:
-            m_cols = _table_cols(conn, "fiba_matches")
-            for row in conn.execute("SELECT * FROM fiba_matches").fetchall():
-                if not _row_is_public(row, m_cols):
-                    continue
-                d = _row_dict(row, m_cols)
-                d["visibility"] = "public_safe"
-                d.setdefault("competition_scope", "FIBA")
-                d["all_age_parity"] = True
-                matches.append(d)
-                ag = str(d.get("age_group") or "UNKNOWN").strip().upper()
-                fmt = str(d.get("format") or "5V5").strip().upper()
-                ag_counts[ag] = ag_counts.get(ag, 0) + 1
-                fmt_counts[fmt] = fmt_counts.get(fmt, 0) + 1
+            for d in _iter_public("fiba_matches"):
+                _add_match(d)
+        else:
+            if "fiba_5v5_matches" in tables:
+                for d in _iter_public("fiba_5v5_matches"):
+                    if not d.get("format"):
+                        d["format"] = "5V5"
+                    if not d.get("competition_code"):
+                        d["competition_code"] = d.get("competition_id", "")
+                    _add_match(d)
+            if "fiba_3x3_matches" in tables:
+                for d in _iter_public("fiba_3x3_matches"):
+                    if not d.get("format"):
+                        d["format"] = "3X3"
+                    if not d.get("competition_code"):
+                        d["competition_code"] = d.get("competition_id", "")
+                    d.setdefault("home_team", d.get("team_a", ""))
+                    d.setdefault("away_team", d.get("team_b", ""))
+                    d.setdefault("home_score", d.get("score_a", 0))
+                    d.setdefault("away_score", d.get("score_b", 0))
+                    _add_match(d)
 
         if "fiba_player_boxscores" in tables:
-            b_cols = _table_cols(conn, "fiba_player_boxscores")
-            for row in conn.execute("SELECT * FROM fiba_player_boxscores").fetchall():
-                if not _row_is_public(row, b_cols):
-                    continue
-                d = _row_dict(row, b_cols)
-                d["visibility"] = "public_safe"
-                d.setdefault("competition_scope", "FIBA")
+            boxscores.extend(_iter_public("fiba_player_boxscores"))
+        elif "fiba_5v5_boxscores" in tables:
+            for d in _iter_public("fiba_5v5_boxscores"):
+                if not d.get("player_entity_id"):
+                    d["player_entity_id"] = str(d.get("player_id") or "")
+                if not d.get("format"):
+                    d["format"] = "5V5"
+                if not d.get("competition_code"):
+                    d["competition_code"] = str(d.get("competition_id") or "")
                 boxscores.append(d)
 
         if "fiba_person_trajectories" in tables:
-            t_cols = _table_cols(conn, "fiba_person_trajectories")
-            for row in conn.execute("SELECT * FROM fiba_person_trajectories").fetchall():
-                if not _row_is_public(row, t_cols):
-                    continue
-                d = _row_dict(row, t_cols)
-                d["visibility"] = "public_safe"
-                d.setdefault("competition_scope", "FIBA")
+            trajectories.extend(_iter_public("fiba_person_trajectories"))
+        elif "fiba_person_links" in tables:
+            for d in _iter_public("fiba_person_links"):
+                if not d.get("player_entity_id"):
+                    d["player_entity_id"] = str(d.get("fiba_player_id") or "")
+                if not d.get("player_name") and d.get("fiba_player_name"):
+                    d["player_name"] = str(d.get("fiba_player_name") or "")
                 trajectories.append(d)
     finally:
         conn.close()

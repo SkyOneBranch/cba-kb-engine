@@ -2349,11 +2349,11 @@ def build_multi_club_public_site(
                 f"../../{p_rel}" if p_rel else None,
             )
         c_seen_fnrefs: set[int] = set()
-        other_club_links = [
-            (cname, f"../../clubs/{_club_by_oid[oid]['org_slug']}/index.html")
-            for cname, oid in _all_linkable_club_names
-            if oid in _club_by_oid and oid != c_info.get("organization_id") and cname in c_info["club_md"]
-        ]
+        other_club_links: List[Tuple[str, str]] = []
+        for cname, oid in _all_linkable_club_names:
+            _eff_oid = oid if oid in _club_by_oid else ("ORG-CBA-NINGBO" if oid == "ORG-CBA-BAYI" and "ORG-CBA-NINGBO" in _club_by_oid else None)
+            if _eff_oid is not None and _eff_oid != c_info.get("organization_id") and cname in c_info["club_md"]:
+                other_club_links.append((cname, f"../../clubs/{_club_by_oid[_eff_oid]['org_slug']}/index.html"))
         c_body_html = _markdown_to_html(
             c_info["club_md"],
             entity_links=[*[pair for pair in club_entity_links if pair[0] in c_info["club_md"]], *other_club_links],
@@ -2571,9 +2571,10 @@ def build_multi_club_public_site(
         co_entity_links: List[Tuple[str, str]] = []
         _seen_link_tokens: set[str] = set()
         for cname, oid in _all_linkable_club_names:
-            if oid in _club_by_oid and cname not in _seen_link_tokens:
+            _eff_oid = oid if oid in _club_by_oid else ("ORG-CBA-NINGBO" if oid == "ORG-CBA-BAYI" and "ORG-CBA-NINGBO" in _club_by_oid else None)
+            if _eff_oid is not None and cname not in _seen_link_tokens:
                 _seen_link_tokens.add(cname)
-                co_entity_links.append((cname, f"../clubs/{_club_by_oid[oid]['org_slug']}/index.html"))
+                co_entity_links.append((cname, f"../clubs/{_club_by_oid[_eff_oid]['org_slug']}/index.html"))
         for c_info in validated_clubs:
             if c_info["club_name"] not in _seen_link_tokens:
                 _seen_link_tokens.add(c_info["club_name"])
