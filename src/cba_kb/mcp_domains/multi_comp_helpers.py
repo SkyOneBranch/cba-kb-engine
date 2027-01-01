@@ -20,9 +20,14 @@ from .cbanet_cutoff_helpers import (
     season_match as _season_match, seg_within_cutoff, slate_meta as _slate_meta,
     table_names as _table_names, team_match as _team_match,
 )
-from .multi_competition_and_pulse import (
-    _extract_cutoff, _open_cbanet_conn, _query_trajectories, get_cbanet_archive_context,
-)
+def _mcap() -> Any:
+    from . import multi_competition_and_pulse as _m
+    return _m
+
+def _extract_cutoff(*args: Any, **kwargs: Any) -> Any: return _mcap()._extract_cutoff(*args, **kwargs)
+def _open_cbanet_conn(*args: Any, **kwargs: Any) -> Any: return _mcap()._open_cbanet_conn(*args, **kwargs)
+def _query_trajectories(*args: Any, **kwargs: Any) -> Any: return _mcap()._query_trajectories(*args, **kwargs)
+def get_cbanet_archive_context(*args: Any, **kwargs: Any) -> Any: return _mcap().get_cbanet_archive_context(*args, **kwargs)
 
 def build_cbanet_game_dossier(
     dataset: Any, game_id: str, *, effective_recipient_tier: str = "public",
