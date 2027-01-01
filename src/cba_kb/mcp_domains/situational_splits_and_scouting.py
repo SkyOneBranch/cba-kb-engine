@@ -688,8 +688,7 @@ def compute_scouting_watchlist_digest(
         all_window_logs = list(cba_win) + list(fiba_win)
         all_vis = list(all_cba) + list(all_fiba)
         if date_from:
-            prior_logs = [g for g in all_vis if _s(g.get("game_date")) and _s(g.get("game_date")) < date_from]
-            base_logs = prior_logs if prior_logs else [g for g in all_vis if not _in_win(_s(g.get("game_date")))]
+            base_logs = [g for g in all_vis if _s(g.get("game_date")) and _s(g.get("game_date")) < date_from]
         else:
             base_logs = all_vis
         win_eff = _compute_efficiency(all_window_logs)
