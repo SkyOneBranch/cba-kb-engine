@@ -56,6 +56,14 @@ class _GamesAndDossierMixin:
                 "get_player_trajectory": compute_player_trajectory,
             }
             return _dispatch_v298[mode](self, arguments, tier=tier)
+        if mode in ("tactical_game_attribution", "team_tactical_profile"):
+            from .tactical_attribution_and_runs import (
+                query_tactical_game_attribution,
+                query_team_tactical_profile,
+            )
+            return (query_tactical_game_attribution if mode == "tactical_game_attribution" else query_team_tactical_profile)(
+                self, arguments, tier=tier
+            )
         if mode not in ("season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders"):
             raise ValueError(f"Invalid mode: {mode!r}")
 
@@ -669,6 +677,8 @@ class _GamesAndDossierMixin:
                     from .multi_competition_and_pulse import get_game_fan_pulse_summary
 
                     cached_gd["fan_pulse_summary"] = get_game_fan_pulse_summary(self, gid, as_of=arguments.get("as_of"))
+                    from .tactical_attribution_and_runs import enrich_game_dossier_with_tactical
+                    enrich_game_dossier_with_tactical(self, cached_gd, as_of=arguments.get("as_of"))
                     return cached_gd
         tcache = self._get_or_build_dossier_tier_cache(effective_auth_tier, effective_recipient_tier)
         all_matches = tcache["all_matches"]
@@ -902,5 +912,7 @@ class _GamesAndDossierMixin:
         from .multi_competition_and_pulse import get_game_fan_pulse_summary
 
         raw_dossier["fan_pulse_summary"] = get_game_fan_pulse_summary(self, gid, as_of=arguments.get("as_of"))
+        from .tactical_attribution_and_runs import enrich_game_dossier_with_tactical
+        enrich_game_dossier_with_tactical(self, raw_dossier, target_match=target_match, as_of=arguments.get("as_of"))
         filtered = filter_by_recipient_tier(raw_dossier, effective_recipient_tier)
         return _sanitize_value_for_tier(filtered, "public" if effective_recipient_tier == "public" else auth_tier)

@@ -82,6 +82,7 @@ def refresh_instance_shards(
     history_snapshot_dir: Optional[Path | str] = None,
     cbanet_snapshot_dir: Optional[Path | str] = None,
     fiba_snapshot_dir: Optional[Path | str] = None,
+    tactical_snapshot_dir: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Build, audit, and read back a complete local publication."""
     return _run_refresh_instance_shards(
@@ -102,6 +103,7 @@ def refresh_instance_shards(
         history_snapshot_dir=history_snapshot_dir,
         cbanet_snapshot_dir=cbanet_snapshot_dir,
         fiba_snapshot_dir=fiba_snapshot_dir,
+        tactical_snapshot_dir=tactical_snapshot_dir,
         _build_output_fn=_build_refresh_output,
     )
 

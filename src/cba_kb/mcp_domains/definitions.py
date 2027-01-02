@@ -1,6 +1,7 @@
 """MCP tool definitions & shared constants (REQ-269 M2)."""
 from __future__ import annotations
 
+import copy
 import re
 from typing import Any, Dict, List, Tuple
 
@@ -180,8 +181,8 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders", "registration_summary", "situational_splits", "streaks", "milestone_watchlist", "scouting_watchlist_digest", "player_trajectory", "get_player_trajectory"],
-                    "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）、matches（场次赛果与赛程）、standings（俱乐部积分榜）、daily_slate（指定比赛日全量盘面）或 team_leaders（球队在册球员多指标榜单）。",
+                    "enum": ["season_stats", "game_logs", "matches", "standings", "daily_slate", "team_leaders", "registration_summary", "situational_splits", "streaks", "milestone_watchlist", "scouting_watchlist_digest", "player_trajectory", "get_player_trajectory", "tactical_game_attribution", "team_tactical_profile"],
+                    "description": "查询模式：season_stats（赛季统计）、game_logs（单场日志）、matches（场次赛果与赛程）、standings（俱乐部积分榜）、daily_slate（指定比赛日全量盘面）、team_leaders（球队在册球员多指标榜单）、tactical_game_attribution（单场高阶战术归因与分差波动）或 team_tactical_profile（球队赛季/近N场战术画像）。",
                 },
                 "competition_scope": {
                     "type": "string",
@@ -295,6 +296,16 @@ TIERED_TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "可选指定 game_id 列表（situational_splits 模式）。",
+                },
+                "game_id": {
+                    "type": "string",
+                    "description": "可选目标比赛 game_id（tactical_game_attribution 模式）。",
+                },
+                "window_games": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "description": "可选近 N 场窗口大小（team_tactical_profile 模式，默认 5）。",
                 },
                 "person_uids": {
                     "type": "array",
@@ -541,4 +552,94 @@ for definition in TIERED_TOOL_DEFINITIONS:
     definition["inputSchema"].setdefault("properties", {})["expected_generation_id"] = {
         "type": "string",
         "description": "可选：多跳会话代次锁定，传入预期 generation_id；若发生撤权更新则立即报错。",
+    }
+
+
+_TOOL_RESPONSE_SKELETONS: Dict[str, Dict[str, Any]] = {
+    "kb_status": {
+        "engine_version": "string", "collector_version": "string|null", "mcp_tools_count": 15,
+        "observed_until": "YYYY-MM-DD", "generation_id": "string", "effective_tier": "string",
+        "entity_counts": {"persons": "int", "organizations": "int"}, "domain_freshness": "object",
+    },
+    "resolve_entity": {
+        "status": "RESOLVED|AMBIGUOUS|NOT_FOUND", "entity_kind": "person|organization",
+        "entity_id": "string|null", "canonical_name": "string|null", "candidates": "array",
+    },
+    "get_person_dossier": {
+        "status": "FOUND|AMBIGUOUS|NOT_FOUND", "person_uid": "string|null", "summary": "object",
+        "bio": "object", "career_stats": "object", "recent_games": "array", "effective_tier": "string",
+    },
+    "get_club_roster": {
+        "status": "FOUND|NOT_FOUND", "organization_id": "string", "season": "string",
+        "roster_movements": "object", "active_roster": "array", "coaching_staff": "object",
+    },
+    "query_stats_and_games": {
+        "status": "FOUND|NOT_FOUND|UNAVAILABLE", "mode": "string", "count": "int",
+        "records": "array", "tactical_attribution": "object|optional",
+        "score_flow_analysis": "object|optional", "effective_tier": "string",
+    },
+    "verify_statement": {
+        "overall_verdict": "string", "sentence_verdicts": "array", "evidence_refs": "array", "effective_tier": "string",
+    },
+    "query_official_events": {
+        "status": "FOUND|NOT_FOUND", "count": "int", "events": "array", "next_cursor": "string|null",
+    },
+    "search_evidence": {
+        "query": "string", "count": "int", "matches": "array", "next_cursor": "string|null",
+    },
+    "read_evidence": {
+        "status": "FOUND|NOT_FOUND", "source_id": "string", "paragraphs": "array", "epistemic_status": "string",
+    },
+    "list_changes": {
+        "since_generation_id": "string", "newly_occurred_changes": "array",
+        "historical_backfills_and_corrections": "array", "next_cursor": "string|null",
+    },
+    "get_game_dossier": {
+        "tool": "get_game_dossier", "found": "bool", "game_id": "string", "match_header": "object|null",
+        "team_names": "object", "quarter_scores": "object|null", "team_totals": "object|null",
+        "boxscore": "object", "standings_context": "object", "tactical_attribution": "object",
+        "score_flow_analysis": "object", "atomic_fact_units": "array", "linked_content": "array",
+    },
+    "get_player_form": {
+        "status": "FOUND|NOT_FOUND", "person_uid": "string|null", "window_games": "int",
+        "rolling_metrics": "object", "form_inflection_flags": "array", "effective_tier": "string",
+    },
+    "get_team_profile": {
+        "status": "FOUND|NOT_FOUND", "organization_id": "string", "season": "string",
+        "team_names": "object", "four_factors": "object", "net_rtg_est": "float|null",
+    },
+    "get_research_pack": {
+        "entity_profile": "object", "advanced_form": "object", "event_timeline": "array",
+        "matchup_context": "object", "orthogonal_evidence": "array", "claims_whitelist": "array",
+    },
+    "resolve_assertions": {
+        "status": "RESOLVED", "results": "array", "summary": "object", "effective_tier": "string",
+    },
+}
+
+
+def export_mcp_tool_contract_bundle() -> Dict[str, Any]:
+    """Export machine-readable contract bundle for all 15 MCP tools (inputSchema + response skeletons)."""
+    from .. import __version__ as _engine_ver
+
+    tools_list: List[Dict[str, Any]] = []
+    tools_by_name: Dict[str, Dict[str, Any]] = {}
+    for tdef in TIERED_TOOL_DEFINITIONS:
+        name = str(tdef["name"])
+        entry: Dict[str, Any] = {
+            "name": name,
+            "description": str(tdef.get("description") or ""),
+            "inputSchema": copy.deepcopy(tdef["inputSchema"]),
+            "response_skeleton": copy.deepcopy(_TOOL_RESPONSE_SKELETONS.get(name, {"status": "string"})),
+        }
+        tools_list.append(entry)
+        tools_by_name[name] = entry
+    return {
+        "contract_bundle_version": "1.0.0",
+        "engine_version": str(_engine_ver),
+        "wire_contract_version": "3.6.0",
+        "mcp_tools_count": len(tools_list),
+        "tool_names": [t["name"] for t in tools_list],
+        "tools": tools_list,
+        "tools_by_name": tools_by_name,
     }

@@ -127,10 +127,22 @@ def normalize_historical_org_id(raw_org_id: Any, provider_team_id: Any = None, t
     return oid
 
 
+_RELEGATION_MATCH_TYPES = frozenset({
+    "RELEGATION", "RELEGATION_ROUND", "RELEGATION_PLAYOFF", "RELEGATION_PLAYOFFS",
+    "PLACEMENT", "CLASSIFICATION", "保级赛", "保级附加赛", "排位赛", "附加赛",
+})
+
+
 def normalize_match_type(raw_mt: Any, match_type_id: Any = None) -> str:
-    """Normalize historical/hot match type tokens to REGULAR or PLAYOFF."""
+    """Normalize historical/hot match type tokens to REGULAR, PLAYOFF, or RELEGATION."""
     s = str(raw_mt or "").strip().upper()
-    return "PLAYOFF" if (s in ("PLAYOFF", "PLAYOFFS", "季后赛") or str(match_type_id or "").strip() == "2") else "REGULAR"
+    if s in _RELEGATION_MATCH_TYPES or "RELEGATION" in s or "保级" in s:
+        return "RELEGATION"
+    if s in ("PLAYOFF", "PLAYOFFS", "季后赛") or str(match_type_id or "").strip() == "2":
+        return "PLAYOFF"
+    if not s and str(match_type_id or "").strip() in ("3", "4"):
+        return "RELEGATION"
+    return "REGULAR"
 
 
 def probe_approved_history_mount(
@@ -245,12 +257,16 @@ def build_historical_archive_projection(
             "projection_version": HISTORICAL_PROJECTION_VERSION,
             "mounted": False, "mount_status": probe.get("mount_status", "NOT_FOUND"), "history_manifest_sha256": None,
             "cutoff_season": None, "quality_counts": {}, "metric_coverage_bounds": {},
-            "total_cold_matches": 0, "h2h_pairs": {}, "franchise_cold_totals": {}, "league_cold_totals": {},
+            "total_cold_matches": 0, "relegation_matches_count": 0,
+            "relegation_rows_count": 0, "has_relegation_patch": False, "relegation_seasons": [],
+            "h2h_pairs": {}, "franchise_cold_totals": {}, "league_cold_totals": {},
         }
 
     h2h_pairs: Dict[str, Dict[str, Any]] = {}
     franchise_cold_totals: Dict[str, Dict[str, Any]] = {}
     total_cold_matches = 0
+    relegation_matches_count = 0
+    relegation_match_seasons: Set[str] = set()
     observed_q_counts: Dict[str, int] = {}
 
     conn = open_history_sqlite_ro(Path(probe["db_path"]))
@@ -278,10 +294,14 @@ def build_historical_archive_projection(
             excl = 1 if (_safe_int_val(_pick(row, m_cols, "exclude_from_score_extremes", default=0)) != 0 or bq == "NO_BOXSCORE_OR_FORFEIT") else 0
             observed_q_counts[bq] = observed_q_counts.get(bq, 0) + 1
             total_cold_matches += 1
+            if mt == "RELEGATION":
+                relegation_matches_count += 1
+                if season:
+                    relegation_match_seasons.add(season)
             org_left, org_right = (h_oid, a_oid) if h_oid < a_oid else (a_oid, h_oid)
             pair_entry = h2h_pairs.setdefault(f"{org_left}|{org_right}", {"orgs": [org_left, org_right], "games": []})
             h_idx = 0 if h_oid == org_left else 1
-            mt_code = "P" if mt == "PLAYOFF" else "R"
+            mt_code = "P" if mt == "PLAYOFF" else ("L" if mt == "RELEGATION" else "R")
             bq_code = "F" if bq == "NO_BOXSCORE_OR_FORFEIT" else ("D" if bq == "HISTORICAL_BOX_DIFF" else "C")
             pair_entry["games"].append([gid, date_s, season, mt_code, h_idx, hs, as_, excl, bq_code, h_name, a_name, ts_s])
 
@@ -321,6 +341,9 @@ def build_historical_archive_projection(
     finally:
         conn.close()
 
+    releg_rows_count = int(league_cold_totals.get("relegation_rows_count") or 0)
+    releg_seasons = sorted(relegation_match_seasons | set(league_cold_totals.get("relegation_seasons") or ()))
+    has_releg_patch = bool(relegation_matches_count > 0 or releg_rows_count > 0)
     return {
         "projection_version": HISTORICAL_PROJECTION_VERSION,
         "mounted": True, "mount_status": "MOUNTED",
@@ -329,6 +352,10 @@ def build_historical_archive_projection(
         "quality_counts": dict(probe["quality_counts"]) if probe["quality_counts"] else observed_q_counts,
         "metric_coverage_bounds": dict(probe["metric_coverage_bounds"]),
         "total_cold_matches": total_cold_matches,
+        "relegation_matches_count": relegation_matches_count,
+        "relegation_rows_count": releg_rows_count,
+        "has_relegation_patch": has_releg_patch,
+        "relegation_seasons": releg_seasons,
         "h2h_pairs": h2h_pairs,
         "franchise_cold_totals": franchise_cold_totals,
         "league_cold_totals": league_cold_totals,

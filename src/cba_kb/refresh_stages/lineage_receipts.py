@@ -835,11 +835,19 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
     )
     from .lineage_site_helpers import evaluate_shared_core_capacity_telemetry, measure_shared_core_extracted_bytes
     _sc_cap_telemetry = evaluate_shared_core_capacity_telemetry(measure_shared_core_extracted_bytes(shards_dir))
+    from .cbamatch_tactical_mount import extract_tactical_summary_fields, probe_approved_tactical_mount
+    _tactical_probe = probe_approved_tactical_mount(
+        instance_dir=getattr(source, "path", None),
+        tactical_snapshot_dir=ctx.get("tactical_snapshot_dir"),
+    )
     # 8. Redacted refresh receipt
     receipt = {
         "shared_core_extracted_bytes": _sc_cap_telemetry["shared_core_extracted_bytes"],
+        "shared_core_cap_bytes": _sc_cap_telemetry["shared_core_cap_bytes"],
         "shared_core_cap_ratio": _sc_cap_telemetry["shared_core_cap_ratio"],
+        "shared_core_hard_cap_exceeded": _sc_cap_telemetry["shared_core_hard_cap_exceeded"],
         "capacity_warning": _sc_cap_telemetry["capacity_warning"],
+        "capacity_warning_message": _sc_cap_telemetry["capacity_warning_message"],
         **_refresh_kind_meta,
         "release_id": _eff_rec_rel,
         "observed_until": observed_until,
@@ -900,6 +908,7 @@ def _finalize_lineage_shards_and_receipt(ctx: Mapping[str, Any]) -> Any:
         "fiba_dir": _mat_summary.get("fiba_dir"),
         "fiba_age_group_match_counts": dict(_mat_summary.get("fiba_age_group_match_counts") or {}),
         "fiba_format_match_counts": dict(_mat_summary.get("fiba_format_match_counts") or {}),
+        **extract_tactical_summary_fields(None, _tactical_probe),
         "career_calibration_ledger_sha256": _mat_summary.get("career_calibration_ledger_sha256"),
         "career_calibration_entry_count": int(_mat_summary.get("career_calibration_entry_count") or 0),
         "collector_version": _sq_collector_version,

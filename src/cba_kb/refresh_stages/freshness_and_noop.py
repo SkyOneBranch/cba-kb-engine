@@ -604,6 +604,7 @@ def _can_short_circuit_noop(
     history_snapshot_dir: Optional[Path | str] = None,
     cbanet_snapshot_dir: Optional[Path | str] = None,
     fiba_snapshot_dir: Optional[Path | str] = None,
+    tactical_snapshot_dir: Optional[Path | str] = None,
 ) -> bool:
     """Return True iff only upstream freshness heartbeat advanced while business/control/admission unchanged."""
     if not previous.is_dir() or not has_upstream_freshness:
@@ -651,6 +652,12 @@ def _can_short_circuit_noop(
     _cm_noop = probe_approved_cbanet_mount(getattr(source, "path", None), cbanet_snapshot_dir=cbanet_snapshot_dir)
     from .fiba_national_mount import fiba_mount_matches_published as _fiba_match_noop, probe_approved_fiba_mount as _probe_fiba_noop
     if not _fiba_match_noop(prior_receipt, _probe_fiba_noop(getattr(source, "path", None), fiba_snapshot_dir=fiba_snapshot_dir)):
+        return False
+    from .cbamatch_tactical_mount import (
+        probe_approved_tactical_mount as _probe_tact_noop,
+        tactical_mount_matches_published as _tact_match_noop,
+    )
+    if not _tact_match_noop(prior_receipt, _probe_tact_noop(getattr(source, "path", None), tactical_snapshot_dir=tactical_snapshot_dir)):
         return False
     prev_mv_p = previous / "staging" / _MV_FNAME
     if not (prev_mv_p.is_file() and not prev_mv_p.is_symlink()):
@@ -928,6 +935,11 @@ def _apply_noop_heartbeat_short_circuit(
         "fiba_manifest_sha256": prior_receipt.get("fiba_manifest_sha256") if prior_receipt.get("fiba_archive_mounted") else None,
         "fiba_db_path": prior_receipt.get("fiba_db_path") if prior_receipt.get("fiba_archive_mounted") else None,
         "fiba_dir": prior_receipt.get("fiba_dir") if prior_receipt.get("fiba_archive_mounted") else None,
+        "tactical_archive_mounted": bool(prior_receipt.get("tactical_archive_mounted", False)),
+        "tactical_manifest_sha256": prior_receipt.get("tactical_manifest_sha256") if prior_receipt.get("tactical_archive_mounted") else None,
+        "tactical_db_path": prior_receipt.get("tactical_db_path") if prior_receipt.get("tactical_archive_mounted") else None,
+        "tactical_dir": prior_receipt.get("tactical_dir") if prior_receipt.get("tactical_archive_mounted") else None,
+        "tactical_match_count": int(prior_receipt.get("tactical_match_count") or 0) if prior_receipt.get("tactical_archive_mounted") else 0,
         "career_calibration_ledger_sha256": prior_receipt.get("career_calibration_ledger_sha256"),
         "career_calibration_entry_count": int(prior_receipt.get("career_calibration_entry_count") or 0),
         "stage_timings_ms": dict(_noop_timings),

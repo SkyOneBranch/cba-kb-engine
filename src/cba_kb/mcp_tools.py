@@ -21,6 +21,7 @@ from .mcp_domains.definitions import (
     _SEASON_RE,
     _SENTENCE_SPLIT_RE,
     _YOUTH_STAGE_LABELS_ZH,
+    export_mcp_tool_contract_bundle,
 )
 from .mcp_domains.stats_bridge import (
     _ActiveRosterDict,
@@ -110,6 +111,7 @@ __all__ = [
     "_sanitize_value_for_tier",
     "_scrub_stat_value",
     "_validate_tar_member_name",
+    "export_mcp_tool_contract_bundle",
     "filter_by_recipient_tier",
     "probe_upstream_collector_health",
     "project_public_stat_row",

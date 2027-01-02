@@ -109,7 +109,7 @@ def compute_historical_h2h_summary(
             hs_i, as_i = int(hs), int(as_)
             merged_by_gid[str(gid)] = {
                 "game_id": str(gid), "date": str(gdate), "season": str(season),
-                "match_type": "PLAYOFF" if mt_code == "P" else "REGULAR",
+                "match_type": "PLAYOFF" if mt_code == "P" else ("RELEGATION" if mt_code == "L" else "REGULAR"),
                 "home_org_id": h_oid, "away_org_id": a_oid,
                 "home_team": str(h_nm or h_oid), "away_team": str(a_nm or a_oid),
                 "home_score": hs_i, "away_score": as_i,

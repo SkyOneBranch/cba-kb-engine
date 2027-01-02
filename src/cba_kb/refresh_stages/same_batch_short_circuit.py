@@ -199,6 +199,7 @@ def check_unchanged_batch_short_circuit(
     history_snapshot_dir: Optional[Path | str] = None,
     cbanet_snapshot_dir: Optional[Path | str] = None,
     fiba_snapshot_dir: Optional[Path | str] = None,
+    tactical_snapshot_dir: Optional[Path | str] = None,
     reference_year: int = 2026,
     local_archive_viewer: bool = True,
     reject_synthetic_stubs: bool = True,
@@ -301,6 +302,14 @@ def check_unchanged_batch_short_circuit(
     fiba_mount = probe_approved_fiba_mount(instance_dir, fiba_snapshot_dir=fiba_snapshot_dir)
     if not fiba_mount_matches_published(rec_doc, fiba_mount):
         return None
+    from .cbamatch_tactical_mount import (
+        extract_tactical_summary_fields,
+        probe_approved_tactical_mount,
+        tactical_mount_matches_published,
+    )
+    tactical_mount = probe_approved_tactical_mount(instance_dir, tactical_snapshot_dir=tactical_snapshot_dir)
+    if not tactical_mount_matches_published(rec_doc, tactical_mount):
+        return None
     from .milestone_calibration_bridge import calibration_matches_published, probe_career_calibration_ledger
     cal_probe = probe_career_calibration_ledger(instance_dir, history_snapshot_dir=history_snapshot_dir)
     if not calibration_matches_published(rec_doc, cal_probe):
@@ -352,6 +361,7 @@ def check_unchanged_batch_short_circuit(
         "cbanet_cross_person_trajectory_count": int(cbanet_mount.get("cbanet_cross_person_trajectory_count") or 0),
         "fan_pulse_count": int(rec_doc.get("fan_pulse_count") or 0),
         **extract_fiba_summary_fields(rec_doc, fiba_mount),
+        **extract_tactical_summary_fields(rec_doc, tactical_mount),
         "career_calibration_ledger_sha256": cal_probe.get("sha256"),
         "career_calibration_entry_count": int(cal_probe.get("entry_count") or 0),
         "refresh_kind": "noop_same_batch_short_circuit",

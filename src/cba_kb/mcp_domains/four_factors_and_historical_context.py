@@ -317,74 +317,36 @@ def compute_without_star_redistribution(
         afus.append({"entity_id": top_b["person_uid"], "entity_name": top_b["player_name"], "metric_family": afu_fam, "numeric_value": afu_val, "numbers": afu_nums, "canonical_phrase_zh": sum_zh, "accepted_variants_zh": [afu_var], "game_id": target_game_id})
     return results, afus
 
-def aggregate_career_totals_dedup(season_stats: Sequence[Mapping[str, Any]], game_logs: Sequence[Mapping[str, Any]], *, person_uid: str, target_season: str, cutoff_date: str, cutoff_game_id: str = "", match_type: str = "REGULAR", as_of: Optional[str] = None, career_scope: Optional[str] = None) -> Dict[str, Any]:
-    """Aggregate career totals strictly deduplicated by (season, match_type, team); never double-count target_season or '总和'."""
-    from .alltime_rank_and_calibration import filter_synthetic_season_sum_rows
-    _norm_mt = lambda x: "PLAYOFF" if str(x or "REGULAR").strip().upper() in ("PLAYOFF", "PLAYOFFS", "季后赛", "2") else "REGULAR"
-    eff_scope = "PLAYOFF" if str(career_scope if career_scope is not None else (match_type or "REGULAR")).strip().upper() in ("PLAYOFF", "PLAYOFFS") else str(career_scope if career_scope is not None else (match_type or "REGULAR")).strip().upper()
-    clean_ss = filter_synthetic_season_sum_rows([r for r in (season_stats or ()) if isinstance(r, Mapping) and str(r.get("person_uid") or r.get("player_uid") or "").strip() == person_uid])
-    prior_by_key, cur_season_row = {}, None
-    for row in clean_ss:
-        r_season, r_mt = str(row.get("season") or "").strip(), _norm_mt(row.get("match_type"))
-        if not r_season or (eff_scope != "ALL" and r_mt != eff_scope) or r_season > target_season:
-            continue
-        if r_season == target_season:
-            if cur_season_row is None or (cur_season_row.get("season_totals") is None and row.get("season_totals") is not None):
-                cur_season_row = row
-            continue
-        key = (r_season, r_mt, str(row.get("organization_id") or row.get("team_id") or row.get("team_name") or "").strip())
-        if key not in prior_by_key or (prior_by_key[key].get("season_totals") is None and row.get("season_totals") is not None):
-            prior_by_key[key] = row
-    def _season_metric_val(row_obj: Mapping[str, Any], st_obj: Mapping[str, Any], m_name: str, aliases: Sequence[str]) -> Optional[float]:
-        fv = next((v for a in aliases if (v := _finite_float_or_none(st_obj.get(a))) is not None), None)
-        if fv is None and m_name == "games_played":
-            ms = row_obj.get("metrics") if isinstance(row_obj.get("metrics"), Mapping) else {}
-            fv = v0 if (v0 := _finite_float_or_none(row_obj.get("games_played"))) is not None else _finite_float_or_none(ms.get("games_played"))
-        return fv
-    prior_totals, metric_completeness, prior_seasons_counted = {m: 0 for m in _SEASON_TOTAL_KEYS}, {m: True for m in _SEASON_TOTAL_KEYS}, []
-    for (r_season, _, _), row in sorted(prior_by_key.items()):
-        st = row.get("season_totals")
-        if not isinstance(st, Mapping):
-            metric_completeness.update({m: False for m in _SEASON_TOTAL_KEYS})
-            continue
-        row_had_any = False
-        for m, aliases in _SEASON_TOTAL_KEYS.items():
-            fv = _season_metric_val(row, st, m, aliases)
-            if fv is None: metric_completeness[m] = False
-            else: prior_totals[m] += int(round(fv)); row_had_any = True
-        if row_had_any:
-            prior_seasons_counted.append(r_season)
-    before_cur, in_cur = {m: 0 for m in _SEASON_TOTAL_KEYS}, {m: 0 for m in _SEASON_TOTAL_KEYS}
-    seen_gids: Set[str] = set()
-    cur_logs_matched = 0
-    for gl in game_logs or ():
-        if not isinstance(gl, Mapping) or _log_uid(gl) != person_uid:
-            continue
-        if str(gl.get("season") or "").strip() != target_season or (eff_scope != "ALL" and _norm_mt(gl.get("match_type")) != eff_scope):
-            continue
-        gid, gd = str(gl.get("game_id") or "").strip(), str(gl.get("game_date") or "").strip()[:10]
-        if not gid or gid in seen_gids:
-            continue
-        seen_gids.add(gid)
-        bucket = in_cur if (cutoff_game_id and gid == cutoff_game_id) else (before_cur if _is_prior(gd, gid, cutoff_date, cutoff_game_id) else None)
-        if bucket is None:
-            continue
-        cur_logs_matched += 1
-        bucket["games_played"] += 1
-        for m, aliases in _LOG_METRIC_KEYS.items():
-            v = _log_num(gl, *aliases)
-            if v is None: metric_completeness[m] = False
-            else: bucket[m] += int(round(v))
-    # Spec fallback: only when no current-season logs exist AND no as_of / cutoff_game_id
-    st_cur = cur_season_row.get("season_totals") if (cur_logs_matched == 0 and as_of is None and not cutoff_game_id and isinstance(cur_season_row, Mapping)) else None
-    if isinstance(st_cur, Mapping) and isinstance(cur_season_row, Mapping):
-        for m, aliases in _SEASON_TOTAL_KEYS.items():
-            fv = _season_metric_val(cur_season_row, st_cur, m, aliases)
-            if fv is None: metric_completeness[m] = False
-            else: before_cur[m] += int(round(fv))
-    career_complete = all(metric_completeness[m] for m in _CORE_COMPLETE_METRICS)
-    before_totals = {m: prior_totals[m] + before_cur[m] for m in _SEASON_TOTAL_KEYS}
-    return {"person_uid": person_uid, "career_totals_complete": career_complete, "metric_completeness": metric_completeness, "prior_seasons_counted": prior_seasons_counted, "before_totals": before_totals, "after_totals": {m: before_totals[m] + in_cur[m] for m in _SEASON_TOTAL_KEYS}, "current_game_totals": in_cur}
+def aggregate_career_totals_dedup(
+    season_stats: Sequence[Mapping[str, Any]],
+    game_logs: Sequence[Mapping[str, Any]],
+    *,
+    person_uid: str,
+    target_season: str,
+    cutoff_date: str,
+    cutoff_game_id: str = "",
+    match_type: str = "REGULAR",
+    as_of: Optional[str] = None,
+    career_scope: Optional[str] = None,
+    dataset: Any = None,
+    include_calibration: Optional[bool] = None,
+    history_snapshot_dir: Optional[Any] = None,
+    calibration_ledger_path: Optional[Any] = None,
+    player_name: str = "",
+    provider_player_id: str = "",
+    org_id: Optional[str] = None,
+    target_status: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Aggregate career totals strictly deduplicated & unified with all-time leaderboard parity."""
+    from .alltime_board_helpers import aggregate_career_totals_unified
+    return aggregate_career_totals_unified(
+        season_stats, game_logs, person_uid=person_uid, target_season=target_season,
+        cutoff_date=cutoff_date, cutoff_game_id=cutoff_game_id, match_type=match_type,
+        as_of=as_of, career_scope=career_scope, dataset=dataset,
+        include_calibration=include_calibration, history_snapshot_dir=history_snapshot_dir,
+        calibration_ledger_path=calibration_ledger_path, player_name=player_name,
+        provider_player_id=provider_player_id, org_id=org_id, target_status=target_status,
+    )
 
 def compute_historical_context_signals(
     dataset: Any, match: Mapping[str, Any], *, target_date: str, target_game_id: str,
@@ -428,10 +390,9 @@ def compute_historical_context_signals(
             u_logs = logs_by_uid.get(uid, ())
             u_ss = ss_by_uid.get(uid, ())
             pnm = str(gl.get("player_name") or (dataset._person_display_name(uid) if hasattr(dataset, "_person_display_name") else uid))
-            from .alltime_rank_and_calibration import apply_calibration_to_career_agg
-            agg = aggregate_career_totals_dedup(u_ss, u_logs, person_uid=uid, target_season=season, cutoff_date=target_date, cutoff_game_id=target_game_id, match_type=mt_norm, career_scope="ALL")
+            agg = aggregate_career_totals_dedup(u_ss, u_logs, person_uid=uid, target_season=season, cutoff_date=target_date, cutoff_game_id=target_game_id, match_type=mt_norm, career_scope="ALL", dataset=dataset, include_calibration=True, player_name=pnm)
             if agg["career_totals_complete"]:
-                cal_b, cal_a, _ = apply_calibration_to_career_agg(dataset, person_uid=uid, player_name=pnm, before_totals=agg["before_totals"], after_totals=agg["after_totals"], scope="ALL")
+                cal_b, cal_a = agg["official_display_before_totals"], agg["official_display_after_totals"]
                 for metric, thresholds in _CAREER_MILESTONES.items():
                     b_val, a_val = cal_b[metric], cal_a[metric]
                     for thr in thresholds:
@@ -515,11 +476,10 @@ def compute_historical_context_signals(
                     seen_u.add(uid)
                     candidates.append((uid, str(gl.get("player_name") or uid)))
         for uid, pnm in sorted(candidates):
-            from .alltime_rank_and_calibration import apply_calibration_to_career_agg
-            agg = aggregate_career_totals_dedup(season_stats, game_logs, person_uid=uid, target_season=season, cutoff_date=target_date, cutoff_game_id=target_game_id, match_type=mt_norm, career_scope="ALL")
+            agg = aggregate_career_totals_dedup(season_stats, game_logs, person_uid=uid, target_season=season, cutoff_date=target_date, cutoff_game_id=target_game_id, match_type=mt_norm, career_scope="ALL", dataset=dataset, include_calibration=True, player_name=pnm)
             if not agg["career_totals_complete"]:
                 continue
-            cal_b, _, _ = apply_calibration_to_career_agg(dataset, person_uid=uid, player_name=pnm, before_totals=agg["before_totals"], after_totals=agg["after_totals"], scope="ALL")
+            cal_b = agg["official_display_before_totals"]
             for metric, thresholds in _CAREER_MILESTONES.items():
                 cur_val, win = cal_b[metric], _COUNTDOWN_WINDOWS[metric]
                 for thr in thresholds:
