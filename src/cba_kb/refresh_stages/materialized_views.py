@@ -405,6 +405,7 @@ def build_materialized_analytics(
         )
     # Ensure live compute (never self-read stale cache) & strip non-public-core envelopes (INV-17)
     ds.materialized_analytics = None
+    ds._skip_tactical_enrichment = True
     for _env_attr in ("content_envelopes", "social_posts", "news_articles"):
         _raw_env_rows = getattr(ds, _env_attr, None)
         if isinstance(_raw_env_rows, list):

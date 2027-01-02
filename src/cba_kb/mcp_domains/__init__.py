@@ -8,6 +8,7 @@ from .definitions import (
     DEFAULT_MAX_MEMBERS,
     DEFAULT_PUBLIC_GAME_LOGS_CAP,
     TIERED_TOOL_DEFINITIONS,
+    export_mcp_tool_contract_bundle,
 )
 from .stats_bridge import (
     _ActiveRosterDict,
@@ -49,6 +50,7 @@ __all__ = [
     "_resolve_authorized_recipient_tier",
     "_sanitize_value_for_tier",
     "_validate_tar_member_name",
+    "export_mcp_tool_contract_bundle",
     "filter_by_recipient_tier",
     "probe_upstream_collector_health",
     "project_public_stat_row",

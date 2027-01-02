@@ -604,6 +604,7 @@ def _can_short_circuit_noop(
     history_snapshot_dir: Optional[Path | str] = None,
     cbanet_snapshot_dir: Optional[Path | str] = None,
     fiba_snapshot_dir: Optional[Path | str] = None,
+    tactical_snapshot_dir: Optional[Path | str] = None,
 ) -> bool:
     """Return True iff only upstream freshness heartbeat advanced while business/control/admission unchanged."""
     if not previous.is_dir() or not has_upstream_freshness:
@@ -640,34 +641,35 @@ def _can_short_circuit_noop(
         return False
     if not (isinstance(prior_receipt.get("materialized_views_impl_version"), str) and prior_receipt.get("materialized_views_impl_version") == _MV_IMPL):
         return False
-    from .cbanet_multi_mount import cbanet_mount_matches_published, probe_approved_cbanet_mount
-    from .historical_mount_bridge import probe_approved_history_mount
+    from .cbamatch_tactical_mount import tactical_mount_matches_published as _tact_match_noop
+    from .cbanet_multi_mount import cbanet_mount_matches_published
+    from .fiba_national_mount import fiba_mount_matches_published as _fiba_match_noop
+    from .same_batch_short_circuit import _probe_mounts_fast_for_short_circuit, _validate_mv_header_fast
 
-    _hm_noop = probe_approved_history_mount(getattr(source, "path", None), history_snapshot_dir=history_snapshot_dir)
+    _hm_noop, _cm_noop, _fm_noop, _tm_noop = _probe_mounts_fast_for_short_circuit(
+        getattr(source, "path", None),
+        prior_receipt,
+        history_snapshot_dir=history_snapshot_dir,
+        cbanet_snapshot_dir=cbanet_snapshot_dir,
+        fiba_snapshot_dir=fiba_snapshot_dir,
+        tactical_snapshot_dir=tactical_snapshot_dir,
+    )
     if bool(prior_receipt.get("historical_archive_mounted", False)) != bool(_hm_noop["historical_archive_mounted"]):
         return False
     if str(prior_receipt.get("history_manifest_sha256") or "") != str(_hm_noop.get("history_manifest_sha256") or ""):
         return False
-    _cm_noop = probe_approved_cbanet_mount(getattr(source, "path", None), cbanet_snapshot_dir=cbanet_snapshot_dir)
-    from .fiba_national_mount import fiba_mount_matches_published as _fiba_match_noop, probe_approved_fiba_mount as _probe_fiba_noop
-    if not _fiba_match_noop(prior_receipt, _probe_fiba_noop(getattr(source, "path", None), fiba_snapshot_dir=fiba_snapshot_dir)):
+    if not _fiba_match_noop(prior_receipt, _fm_noop):
+        return False
+    if not _tact_match_noop(prior_receipt, _tm_noop):
         return False
     prev_mv_p = previous / "staging" / _MV_FNAME
     if not (prev_mv_p.is_file() and not prev_mv_p.is_symlink()):
         return False
-    try:
-        prev_mv_doc = _read_json_if_exists(prev_mv_p, {})
-    except (OSError, ValueError):
+    _mv_ok, prev_mv_doc = _validate_mv_header_fast(prev_mv_p, _MV_SCHEMA, str(_MV_IMPL))
+    if not _mv_ok:
         return False
-    if (
-        not isinstance(prev_mv_doc, Mapping)
-        or not isinstance(prev_mv_doc.get("schema"), str)
-        or prev_mv_doc.get("schema") != _MV_SCHEMA
-        or not isinstance(prev_mv_doc.get("impl_version"), str)
-        or prev_mv_doc.get("impl_version") != _MV_IMPL
-    ):
-        return False
-    if not cbanet_mount_matches_published(prior_receipt, _cm_noop, prev_output_dir=previous, prev_mv_doc=prev_mv_doc):
+    _cb_prev_dir = previous if (prev_mv_doc is not None or (_cm_noop.get("cbanet_archive_mounted") and not prior_receipt.get("cbanet_db_path"))) else None
+    if not cbanet_mount_matches_published(prior_receipt, _cm_noop, prev_output_dir=_cb_prev_dir, prev_mv_doc=prev_mv_doc):
         return False
 
     # Security non-bypass: never short-circuit if source OR history carries control/unmerge files (at any path).
@@ -928,6 +930,11 @@ def _apply_noop_heartbeat_short_circuit(
         "fiba_manifest_sha256": prior_receipt.get("fiba_manifest_sha256") if prior_receipt.get("fiba_archive_mounted") else None,
         "fiba_db_path": prior_receipt.get("fiba_db_path") if prior_receipt.get("fiba_archive_mounted") else None,
         "fiba_dir": prior_receipt.get("fiba_dir") if prior_receipt.get("fiba_archive_mounted") else None,
+        "tactical_archive_mounted": bool(prior_receipt.get("tactical_archive_mounted", False)),
+        "tactical_manifest_sha256": prior_receipt.get("tactical_manifest_sha256") if prior_receipt.get("tactical_archive_mounted") else None,
+        "tactical_db_path": prior_receipt.get("tactical_db_path") if prior_receipt.get("tactical_archive_mounted") else None,
+        "tactical_dir": prior_receipt.get("tactical_dir") if prior_receipt.get("tactical_archive_mounted") else None,
+        "tactical_match_count": int(prior_receipt.get("tactical_match_count") or 0) if prior_receipt.get("tactical_archive_mounted") else 0,
         "career_calibration_ledger_sha256": prior_receipt.get("career_calibration_ledger_sha256"),
         "career_calibration_entry_count": int(prior_receipt.get("career_calibration_entry_count") or 0),
         "stage_timings_ms": dict(_noop_timings),

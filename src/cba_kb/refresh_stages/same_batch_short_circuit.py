@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 __all__ = [
     "check_unchanged_batch_short_circuit",
@@ -20,6 +21,164 @@ __all__ = [
 
 _LARGE_FILE_SHA_THRESHOLD = 4 * 1024 * 1024
 _BOUNDARY_SLICE = 65536
+_MV_HEADER_FAST_THRESHOLD = 2 * 1024 * 1024
+_MV_HEADER_SLICE_BYTES = 16384
+
+
+def _validate_mv_header_fast(
+    mv_path: Path, expected_schema: str, expected_impl_version: str,
+) -> Tuple[bool, Optional[Mapping[str, Any]]]:
+    """Validate materialized_analytics_v1.json header via 16KB slice when >2 MiB (R1-5)."""
+    try:
+        st = mv_path.stat(follow_symlinks=False)
+    except OSError:
+        return False, None
+    if st.st_size > _MV_HEADER_FAST_THRESHOLD:
+        try:
+            with mv_path.open("rb") as fh:
+                head = fh.read(_MV_HEADER_SLICE_BYTES).decode("utf-8", errors="ignore")
+            schema_ok = bool(re.search(r'"schema"\s*:\s*"' + re.escape(expected_schema) + r'"', head))
+            ver_ok = bool(re.search(r'"impl_version"\s*:\s*"' + re.escape(expected_impl_version) + r'"', head))
+            if schema_ok and ver_ok:
+                return True, None
+        except OSError:
+            return False, None
+    try:
+        mv_doc = json.loads(mv_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False, None
+    if (
+        not isinstance(mv_doc, Mapping)
+        or not isinstance(mv_doc.get("schema"), str)
+        or mv_doc.get("schema") != expected_schema
+        or not isinstance(mv_doc.get("impl_version"), str)
+        or mv_doc.get("impl_version") != expected_impl_version
+    ):
+        return False, None
+    return True, mv_doc
+
+
+def _fast_manifest_sqlite_reuse(
+    leaf: Optional[Path],
+    *,
+    db_filename: str,
+    manifest_filename: str,
+    expected_manifest_sha: str,
+) -> Optional[Tuple[Path, Path, str, Mapping[str, Any]]]:
+    """Reuse already-verified cold SQLite mount in <1ms when manifest SHA matches & header is non-WAL (R1-5)."""
+    if leaf is None or not expected_manifest_sha:
+        return None
+    db_p = leaf / db_filename
+    man_p = leaf / manifest_filename
+    if db_p.is_symlink() or not db_p.is_file() or man_p.is_symlink() or not man_p.is_file():
+        return None
+    if Path(f"{db_p}-wal").exists() or Path(f"{db_p}-shm").exists():
+        return None
+    try:
+        db_res = db_p.resolve(strict=True)
+        man_res = man_p.resolve(strict=True)
+        if not db_res.is_relative_to(leaf) or not man_res.is_relative_to(leaf):
+            return None
+        if db_res.stat(follow_symlinks=False).st_size < 20:
+            return None
+        with db_res.open("rb") as fh:
+            hdr = fh.read(20)
+        if len(hdr) < 20 or hdr[:16] != b"SQLite format 3\x00" or hdr[18] == 2 or hdr[19] == 2:
+            return None
+        man_bytes = man_res.read_bytes()
+        man_sha = hashlib.sha256(man_bytes).hexdigest()
+        if man_sha != expected_manifest_sha:
+            return None
+        man_doc = json.loads(man_bytes.decode("utf-8"))
+        if not isinstance(man_doc, Mapping):
+            return None
+        return leaf, db_res, man_sha, man_doc
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _probe_mounts_fast_for_short_circuit(
+    instance_dir: Optional[Path | str],
+    rec_doc: Mapping[str, Any],
+    *,
+    history_snapshot_dir: Optional[Path | str] = None,
+    cbanet_snapshot_dir: Optional[Path | str] = None,
+    fiba_snapshot_dir: Optional[Path | str] = None,
+    tactical_snapshot_dir: Optional[Path | str] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """Fast manifest-reuse probe across all 4 mounted SQLite archives (falls back to full probe on mismatch)."""
+    from .cbamatch_tactical_mount import (
+        TACTICAL_DB_FILENAME, TACTICAL_MANIFEST_FILENAME,
+        discover_approved_tactical_dir, probe_approved_tactical_mount,
+    )
+    from .cbanet_multi_mount import (
+        CBANET_DB_FILENAME, CBANET_MANIFEST_FILENAME,
+        discover_approved_cbanet_dir, probe_approved_cbanet_mount,
+    )
+    from .fiba_national_mount import (
+        FIBA_DB_FILENAME, FIBA_MANIFEST_FILENAME,
+        discover_approved_fiba_dir, probe_approved_fiba_mount,
+    )
+    from .historical_mount_bridge import (
+        HISTORY_DB_FILENAME, HISTORY_MANIFEST_FILENAME,
+        discover_approved_history_dir, probe_approved_history_mount,
+    )
+
+    h_leaf = discover_approved_history_dir(instance_dir, history_snapshot_dir=history_snapshot_dir)
+    h_exp = str(rec_doc.get("history_manifest_sha256") or "").strip() if rec_doc.get("historical_archive_mounted") else ""
+    if h_leaf is None:
+        hist_mount: Dict[str, Any] = {"historical_archive_mounted": False, "history_manifest_sha256": None}
+    elif (h_fast := _fast_manifest_sqlite_reuse(h_leaf, db_filename=HISTORY_DB_FILENAME, manifest_filename=HISTORY_MANIFEST_FILENAME, expected_manifest_sha=h_exp)) is not None:
+        hist_mount = {"historical_archive_mounted": True, "history_manifest_sha256": h_fast[2], "history_dir": str(h_fast[0]), "db_path": str(h_fast[1])}
+    else:
+        hist_mount = probe_approved_history_mount(instance_dir, history_snapshot_dir=history_snapshot_dir)
+
+    c_leaf = discover_approved_cbanet_dir(instance_dir, cbanet_snapshot_dir=cbanet_snapshot_dir)
+    c_exp = str(rec_doc.get("cbanet_manifest_sha256") or "").strip() if rec_doc.get("cbanet_archive_mounted") else ""
+    if c_leaf is None:
+        cbanet_mount: Dict[str, Any] = {
+            "cbanet_archive_mounted": False, "cbanet_manifest_sha256": None,
+            "cbanet_db_path": None, "cbanet_dir": None,
+            "cbanet_subsystem_match_counts": {}, "cbanet_cross_person_trajectory_count": 0,
+        }
+    elif (c_fast := _fast_manifest_sqlite_reuse(c_leaf, db_filename=CBANET_DB_FILENAME, manifest_filename=CBANET_MANIFEST_FILENAME, expected_manifest_sha=c_exp)) is not None:
+        cbanet_mount = {
+            "cbanet_archive_mounted": True, "cbanet_manifest_sha256": c_fast[2],
+            "cbanet_dir": str(c_fast[0]), "cbanet_db_path": str(c_fast[1]),
+            "cbanet_subsystem_match_counts": dict(rec_doc.get("cbanet_subsystem_match_counts") or {}),
+            "cbanet_cross_person_trajectory_count": int(rec_doc.get("cbanet_cross_person_trajectory_count") or 0),
+        }
+    else:
+        cbanet_mount = probe_approved_cbanet_mount(instance_dir, cbanet_snapshot_dir=cbanet_snapshot_dir)
+
+    f_leaf = discover_approved_fiba_dir(instance_dir, fiba_snapshot_dir=fiba_snapshot_dir)
+    f_exp = str(rec_doc.get("fiba_manifest_sha256") or "").strip() if rec_doc.get("fiba_archive_mounted") else ""
+    if f_leaf is None:
+        fiba_mount: Dict[str, Any] = {"fiba_archive_mounted": False, "fiba_manifest_sha256": None, "fiba_db_path": None, "fiba_dir": None}
+    elif (f_fast := _fast_manifest_sqlite_reuse(f_leaf, db_filename=FIBA_DB_FILENAME, manifest_filename=FIBA_MANIFEST_FILENAME, expected_manifest_sha=f_exp)) is not None:
+        fiba_mount = {
+            "fiba_archive_mounted": True, "fiba_manifest_sha256": f_fast[2],
+            "fiba_dir": str(f_fast[0]), "fiba_db_path": str(f_fast[1]),
+            "fiba_age_group_match_counts": dict(rec_doc.get("fiba_age_group_match_counts") or {}),
+            "fiba_format_match_counts": dict(rec_doc.get("fiba_format_match_counts") or {}),
+        }
+    else:
+        fiba_mount = probe_approved_fiba_mount(instance_dir, fiba_snapshot_dir=fiba_snapshot_dir)
+
+    t_leaf = discover_approved_tactical_dir(instance_dir, tactical_snapshot_dir=tactical_snapshot_dir)
+    t_exp = str(rec_doc.get("tactical_manifest_sha256") or "").strip() if rec_doc.get("tactical_archive_mounted") else ""
+    if t_leaf is None:
+        tactical_mount: Dict[str, Any] = {"tactical_archive_mounted": False, "tactical_manifest_sha256": None, "tactical_db_path": None, "tactical_dir": None, "tactical_match_count": 0}
+    elif (t_fast := _fast_manifest_sqlite_reuse(t_leaf, db_filename=TACTICAL_DB_FILENAME, manifest_filename=TACTICAL_MANIFEST_FILENAME, expected_manifest_sha=t_exp)) is not None:
+        tactical_mount = {
+            "tactical_archive_mounted": True, "tactical_manifest_sha256": t_fast[2],
+            "tactical_dir": str(t_fast[0]), "tactical_db_path": str(t_fast[1]),
+            "tactical_match_count": int(rec_doc.get("tactical_match_count") or 0),
+        }
+    else:
+        tactical_mount = probe_approved_tactical_mount(instance_dir, tactical_snapshot_dir=tactical_snapshot_dir)
+
+    return hist_mount, cbanet_mount, fiba_mount, tactical_mount
 
 
 def _safe_regular_file_inside(path: Path, root_res: Path) -> Optional[Path]:
@@ -199,6 +358,7 @@ def check_unchanged_batch_short_circuit(
     history_snapshot_dir: Optional[Path | str] = None,
     cbanet_snapshot_dir: Optional[Path | str] = None,
     fiba_snapshot_dir: Optional[Path | str] = None,
+    tactical_snapshot_dir: Optional[Path | str] = None,
     reference_year: int = 2026,
     local_archive_viewer: bool = True,
     reject_synthetic_stubs: bool = True,
@@ -235,12 +395,15 @@ def check_unchanged_batch_short_circuit(
 
     try:
         rec_doc = json.loads(rec_path.read_text(encoding="utf-8"))
-        mv_doc = json.loads(mv_path.read_text(encoding="utf-8"))
         man_raw = man_path.read_bytes()
         man_doc = json.loads(man_raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None
-    if not isinstance(rec_doc, Mapping) or not isinstance(mv_doc, Mapping) or not isinstance(man_doc, Mapping):
+    if not isinstance(rec_doc, Mapping) or not isinstance(man_doc, Mapping):
+        return None
+
+    mv_ok, mv_doc = _validate_mv_header_fast(mv_path, MATERIALIZED_VIEWS_SCHEMA, str(MATERIALIZED_VIEWS_IMPL_VERSION))
+    if not mv_ok:
         return None
 
     if (rec_doc.get("replacement") or {}).get("stage") != "CONFIRMED":
@@ -250,8 +413,6 @@ def check_unchanged_batch_short_circuit(
     if str(rec_doc.get("engine_version") or "") != str(current_engine_version):
         return None
     if str(rec_doc.get("materialized_views_impl_version") or "") != str(MATERIALIZED_VIEWS_IMPL_VERSION):
-        return None
-    if mv_doc.get("schema") != MATERIALIZED_VIEWS_SCHEMA or str(mv_doc.get("impl_version") or "") != str(MATERIALIZED_VIEWS_IMPL_VERSION):
         return None
     if rec_doc.get("reference_year") != reference_year:
         return None
@@ -285,21 +446,29 @@ def check_unchanged_batch_short_circuit(
     if str(rec_doc.get("history_dirs_fingerprint") or "") != hist_fp:
         return None
 
-    from .cbanet_multi_mount import cbanet_mount_matches_published, probe_approved_cbanet_mount
-    from .historical_mount_bridge import probe_approved_history_mount
+    from .cbamatch_tactical_mount import extract_tactical_summary_fields, tactical_mount_matches_published
+    from .cbanet_multi_mount import cbanet_mount_matches_published
+    from .fiba_national_mount import extract_fiba_summary_fields, fiba_mount_matches_published
 
-    hist_mount = probe_approved_history_mount(instance_dir, history_snapshot_dir=history_snapshot_dir)
+    hist_mount, cbanet_mount, fiba_mount, tactical_mount = _probe_mounts_fast_for_short_circuit(
+        instance_dir,
+        rec_doc,
+        history_snapshot_dir=history_snapshot_dir,
+        cbanet_snapshot_dir=cbanet_snapshot_dir,
+        fiba_snapshot_dir=fiba_snapshot_dir,
+        tactical_snapshot_dir=tactical_snapshot_dir,
+    )
     if bool(rec_doc.get("historical_archive_mounted", False)) != bool(hist_mount["historical_archive_mounted"]):
         return None
     if str(rec_doc.get("history_manifest_sha256") or "") != str(hist_mount.get("history_manifest_sha256") or ""):
         return None
 
-    cbanet_mount = probe_approved_cbanet_mount(instance_dir, cbanet_snapshot_dir=cbanet_snapshot_dir)
-    if not cbanet_mount_matches_published(rec_doc, cbanet_mount, prev_output_dir=pdir_res, prev_mv_doc=mv_doc):
+    _cb_prev_dir = pdir_res if (mv_doc is not None or (cbanet_mount.get("cbanet_archive_mounted") and not rec_doc.get("cbanet_db_path"))) else None
+    if not cbanet_mount_matches_published(rec_doc, cbanet_mount, prev_output_dir=_cb_prev_dir, prev_mv_doc=mv_doc):
         return None
-    from .fiba_national_mount import extract_fiba_summary_fields, fiba_mount_matches_published, probe_approved_fiba_mount
-    fiba_mount = probe_approved_fiba_mount(instance_dir, fiba_snapshot_dir=fiba_snapshot_dir)
     if not fiba_mount_matches_published(rec_doc, fiba_mount):
+        return None
+    if not tactical_mount_matches_published(rec_doc, tactical_mount):
         return None
     from .milestone_calibration_bridge import calibration_matches_published, probe_career_calibration_ledger
     cal_probe = probe_career_calibration_ledger(instance_dir, history_snapshot_dir=history_snapshot_dir)
@@ -352,6 +521,7 @@ def check_unchanged_batch_short_circuit(
         "cbanet_cross_person_trajectory_count": int(cbanet_mount.get("cbanet_cross_person_trajectory_count") or 0),
         "fan_pulse_count": int(rec_doc.get("fan_pulse_count") or 0),
         **extract_fiba_summary_fields(rec_doc, fiba_mount),
+        **extract_tactical_summary_fields(rec_doc, tactical_mount),
         "career_calibration_ledger_sha256": cal_probe.get("sha256"),
         "career_calibration_entry_count": int(cal_probe.get("entry_count") or 0),
         "refresh_kind": "noop_same_batch_short_circuit",

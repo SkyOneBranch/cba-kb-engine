@@ -36,13 +36,14 @@ def evaluate_shared_core_capacity_telemetry(
     cap_bytes: int = SHARED_CORE_HARD_CAP_BYTES,
     warn_ratio: float = SHARED_CORE_WARN_RATIO,
 ) -> Dict[str, Any]:
-    """Compute shared_core extracted-bytes telemetry and emit capacity_warning at >= 80%."""
+    """Compute shared_core extracted-bytes telemetry and emit boolean capacity_warning at >= 80%."""
     eb = max(0, int(extracted_bytes))
     cap = max(1, int(cap_bytes))
     ratio = round(eb / cap, 4)
-    warning: Optional[str] = None
-    if ratio >= warn_ratio:
-        warning = (
+    warn_flag = bool(eb >= int(cap * warn_ratio) or ratio >= warn_ratio)
+    warning_msg: Optional[str] = None
+    if warn_flag:
+        warning_msg = (
             f"shared_core extracted size ({eb} bytes, {ratio * 100:.1f}% of {cap} bytes cap) "
             f"exceeded {warn_ratio * 100:.0f}% threshold"
         )
@@ -50,7 +51,9 @@ def evaluate_shared_core_capacity_telemetry(
         "shared_core_extracted_bytes": eb,
         "shared_core_cap_bytes": cap,
         "shared_core_cap_ratio": ratio,
-        "capacity_warning": warning,
+        "shared_core_hard_cap_exceeded": bool(eb >= cap),
+        "capacity_warning": warn_flag,
+        "capacity_warning_message": warning_msg,
     }
 
 

@@ -1,11 +1,28 @@
-"""ENG-298-E4: 20-team registration summary, situational splits/streaks/TS%, milestone & scouting watchlists."""
+"""ENG-298-E4 / ENG-299-E1: 20-team registration summary, situational splits/streaks/TS%, milestone & scouting watchlists."""
 from __future__ import annotations
 
 from collections import defaultdict
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from ..game_stats import build_team_org_resolver, resolve_team_org_id
+from ..game_stats import build_team_org_resolver
 from .four_factors_and_historical_context import _SEASON_TOTAL_KEYS
+from .scouting_digest_helpers import (
+    _CONFIRMED_LINK_TOKENS,
+    _compute_efficiency,
+    _is_confirmed_trajectory,
+    _log_org_id,
+    _log_uid,
+    _norm_pos,
+    _num,
+    _parse_minutes,
+    _pct_rank,
+    _pick_num,
+    _resolve_org_id,
+    _resolve_person_uid,
+    _s,
+    compute_player_trajectory,
+    compute_scouting_watchlist_digest,
+)
 from .tier_guardrails import _sanitize_value_for_tier, record_visible_to_tier, stat_visible_to_tier
 
 __all__ = [
@@ -26,37 +43,6 @@ DEFAULT_MILESTONE_STEPS: Dict[str, Tuple[int, ...]] = {
 DEFAULT_MILESTONE_THRESHOLDS: Dict[str, int] = {
     "points": 15, "rebounds": 10, "assists": 10, "three_point_made": 5, "steals": 3, "blocks": 3, "games_played": 2,
 }
-_CONFIRMED_LINK_TOKENS = frozenset({"CONFIRMED", "LINK_APPROVED_HUMAN", "AUTO_HIGH_CONFIDENCE", "EXACT_UID_MATCH", "VERIFIED", "APPROVED"})
-
-
-def _s(v: Any) -> str:
-    return str(v or "").strip()
-
-
-def _log_uid(row: Mapping[str, Any]) -> str:
-    return _s(row.get("person_uid") or row.get("player_uid"))
-
-
-def _log_org_id(row: Mapping[str, Any], org_res: Mapping[str, str]) -> str:
-    return _s(row.get("organization_id")) or resolve_team_org_id(None, row.get("team_id"), row.get("team_name"), resolver=org_res) or _s(row.get("team_id"))
-
-
-def _num(v: Any) -> Optional[float]:
-    if v is None or isinstance(v, bool):
-        return None
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
-
-
-def _pick_num(row: Mapping[str, Any], *keys: str) -> Optional[float]:
-    for src in (row, row.get("metrics"), row.get("stats")):
-        if isinstance(src, Mapping):
-            for k in keys:
-                if k in src and src[k] is not None and (v := _num(src[k])) is not None:
-                    return v
-    return None
 
 
 def _extract_season_stat_totals(row: Mapping[str, Any]) -> Dict[str, Optional[float]]:
@@ -71,107 +57,6 @@ def _extract_season_stat_totals(row: Mapping[str, Any]) -> Dict[str, Optional[fl
             val = _pick_num(ms, "games_played", "games")
         out[metric] = val
     return out
-
-
-def _resolve_org_id(dataset: Any, query: Optional[str]) -> Optional[str]:
-    q = _s(query)
-    if not q:
-        return None
-    q_up = q.upper()
-    for o in getattr(dataset, "organizations", ()) or ():
-        if not isinstance(o, Mapping):
-            continue
-        oid = _s(o.get("organization_id"))
-        if oid.upper() == q_up:
-            return oid
-        names = [_s(o.get("canonical_name")), _s(o.get("short_name"))] + [_s(a) for a in (o.get("aliases") or ())]
-        if any(n and (n == q or q in n) for n in names):
-            return oid
-    return None
-
-
-def _resolve_person_uid(dataset: Any, arguments: Mapping[str, Any]) -> str:
-    uid = _s(arguments.get("person_uid"))
-    if uid:
-        return uid
-    nm = _s(arguments.get("name") or arguments.get("player_name"))
-    if not nm:
-        return ""
-    for p in getattr(dataset, "persons", ()) or ():
-        if not isinstance(p, Mapping):
-            continue
-        if _s(p.get("canonical_name")) == nm or nm in {_s(a) for a in (p.get("aliases") or ())}:
-            return _s(p.get("person_uid"))
-    return ""
-
-
-def _is_confirmed_trajectory(tr: Mapping[str, Any]) -> bool:
-    conf = _s(tr.get("link_confidence")).upper()
-    st = _s(tr.get("link_status")).upper()
-    if conf:
-        return conf in _CONFIRMED_LINK_TOKENS
-    if st:
-        return st in _CONFIRMED_LINK_TOKENS
-    return False
-
-
-def _compute_efficiency(logs: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    games = len(logs)
-    pts_vals = [_pick_num(r, "points", "pts") for r in logs]
-    reb_vals = [_pick_num(r, "rebounds", "reb") for r in logs]
-    ast_vals = [_pick_num(r, "assists", "ast") for r in logs]
-    fgm_vals = [_pick_num(r, "field_goals_made", "fgm") for r in logs]
-    fga_vals = [_pick_num(r, "field_goals_attempted", "fga") for r in logs]
-    fg3m_vals = [_pick_num(r, "three_point_made", "fg3m", "tpm") for r in logs]
-    fta_vals = [_pick_num(r, "free_throws_attempted", "fta") for r in logs]
-    pts = sum(v or 0.0 for v in pts_vals)
-    reb = sum(v or 0.0 for v in reb_vals)
-    ast = sum(v or 0.0 for v in ast_vals)
-    has_pts = games > 0 and all(v is not None for v in pts_vals)
-    has_fga = games > 0 and all(v is not None for v in fga_vals) and sum(v or 0.0 for v in fga_vals) > 0
-    has_fgm = games > 0 and all(v is not None for v in fgm_vals)
-    has_fg3m = games > 0 and all(v is not None for v in fg3m_vals)
-    has_fta = games > 0 and all(v is not None for v in fta_vals)
-    fga_tot = sum(v or 0.0 for v in fga_vals) if has_fga else 0.0
-    fgm_tot = sum(v or 0.0 for v in fgm_vals) if has_fgm else 0.0
-    fg3m_tot = sum(v or 0.0 for v in fg3m_vals) if has_fg3m else 0.0
-    fg3m_known = sum(v for v in fg3m_vals if v is not None)
-    fta_tot = sum(v or 0.0 for v in fta_vals) if has_fta else 0.0
-    efg_pct = round((fgm_tot + 0.5 * fg3m_tot) / fga_tot, 4) if (has_fga and has_fgm and has_fg3m and fga_tot > 0) else None
-    ts_den = 2.0 * (fga_tot + 0.44 * fta_tot)
-    ts_pct = round(pts / ts_den, 4) if (has_pts and has_fga and has_fta and ts_den > 0) else None
-    min_vals = [_parse_minutes(r) for r in logs]
-    known_mins = [v for v in min_vals if v is not None]
-    min_tot = round(sum(known_mins), 2) if known_mins else None
-    min_pg = round(sum(known_mins) / len(known_mins), 2) if known_mins else None
-    q4_vals = [v for r in logs if (v := _pick_num(r, "q4_points")) is not None]
-    return {
-        "games": games, "points_total": int(round(pts)), "points_per_game": round(pts / games, 2) if games else 0.0,
-        "minutes_total": min_tot, "minutes_per_game": min_pg,
-        "rebounds_total": int(round(reb)), "assists_total": int(round(ast)),
-        "three_point_made_total": int(round(fg3m_known)), "efg_pct": efg_pct, "ts_pct": ts_pct,
-        "q4_points_total": int(round(sum(q4_vals))) if q4_vals else 0,
-    }
-
-
-def _parse_minutes(row: Mapping[str, Any]) -> Optional[float]:
-    srcs = [s for s in (row, row.get("metrics"), row.get("stats")) if isinstance(s, Mapping)]
-    for src in srcs:
-        for k in ("minutes", "minutes_played", "playing_time_minutes", "mins", "min"):
-            raw = src.get(k)
-            if raw is None or isinstance(raw, bool):
-                continue
-            if isinstance(raw, (int, float)):
-                return float(raw)
-            s = str(raw).strip()
-            if ":" in s:
-                parts = s.split(":")
-                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                    return round(int(parts[0]) + int(parts[1]) / 60.0, 2)
-            if s and (v := _num(s)) is not None:
-                return v
-    sec = _pick_num(row, "seconds_played")
-    return round(sec / 60.0, 2) if sec is not None else None
 
 
 def _aggregate_team_game_logs(logs: Sequence[Mapping[str, Any]], club_oid: str) -> List[Dict[str, Any]]:
@@ -267,7 +152,15 @@ def compute_registration_summary(dataset: Any, arguments: Mapping[str, Any], *, 
         per_club_uids[oid].add(uid)
         if eff_cat:
             per_club_by_type[oid][eff_cat].add(uid)
-        pinfo = per_club_players[oid].setdefault(uid, {"person_uid": uid, "player_name": _s(row.get("player_name") or row.get("canonical_name")) or uid, "seasons": [], "registration_methods": []})
+        pinfo = per_club_players[oid].setdefault(
+            uid,
+            {
+                "person_uid": uid,
+                "player_name": _s(row.get("player_name") or row.get("canonical_name")) or uid,
+                "seasons": [],
+                "registration_methods": [],
+            },
+        )
         if sea and sea not in pinfo["seasons"]:
             pinfo["seasons"].append(sea)
         if eff_cat and eff_cat not in pinfo["registration_methods"]:
@@ -275,7 +168,13 @@ def compute_registration_summary(dataset: Any, arguments: Mapping[str, Any], *, 
 
     rankings: List[Dict[str, Any]] = []
     for oid, uids in per_club_uids.items():
-        rankings.append({"organization_id": oid, "club_name": club_names.get(oid, oid), "unique_player_count": len(uids), "by_registration_type": {k: len(v) for k, v in sorted(per_club_by_type[oid].items())}, "players": sorted(per_club_players[oid].values(), key=lambda x: x["person_uid"])})
+        rankings.append({
+            "organization_id": oid,
+            "club_name": club_names.get(oid, oid),
+            "unique_player_count": len(uids),
+            "by_registration_type": {k: len(v) for k, v in sorted(per_club_by_type[oid].items())},
+            "players": sorted(per_club_players[oid].values(), key=lambda x: x["person_uid"]),
+        })
     rankings.sort(key=lambda r: (-r["unique_player_count"], r["organization_id"]))
     for idx, r in enumerate(rankings, start=1):
         r["rank"] = idx
@@ -366,7 +265,7 @@ def compute_player_and_team_streaks(dataset: Any, arguments: Mapping[str, Any], 
         key=lambda g: (_s(g.get("game_date")), _s(g.get("game_id"))),
     )
 
-    def _trailing_streak(pred) -> int:
+    def _trailing_streak(pred: Any) -> int:
         cnt = 0
         for g in reversed(p_logs):
             if pred(g):
@@ -516,7 +415,6 @@ def compute_milestone_watchlist(dataset: Any, arguments: Mapping[str, Any], *, t
                         })
                     break
 
-    # Also scan League Top-30 & Franchise leaderboards via existing chase calculators
     try:
         from .alltime_rank_and_calibration import compute_alltime_league_leaderboard_chase, compute_franchise_leaderboard_chase_v2
         alltime_ch = compute_alltime_league_leaderboard_chase(dataset, cutoff_date=date_f or None, tier=tier)
@@ -569,171 +467,4 @@ def compute_milestone_watchlist(dataset: Any, arguments: Mapping[str, Any], *, t
         "alerts": alerts,
         "count": len(alerts),
         "effective_tier": tier,
-    }, tier)
-
-
-def compute_player_trajectory(
-    dataset: Any,
-    arguments: Mapping[str, Any],
-    *,
-    tier: str = "public",
-) -> Dict[str, Any]:
-    """Unified player trajectory across CBA, Round 4 non-CBA, and FIBA (15-tool lock compliant)."""
-    uid = _resolve_person_uid(dataset, arguments)
-    cname = _s(arguments.get("name") or arguments.get("player_name"))
-    if uid and not cname:
-        for p in getattr(dataset, "persons", ()) or ():
-            if isinstance(p, Mapping) and _s(p.get("person_uid")) == uid:
-                cname = _s(p.get("canonical_name"))
-                break
-    from .multi_competition_and_pulse import lookup_person_cross_trajectories, lookup_person_fiba_trajectories
-
-    cross_tr = lookup_person_cross_trajectories(dataset, person_uid=uid or None, name=cname or None, as_of=arguments.get("as_of"))
-    fiba_tr = lookup_person_fiba_trajectories(dataset, person_uid=uid or None, name=cname or None, as_of=arguments.get("as_of"))
-    all_tr = list(cross_tr) + list(fiba_tr)
-    confirmed = [t for t in all_tr if _is_confirmed_trajectory(t)]
-    candidate = [t for t in all_tr if not _is_confirmed_trajectory(t)]
-    return _sanitize_value_for_tier({
-        "status": "FOUND" if all_tr else "NOT_FOUND", "mode": _s(arguments.get("mode") or "player_trajectory"),
-        "person_uid": uid or None, "canonical_name": cname or uid or None, "all_age_parity": True,
-        "confirmed_trajectories": confirmed, "candidate_trajectories": candidate,
-        "fiba_national_trajectories": list(fiba_tr), "cross_competition_trajectories": list(cross_tr), "effective_tier": tier,
-    }, tier)
-
-
-def _norm_pos(raw: Any) -> str:
-    s = _s(raw).upper()
-    if not s:
-        return ""
-    if any(t in s for t in ("PG", "SG", "GUARD", "后卫")) or s == "G":
-        return "G"
-    if any(t in s for t in ("SF", "PF", "FORWARD", "前锋")) or s == "F":
-        return "F"
-    if any(t in s for t in ("CENTER", "中锋")) or s == "C":
-        return "C"
-    return s
-
-
-def _pct_rank(vals: Sequence[float], target: Optional[float]) -> Optional[float]:
-    if target is None or len(vals) < 2:
-        return None
-    return round(100.0 * sum(1 for v in vals if v <= target) / len(vals), 1)
-
-
-def compute_scouting_watchlist_digest(
-    dataset: Any, arguments: Mapping[str, Any], *, tier: str = "public",
-) -> Dict[str, Any]:
-    """Generate cross-competition weekly scouting digest with confirmed vs candidate separation."""
-    uids = [_s(u) for u in (arguments.get("person_uids") or ()) if _s(u)]
-    if not uids and _s(arguments.get("person_uid")):
-        uids = [_s(arguments.get("person_uid"))]
-    date_from, date_to = _s(arguments.get("date_from")), _s(arguments.get("date_to"))
-    club_oid = _resolve_org_id(dataset, arguments.get("club") or arguments.get("organization_id"))
-    org_res = build_team_org_resolver(getattr(dataset, "organizations", ()) or ())
-    person_by_uid = {
-        _s(p.get("person_uid")): p
-        for p in (getattr(dataset, "persons", ()) or ()) if isinstance(p, Mapping) and _s(p.get("person_uid"))
-    }
-    from .multi_competition_and_pulse import (
-        get_fiba_archive_context, lookup_person_cross_trajectories, lookup_person_fiba_trajectories,
-    )
-    fiba_ctx = get_fiba_archive_context(dataset)
-    fiba_match_meta = {
-        _s(m.get("game_id")): (_s(m.get("game_date")), _s(m.get("competition_code") or m.get("competition") or "FIBA"))
-        for m in (fiba_ctx.get("matches") or ()) if isinstance(m, Mapping) and _s(m.get("game_id"))
-    }
-    vis_cba = [
-        g for g in (getattr(dataset, "game_logs", ()) or ())
-        if isinstance(g, Mapping) and stat_visible_to_tier(g, tier) and (not club_oid or _log_org_id(g, org_res) == club_oid)
-    ]
-    vis_fiba: List[Dict[str, Any]] = []
-    for fb in (fiba_ctx.get("player_boxscores") or ()):
-        if not isinstance(fb, Mapping) or not record_visible_to_tier(fb, tier):
-            continue
-        gd, mcomp = fiba_match_meta.get(_s(fb.get("game_id")), ("", "FIBA"))
-        row = dict(fb)
-        if gd and not _s(row.get("game_date")):
-            row["game_date"] = gd
-        if not _s(row.get("competition_code") or row.get("competition")):
-            row["competition_code"] = mcomp or "FIBA"
-        vis_fiba.append(row)
-
-    def _in_win(gd: str) -> bool:
-        if date_from and (not gd or gd < date_from):
-            return False
-        if date_to and (not gd or gd > date_to):
-            return False
-        return True
-
-    def _peer_percentiles(uid: str, cname: str, pos: str, comp: str, win_eff: Mapping[str, Any]) -> Dict[str, Any]:
-        empty = {"points_per_game": None, "minutes_per_game": None, "efg_pct": None, "ts_pct": None}
-        if not pos:
-            return {"status": "UNKNOWN", "competition": comp or None, "position": None, "peer_count": 0, "reason": "POSITION_UNKNOWN", "percentiles": empty}
-        pool = vis_cba if comp == "CBA" else [r for r in vis_fiba if _s(r.get("competition_code") or r.get("competition") or "FIBA") == comp]
-        for restrict_win in (True, False):
-            by_peer: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
-            for r in pool:
-                if restrict_win and (date_from or date_to) and not _in_win(_s(r.get("game_date"))):
-                    continue
-                pk = _log_uid(r) or _s(r.get("player_name"))
-                if not pk:
-                    continue
-                rpos = _norm_pos(r.get("position") or (person_by_uid.get(_log_uid(r)) or {}).get("position"))
-                if rpos == pos:
-                    by_peer[pk].append(r)
-            if len(by_peer) >= 2:
-                effs = [_compute_efficiency(rows) for rows in by_peer.values()]
-                return {
-                    "status": "FOUND", "competition": comp, "position": pos, "peer_count": len(by_peer),
-                    "percentiles": {
-                        "points_per_game": _pct_rank([e["points_per_game"] for e in effs if e["games"] > 0], win_eff["points_per_game"] if win_eff["games"] > 0 else None),
-                        "minutes_per_game": _pct_rank([e["minutes_per_game"] for e in effs if e["minutes_per_game"] is not None], win_eff["minutes_per_game"]),
-                        "efg_pct": _pct_rank([e["efg_pct"] for e in effs if e["efg_pct"] is not None], win_eff["efg_pct"]),
-                        "ts_pct": _pct_rank([e["ts_pct"] for e in effs if e["ts_pct"] is not None], win_eff["ts_pct"]),
-                    },
-                }
-        return {"status": "UNKNOWN", "competition": comp or None, "position": pos, "peer_count": len(by_peer), "reason": "INSUFFICIENT_SAME_COMPETITION_POSITION_PEERS", "percentiles": empty}
-
-    players_out: List[Dict[str, Any]] = []
-    for uid in uids:
-        p = person_by_uid.get(uid, {})
-        cname = _s(p.get("canonical_name")) or uid
-        all_cba = [g for g in vis_cba if _log_uid(g) == uid]
-        all_fiba = [fb for fb in vis_fiba if (_log_uid(fb) == uid) or (cname and _s(fb.get("player_name")) == cname)]
-        cba_win = [g for g in all_cba if _in_win(_s(g.get("game_date")))]
-        fiba_win = [fb for fb in all_fiba if _in_win(_s(fb.get("game_date")))]
-        all_window_logs = list(cba_win) + list(fiba_win)
-        all_vis = list(all_cba) + list(all_fiba)
-        if date_from:
-            base_logs = [g for g in all_vis if _s(g.get("game_date")) and _s(g.get("game_date")) < date_from]
-        else:
-            base_logs = all_vis
-        win_eff = _compute_efficiency(all_window_logs)
-        base_eff = _compute_efficiency(base_logs) if base_logs else None
-        ev_gids = sorted({_s(g.get("game_id")) for g in all_window_logs if _s(g.get("game_id"))})
-        cross_tr = lookup_person_cross_trajectories(dataset, person_uid=uid, name=cname)
-        fiba_tr = lookup_person_fiba_trajectories(dataset, person_uid=uid, name=cname)
-        all_tr = list(cross_tr) + list(fiba_tr)
-        confirmed = [t for t in all_tr if _is_confirmed_trajectory(t)]
-        candidate = [t for t in all_tr if not _is_confirmed_trajectory(t)]
-        pos = _norm_pos(p.get("position")) or next((_norm_pos(r.get("position")) for r in all_window_logs + all_vis + all_tr if _norm_pos(r.get("position"))), "")
-        comp = (_s(fiba_win[0].get("competition_code") or fiba_win[0].get("competition")) if fiba_win else ("CBA" if cba_win else (_s(all_fiba[0].get("competition_code")) if all_fiba else "CBA")))
-        eff_delta = {
-            "ppg_delta": round(win_eff["points_per_game"] - base_eff["points_per_game"], 2) if (base_eff and base_eff["games"] > 0 and win_eff["games"] > 0) else None,
-            "minutes_delta": round(win_eff["minutes_per_game"] - base_eff["minutes_per_game"], 2) if (base_eff and win_eff["minutes_per_game"] is not None and base_eff["minutes_per_game"] is not None) else None,
-            "efg_delta": round(win_eff["efg_pct"] - base_eff["efg_pct"], 4) if (base_eff and win_eff["efg_pct"] is not None and base_eff["efg_pct"] is not None) else None,
-            "ts_delta": round(win_eff["ts_pct"] - base_eff["ts_pct"], 4) if (base_eff and win_eff["ts_pct"] is not None and base_eff["ts_pct"] is not None) else None,
-        }
-        players_out.append({
-            "person_uid": uid, "canonical_name": cname, "position": pos or None, "primary_competition": comp,
-            "games_in_window": len(all_window_logs), "cba_games_in_window": len(cba_win), "fiba_games_in_window": len(fiba_win),
-            "evidence_game_ids": ev_gids, "window_summary": win_eff, "efficiency_delta": eff_delta,
-            "window_games": [{"game_id": _s(g.get("game_id")), "game_date": _s(g.get("game_date"))[:10], "points": _pick_num(g, "points", "pts"), "rebounds": _pick_num(g, "rebounds", "reb"), "assists": _pick_num(g, "assists", "ast")} for g in all_window_logs[:10]],
-            "position_percentiles": _peer_percentiles(uid, cname, pos, comp, win_eff),
-            "confirmed_trajectories": confirmed, "candidate_trajectories": candidate,
-        })
-    return _sanitize_value_for_tier({
-        "status": "FOUND" if players_out else "NOT_FOUND", "mode": "scouting_watchlist_digest",
-        "date_from": date_from or None, "date_to": date_to or None,
-        "all_age_parity": True, "players": players_out, "effective_tier": tier,
     }, tier)

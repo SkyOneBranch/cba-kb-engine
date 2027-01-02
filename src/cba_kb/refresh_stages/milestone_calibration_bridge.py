@@ -16,6 +16,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from .historical_mount_bridge import normalize_match_type
 from .milestone_ledger_helpers import (
     CALIBRATION_LEDGER_FILENAMES,
     MILESTONE_METRICS,
@@ -30,14 +31,16 @@ from .milestone_ledger_helpers import (
 
 __all__ = [
     "CALIBRATION_LEDGER_FILENAMES", "EARLY_ERA_COVERAGE_NOTE_ZH", "EARLY_ERA_CUTOFF_SEASON",
-    "MILESTONE_METRICS", "RETIRED_LEGEND_PREFIX", "build_calibration_mv_state",
-    "build_career_calibration_index", "calibration_matches_published", "discover_calibration_ledger_path",
-    "load_career_calibration_ledger", "probe_career_calibration_ledger", "project_historical_player_totals_v2",
+    "EARLY_ERA_RELEGATION_PATCHED_NOTE_ZH", "MILESTONE_METRICS", "RETIRED_LEGEND_PREFIX",
+    "build_calibration_mv_state", "build_career_calibration_index", "calibration_matches_published",
+    "discover_calibration_ledger_path", "load_career_calibration_ledger",
+    "probe_career_calibration_ledger", "project_historical_player_totals_v2",
 ]
 
 RETIRED_LEGEND_PREFIX = "PERS-HIST-"
 EARLY_ERA_CUTOFF_SEASON = "2004-2005"
 EARLY_ERA_COVERAGE_NOTE_ZH = "含常规赛与季后赛；1995-2005 早期保级/排位附加赛未计入原始盒分"
+EARLY_ERA_RELEGATION_PATCHED_NOTE_ZH = "含常规赛、季后赛及1995-2005早期保级赛补丁盒分口径（三阶段合并）"
 
 _APPROVED_LINK_STATUSES = frozenset({"LINK_APPROVED_AUTO", "LINK_APPROVED_HUMAN"})
 _SYNTHETIC_SUM_TEAMS = frozenset({"总和", "合计", "总计", "TOTAL", "ALL"})
@@ -51,9 +54,14 @@ def _empty_org_cold_v2() -> Dict[str, Any]:
     return {
         "approved_players": [],
         "retired_legends": [],
+        "players_by_uid": {},
+        "has_relegation_patch": False,
+        "relegation_rows_count": 0,
+        "relegation_seasons": [],
         "unmerged_summary": {
             "count": 0, "max_totals": _zero_metrics(),
             "max_regular_totals": _zero_metrics(), "max_playoff_totals": _zero_metrics(),
+            "max_relegation_totals": _zero_metrics(),
         },
     }
 
@@ -81,9 +89,8 @@ def _extract_7_metrics(row: sqlite3.Row, cols: Set[str], safe_int_fn: Callable[[
     }
 
 
-def _norm_mt_key(raw: Any) -> str:
-    s = str(raw or "REGULAR").strip().upper()
-    return "PLAYOFF" if s in ("PLAYOFF", "PLAYOFFS", "季后赛", "2") else "REGULAR"
+def _norm_mt_key(raw: Any, match_type_id: Any = None) -> str:
+    return normalize_match_type(raw, match_type_id)
 
 
 def _is_early_era(season: str) -> bool:
@@ -176,7 +183,7 @@ def project_historical_player_totals_v2(
             safe_int_fn(_pick(row, s_cols, "is_synthetic_season_sum", default=0)) != 0
         )
         season = str(_pick(row, s_cols, "season", default="") or "").strip()
-        mt = _norm_mt_key(_pick(row, s_cols, "match_type", default="REGULAR"))
+        mt = _norm_mt_key(_pick(row, s_cols, "match_type", default="REGULAR"), _pick(row, s_cols, "match_type_id", default=None))
         pname = str(_pick(row, s_cols, "player_name", default="") or "").strip()
         metrics = _extract_7_metrics(row, s_cols, safe_int_fn)
         parsed.append({
@@ -193,12 +200,18 @@ def project_historical_player_totals_v2(
     l_retired: Dict[str, Dict[str, Any]] = {}
     l_unmerged: Dict[str, Dict[str, Dict[str, int]]] = {}
 
+    f_releg_rows: Dict[str, int] = {}
+    f_releg_seasons: Dict[str, Set[str]] = {}
+    l_releg_rows = 0
+    l_releg_seasons: Set[str] = set()
+
     def _add_player(bucket: Dict[Any, Dict[str, Any]], key: Any, *, puid: str, pid: str, pname: str, lstatus: str, season: str, mt: str, metrics: Mapping[str, int]) -> None:
         ent = bucket.setdefault(key, {
             "person_uid": puid, "provider_player_id": pid,
             "player_name": pname or puid, "link_status": lstatus,
-            "seasons": [], "has_early_era_1995_2005": False,
+            "seasons": [], "has_early_era_1995_2005": False, "has_relegation_games": False,
             "regular_totals": _zero_metrics(), "playoff_totals": _zero_metrics(),
+            "relegation_totals": _zero_metrics(),
             **_zero_metrics(),
         })
         if pname and (not ent["player_name"] or ent["player_name"] == puid):
@@ -207,15 +220,24 @@ def project_historical_player_totals_v2(
             ent["seasons"].append(season)
         if _is_early_era(season):
             ent["has_early_era_1995_2005"] = True
-        scope_bucket = ent["playoff_totals" if mt == "PLAYOFF" else "regular_totals"]
+        if mt == "RELEGATION":
+            ent["has_relegation_games"] = True
+            scope_bucket = ent["relegation_totals"]
+        elif mt == "PLAYOFF":
+            scope_bucket = ent["playoff_totals"]
+        else:
+            scope_bucket = ent["regular_totals"]
         for m in MILESTONE_METRICS:
             val = int(metrics.get(m) or 0)
             ent[m] += val
             scope_bucket[m] += val
 
     def _add_unmerged(bucket: Dict[Any, Dict[str, Dict[str, int]]], key: Any, mt: str, metrics: Mapping[str, int]) -> None:
-        uent = bucket.setdefault(key, {"ALL": _zero_metrics(), "REGULAR": _zero_metrics(), "PLAYOFF": _zero_metrics()})
-        sk = "PLAYOFF" if mt == "PLAYOFF" else "REGULAR"
+        uent = bucket.setdefault(key, {
+            "ALL": _zero_metrics(), "REGULAR": _zero_metrics(),
+            "PLAYOFF": _zero_metrics(), "RELEGATION": _zero_metrics(),
+        })
+        sk = "RELEGATION" if mt == "RELEGATION" else ("PLAYOFF" if mt == "PLAYOFF" else "REGULAR")
         for m in MILESTONE_METRICS:
             val = int(metrics.get(m) or 0)
             uent["ALL"][m] += val
@@ -223,6 +245,14 @@ def project_historical_player_totals_v2(
 
     for r in clean_rows:
         pid, oid, season, mt, pname, metrics = r["pid"], r["oid"], r["season"], r["mt"], r["pname"], r["metrics"]
+        if mt == "RELEGATION":
+            l_releg_rows += 1
+            if season:
+                l_releg_seasons.add(season)
+            if oid:
+                f_releg_rows[oid] = f_releg_rows.get(oid, 0) + 1
+                if season:
+                    f_releg_seasons.setdefault(oid, set()).add(season)
         lk = links_by_pid.get(pid)
         lstatus = lk["link_status"] if lk else ""
         puid = lk["person_uid"] if lk else ""
@@ -259,9 +289,17 @@ def project_historical_player_totals_v2(
             us["max_totals"][m] = max(us["max_totals"][m], uent["ALL"][m])
             us["max_regular_totals"][m] = max(us["max_regular_totals"][m], uent["REGULAR"][m])
             us["max_playoff_totals"][m] = max(us["max_playoff_totals"][m], uent["PLAYOFF"][m])
-    for org_blk in franchise_cold_totals.values():
+            us["max_relegation_totals"][m] = max(us["max_relegation_totals"][m], uent["RELEGATION"][m])
+    for oid, org_blk in franchise_cold_totals.items():
         org_blk["approved_players"].sort(key=lambda r: (-int(r["points"]), str(r["person_uid"])))
         org_blk["retired_legends"].sort(key=lambda r: (-int(r["points"]), str(r["person_uid"])))
+        org_blk["players_by_uid"] = {
+            **{str(r["person_uid"]): r for r in org_blk["retired_legends"]},
+            **{str(r["person_uid"]): r for r in org_blk["approved_players"]},
+        }
+        org_blk["relegation_rows_count"] = f_releg_rows.get(oid, 0)
+        org_blk["has_relegation_patch"] = org_blk["relegation_rows_count"] > 0
+        org_blk["relegation_seasons"] = sorted(f_releg_seasons.get(oid, ()))
 
     for ent in l_approved.values():
         ent["seasons"].sort()
@@ -276,7 +314,15 @@ def project_historical_player_totals_v2(
             lus["max_totals"][m] = max(lus["max_totals"][m], uent["ALL"][m])
             lus["max_regular_totals"][m] = max(lus["max_regular_totals"][m], uent["REGULAR"][m])
             lus["max_playoff_totals"][m] = max(lus["max_playoff_totals"][m], uent["PLAYOFF"][m])
+            lus["max_relegation_totals"][m] = max(lus["max_relegation_totals"][m], uent["RELEGATION"][m])
     league_cold_totals["approved_players"].sort(key=lambda r: (-int(r["points"]), str(r["person_uid"])))
     league_cold_totals["retired_legends"].sort(key=lambda r: (-int(r["points"]), str(r["person_uid"])))
+    league_cold_totals["players_by_uid"] = {
+        **{str(r["person_uid"]): r for r in league_cold_totals["retired_legends"]},
+        **{str(r["person_uid"]): r for r in league_cold_totals["approved_players"]},
+    }
+    league_cold_totals["relegation_rows_count"] = l_releg_rows
+    league_cold_totals["has_relegation_patch"] = l_releg_rows > 0
+    league_cold_totals["relegation_seasons"] = sorted(l_releg_seasons)
     league_cold_totals["source_table"] = src_table
     return franchise_cold_totals, league_cold_totals
