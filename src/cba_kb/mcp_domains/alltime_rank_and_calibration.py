@@ -143,6 +143,7 @@ def _build_chase_entries(
             cal_info = lookup_career_calibration(
                 cal_index, person_uid=uid, provider_player_id=str(cr.get("provider_player_id") or ""),
                 player_name=str(cr.get("player_name") or ""), scope=career_scope, metric=m, org_id=org_id or "",
+                relegation_patch_present=has_relegation_patch,
             )
             dual = apply_dual_track_calibration(audited_v, cal_info)
             cal_by_uid[uid] = dual
@@ -314,12 +315,29 @@ def build_person_alltime_and_franchise_chase(dataset: Any, person_uid: str, *, o
     return f_chase, a_chase
 
 
-def apply_calibration_to_career_agg(dataset: Any, *, person_uid: str, player_name: str, before_totals: Mapping[str, int], after_totals: Mapping[str, int], scope: str = "ALL") -> Tuple[Dict[str, int], Dict[str, int], Dict[str, Dict[str, Any]]]:
+def apply_calibration_to_career_agg(
+    dataset: Any,
+    *,
+    person_uid: str,
+    player_name: str,
+    before_totals: Mapping[str, int],
+    after_totals: Mapping[str, int],
+    scope: str = "ALL",
+    relegation_patch_present: Optional[bool] = None,
+) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, Dict[str, Any]]]:
     """Apply confirmed career calibration deltas read-only to pre/post-game milestone totals."""
     cal_idx = get_career_calibration_index(dataset)
+    if relegation_patch_present is None:
+        hist_ctx = _get_hist_ctx(dataset) if dataset is not None else {}
+        eff_releg = bool(hist_ctx.get("has_relegation_patch"))
+    else:
+        eff_releg = bool(relegation_patch_present)
     b_out, a_out, meta = dict(before_totals), dict(after_totals), {}
     for m in before_totals:
-        ci = lookup_career_calibration(cal_idx, person_uid=person_uid, player_name=player_name, scope=scope, metric=m)
+        ci = lookup_career_calibration(
+            cal_idx, person_uid=person_uid, player_name=player_name, scope=scope, metric=m,
+            relegation_patch_present=eff_releg,
+        )
         delta = int(ci.get("calibration_delta") or 0) if ci.get("calibration_applied") else 0
         b_out[m] = int(before_totals[m]) + delta
         a_out[m] = int(after_totals.get(m, before_totals[m])) + delta

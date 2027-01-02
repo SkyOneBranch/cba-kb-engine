@@ -24,9 +24,10 @@ NON_ADDITIVE_OVERLAP_WARNING_ZH = (
 )
 SCORE_FLOW_METHODOLOGY_NOTE_ZH = "基于分钟级领先分差曲线计算的净分差波动，不代表未经核验的逐回合(PBP)无失分攻击波。"
 SWING_DISCLAIMER_ZH = "分钟级净分差波动区间，非逐回合(PBP)无失分攻击波"
-_GID_COLS = ("canonical_game_id", "game_id", "match_id", "schedule_id")
+_GID_COLS = ("canonical_game_id", "game_id", "cba_net_cn_game_id", "match_id", "schedule_id")
 _ORG_COLS = ("organization_id", "team_org_id", "org_id")
 _DATE_COLS = ("game_date", "match_date", "date")
+_TEAM_NAME_COLS = ("team_name", "organization_name", "team_name_source")
 
 TACTICAL_METRIC_KEYS: Tuple[str, ...] = (
     "fast_break_points", "painted_area_points", "second_attack", "turnovers_points",
@@ -95,7 +96,11 @@ def _gid_where(cols: Set[str], gid: str) -> Tuple[str, List[Any]]:
 
 
 def _metrics_table_name(tables: Set[str]) -> Optional[str]:
-    return "tactical_team_metrics" if "tactical_team_metrics" in tables else ("tactical_team_stats" if "tactical_team_stats" in tables else None)
+    return next((t for t in ("tactical_team_metrics", "tactical_team_stats", "tactical_team_advanced_stats") if t in tables), None)
+
+
+def _games_table_names(tables: Set[str]) -> Tuple[str, ...]:
+    return tuple(t for t in ("tactical_matches", "tactical_games") if t in tables)
 
 
 def _row_side_norm(row: sqlite3.Row, cols: Set[str]) -> str:
@@ -206,6 +211,7 @@ def compute_score_flow_analysis(
             "max_home_lead": None, "max_away_lead": None, "lead_changes": None, "ties": None,
             "winner_side": None, "winner_max_deficit_overcome": None, "tie_minutes": [],
             "lead_change_minutes": [], "inflection_events": [], "net_margin_swings": [],
+            "lead_score_series": [],
         }
 
     by_min.setdefault(0.0, (0, 0, "TIPOFF"))
@@ -297,6 +303,10 @@ def compute_score_flow_analysis(
         "winner_max_deficit_overcome": winner_max_deficit, "tie_minutes": tie_minutes,
         "lead_change_minutes": lead_change_minutes, "inflection_events": inflection_events,
         "net_margin_swings": raw_swings[: max(0, int(top_k))],
+        "lead_score_series": [
+            {"minute": m, "period_label": pl or _period_label_for_minute(float(m)), "lead_score": s}
+            for m, s, pl in ordered
+        ],
     }
 
 

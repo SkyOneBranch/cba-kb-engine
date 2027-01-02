@@ -24,6 +24,8 @@ from .tactical_score_flow_helpers import (
     _DATE_COLS,
     _GID_COLS,
     _ORG_COLS,
+    _TEAM_NAME_COLS,
+    _games_table_names,
     _gid_where,
     _metrics_table_name,
     _none_metrics_map,
@@ -138,12 +140,13 @@ def build_game_tactical_attribution(
     try:
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         m_row, m_cols = None, set()
-        if "tactical_matches" in tables:
-            m_cols = table_cols(conn, "tactical_matches")
-            w_sql, w_p = _gid_where(m_cols, gid)
-            m_row = conn.execute(f"SELECT * FROM tactical_matches WHERE {w_sql} LIMIT 1", w_p).fetchone()
-            if m_row is not None and not is_public_tactical_row(m_row, m_cols):
-                m_row = None
+        for g_tbl in _games_table_names(tables):
+            g_cols = table_cols(conn, g_tbl)
+            w_sql, w_p = _gid_where(g_cols, gid)
+            cand_m = conn.execute(f"SELECT * FROM {g_tbl} WHERE {w_sql} LIMIT 1", w_p).fetchone()
+            if cand_m is not None and is_public_tactical_row(cand_m, g_cols):
+                m_row, m_cols = cand_m, g_cols
+                break
 
         metrics_tbl = _metrics_table_name(tables)
         tm_rows, tm_cols = [], set()
@@ -166,8 +169,8 @@ def build_game_tactical_attribution(
         game_date = str((pick_col(m_row, m_cols, *_DATE_COLS) if m_row else None) or (pick_col(tm_rows[0], tm_cols, *_DATE_COLS) if tm_rows else None) or tm.get("game_date") or "").strip()[:10]
         h_oid = str((pick_col(m_row, m_cols, "home_org_id") if m_row else None) or tm.get("home_org_id") or "").strip()
         a_oid = str((pick_col(m_row, m_cols, "away_org_id") if m_row else None) or tm.get("away_org_id") or "").strip()
-        h_name = str((pick_col(m_row, m_cols, "home_team_name", "home_team") if m_row else None) or tm.get("home_team_name") or h_oid).strip()
-        a_name = str((pick_col(m_row, m_cols, "away_team_name", "away_team") if m_row else None) or tm.get("away_team_name") or a_oid).strip()
+        h_name = str((pick_col(m_row, m_cols, "home_team_name", "home_org_name", "home_team") if m_row else None) or tm.get("home_team_name") or h_oid).strip()
+        a_name = str((pick_col(m_row, m_cols, "away_team_name", "away_org_name", "away_team") if m_row else None) or tm.get("away_team_name") or a_oid).strip()
         h_score = _to_int_opt(pick_col(m_row, m_cols, "home_score") if (m_row and pick_col(m_row, m_cols, "home_score") is not None) else tm.get("home_score"))
         a_score = _to_int_opt(pick_col(m_row, m_cols, "away_score") if (m_row and pick_col(m_row, m_cols, "away_score") is not None) else tm.get("away_score"))
 
@@ -181,10 +184,10 @@ def build_game_tactical_attribution(
             sd, r_oid = _row_side_norm(r, tm_cols), str(pick_col(r, tm_cols, *_ORG_COLS, default="") or "").strip()
             if sd == "home" or (not sd and h_oid and r_oid == h_oid):
                 home_row, h_oid = r, h_oid or r_oid
-                h_name = h_name or str(pick_col(r, tm_cols, "team_name", default="") or h_oid).strip()
+                h_name = h_name or str(pick_col(r, tm_cols, *_TEAM_NAME_COLS, default="") or h_oid).strip()
             elif sd == "away" or (not sd and a_oid and r_oid == a_oid):
                 away_row, a_oid = r, a_oid or r_oid
-                a_name = a_name or str(pick_col(r, tm_cols, "team_name", default="") or a_oid).strip()
+                a_name = a_name or str(pick_col(r, tm_cols, *_TEAM_NAME_COLS, default="") or a_oid).strip()
 
         h_met = _extract_metrics_from_row(home_row, tm_cols, force_none=is_forfeit) if home_row else _none_metrics_map()
         a_met = _extract_metrics_from_row(away_row, tm_cols, force_none=is_forfeit) if away_row else _none_metrics_map()
@@ -207,6 +210,17 @@ def build_game_tactical_attribution(
             "away": {"organization_id": a_oid or None, "team_name": a_name or None, "metrics": a_met, "last5_sample_games": a_n5, "season_sample_games": a_ns, "vs_last5_delta": a_v5, "vs_season_avg_delta": a_vs},
             "home_minus_away": hma, "vs_last5_delta": {"home": h_v5, "away": a_v5}, "vs_season_avg_delta": {"home": h_vs, "away": a_vs},
         }
+        if t_status == "AVAILABLE":
+            for k in TACTICAL_METRIC_KEYS:
+                ta[k] = {
+                    "home": h_met.get(k),
+                    "away": a_met.get(k),
+                    "home_minus_away": hma.get(k),
+                    "vs_last5_delta": h_v5.get(k),
+                    "vs_season_avg_delta": h_vs.get(k),
+                    "away_vs_last5_delta": a_v5.get(k),
+                    "away_vs_season_avg_delta": a_vs.get(k),
+                }
         sf = compute_score_flow_analysis(
             () if is_forfeit else sp_rows, game_id=gid, home_score=h_score, away_score=a_score,
             home_team_name=h_name or None, away_team_name=a_name or None, home_org_id=h_oid or None, away_org_id=a_oid or None,
@@ -260,7 +274,10 @@ def query_tactical_game_attribution(
     dataset: Any, arguments: Mapping[str, Any], *, tier: str = "public", tactical_snapshot_dir: Optional[Path | str] = None,
 ) -> Dict[str, Any]:
     """Handler for query_stats_and_games(mode='tactical_game_attribution')."""
-    gid = str(arguments.get("game_id") or "").strip()
+    raw_gid = arguments.get("game_id")
+    if not raw_gid and isinstance(arguments.get("game_ids"), (list, tuple)) and arguments["game_ids"]:
+        raw_gid = arguments["game_ids"][0]
+    gid = str(raw_gid or "").strip()
     if not gid:
         raise ValueError("game_id is required for mode='tactical_game_attribution'")
     tm = next((m for m in (getattr(dataset, "match_results", ()) or ()) if isinstance(m, Mapping) and str(m.get("game_id") or "").strip() == gid), None)

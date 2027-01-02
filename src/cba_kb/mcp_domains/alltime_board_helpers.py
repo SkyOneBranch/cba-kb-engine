@@ -58,6 +58,7 @@ _CBA_TZ = timezone(timedelta(hours=8))
 _SEASON_SPAN_RE = re.compile(r"^(19|20)\d{2}-(19|20)\d{2}$")
 _CORE_COMPLETE_METRICS = ("points", "rebounds", "assists", "three_point_made")
 _LEAGUE_BOARD_KINDS = frozenset({"ALL_TIME", "LEAGUE_ALLTIME", "LEAGUE"})
+_STALE_PRE_RELEGATION_CAUSE_CODES = frozenset({"HIST_GAP_OR_SPLIT", "EARLY_ERA_GAP"})
 
 
 def resolve_person_active_org_id(dataset: Any, person: Mapping[str, Any], *, org_resolver: Any = None) -> str:
@@ -237,7 +238,17 @@ def get_career_calibration_index(dataset: Any, *, calibration_ledger_path: Optio
     return build_career_calibration_index(())
 
 
-def lookup_career_calibration(cal_index: Mapping[str, Any], *, person_uid: str = "", provider_player_id: str = "", player_name: str = "", scope: str = "ALL", metric: str = "points", org_id: str = "") -> Dict[str, Any]:
+def lookup_career_calibration(
+    cal_index: Mapping[str, Any],
+    *,
+    person_uid: str = "",
+    provider_player_id: str = "",
+    player_name: str = "",
+    scope: str = "ALL",
+    metric: str = "points",
+    org_id: str = "",
+    relegation_patch_present: bool = False,
+) -> Dict[str, Any]:
     """Look up verified calibration delta for (player, scope, metric) without mutating source stats."""
     m_low, oid_up = str(metric or "").strip().lower(), str(org_id or "").strip().upper()
     sc_up = str(scope or "ALL").strip().upper()
@@ -259,6 +270,12 @@ def lookup_career_calibration(cal_index: Mapping[str, Any], *, person_uid: str =
         ent_oid = str(ent.get("organization_id") or "").upper()
         if ent_oid and oid_up and ent_oid != oid_up:
             continue
+        if relegation_patch_present and ent_sc == "ALL":
+            ent_cause = str(ent.get("cause_code") or "").strip().upper()
+            raw_prv = ent.get("post_relegation_verified")
+            prv = (raw_prv.strip().lower() in ("1", "true", "yes")) if isinstance(raw_prv, str) else bool(raw_prv)
+            if ent_cause in _STALE_PRE_RELEGATION_CAUSE_CODES and not prv:
+                continue
         total_delta += int(ent.get("delta") or 0)
         matched = True
         if ent.get("note_zh"):
@@ -464,6 +481,7 @@ def aggregate_career_totals_unified(
 
     hist_ctx: Dict[str, Any] = _get_hist_ctx(dataset, history_snapshot_dir=history_snapshot_dir) if (dataset is not None or history_snapshot_dir is not None) else {"mounted": False}
     cold_blk = ((hist_ctx.get("franchise_cold_totals") or {}).get(org_filter) if org_filter else hist_ctx.get("league_cold_totals")) if hist_ctx.get("mounted") else None
+    has_releg = bool(hist_ctx.get("has_relegation_patch") or (isinstance(cold_blk, Mapping) and cold_blk.get("has_relegation_patch")))
     cold_row = _find_cold_row(cold_blk, person_uid)
     cold_cutoff = str(hist_ctx.get("cutoff_season") or "2024-2025").strip() if cold_row is not None else None
     historical_source = str((hist_ctx.get("league_cold_totals") or {}).get("source_table") or "boxscore_rollup") if cold_row is not None else "in_memory_only"
@@ -632,7 +650,10 @@ def aggregate_career_totals_unified(
         cal_idx = get_career_calibration_index(dataset, calibration_ledger_path=calibration_ledger_path)
         cal_scope = raw_scope if career_scope is not None else eff_scope
         for m in MILESTONE_METRICS:
-            ci = lookup_career_calibration(cal_idx, person_uid=person_uid, provider_player_id=eff_pid, player_name=eff_pname, scope=cal_scope, metric=m, org_id=org_filter or "")
+            ci = lookup_career_calibration(
+                cal_idx, person_uid=person_uid, provider_player_id=eff_pid, player_name=eff_pname,
+                scope=cal_scope, metric=m, org_id=org_filter or "", relegation_patch_present=has_releg,
+            )
             dual = apply_dual_track_calibration(boxscore_audited[m], ci)
             delta = dual["calibration_delta"] if dual["calibration_applied"] else 0
             official_display[m] = dual["official_display_total"]
@@ -658,6 +679,7 @@ def aggregate_career_totals_unified(
         "calibration_applied": any_cal_applied,
         "calibration_by_metric": cal_by_metric,
         "relegation_totals": relegation_totals,
+        "relegation_patch_present": has_releg,
         "historical_source": historical_source,
         "cold_cutoff_season": cold_cutoff,
     }
@@ -670,6 +692,7 @@ def evaluate_milestone_parity_suite(
     include_card_transitions: bool = True,
     baseline_calibration_ledger_path: Optional[Any] = None,
     board_kind_filter: Optional[str] = None,
+    relegation_patch_present: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate frozen milestone golden cases & emit per-card before/after status transition table."""
     data_dir = Path(__file__).resolve().parent.parent / "data"
@@ -695,8 +718,9 @@ def evaluate_milestone_parity_suite(
         uid, pnm = str(c["person_uid"]), str(c.get("player_name") or "")
         pid, sc, metric, oid = str(c.get("provider_player_id") or ""), str(c.get("scope") or "ALL"), str(c.get("metric") or "points"), str(c.get("organization_id") or "")
         box_tot, exp_tot = int(c["boxscore_audited_total"]), int(c["expected_official_total"])
-        base_ci = lookup_career_calibration(base_cal_idx, person_uid=uid, provider_player_id=pid, player_name=pnm, scope=sc, metric=metric, org_id=oid)
-        ci = lookup_career_calibration(cal_idx, person_uid=uid, provider_player_id=pid, player_name=pnm, scope=sc, metric=metric, org_id=oid)
+        case_releg = bool(relegation_patch_present or c.get("relegation_patch_present"))
+        base_ci = lookup_career_calibration(base_cal_idx, person_uid=uid, provider_player_id=pid, player_name=pnm, scope=sc, metric=metric, org_id=oid, relegation_patch_present=case_releg)
+        ci = lookup_career_calibration(cal_idx, person_uid=uid, provider_player_id=pid, player_name=pnm, scope=sc, metric=metric, org_id=oid, relegation_patch_present=case_releg)
         before_dual = apply_dual_track_calibration(box_tot, base_ci)
         after_dual = apply_dual_track_calibration(box_tot, ci)
 

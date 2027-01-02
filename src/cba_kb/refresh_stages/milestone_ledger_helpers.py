@@ -125,6 +125,8 @@ def _normalize_calibration_entry(raw: Mapping[str, Any]) -> Optional[Dict[str, A
     note_zh = str(raw.get("note_zh") or raw.get("calibration_note_zh") or raw.get("reason") or f"官方取证历史校准偏移{delta:+d}").strip()
     cause_code = str(raw.get("cause_code") or "").strip() or None
     cause_explanation_zh = str(raw.get("cause_explanation_zh") or "").strip() or None
+    raw_prv = raw.get("post_relegation_verified")
+    post_releg_ver = (raw_prv.strip().lower() in ("1", "true", "yes")) if isinstance(raw_prv, str) else bool(raw_prv)
     return {
         "person_uid": puid,
         "provider_player_id": pid,
@@ -137,6 +139,7 @@ def _normalize_calibration_entry(raw: Mapping[str, Any]) -> Optional[Dict[str, A
         "note_zh": note_zh,
         "cause_code": cause_code,
         "cause_explanation_zh": cause_explanation_zh,
+        "post_relegation_verified": post_releg_ver,
     }
 
 

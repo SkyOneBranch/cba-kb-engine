@@ -287,32 +287,39 @@ def probe_approved_tactical_mount(
         except OSError:
             return _empty_probe("CORRUPT")
 
-    raw_mc = man_doc.get("match_count", man_doc.get("tactical_match_count"))
-    match_count: Optional[int] = int(raw_mc) if isinstance(raw_mc, int) and not isinstance(raw_mc, bool) else None
-    raw_sp = man_doc.get("score_process_games", man_doc.get("tactical_score_process_games"))
-    sp_games: Optional[int] = int(raw_sp) if isinstance(raw_sp, int) and not isinstance(raw_sp, bool) else None
+    trc = man_doc.get("table_row_counts") if isinstance(man_doc.get("table_row_counts"), Mapping) else {}
+    raw_mc = next(
+        (v for v in (man_doc.get("match_count"), man_doc.get("tactical_match_count"), man_doc.get("total_games"), trc.get("tactical_games"), trc.get("tactical_matches")) if isinstance(v, int) and not isinstance(v, bool)),
+        None,
+    )
+    match_count: Optional[int] = int(raw_mc) if raw_mc is not None else None
+    raw_sp = next(
+        (v for v in (man_doc.get("score_process_games"), man_doc.get("tactical_score_process_games"), trc.get("tactical_score_process")) if isinstance(v, int) and not isinstance(v, bool)),
+        None,
+    )
+    sp_games: Optional[int] = int(raw_sp) if raw_sp is not None else None
     try:
         conn = open_tactical_sqlite_ro(db_p)
         try:
             tables = sorted(str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall())
             tset = set(tables)
-            if not (tset & {"tactical_matches", "tactical_team_metrics", "tactical_team_stats", "tactical_score_process"}):
+            if not (tset & {"tactical_games", "tactical_matches", "tactical_team_metrics", "tactical_team_stats", "tactical_team_advanced_stats", "tactical_score_process"}):
                 return _empty_probe("CORRUPT")
+            gid_cands = ("canonical_game_id", "game_id", "cba_net_cn_game_id", "match_id", "schedule_id")
             if match_count is None:
-                if "tactical_matches" in tset:
-                    match_count = int(conn.execute("SELECT COUNT(*) FROM tactical_matches").fetchone()[0] or 0)
+                gtbl = next((t for t in ("tactical_games", "tactical_matches") if t in tset), None)
+                if gtbl is not None:
+                    match_count = int(conn.execute(f"SELECT COUNT(*) FROM {gtbl}").fetchone()[0] or 0)
                 else:
-                    mtbl = "tactical_team_metrics" if "tactical_team_metrics" in tset else ("tactical_team_stats" if "tactical_team_stats" in tset else None)
+                    mtbl = next((t for t in ("tactical_team_metrics", "tactical_team_stats", "tactical_team_advanced_stats") if t in tset), None)
                     if mtbl is not None:
-                        mcols = table_cols(conn, mtbl)
-                        gcol = next((c for c in ("canonical_game_id", "game_id", "match_id", "schedule_id") if c in mcols), "game_id")
+                        gcol = next((c for c in gid_cands if c in table_cols(conn, mtbl)), "game_id")
                         match_count = int(conn.execute(f"SELECT COUNT(DISTINCT {gcol}) FROM {mtbl}").fetchone()[0] or 0)
                     else:
                         match_count = 0
             if sp_games is None:
                 if "tactical_score_process" in tset:
-                    sp_cols = table_cols(conn, "tactical_score_process")
-                    gcol = next((c for c in ("canonical_game_id", "game_id", "match_id", "schedule_id") if c in sp_cols), "game_id")
+                    gcol = next((c for c in gid_cands if c in table_cols(conn, "tactical_score_process")), "game_id")
                     sp_games = int(conn.execute(f"SELECT COUNT(DISTINCT {gcol}) FROM tactical_score_process").fetchone()[0] or 0)
                 else:
                     sp_games = 0
